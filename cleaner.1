@@ -755,7 +755,7 @@ an enabled retention timer; a WARN when
 .I ~/.config/linux\-cleaner/monitor.env
 is unreadable, combines LINUX_CLEANER_ONLY_PATH with LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, or LINUX_CLEANER_TRASH_KEEP_LATEST, or contains any of the startup\-fatal scheduler settings validated for daily\-timer env files (exporting detected labels in JSON
 .BR monitor_env.problems );
-and the quarantine session count).
+and the quarantine session count, noting held sessions when present).
 After the timer states, prints
 .B "INFO: last cleanup: <Saved> <Result>"
 using the Saved and Result header values from
@@ -841,6 +841,16 @@ The retention warning and exit status are unchanged.
 A readable file is schema-checked; an invalid file prints
 .B "WARN: config: path (source, error)"
 and the rest of the checklist still prints.
+The quarantine line prints
+.B "INFO: quarantine: <N> session(s) (<path>)"
+or
+.B "INFO: quarantine: <N> session(s), <M> held (<path>)"
+when held sessions exist (in JSON,
+.B quarantine.session_count
+and
+.BR quarantine.held_count ;
+both null when symlinked or unreadable). Held sessions add no warning and do not affect
+.BR \-\-strict .
 Exit 0 when cleanup can run (and, with
 .BR \-\-strict ,
 no diagnostic warnings are present) or 1 when the configuration file is missing,

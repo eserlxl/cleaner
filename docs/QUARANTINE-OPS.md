@@ -2,7 +2,7 @@
 
 ## On-disk layout
 
-Sessions under `~/.cache/linux-cleaner/quarantine/<timestamp>/` with `quarantine.meta` recording original paths and ownership. Each session directory is created with mode `0700` (and any missing parent directories under `~/.cache/linux-cleaner/quarantine` are created `0700` when created by the tool). A symlink at that quarantine directory is refused: trash cleanup, `--list-sessions`, `--restore`, and `--purge-sessions` exit non-zero and move nothing, and `--doctor` prints a warning.
+Sessions under `~/.cache/linux-cleaner/quarantine/<timestamp>/` with `quarantine.meta` recording original paths and ownership. Each session directory is created with mode `0700` (and any missing parent directories under `~/.cache/linux-cleaner/quarantine` are created `0700` when created by the tool). A symlink at that quarantine directory is refused: trash cleanup, `--list-sessions`, `--restore`, and `--purge-sessions` exit non-zero and move nothing, and `--doctor` prints a warning (leaving JSON `session_count` and `held_count` as `null`).
 
 Per-artifact default paths, overrides, `$HOME` confinement, runtime permissions, and failure behavior are summarized in [Artifact locations](reports-and-logs.md#artifact-locations).
 
@@ -46,10 +46,13 @@ Because a kept session keeps its original age, the daily `--trash-keep-days` / `
 ```
 cleaner --hold-session 2026-01-02_03-04-05     # or: cleaner --hold-session latest
 cleaner --list-sessions                        # the held session's line ends with "held"
+cleaner --doctor                               # reports session count and held count (e.g. "INFO: quarantine: 1 session(s), 1 held (...)")
 cleaner --release-session 2026-01-02_03-04-05  # normal expiry resumes on the original mtime
 ```
 
 A hold writes a private `.hold` marker into the session under the mutation lock and leaves the session mtime unchanged. Every bulk purge selector (`all`, `older-than:DAYS`, `max-size:SIZE`, `keep-latest:N`) and inline `--trash-keep-days` / `--trash-max-size` / `--trash-keep-latest` retention skip a held session with a `Skipping held session <name>` note, even with `--force`; a held session still counts toward the `max-size` / `--trash-max-size` budget and the `keep-latest` count (including `--trash-keep-latest`), so a hold only ever makes a purge delete less. Purging a held session by name or as `latest` exits 1 instead of picking another session. A complete `--restore` removes the marker together with the session; a partial restore keeps both (tests: `Session Hold`).
+
+In `--doctor` (human and `--json`), quarantine session diagnostics enumerate sessions under the quarantine base and report both total and held session counts (`INFO: quarantine: <N> session(s), <M> held (<path>)` when held sessions exist, keeping `INFO: quarantine: <N> session(s) (<path>)` when zero, and additive JSON `quarantine.held_count`). A hold is a deliberate act, so held sessions emit informational output rather than warnings and do not affect `--doctor --strict`.
 
 ### Exit-code automation matrix
 

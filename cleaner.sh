@@ -6221,20 +6221,34 @@ run_doctor() {
     [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: monitor env: %s (not readable)\n' "$monitor_env"
   fi
 
-  local quarantine_base="$HOME/.cache/linux-cleaner/quarantine" session_dots="" q_status="ok" q_has_count=true
+  local quarantine_base="$HOME/.cache/linux-cleaner/quarantine" q_status="ok" q_has_count=true
+  local -a q_sessions=()
+  local q_session_count=0 q_held_count=0 q_sess=""
   if [[ -L "$quarantine_base" ]]; then
     q_status="symlinked"
     q_has_count=false
     doc_warnings+=("quarantine: symlinked quarantine directory refused ($quarantine_base)")
     [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: quarantine: symlinked quarantine directory refused (%s)\n' "$quarantine_base"
   elif [[ -d "$quarantine_base" && ! -L "$quarantine_base" ]] && \
-     ! session_dots=$(find "$quarantine_base" -mindepth 1 -maxdepth 1 -type d -printf '.' 2>/dev/null); then
+       ! collect_quarantine_sessions q_sessions "$quarantine_base"; then
     q_status="unreadable"
     q_has_count=false
     doc_warnings+=("quarantine: cannot enumerate sessions ($quarantine_base)")
     [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: quarantine: cannot enumerate sessions (%s)\n' "$quarantine_base"
   else
-    [[ "$JSON_OUTPUT" == true ]] || printf 'INFO: quarantine: %d session(s) (%s)\n' "${#session_dots}" "$quarantine_base"
+    if [[ -d "$quarantine_base" && ! -L "$quarantine_base" ]]; then
+      q_session_count=${#q_sessions[@]}
+      for q_sess in "${q_sessions[@]}"; do
+        session_is_held "$q_sess" && q_held_count=$((q_held_count + 1))
+      done
+    fi
+    if [[ "$JSON_OUTPUT" != true ]]; then
+      if (( q_held_count > 0 )); then
+        printf 'INFO: quarantine: %d session(s), %d held (%s)\n' "$q_session_count" "$q_held_count" "$quarantine_base"
+      else
+        printf 'INFO: quarantine: %d session(s) (%s)\n' "$q_session_count" "$quarantine_base"
+      fi
+    fi
   fi
 
   if [[ "$DOCTOR_STRICT" == true && ${#doc_warnings[@]} -gt 0 ]]; then
@@ -6309,10 +6323,13 @@ run_doctor() {
     done
     printf '"monitor_env":{"present":%s,"path":"%s","readable":%s,"status":"%s","problems":[%s]},' \
       "$mon_present" "$(json_escape "$monitor_env")" "$mon_read_json" "$mon_status" "$mon_probs_json"
-    local q_cnt_json="null"
-    [[ "$q_has_count" == true ]] && q_cnt_json="${#session_dots}"
-    printf '"quarantine":{"path":"%s","status":"%s","session_count":%s},' \
-      "$(json_escape "$quarantine_base")" "$q_status" "$q_cnt_json"
+    local q_cnt_json="null" q_held_json="null"
+    if [[ "$q_has_count" == true ]]; then
+      q_cnt_json="$q_session_count"
+      q_held_json="$q_held_count"
+    fi
+    printf '"quarantine":{"path":"%s","status":"%s","session_count":%s,"held_count":%s},' \
+      "$(json_escape "$quarantine_base")" "$q_status" "$q_cnt_json" "$q_held_json"
     printf '"warnings":['
     first=true
     for p in "${doc_warnings[@]}"; do

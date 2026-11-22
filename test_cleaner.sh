@@ -17220,7 +17220,7 @@ for mode_args, extra in (
     assert d["daily_timer_plan"] is None, d["daily_timer_plan"]
     assert d["quarantine_retention"] == {"warn": False, "env_file": None}, d["quarantine_retention"]
     assert d["monitor_env"]["status"] == "absent" and d["monitor_env"]["present"] is False, d["monitor_env"]
-    assert d["quarantine"]["status"] == "ok" and d["quarantine"]["session_count"] == 2, d["quarantine"]
+    assert d["quarantine"]["status"] == "ok" and d["quarantine"]["session_count"] == 2 and d["quarantine"]["held_count"] == 0, d["quarantine"]
     assert d["warnings"] == [], d["warnings"]
     assert not (home_p / ".cache/linux-cleaner/cleaner.lock").exists()
     assert not state_p.exists()
@@ -17286,7 +17286,7 @@ assert set(dw["daily_timer_plan"]["problems"]) == {
 }, dw["daily_timer_plan"]
 assert dw["quarantine_retention"] == {"warn": True, "env_file": str(env_file)}, dw["quarantine_retention"]
 assert dw["monitor_env"]["status"] == "conflict", dw["monitor_env"]
-assert dw["quarantine"]["status"] == "symlinked" and dw["quarantine"]["session_count"] is None, dw["quarantine"]
+assert dw["quarantine"]["status"] == "symlinked" and dw["quarantine"]["session_count"] is None and dw["quarantine"]["held_count"] is None, dw["quarantine"]
 assert len(dw["warnings"]) == 5, dw["warnings"]
 
 # Check only-path + invalid keep-days warnings when LINUX_CLEANER_TRASH_KEEP_DAYS is set.
@@ -21569,6 +21569,163 @@ if ! run_test_case "Status Lines Print Backslash Names Literally" 0 "bsl_status_
   exit 1
 fi
 echo -e "${GREEN}PASS: status and cleaning lines print backslash names literally.${NC}"
+
+# U-200: --doctor reports held quarantine session count in text and JSON, leaving --strict unaffected.
+echo -e "\n${BOLD}Test Case: Doctor Held Quarantine Session Count${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" <<'PY'; then
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+cleaner = sys.argv[1]
+root = Path(tempfile.mkdtemp(prefix="test_doctor_q_"))
+try:
+    home_dir = root / "home"
+    home_dir.mkdir(parents=True)
+    cfg_dir = home_dir / ".config" / "linux-cleaner"
+    cfg_dir.mkdir(parents=True)
+    cfg_file = cfg_dir / "cleaner.conf"
+    dummy_target = home_dir / "dummy"
+    dummy_target.mkdir()
+    cfg_file.write_text(f"safe|Dummy|{dummy_target}|dummy desc|0||\n", encoding="utf-8")
+
+    env = {
+        "HOME": str(home_dir),
+        "PATH": os.environ["PATH"],
+        "NO_COLOR": "1",
+    }
+
+    def run_cmd(*args):
+        return subprocess.run([cleaner, "--config", str(cfg_file), *args], env=env, capture_output=True, text=True, check=False)
+
+    q_base = home_dir / ".cache" / "linux-cleaner" / "quarantine"
+
+    # 1. No quarantine directory -> session_count: 0, held_count: 0, status: ok
+    r_empty_json = run_cmd("--doctor", "--json")
+    assert r_empty_json.returncode == 0, r_empty_json
+    d_empty = json.loads(r_empty_json.stdout)
+    assert d_empty["quarantine"]["status"] == "ok", d_empty["quarantine"]
+    assert d_empty["quarantine"]["session_count"] == 0, d_empty["quarantine"]
+    assert d_empty["quarantine"]["held_count"] == 0, d_empty["quarantine"]
+
+    r_empty_txt = run_cmd("--doctor")
+    assert r_empty_txt.returncode == 0, r_empty_txt
+    assert f"INFO: quarantine: 0 session(s) ({q_base})" in r_empty_txt.stdout, r_empty_txt.stdout
+    q_line0 = [l for l in r_empty_txt.stdout.splitlines() if l.startswith("INFO: quarantine:")][0]
+    assert " held" not in q_line0
+
+    r_empty_strict = run_cmd("--doctor", "--strict")
+    assert r_empty_strict.returncode == 0, r_empty_strict
+
+    # 2. Quarantine exists with unheld sessions -> session_count: 2, held_count: 0
+    s1 = q_base / "2026-01-01_10-00-00"
+    s2 = q_base / "2026-01-02_10-00-00"
+    s1.mkdir(parents=True)
+    s2.mkdir(parents=True)
+
+    r_unheld_json = run_cmd("--doctor", "--json")
+    assert r_unheld_json.returncode == 0, r_unheld_json
+    d_unheld = json.loads(r_unheld_json.stdout)
+    assert d_unheld["quarantine"]["status"] == "ok", d_unheld["quarantine"]
+    assert d_unheld["quarantine"]["session_count"] == 2, d_unheld["quarantine"]
+    assert d_unheld["quarantine"]["held_count"] == 0, d_unheld["quarantine"]
+
+    r_unheld_txt = run_cmd("--doctor")
+    assert r_unheld_txt.returncode == 0, r_unheld_txt
+    assert f"INFO: quarantine: 2 session(s) ({q_base})" in r_unheld_txt.stdout, r_unheld_txt.stdout
+    q_line2 = [l for l in r_unheld_txt.stdout.splitlines() if l.startswith("INFO: quarantine:")][0]
+    assert " held" not in q_line2
+
+    r_unheld_strict = run_cmd("--doctor", "--strict")
+    assert r_unheld_strict.returncode == 0, r_unheld_strict
+
+    # 3. Mark one session held (.hold) -> session_count: 2, held_count: 1
+    (s1 / ".hold").touch()
+
+    r_held_json = run_cmd("--doctor", "--json")
+    assert r_held_json.returncode == 0, r_held_json
+    d_held = json.loads(r_held_json.stdout)
+    assert d_held["quarantine"]["status"] == "ok", d_held["quarantine"]
+    assert d_held["quarantine"]["session_count"] == 2, d_held["quarantine"]
+    assert d_held["quarantine"]["held_count"] == 1, d_held["quarantine"]
+    assert d_held["warnings"] == []
+    assert d_held["ready"] is True
+    assert d_held["exit_code"] == 0
+
+    r_held_txt = run_cmd("--doctor")
+    assert r_held_txt.returncode == 0, r_held_txt
+    assert f"INFO: quarantine: 2 session(s), 1 held ({q_base})" in r_held_txt.stdout, r_held_txt.stdout
+
+    # Held session is deliberate: --doctor --strict must be unaffected (exit 0)
+    r_held_strict = run_cmd("--doctor", "--strict")
+    assert r_held_strict.returncode == 0, r_held_strict
+    r_held_strict_json = run_cmd("--doctor", "--strict", "--json")
+    assert r_held_strict_json.returncode == 0, r_held_strict_json
+    d_held_strict = json.loads(r_held_strict_json.stdout)
+    assert d_held_strict["ready"] is True
+    assert d_held_strict["exit_code"] == 0
+
+    # 4. Mark second session held (.hold) -> session_count: 2, held_count: 2
+    (s2 / ".hold").touch()
+
+    r_held2_json = run_cmd("--doctor", "--json")
+    assert r_held2_json.returncode == 0, r_held2_json
+    d_held2 = json.loads(r_held2_json.stdout)
+    assert d_held2["quarantine"]["session_count"] == 2
+    assert d_held2["quarantine"]["held_count"] == 2
+
+    r_held2_txt = run_cmd("--doctor")
+    assert r_held2_txt.returncode == 0, r_held2_txt
+    assert f"INFO: quarantine: 2 session(s), 2 held ({q_base})" in r_held2_txt.stdout, r_held2_txt.stdout
+
+    r_held2_strict = run_cmd("--doctor", "--strict")
+    assert r_held2_strict.returncode == 0, r_held2_strict
+
+    # 5. Symlinked quarantine base -> session_count: None, held_count: None, status: symlinked
+    shutil.rmtree(q_base)
+    q_target = root / "external_q"
+    q_target.mkdir()
+    q_base.symlink_to(q_target)
+
+    r_sym_json = run_cmd("--doctor", "--json")
+    assert r_sym_json.returncode == 0, r_sym_json
+    d_sym = json.loads(r_sym_json.stdout)
+    assert d_sym["quarantine"]["status"] == "symlinked", d_sym["quarantine"]
+    assert d_sym["quarantine"]["session_count"] is None, d_sym["quarantine"]
+    assert d_sym["quarantine"]["held_count"] is None, d_sym["quarantine"]
+
+    r_sym_strict = run_cmd("--doctor", "--strict")
+    assert r_sym_strict.returncode == 1, r_sym_strict
+
+    # 6. Unreadable quarantine directory -> session_count: None, held_count: None, status: unreadable
+    q_base.unlink()
+    q_base.mkdir()
+    (q_base / "sess1").mkdir()
+    os.chmod(q_base, 0o000)
+    try:
+        r_unr_json = run_cmd("--doctor", "--json")
+        if r_unr_json.returncode == 0:
+            d_unr = json.loads(r_unr_json.stdout)
+            if d_unr["quarantine"]["status"] == "unreadable":
+                assert d_unr["quarantine"]["session_count"] is None, d_unr["quarantine"]
+                assert d_unr["quarantine"]["held_count"] is None, d_unr["quarantine"]
+                r_unr_strict = run_cmd("--doctor", "--strict")
+                assert r_unr_strict.returncode == 1, r_unr_strict
+    finally:
+        os.chmod(q_base, 0o700)
+
+finally:
+    shutil.rmtree(root, ignore_errors=True)
+PY
+  echo -e "${RED}FAIL: Doctor Held Quarantine Session Count checks failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --doctor reports held quarantine session count in text and JSON, leaving --strict unaffected.${NC}"
 
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0
