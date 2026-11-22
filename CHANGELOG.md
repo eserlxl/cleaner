@@ -52,6 +52,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ### Changed
 
+- `--init-env` now also refuses `-c`/`--config`, `-e`/`--exclude`, `--lock-wait`, `--log`, and `--log-max-size` with exit `1` before creating any file (they were previously accepted and silently dropped without writing their `LINUX_CLEANER_*` keys into the scaffolded timer env file), while inherited `LINUX_CLEANER_CONFIG`, `LINUX_CLEANER_EXCLUDE`, `LINUX_CLEANER_LOCK_WAIT`, `LINUX_CLEANER_LOG`, and `LINUX_CLEANER_LOG_MAX_SIZE` mirrors remain ignored by `--init-env`.
 - `--init-env` refuses `--yes-danger` (it was silently dropped), and `--init-env --risk danger` notes that unattended timer runs still skip danger rows unless `LINUX_CLEANER_YES_DANGER=1` is added to the env file by hand.
 - The config field-count error now reads `expected 5-8 fields, found N` (was `expected 5-7 fields`), since a target row may carry the optional `TRASH_POLICY` field.
 - `make check-package` now also syntax-checks `install.sh`, `release-notes.sh`, and `scripts/validate-runbook-examples.sh` alongside `cleaner.sh` and `completions/cleaner.bash`, and installer tests now cover renamed-`BINNAME` uninstall, custom `SYSTEMDUSERUNITDIR`/`BINDIR`/`MANDIR` overrides, default `PREFIX=/usr/local` staging, and `make install`/`uninstall` `cleaner.conf.example` preservation (`U-195`).

@@ -137,6 +137,7 @@ MAX_RISK="safe"
 RISK_CLI=false
 YES_DANGER_CLI=false
 EXCLUDE_PATTERNS=""
+EXCLUDE_CLI=false
 EXCLUDE_FROM=""
 EXCLUDE_FROM_CLI=false
 EXCLUDE_FROM_PATTERNS=()
@@ -177,6 +178,7 @@ TRASH_KEEP_DAYS_CLI=false
 TRASH_MAX_SIZE_CLI=false
 TRASH_KEEP_LATEST_CLI=false
 LOCK_WAIT="${LINUX_CLEANER_LOCK_WAIT:-0}"
+LOCK_WAIT_CLI=false
 PURGE_TARGET=""
 LIST_SESSIONS=false
 LIST_TARGETS=false
@@ -188,6 +190,7 @@ DOCTOR=false
 DOCTOR_STRICT=false
 CONFIG_DISCOVERED=false
 CONFIG_EXPLICIT=false
+CONFIG_CLI=false
 REPORT=false
 CHECK_HEALTH=""
 PLAN_REPORT_TEXT=""
@@ -210,12 +213,14 @@ CLEANUP_METRICS_ARMED=false
 # LINUX_CLEANER_LOG environment variable. The log lives under $HOME (see the
 # writer). When disabled, no log file is created or written.
 LOG_ENABLED=false
+LOG_CLI=false
 LOG_FILE=""
 if [[ -n "${LINUX_CLEANER_LOG:-}" ]]; then
   LOG_ENABLED=true
   LOG_FILE="$LINUX_CLEANER_LOG"
 fi
 LOG_MAX_SIZE="${LINUX_CLEANER_LOG_MAX_SIZE:-}"
+LOG_MAX_SIZE_CLI=false
 LOG_MAX_SIZE_BYTES=0
 
 # Env mirrors for automation (same truthy set as common shell tools).
@@ -403,6 +408,7 @@ while [[ $# -gt 0 ]]; do
       fi
       require_non_option_value "$1" "$2"
       CONFIG_FILE="$2"
+      CONFIG_CLI=true
       shift 2
       ;;
     -d|--dry-run)
@@ -498,6 +504,7 @@ while [[ $# -gt 0 ]]; do
       fi
       require_non_option_value "$1" "$2"
       EXCLUDE_PATTERNS="$2"
+      EXCLUDE_CLI=true
       shift 2
       ;;
     --exclude-from)
@@ -647,6 +654,7 @@ while [[ $# -gt 0 ]]; do
       fi
       require_non_option_value "$1" "$2"
       LOCK_WAIT="$2"
+      LOCK_WAIT_CLI=true
       shift 2
       ;;
     --min-reclaim)
@@ -753,6 +761,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --log)
       LOG_ENABLED=true
+      LOG_CLI=true
       # Optional explicit path: consume the next token only if it is not a flag.
       if [[ -n "${2:-}" && "$2" != -* ]]; then
         LOG_FILE="$2"
@@ -768,6 +777,7 @@ while [[ $# -gt 0 ]]; do
       fi
       require_non_option_value "$1" "$2"
       LOG_MAX_SIZE="$2"
+      LOG_MAX_SIZE_CLI=true
       shift 2
       ;;
     -V|--version)
@@ -1042,7 +1052,7 @@ if [[ -n "$TRASH_KEEP_LATEST" ]]; then
   fi
 fi
 
-if [[ -n "$LOG_MAX_SIZE" ]]; then
+if [[ -n "$LOG_MAX_SIZE" && "$INIT_ENV" != true ]]; then
   if [[ "$LOG_ENABLED" != true ]]; then
     echo -e "${RED}Error: --log-max-size requires --log or LINUX_CLEANER_LOG.${NC}" >&2
     exit 1
@@ -1242,6 +1252,13 @@ fi
 # so a --yes-danger here would be silently dropped.
 if [[ "$INIT_ENV" == true && "$YES_DANGER_CLI" == true ]]; then
   echo -e "${RED}Error: --yes-danger cannot be combined with --init-env; unattended danger cleanup needs LINUX_CLEANER_YES_DANGER=1 set by hand in the env file.${NC}" >&2
+  exit 1
+fi
+
+# --init-env scaffolds only its supported timer keys; options it does not write to the
+# env file would otherwise be silently dropped.
+if [[ "$INIT_ENV" == true && ( "$CONFIG_CLI" == true || "$EXCLUDE_CLI" == true || "$LOCK_WAIT_CLI" == true || "$LOG_CLI" == true || "$LOG_MAX_SIZE_CLI" == true ) ]]; then
+  echo -e "${RED}Error: -c/--config, -e/--exclude, --lock-wait, --log, and --log-max-size cannot be combined with --init-env; set their LINUX_CLEANER_* keys by hand in the env file.${NC}" >&2
   exit 1
 fi
 

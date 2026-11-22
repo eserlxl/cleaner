@@ -8398,6 +8398,50 @@ try:
         "# staged share template", "LINUX_CLEANER_RISK=safe", "LINUX_CLEANER_TRASH=1",
         "LINUX_CLEANER_TRASH_KEEP_DAYS=5", "LINUX_CLEANER_SKIP_ACTIONS=1",
     ]
+
+    # 10. CLI -c/--config, -e/--exclude, --lock-wait, --log, and --log-max-size are refused
+    #     with exit 1 and create nothing (instead of being silently dropped), while the same
+    #     values arriving through LINUX_CLEANER_* mirrors do not fail or change the scaffold.
+    for drop_label, drop_args in [
+        ("-e", ["--init-env", "-e", "x"]),
+        ("--exclude with --trash", ["--init-env", "--trash", "--exclude", "*.keep"]),
+        ("-c", ["--init-env", "-c", "/dev/null"]),
+        ("--config", ["--init-env", "--config", str(doc_cfg)]),
+        ("--lock-wait", ["--init-env", "--lock-wait", "5"]),
+        ("--log bare", ["--init-env", "--log"]),
+        ("--log path", ["--init-env", "--log", str(root / "op.log")]),
+        ("--log-max-size", ["--init-env", "--log-max-size", "1M"]),
+        ("--log + --log-max-size", ["--init-env", "--log", "--log-max-size", "1M"]),
+    ]:
+        drop_home = root / f"drop-{abs(hash(drop_label))}"
+        shutil.rmtree(drop_home, ignore_errors=True)
+        drop_home.mkdir()
+        r_drop = run_env([cleaner_sh] + drop_args, drop_home)
+        assert r_drop.returncode == 1, (drop_label, r_drop)
+        assert "cannot be combined with --init-env" in r_drop.stderr, (drop_label, r_drop.stderr)
+        assert not (drop_home / ".config/linux-cleaner/env").exists(), (drop_label, "created env")
+        assert not (drop_home / ".config").exists(), (drop_label, "created .config")
+
+    mirror_cases = [
+        ("LINUX_CLEANER_EXCLUDE", {"LINUX_CLEANER_EXCLUDE": "*.keep"}),
+        ("LINUX_CLEANER_CONFIG", {"LINUX_CLEANER_CONFIG": "/dev/null"}),
+        ("LINUX_CLEANER_LOCK_WAIT", {"LINUX_CLEANER_LOCK_WAIT": "5"}),
+        ("LINUX_CLEANER_LOG", {"LINUX_CLEANER_LOG": str(root / "amb-op.log")}),
+        ("LINUX_CLEANER_LOG_MAX_SIZE", {"LINUX_CLEANER_LOG_MAX_SIZE": "1M"}),
+        ("all five mirrors", {
+            "LINUX_CLEANER_EXCLUDE": "x",
+            "LINUX_CLEANER_CONFIG": "/dev/null",
+            "LINUX_CLEANER_LOCK_WAIT": "5",
+            "LINUX_CLEANER_LOG": "1",
+            "LINUX_CLEANER_LOG_MAX_SIZE": "1M",
+        }),
+    ]
+    for m_idx, (m_label, m_env) in enumerate(mirror_cases):
+        m_home = root / f"mirror-ok-{m_idx}"
+        m_home.mkdir()
+        r_m = run_env([cleaner_sh, "--init-env"], m_home, extra_env=m_env)
+        assert r_m.returncode == 0, (m_label, r_m)
+        assert (m_home / ".config/linux-cleaner/env").read_bytes() == template_bytes, m_label
 finally:
     shutil.rmtree(root, ignore_errors=True)
 INIT_ENV_PY
@@ -9975,6 +10019,11 @@ mx_flags=(--restore --purge-sessions --list-sessions --hold-session --release-se
   --init-config --init-env --doctor --exclude-from --skip-actions --no-sudo --only-target --only-target-exact --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --show-matches --exit-code)
 mx_args() {
   case "$1" in
+    --config) echo "--config $TEST_ENV_DIR/test_cleaner.conf" ;;
+    --exclude) echo "--exclude *.tmp" ;;
+    --lock-wait) echo "--lock-wait 5" ;;
+    --log) echo "--log" ;;
+    --log-max-size) echo "--log-max-size 1M" ;;
     --restore) echo "--restore 20200101_000000" ;;
     --hold-session|--release-session) echo "$1 20200101_000000" ;;
     --purge-sessions) echo "--purge-sessions all" ;;
@@ -9999,22 +10048,28 @@ mx_subjects=(--exclude-from --skip-actions --no-sudo --only-target --only-target
 : > "$TEST_ENV_DIR/mx_refused.txt"
 for mx_s in "${mx_subjects[@]}"; do
   mx_refused=""
-  for mx_p in "${mx_flags[@]}"; do
+  mx_partners=("${mx_flags[@]}")
+  [[ "$mx_s" == --init-env ]] && mx_partners+=(--config --exclude --lock-wait --log --log-max-size)
+  for mx_p in "${mx_partners[@]}"; do
     [[ "$mx_p" == "$mx_s" ]] && continue
     mx_ec=0
     # --init-env accepts --no-sudo, --min-free, --notify, --skip-actions, --trash-keep-days,
     # --trash-max-size, and --trash-keep-latest and then writes
     # HOME/.config/linux-cleaner/env: run those pairs in a fresh throwaway HOME so
     # MOCK_HOME never gains a timer env file and every pair starts without one.
+    # Omit the harness --config on --init-env pairs because CLI -c/--config is refused by --init-env.
     mx_home="$MOCK_HOME"
+    mx_cfg=(--config "$TEST_ENV_DIR/test_cleaner.conf")
     if [[ "$mx_s" == --init-env || "$mx_p" == --init-env ]]; then
       mx_home="$TEST_ENV_DIR/mx_init_env_home"
       rm -rf "$mx_home"
       mkdir -p "$mx_home"
+      mx_cfg=()
     fi
     # shellcheck disable=SC2046  # mx_args output is intentionally word-split into flag + value
-    PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$mx_home" XDG_CONFIG_HOME="$TEST_ENV_DIR/mx_xdg" \
-      "$CLEANER_SH" --config "$TEST_ENV_DIR/test_cleaner.conf" $(mx_args "$mx_s") $(mx_args "$mx_p") \
+    LINUX_CLEANER_CONFIG="$TEST_ENV_DIR/test_cleaner.conf" \
+      PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$mx_home" XDG_CONFIG_HOME="$TEST_ENV_DIR/mx_xdg" \
+      "$CLEANER_SH" "${mx_cfg[@]}" $(mx_args "$mx_s") $(mx_args "$mx_p") \
       < /dev/null > "$TEST_ENV_DIR/mx_pair.log" 2>&1 || mx_ec=$?
     if [[ $mx_ec -ne 0 ]] && grep -qiE 'cannot be combined|applies only to' "$TEST_ENV_DIR/mx_pair.log"; then
       mx_refused+=" $mx_p"
@@ -10026,6 +10081,7 @@ if mx_drift=$(python3 - "$TEST_ENV_DIR/mx_refused.txt" "$SCRIPT_DIR/docs/cli-ref
 import re, sys
 refused_file, readme, man, *universe = sys.argv[1:]
 universe = set(universe)
+init_env_only = {'--config', '--exclude', '--lock-wait', '--log', '--log-max-size'}
 refused = {}
 for line in open(refused_file):
     subj, *parts = line.split()
@@ -10040,11 +10096,14 @@ def ok(subj, got, want):
     if got is None:
         return False
     need = want & modes if subj in modes else want
+    if subj == '--init-env':
+        need |= want & init_env_only
     return need <= got <= want
 drift = []
 for subj, want in refused.items():
+    subj_universe = universe | init_env_only if subj == '--init-env' else universe
     m = re.search(r'^- \*\*`' + re.escape(subj) + r'[ `].*?Cannot be combined with (.*)$', readme_text, re.M)
-    got = set(re.findall(r'`(--[a-z-]+)`', m.group(1))) & universe if m else None
+    got = set(re.findall(r'`(--[a-z-]+)`', m.group(1))) & subj_universe if m else None
     if not ok(subj, got, want):
         drift.append(f"docs/cli-reference.md {subj}: documents {sorted(got) if got is not None else 'nothing'}, refuses {sorted(want)}")
     man_flag = subj.replace('-', r'\-')
@@ -10064,7 +10123,7 @@ for subj, want in refused.items():
                     if mm:
                         got.add(mm.group(1).replace('\\-', '-'))
                     k += 1
-                got &= universe
+                got &= subj_universe
             break
     if not ok(subj, got, want):
         drift.append(f"cleaner.1 {subj}: documents {sorted(got) if got is not None else 'nothing'}, refuses {sorted(want)}")
