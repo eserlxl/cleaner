@@ -3408,6 +3408,30 @@ path_lookup_blocked() {
   return 1
 }
 
+# True when any existing ancestor of PATH (above PATH itself up to /) is a
+# symlink or not a directory. Recorded original paths are canonical physical
+# paths, so a symlinked or non-directory ancestor indicates the hierarchy above
+# the destination was replaced after quarantine. Sets RESTORE_ANCESTOR_CONFLICT
+# to the offending ancestor path.
+restore_ancestor_conflict() {
+  local use_sudo="$1" cur="$2" parent
+  RESTORE_ANCESTOR_CONFLICT=""
+  cur=$(strip_trailing_slashes "$cur")
+  while [[ "$cur" != "/" && -n "$cur" ]]; do
+    parent=$(dirname -- "$cur") || return 1
+    [[ "$parent" != "$cur" ]] || break
+    cur="$parent"
+    if with_sudo "$use_sudo" test -L "$cur"; then
+      RESTORE_ANCESTOR_CONFLICT="$cur"
+      return 0
+    elif with_sudo "$use_sudo" test -e "$cur" && ! with_sudo "$use_sudo" test -d "$cur"; then
+      RESTORE_ANCESTOR_CONFLICT="$cur"
+      return 0
+    fi
+  done
+  return 1
+}
+
 # Move a whole target into quarantine and record it in quarantine.meta. The
 # record is written ONLY after the move actually succeeded: a record for a file
 # that never moved makes every later --restore of the session fail on a missing
@@ -3798,6 +3822,8 @@ restore_quarantine() {
       elif [[ "$type" != full && "$type" != aged ]]; then
         # The real restore skips this record as failed.
         preview_status="unknown type"
+      elif restore_ancestor_conflict false "$original_path"; then
+        preview_status="conflict"
       elif [[ "$type" == full ]]; then
         if path_present false "$original_path"; then
           if [[ "$BACKUP_CONFLICTS" == true && ! -L "$clean_prev_orig" && -n "$clean_prev_orig" && "$clean_prev_orig" != "/" ]]; then
@@ -3955,6 +3981,12 @@ restore_quarantine() {
     if [[ "$type" == "full" ]]; then
       local full_backup="" RESTORE_BACKUP_PATH="" clean_full_orig=""
       clean_full_orig=$(strip_trailing_slashes "$original_path")
+      if restore_ancestor_conflict "$use_sudo" "$clean_full_orig"; then
+        echo -e "${RED}Error: Restore destination ancestor '$RESTORE_ANCESTOR_CONFLICT' for '$original_path' is a symlink or not a directory. Conflict detected, skipping.${NC}" >&2
+        overall_success=false
+        log_restore_outcome "$restore_dir" "$original_path" conflict
+        continue
+      fi
       if path_present "$use_sudo" "$original_path"; then
         if [[ "$BACKUP_CONFLICTS" != true ]]; then
           echo -e "${RED}Error: Restore destination '$original_path' already exists. Conflict detected, skipping.${NC}" >&2
@@ -4013,6 +4045,12 @@ restore_quarantine() {
     elif [[ "$type" == "aged" ]]; then
       local clean_aged_orig="" aged_root_backup="" RESTORE_BACKUP_PATH=""
       clean_aged_orig=$(strip_trailing_slashes "$original_path")
+      if restore_ancestor_conflict "$use_sudo" "$clean_aged_orig"; then
+        echo -e "${RED}Error: Restore destination ancestor '$RESTORE_ANCESTOR_CONFLICT' for '$original_path' is a symlink or not a directory. Conflict detected, skipping.${NC}" >&2
+        overall_success=false
+        log_restore_outcome "$restore_dir" "$original_path" conflict
+        continue
+      fi
       if with_sudo "$use_sudo" test -L "$clean_aged_orig"; then
         echo -e "${RED}Error: Restore destination '$original_path' is a symlink. Conflict detected, skipping.${NC}" >&2
         overall_success=false

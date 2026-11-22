@@ -1728,6 +1728,61 @@ else
   exit 1
 fi
 
+# 14b. Test Case: Restore Ancestor Symlink and Non-Directory Conflict Check
+setup_mock_env
+anc_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-06_00-00-00"
+anc_outside="$TEST_ENV_DIR/ancestor_outside"
+mkdir -p "$anc_session/0_Full" "$anc_session/1_Aged/sub" "$MOCK_HOME/.cache" "$anc_outside"
+printf 'full-payload\n' > "$anc_session/0_Full/f.txt"
+printf 'aged-payload\n' > "$anc_session/1_Aged/sub/a.txt"
+printf 'full|0_Full|%s|false||\naged|1_Aged|%s|false||\n' \
+  "$MOCK_HOME/.cache/blocker_full/target" \
+  "$MOCK_HOME/.cache/blocker_aged/target" > "$anc_session/quarantine.meta"
+ln -s "$anc_outside" "$MOCK_HOME/.cache/blocker_full"
+ln -s "$anc_outside" "$MOCK_HOME/.cache/blocker_aged"
+
+if run_test_case "Restore Dry-Run With Symlinked Ancestor" 0 "restore_anc_sym_dry.log" \
+     --config "$TEST_ENV_DIR/test_cleaner.conf" --restore 2026-03-06_00-00-00 --dry-run \
+   && grep -qF "conflict  $MOCK_HOME/.cache/blocker_full/target" "$TEST_ENV_DIR/restore_anc_sym_dry.log" \
+   && grep -qF "conflict  $MOCK_HOME/.cache/blocker_aged/target" "$TEST_ENV_DIR/restore_anc_sym_dry.log" \
+   && run_test_case "Restore Dry-Run JSON With Symlinked Ancestor" 0 "restore_anc_sym_json.log" \
+        --config "$TEST_ENV_DIR/test_cleaner.conf" --restore 2026-03-06_00-00-00 --dry-run --json \
+   && grep -qF '"conflict":2' "$TEST_ENV_DIR/restore_anc_sym_json.log" \
+   && run_test_case "Restore Refuses Symlinked Ancestor" 1 "restore_anc_sym_real.log" \
+        --config "$TEST_ENV_DIR/test_cleaner.conf" --restore 2026-03-06_00-00-00 --backup-conflicts --force \
+   && grep -qF "Conflict detected" "$TEST_ENV_DIR/restore_anc_sym_real.log" \
+   && [[ -z "$(ls -A "$anc_outside")" ]] \
+   && [[ -f "$anc_session/0_Full/f.txt" && -f "$anc_session/1_Aged/sub/a.txt" ]] \
+   && [[ "$(grep -c '^[^#[:space:]]' "$anc_session/quarantine.meta")" -eq 2 ]]; then
+  echo -e "${GREEN}PASS: Restore refused symlinked ancestors for full and aged records without writing through the symlink.${NC}"
+else
+  echo -e "${RED}FAIL: Restore did not refuse symlinked ancestors for full and aged records.${NC}"
+  cat "$TEST_ENV_DIR/restore_anc_sym_dry.log" "$TEST_ENV_DIR/restore_anc_sym_json.log" "$TEST_ENV_DIR/restore_anc_sym_real.log" 2>/dev/null || true
+  exit 1
+fi
+
+rm -f "$MOCK_HOME/.cache/blocker_full" "$MOCK_HOME/.cache/blocker_aged"
+printf 'file-blocker\n' > "$MOCK_HOME/.cache/blocker_full"
+printf 'file-blocker\n' > "$MOCK_HOME/.cache/blocker_aged"
+
+if run_test_case "Restore Dry-Run With Regular-File Ancestor" 0 "restore_anc_file_dry.log" \
+     --config "$TEST_ENV_DIR/test_cleaner.conf" --restore 2026-03-06_00-00-00 --dry-run \
+   && grep -qF "conflict  $MOCK_HOME/.cache/blocker_full/target" "$TEST_ENV_DIR/restore_anc_file_dry.log" \
+   && grep -qF "conflict  $MOCK_HOME/.cache/blocker_aged/target" "$TEST_ENV_DIR/restore_anc_file_dry.log" \
+   && run_test_case "Restore Refuses Regular-File Ancestor" 1 "restore_anc_file_real.log" \
+        --config "$TEST_ENV_DIR/test_cleaner.conf" --restore 2026-03-06_00-00-00 --backup-conflicts --force \
+   && grep -qF "Conflict detected" "$TEST_ENV_DIR/restore_anc_file_real.log" \
+   && [[ -f "$MOCK_HOME/.cache/blocker_full" && ! -d "$MOCK_HOME/.cache/blocker_full" ]] \
+   && [[ -f "$MOCK_HOME/.cache/blocker_aged" && ! -d "$MOCK_HOME/.cache/blocker_aged" ]] \
+   && [[ -f "$anc_session/0_Full/f.txt" && -f "$anc_session/1_Aged/sub/a.txt" ]] \
+   && [[ "$(grep -c '^[^#[:space:]]' "$anc_session/quarantine.meta")" -eq 2 ]]; then
+  echo -e "${GREEN}PASS: Restore refused regular-file ancestors for full and aged records in preview and live restore.${NC}"
+else
+  echo -e "${RED}FAIL: Restore did not refuse regular-file ancestors for full and aged records.${NC}"
+  cat "$TEST_ENV_DIR/restore_anc_file_dry.log" "$TEST_ENV_DIR/restore_anc_file_real.log" 2>/dev/null || true
+  exit 1
+fi
+
 # 15. Test Case: Invalid/Empty Exclusion Patterns
 setup_mock_env
 if run_test_case "Invalid Exclusions Dry Run" 0 "exclusions_invalid.log" --debug --config "$TEST_ENV_DIR/test_cleaner.conf" --exclude ",," --dry-run; then
