@@ -2656,8 +2656,17 @@ then
   exit 1
 fi
 echo -e "${GREEN}PASS: dry-run and --list-targets JSON report trash_policy quarantine/inherit.${NC}"
+if ! run_test_case "Trash Policy Dry Run Note" 0 "tp_dry.log" \
+       --config "$TEST_ENV_DIR/tp_mixed.conf" --dry-run \
+   || ! grep -qF "Keep $MOCK_HOME/data/keep (quarantined: TRASH_POLICY)" "$TEST_ENV_DIR/tp_dry.log" \
+   || grep -qF "Drop $MOCK_HOME/data/drop (quarantined: TRASH_POLICY)" "$TEST_ENV_DIR/tp_dry.log"; then
+  echo -e "${RED}FAIL: dry-run plan note did not mark the TRASH_POLICY row or marked the plain row.${NC}"
+  cat "$TEST_ENV_DIR/tp_dry.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: dry-run plan marks the TRASH_POLICY row with (quarantined: TRASH_POLICY).${NC}"
 if ! run_test_case "Trash Policy Mixed Run Without Trash" 0 "tp_mixed.log" \
-       --config "$TEST_ENV_DIR/tp_mixed.conf" --force; then
+       --config "$TEST_ENV_DIR/tp_mixed.conf" --force --log "$MOCK_HOME/tp_mixed_op.log"; then
   exit 1
 fi
 tp_meta=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 2 -maxdepth 2 -name quarantine.meta -print -quit 2>/dev/null || true)
@@ -2668,7 +2677,9 @@ if [[ ! -e "$MOCK_HOME/data/drop/drop.dat" && ! -e "$MOCK_HOME/data/keep/keep.da
    && [[ -n "$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -type f -name keep.dat -print -quit)" ]] \
    && [[ -z "$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -type f -name drop.dat -print -quit)" ]] \
    && grep -q "^Accounted bytes: quarantined=5 permanent=5$" "$TEST_ENV_DIR/tp_mixed.log" \
-   && grep -q "Total space quarantined: 5 B; permanently reclaimed: 5 B" "$TEST_ENV_DIR/tp_mixed.log"; then
+   && grep -q "Total space quarantined: 5 B; permanently reclaimed: 5 B" "$TEST_ENV_DIR/tp_mixed.log" \
+   && grep -q "mode=quarantine .* target='Keep' .* outcome=success" "$MOCK_HOME/tp_mixed_op.log" \
+   && grep -q "mode=delete .* target='Drop' .* outcome=success" "$MOCK_HOME/tp_mixed_op.log"; then
   echo -e "${GREEN}PASS: without --trash, the plain row is deleted and the quarantine row is quarantined.${NC}"
 else
   echo -e "${RED}FAIL: mixed TRASH_POLICY run did not split quarantine and permanent deletion.${NC}"
@@ -2715,6 +2726,142 @@ else
   cat "$TEST_ENV_DIR/tp_plain.log"
   exit 1
 fi
+
+# A filter:cxx_build row with TRASH_POLICY=quarantine on a non-build directory:
+# field 7 filter takes effect and skips the directory, leaving it untouched without quarantine.
+setup_mock_env
+mkdir -p "$MOCK_HOME/data/not_a_build"
+echo "not a build" > "$MOCK_HOME/data/not_a_build/notes.txt"
+cat > "$TEST_ENV_DIR/tp_filter.conf" << 'EOF'
+safe|Not Build|$HOME/data/not_a_build|Plain directory with build filter|0||filter:cxx_build|quarantine
+EOF
+if run_test_case "Trash Policy Filter Row Untouched" 0 "tp_filter.log" \
+     --config "$TEST_ENV_DIR/tp_filter.conf" --force \
+   && [[ -f "$MOCK_HOME/data/not_a_build/notes.txt" && ! -e "$MOCK_HOME/.cache/linux-cleaner/quarantine" ]]; then
+  echo -e "${GREEN}PASS: filter:cxx_build with TRASH_POLICY on a non-build directory leaves it untouched without quarantine.${NC}"
+else
+  echo -e "${RED}FAIL: filter:cxx_build row with TRASH_POLICY modified non-build directory or created quarantine.${NC}"
+  cat "$TEST_ENV_DIR/tp_filter.log" 2>/dev/null || true
+  exit 1
+fi
+
+# A wildcard row with TRASH_POLICY=quarantine quarantines each matched directory without --trash.
+setup_mock_env
+mkdir -p "$MOCK_HOME/data/wild/sub1" "$MOCK_HOME/data/wild/sub2"
+echo "w1" > "$MOCK_HOME/data/wild/sub1/w1.dat"
+echo "w2" > "$MOCK_HOME/data/wild/sub2/w2.dat"
+cat > "$TEST_ENV_DIR/tp_wild.conf" << 'EOF'
+safe|Wild Targets|$HOME/data/wild/*|Wildcard with quarantine policy|0|||quarantine
+EOF
+if ! run_test_case "Trash Policy Wildcard Row Quarantined" 0 "tp_wild.log" \
+       --config "$TEST_ENV_DIR/tp_wild.conf" --force --log "$MOCK_HOME/tp_wild_op.log"; then
+  exit 1
+fi
+tp_wild_meta=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 2 -maxdepth 2 -name quarantine.meta -print -quit 2>/dev/null || true)
+if [[ ! -e "$MOCK_HOME/data/wild/sub1/w1.dat" && ! -e "$MOCK_HOME/data/wild/sub2/w2.dat" \
+      && -n "$tp_wild_meta" ]] \
+   && grep -q "|$MOCK_HOME/data/wild/sub1|" "$tp_wild_meta" \
+   && grep -q "|$MOCK_HOME/data/wild/sub2|" "$tp_wild_meta" \
+   && [[ -n "$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -type f -name w1.dat -print -quit)" ]] \
+   && [[ -n "$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -type f -name w2.dat -print -quit)" ]] \
+   && grep -q "mode=quarantine .* target='Wild Targets' path='$MOCK_HOME/data/wild/sub1' outcome=success" "$MOCK_HOME/tp_wild_op.log" \
+   && grep -q "mode=quarantine .* target='Wild Targets' path='$MOCK_HOME/data/wild/sub2' outcome=success" "$MOCK_HOME/tp_wild_op.log"; then
+  echo -e "${GREEN}PASS: a wildcard row with TRASH_POLICY=quarantine quarantines expanded targets without --trash.${NC}"
+else
+  echo -e "${RED}FAIL: wildcard row with TRASH_POLICY=quarantine did not quarantine expanded targets.${NC}"
+  cat "$TEST_ENV_DIR/tp_wild.log" 2>/dev/null || true
+  exit 1
+fi
+
+# An aged row with TRASH_POLICY=quarantine creates an aged| metadata record without --trash.
+setup_mock_env
+mkdir -p "$MOCK_HOME/data/aged_target"
+printf 'old-payload\n' > "$MOCK_HOME/data/aged_target/old.txt"
+touch -d '14 days ago' "$MOCK_HOME/data/aged_target/old.txt"
+printf 'new-payload\n' > "$MOCK_HOME/data/aged_target/new.txt"
+touch -d '1 day ago' "$MOCK_HOME/data/aged_target/new.txt"
+cat > "$TEST_ENV_DIR/tp_aged.conf" << 'EOF'
+safe|Aged Target|$HOME/data/aged_target|Target with age limit|7|||quarantine
+EOF
+if ! run_test_case "Trash Policy Aged Row Quarantined" 0 "tp_aged.log" \
+       --config "$TEST_ENV_DIR/tp_aged.conf" --force --log "$MOCK_HOME/tp_aged_op.log"; then
+  exit 1
+fi
+tp_aged_meta=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 2 -maxdepth 2 -name quarantine.meta -print -quit 2>/dev/null || true)
+if [[ ! -e "$MOCK_HOME/data/aged_target/old.txt" && -f "$MOCK_HOME/data/aged_target/new.txt" \
+      && -n "$tp_aged_meta" ]] \
+   && grep -q "^aged|.*|$MOCK_HOME/data/aged_target|" "$tp_aged_meta" \
+   && ! grep -q "^full|" "$tp_aged_meta" \
+   && [[ -n "$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -type f -name old.txt -print -quit)" ]] \
+   && [[ -z "$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -type f -name new.txt -print -quit)" ]] \
+   && grep -q "mode=quarantine .* target='Aged Target' .* outcome=success" "$MOCK_HOME/tp_aged_op.log"; then
+  echo -e "${GREEN}PASS: an aged row with TRASH_POLICY=quarantine records aged| metadata without --trash.${NC}"
+else
+  echo -e "${RED}FAIL: aged row with TRASH_POLICY=quarantine did not record aged| metadata or retained wrong files.${NC}"
+  cat "$TEST_ENV_DIR/tp_aged.log" 2>/dev/null || true
+  exit 1
+fi
+
+# A field-8 row without --trash is refused by the free-space guard when space is insufficient.
+setup_mock_env
+tp_space_target="$MOCK_HOME/data/space_target"
+mkdir -p "$tp_space_target"
+printf 'space-guard-payload\n' > "$tp_space_target/payload.bin"
+cat > "$TEST_ENV_DIR/tp_space.conf" << 'EOF'
+safe|Space Target|$HOME/data/space_target|Target with quarantine policy|0|||quarantine
+EOF
+
+cat > "$TEST_ENV_DIR/bin/stat" <<'MOCK_TP_STAT'
+#!/usr/bin/env bash
+real_stat=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v stat)
+if [[ "${1:-}" == "-c" && ( "${2:-}" == "%d" || "${2:-}" == "%d %m" ) ]]; then
+  case "${3:-}" in
+    *space_target*)
+      if [[ "${2:-}" == "%d %m" ]]; then echo "999991 /mnt/space"; else echo 999991; fi
+      exit 0
+      ;;
+    */.cache/linux-cleaner/quarantine*)
+      if [[ "${2:-}" == "%d %m" ]]; then echo "999992 /home"; else echo 999992; fi
+      exit 0
+      ;;
+  esac
+fi
+exec "$real_stat" "$@"
+MOCK_TP_STAT
+chmod +x "$TEST_ENV_DIR/bin/stat"
+
+cat > "$TEST_ENV_DIR/bin/df" <<'MOCK_TP_DF'
+#!/usr/bin/env bash
+real_df=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v df)
+for arg in "$@"; do
+  case "$arg" in
+    */.cache/linux-cleaner/quarantine*)
+      "$real_df" "$@" > /dev/null 2>&1 || exit 1
+      printf 'Avail\n1\n'
+      exit 0
+      ;;
+  esac
+done
+exec "$real_df" "$@"
+MOCK_TP_DF
+chmod +x "$TEST_ENV_DIR/bin/df"
+
+tp_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+if ! run_test_case "Trash Policy Free Space Guard Without Trash" 1 "tp_space.log" \
+       --config "$TEST_ENV_DIR/tp_space.conf" --force \
+   || ! grep -q "Error: Not enough free space to quarantine 'Space Target' (needs .*, 1 B free); left in place\." "$TEST_ENV_DIR/tp_space.log" \
+   || ! grep -q '^Result: cleaned=0 skipped=0 failed=1 ' "$TEST_ENV_DIR/tp_space.log" \
+   || ! grep -qx 'Failed targets: Space Target' "$TEST_ENV_DIR/tp_space.log" \
+   || ! grep -qx 'space-guard-payload' "$tp_space_target/payload.bin" \
+   || [[ -n "$(find "$tp_qbase" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null)" ]] \
+   || [[ -n "$(find "$tp_qbase" -name quarantine.meta -print -quit 2>/dev/null)" ]]; then
+  rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df"
+  echo -e "${RED}FAIL: field-8 row without --trash was not refused by free-space guard or modified target.${NC}"
+  cat "$TEST_ENV_DIR/tp_space.log" 2>/dev/null || true
+  exit 1
+fi
+rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df"
+echo -e "${GREEN}PASS: a field-8 row without --trash is refused by the free-space guard when space is insufficient.${NC}"
 
 # 26b. Test Case: Malformed CHECK_PROCESSES token shape (and a valid control)
 setup_mock_env
@@ -13866,6 +14013,35 @@ if ! run_test_case "Trash Keep Latest Keeps Newest" 0 "tkl_keep.log" \
 fi
 echo -e "${GREEN}PASS: --trash-keep-latest 2 keeps the two newest sessions when nothing needs cleaning.${NC}"
 tkl_reset_sessions
+rm -rf "$tkl_qbase/2026-01-03_00-00-00"
+tkl_real_target="$MOCK_HOME/data/tkl_real"
+mkdir -p "$tkl_real_target"
+printf 'real-target-payload\n' > "$tkl_real_target/payload.dat"
+cat > "$TEST_ENV_DIR/tkl_real.conf" << 'EOF'
+safe|Real Target|$HOME/data/tkl_real|Real target to quarantine|0||
+EOF
+
+if ! run_test_case "Keep Latest Real Run" 0 "tkl_real.log" \
+     --config "$TEST_ENV_DIR/tkl_real.conf" --clean --trash --force --trash-keep-latest 1 \
+     --log "$MOCK_HOME/tkl_real_op.log" \
+   || [[ -d "$tkl_qbase/2026-01-01_00-00-00" || -d "$tkl_qbase/2026-01-02_00-00-00" ]] \
+   || [[ -e "$tkl_real_target/payload.dat" ]] \
+   || ! grep -qF "Purged 2026-01-01_00-00-00" "$TEST_ENV_DIR/tkl_real.log" \
+   || ! grep -qF "Purged 2026-01-02_00-00-00" "$TEST_ENV_DIR/tkl_real.log" \
+   || ! grep -q "mode=quarantine .* target='Real Target' .* outcome=success" "$MOCK_HOME/tkl_real_op.log"; then
+  tkl_fail "Keep Latest Real Run did not create its own session, purge older sessions, or log quarantine." "$TEST_ENV_DIR/tkl_real.log"
+fi
+tkl_real_sessions=()
+while IFS= read -r -d '' d; do
+  tkl_real_sessions+=("$d")
+done < <(find "$tkl_qbase" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null | sort -z)
+if [[ "${#tkl_real_sessions[@]}" -ne 1 ]] \
+   || [[ "${tkl_real_sessions[0]##*/}" == "2026-01-01_00-00-00" || "${tkl_real_sessions[0]##*/}" == "2026-01-02_00-00-00" ]] \
+   || [[ -z "$(find "${tkl_real_sessions[0]}" -type f -name payload.dat -print -quit 2>/dev/null)" ]]; then
+  tkl_fail "Keep Latest Real Run did not leave only the run's own newly created session." "$TEST_ENV_DIR/tkl_real.log"
+fi
+echo -e "${GREEN}PASS: --clean --trash --trash-keep-latest 1 creates a new session and keeps only that session.${NC}"
+tkl_reset_sessions
 : > "$tkl_qbase/2026-01-02_00-00-00/.hold"
 if ! run_test_case "Trash Keep Latest Skips Held" 0 "tkl_held.log" \
      --config "$TEST_ENV_DIR/tkl_idle.conf" --clean --trash --force --trash-keep-latest 1 \
@@ -22005,21 +22181,22 @@ try:
     assert r_sym_strict.returncode == 1, r_sym_strict
 
     # 6. Unreadable quarantine directory -> session_count: None, held_count: None, status: unreadable
-    q_base.unlink()
-    q_base.mkdir()
-    (q_base / "sess1").mkdir()
-    os.chmod(q_base, 0o000)
-    try:
-        r_unr_json = run_cmd("--doctor", "--json")
-        if r_unr_json.returncode == 0:
+    if os.geteuid() != 0:
+        q_base.unlink()
+        q_base.mkdir()
+        (q_base / "sess1").mkdir()
+        os.chmod(q_base, 0o000)
+        try:
+            r_unr_json = run_cmd("--doctor", "--json")
+            assert r_unr_json.returncode == 0, r_unr_json
             d_unr = json.loads(r_unr_json.stdout)
-            if d_unr["quarantine"]["status"] == "unreadable":
-                assert d_unr["quarantine"]["session_count"] is None, d_unr["quarantine"]
-                assert d_unr["quarantine"]["held_count"] is None, d_unr["quarantine"]
-                r_unr_strict = run_cmd("--doctor", "--strict")
-                assert r_unr_strict.returncode == 1, r_unr_strict
-    finally:
-        os.chmod(q_base, 0o700)
+            assert d_unr["quarantine"]["status"] == "unreadable", d_unr
+            assert d_unr["quarantine"]["session_count"] is None, d_unr["quarantine"]
+            assert d_unr["quarantine"]["held_count"] is None, d_unr["quarantine"]
+            r_unr_strict = run_cmd("--doctor", "--strict")
+            assert r_unr_strict.returncode == 1, r_unr_strict
+        finally:
+            os.chmod(q_base, 0o700)
 
 finally:
     shutil.rmtree(root, ignore_errors=True)
