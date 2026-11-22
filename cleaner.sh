@@ -4603,10 +4603,10 @@ get_size_bytes() {
       if has_positive_age "$age_days"; then
         find_mtime_args+=("-mtime" "+$age_days")
       fi
-      { with_sudo "$use_sudo" find "$target_path" -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" \( -type f -o -type l \) "${find_mtime_args[@]}" -exec du -sb -0 {} + 2>/dev/null || true; } | awk 'BEGIN {RS="\0"} {sum+=$1} END {print sum+0}'
+      { with_sudo "$use_sudo" find "$target_path" -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" \( -type f -o -type l \) "${find_mtime_args[@]}" -exec du -sb -0 {} + 2>/dev/null || true; } | sum_du0_records
     else
       if has_positive_age "$age_days"; then
-        { with_sudo "$use_sudo" find "$target_path" -mindepth 1 \( -type f -o -type l \) -mtime +"$age_days" -exec du -sb -0 {} + 2>/dev/null || true; } | awk 'BEGIN {RS="\0"} {sum+=$1} END {print sum+0}'
+        { with_sudo "$use_sudo" find "$target_path" -mindepth 1 \( -type f -o -type l \) -mtime +"$age_days" -exec du -sb -0 {} + 2>/dev/null || true; } | sum_du0_records
       else
         { with_sudo "$use_sudo" du -sb "$target_path" 2>/dev/null || true; } | awk '{s=$1} END {print s+0}'
       fi
@@ -5458,6 +5458,16 @@ is_process_running() {
     esac
   done
   return 1
+}
+
+# Sum the sizes of NUL-terminated `du -0` records on stdin. Bash, not awk: only
+# gawk honours a NUL record separator; mawk takes the NUL string as an empty RS.
+sum_du0_records() {
+  local size _rest total=0
+  while IFS=$'\t' read -r -d '' size _rest; do
+    [[ "$size" =~ ^[0123456789]+$ ]] && total=$(( total + 10#$size ))
+  done
+  printf '%s\n' "$total"
 }
 
 # Map ASCII risk level (safe, medium, danger, dangerous) to 1..3 in-process
