@@ -21245,5 +21245,29 @@ if [[ $bsl_ec -ne 0 ]] \
 fi
 echo -e "${GREEN}PASS: --interactive prompt prints backslash names and paths literally.${NC}"
 
+# A backslash escape in NAME must not truncate status or cleaning lines under --force and --trash.
+setup_mock_env
+bsl_status_dir="$MOCK_HOME/.cache/bsl_status_target"
+mkdir -p "$bsl_status_dir"
+printf 'x\n' > "$bsl_status_dir/f"
+printf 'safe|na\\cme|%s|backslash status test|0||\n' "$bsl_status_dir" > "$TEST_ENV_DIR/bsl_status.conf"
+if ! run_test_case "Status Lines Print Backslash Names Literally" 0 "bsl_status_trash.log" \
+     --config "$TEST_ENV_DIR/bsl_status.conf" --clean --force --trash \
+   || ! grep -qF "Moving na\\cme to quarantine..." "$TEST_ENV_DIR/bsl_status_trash.log"; then
+  echo -e "${RED}FAIL: --trash status line did not print a backslash NAME literally.${NC}"
+  cat "$TEST_ENV_DIR/bsl_status_trash.log" 2>/dev/null || true
+  exit 1
+fi
+mkdir -p "$bsl_status_dir"
+printf 'x\n' > "$bsl_status_dir/f"
+if ! run_test_case "Status Lines Print Backslash Names Literally" 0 "bsl_status_clean.log" \
+     --config "$TEST_ENV_DIR/bsl_status.conf" --clean --force \
+   || ! grep -qF "Cleaning na\\cme at '$bsl_status_dir'..." "$TEST_ENV_DIR/bsl_status_clean.log"; then
+  echo -e "${RED}FAIL: permanent cleaning line did not print a backslash NAME literally.${NC}"
+  cat "$TEST_ENV_DIR/bsl_status_clean.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: status and cleaning lines print backslash names literally.${NC}"
+
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0

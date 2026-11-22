@@ -20,12 +20,12 @@ readonly VERSION="1.9.1"
 
 # Colors for terminal output
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
-  GREEN='\033[0;32m'
-  RED='\033[0;31m'
-  YELLOW='\033[1;33m'
-  BLUE='\033[0;34m'
-  BOLD='\033[1m'
-  NC='\033[0m' # No Color
+  GREEN=$'\033[0;32m'
+  RED=$'\033[0;31m'
+  YELLOW=$'\033[1;33m'
+  BLUE=$'\033[0;34m'
+  BOLD=$'\033[1m'
+  NC=$'\033[0m' # No Color
 else
   GREEN=''
   RED=''
@@ -1725,7 +1725,7 @@ status_echo() {
   if [[ "$QUIET" == true ]]; then
     return 0
   fi
-  echo -e "$@"
+  printf '%s\n' "$*"
 }
 
 debug_echo() {
@@ -3541,12 +3541,12 @@ delete_path_full() {
   local via=""
   [[ "$use_sudo" = true ]] && via=" with sudo"
 
-  echo -e "  Cleaning ${YELLOW}$label${NC} at '$target'${via}..."
+  printf "  Cleaning %s%s%s at '%s'%s...\n" "$YELLOW" "$label" "$NC" "$target" "$via"
   if with_sudo "$use_sudo" rm -rf "$target"; then
     total_deleted_bytes=$((total_deleted_bytes + bytes))
     return 0
   fi
-  echo -e "  ${RED}Error: Failed to delete '$target'${via}${NC}" >&2
+  printf "  %sError: Failed to delete '%s'%s%s\n" "$RED" "$target" "$via" "$NC" >&2
   OPERATION_FAILED=true
   # Flag the failure for the result report; a non-zero return would abort the run under set -e.
   target_failed=true
@@ -3983,7 +3983,7 @@ restore_quarantine() {
       continue
     fi
     
-    echo -e "Restoring ${YELLOW}$original_path${NC}..."
+    printf 'Restoring %s%s%s...\n' "$YELLOW" "$original_path" "$NC"
     
     local success=true had_conflict=false
     # Authenticate before the first privileged probe, so sudo never prompts
@@ -6878,8 +6878,7 @@ if [[ "$DRY_RUN" = true ]]; then
       next_cmd=$(printf '%q ' "${next_args[@]}")
       next_cmd=${next_cmd% }
       status_echo "Next: run 'cleaner --clean' to apply this plan, repeating this preview's options${next_trash_note}:"
-      # status_echo uses echo -e: double backslashes so the %q quoting prints unchanged.
-      status_echo "  ${next_cmd//\\/\\\\}"
+      status_echo "  $next_cmd"
     fi
   fi
   if [[ "$CONFIG_DISCOVERED" == true ]]; then
@@ -7376,7 +7375,7 @@ for i in "${!parsed_names[@]}"; do
           with_sudo "$use_sudo" find "$path" -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" -type d -empty -delete 2>/dev/null || true
           total_deleted_bytes=$((total_deleted_bytes + size))
         else
-          echo -e "  ${RED}Error: Failed to completely clean aged/filtered files in '$path'${via}${NC}" >&2
+          printf "  %sError: Failed to completely clean aged/filtered files in '%s'%s%s\n" "$RED" "$path" "$via" "$NC" >&2
           OPERATION_FAILED=true
           target_failed=true
         fi
