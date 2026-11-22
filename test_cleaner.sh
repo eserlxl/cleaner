@@ -1783,6 +1783,28 @@ else
   exit 1
 fi
 
+# A payload-less full record reached through a symlinked ancestor is not "already restored".
+setup_mock_env
+anc_gone_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-07_00-00-00"
+anc_gone_outside="$TEST_ENV_DIR/ancestor_gone_outside"
+mkdir -p "$anc_gone_session" "$anc_gone_outside/target" "$MOCK_HOME/.cache"
+printf 'full|0_Gone|%s|false||\n' "$MOCK_HOME/.cache/gone_link/target" > "$anc_gone_session/quarantine.meta"
+ln -s "$anc_gone_outside" "$MOCK_HOME/.cache/gone_link"
+if run_test_case "Restore Dry-Run Missing Payload Behind Symlinked Ancestor" 0 "restore_anc_gone_dry.log" \
+     --config "$TEST_ENV_DIR/test_cleaner.conf" --restore 2026-03-07_00-00-00 --dry-run \
+   && grep -qF "conflict  $MOCK_HOME/.cache/gone_link/target" "$TEST_ENV_DIR/restore_anc_gone_dry.log" \
+   && run_test_case "Restore Missing Payload Behind Symlinked Ancestor" 1 "restore_anc_gone_real.log" \
+        --config "$TEST_ENV_DIR/test_cleaner.conf" --restore 2026-03-07_00-00-00 --force \
+   && grep -qF "Conflict detected" "$TEST_ENV_DIR/restore_anc_gone_real.log" \
+   && ! grep -qF "already restored" "$TEST_ENV_DIR/restore_anc_gone_real.log" \
+   && [[ "$(grep -c '^full|0_Gone|' "$anc_gone_session/quarantine.meta")" -eq 1 ]]; then
+  echo -e "${GREEN}PASS: A payload-less record behind a symlinked ancestor is reported as a conflict and kept.${NC}"
+else
+  echo -e "${RED}FAIL: A payload-less record behind a symlinked ancestor was treated as already restored.${NC}"
+  cat "$TEST_ENV_DIR/restore_anc_gone_dry.log" "$TEST_ENV_DIR/restore_anc_gone_real.log" 2>/dev/null || true
+  exit 1
+fi
+
 # 15. Test Case: Invalid/Empty Exclusion Patterns
 setup_mock_env
 if run_test_case "Invalid Exclusions Dry Run" 0 "exclusions_invalid.log" --debug --config "$TEST_ENV_DIR/test_cleaner.conf" --exclude ",," --dry-run; then

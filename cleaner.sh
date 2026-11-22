@@ -3815,7 +3815,12 @@ restore_quarantine() {
         preview_status="already restored"
       elif [[ ! -e "$src_path" ]]; then
         if [[ "$type" == full ]] && path_present false "$original_path"; then
-          preview_status="already restored"
+          # A symlinked destination or ancestor points elsewhere: not this record's restore.
+          if [[ -L "$clean_prev_orig" ]] || restore_ancestor_conflict false "$clean_prev_orig"; then
+            preview_status="conflict"
+          else
+            preview_status="already restored"
+          fi
         else
           preview_status="missing"
         fi
@@ -3939,7 +3944,7 @@ restore_quarantine() {
       # restored by an interrupted earlier run. An aged target's directory always
       # survives quarantine, so its presence proves nothing there.
       if [[ "$type" == "full" ]]; then
-        local already_restored=false
+        local already_restored=false probe_sudo=false clean_missing_orig=""
         if path_present false "$original_path"; then
           already_restored=true
         elif [[ "$use_sudo" = true ]]; then
@@ -3951,9 +3956,19 @@ restore_quarantine() {
           fi
           if path_present true "$original_path"; then
             already_restored=true
+            probe_sudo=true
           fi
         fi
         if [[ "$already_restored" == true ]]; then
+          # A symlinked destination or ancestor points elsewhere: keep the record.
+          clean_missing_orig=$(strip_trailing_slashes "$original_path")
+          if with_sudo "$probe_sudo" test -L "$clean_missing_orig" \
+             || restore_ancestor_conflict "$probe_sudo" "$clean_missing_orig"; then
+            echo -e "${RED}Error: Restore destination '$original_path' is a symlink or lies below a symlinked or non-directory ancestor, so it was not restored from this session. Conflict detected, skipping.${NC}" >&2
+            overall_success=false
+            log_restore_outcome "$restore_dir" "$original_path" conflict
+            continue
+          fi
           echo -e "Note: '$original_path' is already restored; dropping its stale record."
           restored_rels+=("$rel_path")
           log_restore_outcome "$restore_dir" "$original_path" success
