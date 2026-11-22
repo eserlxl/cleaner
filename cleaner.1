@@ -804,6 +804,14 @@ command; with
 an explicit
 .B \-\-trash\-keep\-days
 replaces the 30-day default line instead of adding a second one.
+With
+.B \-\-risk danger
+it also notes that unattended timer runs still skip danger rows unless
+.B LINUX_CLEANER_YES_DANGER=1
+is added to the file by hand;
+.B \-\-yes\-danger
+is refused with
+.BR \-\-init\-env .
 Values are validated before anything is created, only these flags decide what is
 written (caller
 .BR LINUX_CLEANER_RISK ,

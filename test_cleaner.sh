@@ -22920,5 +22920,28 @@ if [[ "$json_us_ec" -ne 0 ]] \
 fi
 echo -e "${GREEN}PASS: a danger row behind an unsearchable parent is skipped with the note under --json.${NC}"
 
+# --init-env --risk danger explains that unattended runs still skip danger rows; --yes-danger is refused.
+echo -e "\n${BOLD}Test Case: Init Env Danger Risk Note And Yes-Danger Refusal${NC}"
+setup_mock_env
+ied_home="$TEST_ENV_DIR/ied_home"
+mkdir -p "$ied_home"
+ied_ec=0
+HOME="$ied_home" "$CLEANER_SH" --init-env --risk danger < /dev/null > "$TEST_ENV_DIR/ied.log" 2>&1 || ied_ec=$?
+ied_yes_home="$TEST_ENV_DIR/ied_yes_home"
+mkdir -p "$ied_yes_home"
+ied_yes_ec=0
+HOME="$ied_yes_home" "$CLEANER_SH" --init-env --yes-danger < /dev/null > "$TEST_ENV_DIR/ied_yes.log" 2>&1 || ied_yes_ec=$?
+if [[ "$ied_ec" -ne 0 ]] \
+   || ! grep -qF "unless LINUX_CLEANER_YES_DANGER=1 is added to the env file by hand" "$TEST_ENV_DIR/ied.log" \
+   || ! grep -qx "LINUX_CLEANER_RISK=danger" "$ied_home/.config/linux-cleaner/env" \
+   || [[ "$ied_yes_ec" -ne 1 ]] \
+   || ! grep -qF "Error: --yes-danger cannot be combined with --init-env" "$TEST_ENV_DIR/ied_yes.log" \
+   || [[ -e "$ied_yes_home/.config/linux-cleaner/env" ]]; then
+  echo -e "${RED}FAIL: --init-env did not explain the danger skip or did not refuse --yes-danger (ec=$ied_ec/$ied_yes_ec).${NC}"
+  cat "$TEST_ENV_DIR/ied.log" "$TEST_ENV_DIR/ied_yes.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: --init-env --risk danger notes the unattended danger skip and --yes-danger is refused.${NC}"
+
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0

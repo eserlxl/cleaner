@@ -135,6 +135,7 @@ TRASH_CLI=false
 MAX_RISK="safe"
 # Set by the flag itself, so --init-env writes only what its own flags asked for.
 RISK_CLI=false
+YES_DANGER_CLI=false
 EXCLUDE_PATTERNS=""
 EXCLUDE_FROM=""
 EXCLUDE_FROM_CLI=false
@@ -472,6 +473,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --yes-danger)
       YES_DANGER=true
+      YES_DANGER_CLI=true
       shift
       ;;
     -t|--trash)
@@ -1234,6 +1236,13 @@ if [[ "$INIT_ENV" == true && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}
   exit 1
 fi
 
+# The timer reads LINUX_CLEANER_YES_DANGER from its env file; --init-env never writes it,
+# so a --yes-danger here would be silently dropped.
+if [[ "$INIT_ENV" == true && "$YES_DANGER_CLI" == true ]]; then
+  echo -e "${RED}Error: --yes-danger cannot be combined with --init-env; unattended danger cleanup needs LINUX_CLEANER_YES_DANGER=1 set by hand in the env file.${NC}" >&2
+  exit 1
+fi
+
 if [[ "$DOCTOR" == true && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true ) ]]; then
   echo -e "${RED}Error: --doctor cannot be combined with --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, or --init-env.${NC}" >&2
   exit 1
@@ -1756,6 +1765,9 @@ init_timer_env() {
 
   if [[ "$risk_int" -gt 1 && "$TRASH_CLI" != true ]]; then
     echo "Warning: LINUX_CLEANER_RISK=${risk_name} makes the timer's unattended deletion of targets above safe irreversible; set LINUX_CLEANER_TRASH=1 (or scaffold with --trash) to quarantine them instead." >&2
+  fi
+  if [[ "$risk_int" -eq 3 ]]; then
+    echo "Note: unattended timer runs still skip danger rows (their confirmation reads no answer) unless LINUX_CLEANER_YES_DANGER=1 is added to the env file by hand." >&2
   fi
   # With --trash-keep-days the retention line is reported in set_summary, not as the default.
   local trash_summary="LINUX_CLEANER_TRASH=1, LINUX_CLEANER_TRASH_KEEP_DAYS=30"
