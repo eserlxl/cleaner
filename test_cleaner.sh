@@ -11994,6 +11994,7 @@ cases = [("fresh", success, 59, 0, ""),
          ("future", success, -1, 1, "dated in the future"),
          ("failed", success.replace("failed=0", "failed=1"), 0, 1, "cleanup failed"),
          ("interrupted", success + "\nInterrupted: SIGTERM before all targets finished", 0, 1, "interrupted"),
+         ("incomplete", "Result: incomplete (started 1999-01-01T00:00:00)", 0, 1, "cleanup did not finish (killed or still running)"),
          ("retention failed", success + "\nRetention failed: true", 0, 1, "Retention failed: true"),
          ("retention succeeded", success + "\nRetention failed: false", 0, 0, ""),
          ("skipped targets", "Result: cleaned=0 skipped=2 failed=0 elapsed=0s", 0, 0, ""),
@@ -13584,7 +13585,8 @@ real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
 if ! "$real_mv" "$@"; then
   exit 1
 fi
-if [[ ! -f "$TEST_ENV_DIR/aged_meta_mv_once" ]]; then
+# Only a move into the quarantine counts: the provisional report publish also uses mv.
+if [[ ! -f "$TEST_ENV_DIR/aged_meta_mv_once" && "${@: -1}" == */linux-cleaner/quarantine/* ]]; then
   : > "$TEST_ENV_DIR/aged_meta_mv_once"
   dest="${@: -1}"
   session=$(dirname "$(dirname "$dest")")
@@ -17683,6 +17685,8 @@ if [[ "$EUID" -ne 0 ]]; then
 fi
 printf 'Saved: %s\nResult: cleaned=0 skipped=0 failed=2 elapsed=1s\n' "$doc_saved" > "$doc_report"
 doc_last_case failed "WARN: last cleanup: $doc_saved cleaned=0 skipped=0 failed=2 elapsed=1s"
+printf 'Saved: %s\nResult: incomplete (started 2026-01-01T00:00:00)\n' "$doc_saved" > "$doc_report"
+doc_last_case incomplete "WARN: last cleanup: $doc_saved incomplete (started 2026-01-01T00:00:00)"
 printf 'Saved: %s\nResult: %s\nInterrupted: TERM before all targets finished\n' "$doc_saved" "$doc_result" > "$doc_report"
 doc_last_case interrupted "WARN: last cleanup: $doc_saved $doc_result"
 printf 'Saved: %s\nResult: %s\nRetention failed: true\n' "$doc_saved" "$doc_result" > "$doc_report"
@@ -23286,6 +23290,149 @@ RETRY_FAILED_PY
   exit 1
 fi
 echo -e "${GREEN}PASS: --retry-failed and LINUX_CLEANER_RETRY_FAILED select only recorded failed targets and enforce report and mutex checks.${NC}"
+
+# Provisional Result: incomplete report is written right before the mutating cleanup
+# pass (after confirmation, under the mutation lock, without touching metrics) so a
+# SIGKILLed run is not hidden by a previous success report.
+echo -e "\n${BOLD}Test Case: Provisional Incomplete Report On SIGKILL${NC}"
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'PROVISIONAL_INCOMPLETE_PY'; then
+import json, os, pathlib, shutil, signal, subprocess, sys, tempfile, time
+
+cleaner, test_env = sys.argv[1], sys.argv[2]
+tmp = pathlib.Path(tempfile.mkdtemp(dir=test_env, prefix="provisional_incomplete_"))
+try:
+    home = tmp / "home"
+    state = tmp / "state"
+    bin_dir = tmp / "bin"
+    for d in (home / ".cache/lca", home / ".cache/lcb", bin_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    (home / ".cache/lca/f").write_text("x\n", encoding="utf-8")
+    (home / ".cache/lcb/f").write_text("y\n", encoding="utf-8")
+
+    c1 = tmp / "c1.conf"
+    c2 = tmp / "c2.conf"
+    c1.write_text(f"safe|Target A|{home}/.cache/lca|target a|0||\n", encoding="utf-8")
+    c2.write_text(f"safe|Target B|{home}/.cache/lcb|target b|0||\n", encoding="utf-8")
+
+    metrics_file = tmp / "metrics.prom"
+    base_env = {k: v for k, v in os.environ.items() if not k.startswith(("LINUX_CLEANER_", "XDG_", "JOURNAL_STREAM"))}
+    base_env.update({
+        "HOME": str(home),
+        "NO_COLOR": "1",
+        "XDG_STATE_HOME": str(state),
+        "XDG_CONFIG_HOME": str(tmp / "xdg_cfg"),
+        "XDG_CACHE_HOME": str(tmp / "xdg_cache"),
+        "LINUX_CLEANER_METRICS_FILE": str(metrics_file),
+    })
+
+    def run_cli(args, extra_env=None, input_data=None):
+        env = dict(base_env)
+        if extra_env:
+            env.update(extra_env)
+        kw = {"input": input_data} if input_data is not None else {"stdin": subprocess.DEVNULL}
+        return subprocess.run(["bash", cleaner, *args], env=env, capture_output=True, text=True, timeout=30, **kw)
+
+    report_file = state / "linux-cleaner" / "last-report.txt"
+
+    # 1. Seed a fresh successful cleanup run.
+    r1 = run_cli(["-c", str(c1), "--force"])
+    assert r1.returncode == 0, r1
+    assert report_file.is_file()
+    saved_success = report_file.read_text(encoding="utf-8")
+    assert "Result: cleaned=1 skipped=0 failed=0" in saved_success, saved_success
+    saved_metrics = metrics_file.read_text(encoding="utf-8")
+    assert "linux_cleaner_last_run_success 1" in saved_metrics, saved_metrics
+
+    r_health_ok = run_cli(["--report", "--check-health", "3600"])
+    assert r_health_ok.returncode == 0 and r_health_ok.stderr == "", r_health_ok
+
+    # 2. Preview and declined confirmation must not touch last-report.txt or metrics.
+    r_preview = run_cli(["-c", str(c2), "--dry-run"])
+    assert r_preview.returncode == 0, r_preview
+    assert report_file.read_text(encoding="utf-8") == saved_success
+    assert metrics_file.read_text(encoding="utf-8") == saved_metrics
+
+    r_declined = run_cli(["-c", str(c2), "--clean"], input_data="n\n")
+    assert r_declined.returncode == 0, r_declined
+    assert report_file.read_text(encoding="utf-8") == saved_success
+    assert metrics_file.read_text(encoding="utf-8") == saved_metrics
+
+    # 3. Start a second mutating cleanup with a slow rm stub and SIGKILL it mid-pass.
+    marker = tmp / "rm_started"
+    rm_stub = bin_dir / "rm"
+    rm_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        f"for a; do case \"$a\" in */.cache/lcb) : > '{marker}'; sleep 30;; esac; done\n"
+        "exec /usr/bin/rm \"$@\"\n",
+        encoding="utf-8",
+    )
+    rm_stub.chmod(0o755)
+
+    kill_env = dict(base_env)
+    kill_env["PATH"] = f"{bin_dir}:{base_env.get('PATH', '')}"
+    proc = subprocess.Popen(
+        ["bash", cleaner, "-c", str(c2), "--force"],
+        env=kill_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + 20
+    while not marker.exists():
+        assert proc.poll() is None, ("cleaner exited before slow rm started", proc.communicate())
+        assert time.monotonic() < deadline, "slow rm stub never started"
+        time.sleep(0.05)
+
+    os.killpg(proc.pid, signal.SIGKILL)
+    proc.communicate(timeout=10)
+
+    # 4. Provisional report is in place; metrics file was not overwritten by the provisional write.
+    inc_text = report_file.read_text(encoding="utf-8")
+    assert "\nResult: incomplete (started " in inc_text, inc_text
+    assert "Plan: mode=clean " in inc_text, inc_text
+    assert metrics_file.read_text(encoding="utf-8") == saved_metrics
+
+    # 5. --report --check-health 3600 exits 1 with the incomplete reason.
+    r_health_inc = run_cli(["--report", "--check-health", "3600"])
+    assert r_health_inc.returncode == 1, r_health_inc
+    assert r_health_inc.stderr.strip() == "Unhealthy: cleanup did not finish (killed or still running).", r_health_inc.stderr
+    assert r_health_inc.stdout == inc_text, r_health_inc.stdout
+
+    # 6. --report --json shows "result":"incomplete" (and fails --check-health too).
+    r_json_inc = run_cli(["--report", "--json", "--check-health", "3600"])
+    assert r_json_inc.returncode == 1, r_json_inc
+    assert r_json_inc.stderr.strip() == "Unhealthy: cleanup did not finish (killed or still running).", r_json_inc.stderr
+    j_inc = json.loads(r_json_inc.stdout)
+    assert j_inc["result"] == "incomplete", j_inc
+    assert j_inc["cleaned"] is None and j_inc["skipped"] is None and j_inc["failed"] is None and j_inc["elapsed_seconds"] is None, j_inc
+
+    # 7. --doctor prints WARN: last cleanup and --doctor --strict exits 1.
+    r_doc = run_cli(["-c", str(c2), "--doctor"])
+    assert r_doc.returncode == 0, r_doc
+    assert "WARN: last cleanup: " in r_doc.stdout and " incomplete (started " in r_doc.stdout, r_doc.stdout
+
+    r_doc_strict = run_cli(["-c", str(c2), "--doctor", "--strict", "--json"])
+    assert r_doc_strict.returncode == 1, r_doc_strict
+    dj = json.loads(r_doc_strict.stdout)
+    assert dj["ready"] is False and dj["exit_code"] == 1, dj
+    assert dj["last_cleanup"]["status"] == "warn" and dj["last_cleanup"]["result"].startswith("incomplete (started "), dj["last_cleanup"]
+
+    # 8. A normal run afterward overwrites the incomplete report cleanly.
+    rm_stub.unlink()
+    r_finish = run_cli(["-c", str(c2), "--force", "--json"])
+    assert r_finish.returncode == 0, r_finish
+    jf = json.loads(r_finish.stdout)
+    assert jf["result"] == "completed" and jf["cleaned"] == 1 and jf["failed"] == 0, jf
+    assert run_cli(["--report", "--check-health", "3600"]).returncode == 0
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+PROVISIONAL_INCOMPLETE_PY
+  echo -e "${RED}FAIL: Provisional Incomplete Report On SIGKILL test failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: provisional Result: incomplete report exposes SIGKILLed cleanups to --report --check-health, --report --json, and --doctor.${NC}"
 
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0

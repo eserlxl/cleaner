@@ -5528,6 +5528,9 @@ show_last_report() {
         "Result: skipped at or above --min-free"*)
           result="skipped_at_or_above_min_free"
           ;;
+        "Result: incomplete"*)
+          result="incomplete"
+          ;;
         "Result: cleaned="*)
           result="completed"
           if [[ "$line" =~ ^Result:\ cleaned=([[:digit:]]+)\ skipped=([[:digit:]]+)\ failed=([[:digit:]]+)\ elapsed=([[:digit:]]+)s$ ]]; then
@@ -5635,6 +5638,8 @@ show_last_report() {
       reason="cleanup report is older than ${CHECK_HEALTH} seconds"
     elif [[ -n "$interrupted" ]]; then
       reason="cleanup was interrupted"
+    elif [[ "$result" == incomplete ]]; then
+      reason="cleanup did not finish (killed or still running)"
     elif [[ "$retention_failed" == true ]]; then
       reason="Retention failed: true"
     elif [[ "$failed" != null && ! "$failed" =~ ^0+$ ]]; then
@@ -6008,12 +6013,12 @@ write_last_report_file() {
     echo "Warning: could not save the cleanup report." >&2
     return 0
   fi
-  LAST_REPORT_WRITTEN=true
 }
 
 # Every cleanup exit records its outcome in both the saved report and the metrics file.
 save_last_cleanup_report() {
   write_last_report_file
+  [[ -n "${RESULT_REPORT_TEXT:-}" && "${RESULT_REPORT_TEXT:-}" != "Result: incomplete"* ]] && LAST_REPORT_WRITTEN=true
   write_cleanup_metrics
 }
 
@@ -6633,7 +6638,7 @@ run_doctor() {
         "Retention failed: true") last_level=WARN; last_retention_failed=true; retention_note="; retention failed" ;;
       esac
     done < "$report_file"
-    if [[ "$result" =~ (^|[[:space:]])failed=0*[123456789][[:digit:]]*($|[[:space:]]) ]]; then
+    if [[ "$result" == incomplete* || "$result" =~ (^|[[:space:]])failed=0*[123456789][[:digit:]]*($|[[:space:]]) ]]; then
       last_level=WARN
     fi
     if [[ "$clean_timer" == enabled ]] \
@@ -7761,6 +7766,10 @@ elif [[ "$INTERACTIVE" = false ]]; then
 fi
 
 # Second pass: Perform deletion or move to quarantine
+# Save a provisional report before mutating targets so a SIGKILLed or power-lost
+# run is not hidden by the previous run's success report.
+RESULT_REPORT_TEXT="Result: incomplete (started $(date '+%Y-%m-%dT%H:%M:%S'))"
+write_last_report_file
 status_echo "${BOLD}Starting cleanup...${NC}"
 total_deleted_bytes=0
 total_action_bytes=0

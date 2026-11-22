@@ -445,7 +445,7 @@ emit a JSON summary of the saved last cleanup report
 .RB ( saved ,
 .BR result
 as
-.BR completed ", " nothing_to_clean ", " skipped_below_min_reclaim ", " skipped_above_max_reclaim ", or " skipped_at_or_above_min_free ,
+.BR completed ", " nothing_to_clean ", " skipped_below_min_reclaim ", " skipped_above_max_reclaim ", " skipped_at_or_above_min_free ", or " incomplete ,
 .BR cleaned / skipped / failed / elapsed_seconds ,
 .BR failed_targets ,
 .B failed_target_ids
@@ -559,6 +559,8 @@ keep the normal text or JSON output, then exit 0 only for a saved successful res
 whose file modification time is at most SECONDS old. Skipped targets,
 nothing-to-clean, minimum-reclaim, maximum-reclaim and minimum-free skips count as success.
 Missing, unreadable, symlinked, stale, future-dated, failed (failed>0), interrupted,
+incomplete (Result: incomplete, written provisionally before the cleanup pass and
+overwritten when the run finishes or is interrupted),
 retention-failed (Retention failed: true), or unrecognized reports exit 1 with
 one reason line on stderr. Unavailable age information also fails. Symlinked
 state directories are refused. Decimal integer 0..9223372036854775807 seconds;
@@ -928,7 +930,7 @@ using the Saved and Result header values from
 or
 .B "INFO: last cleanup: none recorded"
 when absent. Symlinked reports or linux-cleaner state directories are not followed.
-Uses WARN instead of INFO when the result has failed>0, an Interrupted line is
+Uses WARN instead of INFO when the result has failed>0 or is incomplete, an Interrupted line is
 present, a Retention failed: true line is present (appending
 .BR "; retention failed" ),
 or the clean timer is enabled and the report's modification time is
@@ -2680,8 +2682,11 @@ or
 is enabled and no explicit path is given.
 .TP
 .I ${XDG_STATE_HOME:\-$HOME/.local/state}/linux\-cleaner/last\-report.txt
-Last cleanup report (plan and result, without color codes), rewritten by every
-non-dry-run cleanup, including one with nothing to clean. The directory is created mode
+Last cleanup report (plan and result, without color codes), written provisionally
+with
+.B "Result: incomplete (started TIMESTAMP)"
+before the mutating cleanup pass and rewritten with the final or interrupted outcome
+by every non-dry-run cleanup, including one with nothing to clean. The directory is created mode
 0700. A symlink at the directory or the file is not followed. Printed by
 .BR \-\-report .
 .TP
