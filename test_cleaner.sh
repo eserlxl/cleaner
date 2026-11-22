@@ -21201,5 +21201,25 @@ if ! run_test_case "Newline File Name Size" 0 "nl_size.json" --config "$TEST_ENV
 fi
 echo -e "${GREEN}PASS: a line feed in a file name does not inflate the aged target size.${NC}"
 
+# A backslash escape in NAME must not cut the --interactive prompt before the path and [y/N].
+echo -e "\n${BOLD}Test Case: Interactive Prompt Prints Backslash Names Literally${NC}"
+setup_mock_env
+bsl_dir="$MOCK_HOME/.cache/bsl_target"
+mkdir -p "$bsl_dir"
+printf 'x\n' > "$bsl_dir/f"
+printf 'safe|na\\cme|%s|backslash prompt test|0||\n' "$bsl_dir" > "$TEST_ENV_DIR/bsl.conf"
+bsl_ec=0
+printf 'n\n' | PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/bsl.conf" --interactive \
+  > "$TEST_ENV_DIR/bsl_prompt.log" 2>&1 || bsl_ec=$?
+if [[ $bsl_ec -ne 0 ]] \
+   || ! grep -qF "Clean target 'na\\cme' (" "$TEST_ENV_DIR/bsl_prompt.log" \
+   || ! grep -qF "at '$bsl_dir'? [y/N]: " "$TEST_ENV_DIR/bsl_prompt.log" \
+   || [[ ! -f "$bsl_dir/f" ]]; then
+  echo -e "${RED}FAIL: --interactive prompt did not print a backslash NAME and its path literally (ec=$bsl_ec).${NC}"
+  cat "$TEST_ENV_DIR/bsl_prompt.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: --interactive prompt prints backslash names and paths literally.${NC}"
+
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0

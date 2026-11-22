@@ -7030,7 +7030,8 @@ for i in "${!parsed_names[@]}"; do
   _danger_risk=0
   _risk_to_int_to _danger_risk "$risk_level" || _danger_risk=0
   if [[ "$_danger_risk" -eq 3 && "$YES_DANGER" != true ]]; then
-    echo -n -e "${RED}Danger target '$name' ($path) requires explicit confirmation. Clean anyway? [y/N]: ${NC}"
+    # printf %s: a backslash in NAME or path must not rewrite or cut the prompt.
+    printf "%bDanger target '%s' (%s) requires explicit confirmation. Clean anyway? [y/N]: %b" "$RED" "$name" "$path" "$NC"
     read -r reply || true
     if [[ ! "$reply" =~ ^[yY](es)?$ ]]; then
       status_echo "  Skipping $name..."
@@ -7046,9 +7047,9 @@ for i in "${!parsed_names[@]}"; do
     # User-level prune actions are not sized in advance; 0 B would mislead.
     action_is_user_level "${parsed_cmds[$i]:-}" && readable_size="size at run time"
     if has_positive_age "$age"; then
-      echo -n -e "Clean old files (> $age days) in '$name' ($readable_size) at '$path'? [y/N]: "
+      printf "Clean old files (> %s days) in '%s' (%s) at '%s'? [y/N]: " "$age" "$name" "$readable_size" "$path"
     else
-      echo -n -e "Clean target '$name' ($readable_size) at '$path'? [y/N]: "
+      printf "Clean target '%s' (%s) at '%s'? [y/N]: " "$name" "$readable_size" "$path"
     fi
     read -r reply || true
     if [[ ! "$reply" =~ ^[yY](es)?$ ]]; then
