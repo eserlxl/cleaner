@@ -5414,13 +5414,6 @@ is_process_running() {
   return 1
 }
 
-# Map risk level string to integer weight
-# Lowercase a risk name in ASCII: under tr_TR, ${x,,} turns I into a dotless ı.
-risk_lower() {
-  local LC_ALL=C
-  printf '%s' "${1,,}"
-}
-
 # Map ASCII risk level (safe, medium, danger, dangerous) to 1..3 in-process
 # (tr_TR.UTF-8 safe: explicit ASCII brackets avoid dotted/dotless-I collation).
 # Pass an empty destination variable name to validate without assigning.
