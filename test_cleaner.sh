@@ -1805,6 +1805,93 @@ else
   exit 1
 fi
 
+# A payload-less full record whose destination is itself a symlink is not "already restored".
+setup_mock_env
+link_gone_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-08_00-00-00"
+mkdir -p "$link_gone_session" "$MOCK_HOME/.cache"
+printf 'full|0_Gone|%s|false||\n' "$MOCK_HOME/.cache/gone_dest" > "$link_gone_session/quarantine.meta"
+ln -s "$TEST_ENV_DIR/missing_symlink_target" "$MOCK_HOME/.cache/gone_dest"
+if run_test_case "Restore Dry-Run Missing Payload Symlinked Destination" 0 "restore_link_dest_dry.log" \
+     --config "$TEST_ENV_DIR/test_cleaner.conf" --restore 2026-03-08_00-00-00 --dry-run \
+   && grep -qF "conflict  $MOCK_HOME/.cache/gone_dest" "$TEST_ENV_DIR/restore_link_dest_dry.log" \
+   && run_test_case "Restore Dry-Run JSON Missing Payload Symlinked Destination" 0 "restore_link_dest_json.log" \
+        --config "$TEST_ENV_DIR/test_cleaner.conf" --restore 2026-03-08_00-00-00 --dry-run --json \
+   && grep -qF '"conflict":1' "$TEST_ENV_DIR/restore_link_dest_json.log" \
+   && run_test_case "Restore Missing Payload Symlinked Destination" 1 "restore_link_dest_real.log" \
+        --config "$TEST_ENV_DIR/test_cleaner.conf" --restore 2026-03-08_00-00-00 --force \
+   && grep -qF "Conflict detected" "$TEST_ENV_DIR/restore_link_dest_real.log" \
+   && ! grep -qF "already restored" "$TEST_ENV_DIR/restore_link_dest_real.log" \
+   && [[ -L "$MOCK_HOME/.cache/gone_dest" && ! -e "$MOCK_HOME/.cache/gone_dest" ]] \
+   && [[ "$(grep -c '^full|0_Gone|' "$link_gone_session/quarantine.meta")" -eq 1 ]]; then
+  echo -e "${GREEN}PASS: A payload-less record whose destination is a dangling symlink is a conflict and is kept.${NC}"
+else
+  echo -e "${RED}FAIL: A payload-less record whose destination is a dangling symlink was treated as already restored.${NC}"
+  cat "$TEST_ENV_DIR/restore_link_dest_dry.log" "$TEST_ENV_DIR/restore_link_dest_json.log" "$TEST_ENV_DIR/restore_link_dest_real.log" 2>/dev/null || true
+  exit 1
+fi
+
+link_gone_dir="$TEST_ENV_DIR/symlink_dest_dir"
+mkdir -p "$link_gone_dir"
+rm -f "$MOCK_HOME/.cache/gone_dest"
+ln -s "$link_gone_dir" "$MOCK_HOME/.cache/gone_dest"
+if run_test_case "Restore Dry-Run Missing Payload Symlink To Directory" 0 "restore_link_dir_dry.log" \
+     --config "$TEST_ENV_DIR/test_cleaner.conf" --restore 2026-03-08_00-00-00 --dry-run \
+   && grep -qF "conflict  $MOCK_HOME/.cache/gone_dest" "$TEST_ENV_DIR/restore_link_dir_dry.log" \
+   && run_test_case "Restore Dry-Run JSON Missing Payload Symlink To Directory" 0 "restore_link_dir_json.log" \
+        --config "$TEST_ENV_DIR/test_cleaner.conf" --restore 2026-03-08_00-00-00 --dry-run --json \
+   && grep -qF '"conflict":1' "$TEST_ENV_DIR/restore_link_dir_json.log" \
+   && run_test_case "Restore Missing Payload Symlink To Directory" 1 "restore_link_dir_real.log" \
+        --config "$TEST_ENV_DIR/test_cleaner.conf" --restore 2026-03-08_00-00-00 --force \
+   && grep -qF "Conflict detected" "$TEST_ENV_DIR/restore_link_dir_real.log" \
+   && ! grep -qF "already restored" "$TEST_ENV_DIR/restore_link_dir_real.log" \
+   && [[ -L "$MOCK_HOME/.cache/gone_dest" ]] \
+   && [[ -z "$(ls -A "$link_gone_dir")" ]] \
+   && [[ "$(grep -c '^full|0_Gone|' "$link_gone_session/quarantine.meta")" -eq 1 ]]; then
+  echo -e "${GREEN}PASS: A payload-less record whose destination is a symlink to a directory is a conflict and is kept.${NC}"
+else
+  echo -e "${RED}FAIL: A payload-less record whose destination is a symlink to a directory was treated as already restored.${NC}"
+  cat "$TEST_ENV_DIR/restore_link_dir_dry.log" "$TEST_ENV_DIR/restore_link_dir_json.log" "$TEST_ENV_DIR/restore_link_dir_real.log" 2>/dev/null || true
+  exit 1
+fi
+
+# A payload-less full record below a regular-file ancestor is not present, so preview
+# reports it missing. That still must not be treated as already restored.
+setup_mock_env
+file_anc_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-08_00-00-00"
+mkdir -p "$file_anc_session" "$MOCK_HOME/.cache"
+printf 'full|0_Gone|%s|false||\n' "$MOCK_HOME/.cache/file_blocker/target" > "$file_anc_session/quarantine.meta"
+printf 'blocker\n' > "$MOCK_HOME/.cache/file_blocker"
+if run_test_case "Restore Dry-Run Missing Payload Below Regular-File Ancestor" 0 "restore_file_anc_gone_dry.log" \
+     --config "$TEST_ENV_DIR/test_cleaner.conf" --restore 2026-03-08_00-00-00 --dry-run \
+   && grep -qF "missing  $MOCK_HOME/.cache/file_blocker/target" "$TEST_ENV_DIR/restore_file_anc_gone_dry.log" \
+   && ! grep -qF "already restored" "$TEST_ENV_DIR/restore_file_anc_gone_dry.log" \
+   && ! grep -qF "conflict  $MOCK_HOME/.cache/file_blocker/target" "$TEST_ENV_DIR/restore_file_anc_gone_dry.log" \
+   && [[ -f "$MOCK_HOME/.cache/file_blocker" && ! -L "$MOCK_HOME/.cache/file_blocker" ]]; then
+  echo -e "${GREEN}PASS: A payload-less record below a regular-file ancestor is missing in preview, not already restored.${NC}"
+else
+  echo -e "${RED}FAIL: A payload-less record below a regular-file ancestor was not reported as missing.${NC}"
+  cat "$TEST_ENV_DIR/restore_file_anc_gone_dry.log" 2>/dev/null || true
+  exit 1
+fi
+
+# JSON count for a payload-less record reached through a symlinked ancestor.
+setup_mock_env
+anc_json_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-08_00-00-00"
+anc_json_outside="$TEST_ENV_DIR/ancestor_json_outside"
+mkdir -p "$anc_json_session" "$anc_json_outside/target" "$MOCK_HOME/.cache"
+printf 'full|0_Gone|%s|false||\n' "$MOCK_HOME/.cache/gone_link/target" > "$anc_json_session/quarantine.meta"
+ln -s "$anc_json_outside" "$MOCK_HOME/.cache/gone_link"
+if run_test_case "Restore Dry-Run JSON Missing Payload Behind Symlinked Ancestor" 0 "restore_anc_gone_json.log" \
+     --config "$TEST_ENV_DIR/test_cleaner.conf" --restore 2026-03-08_00-00-00 --dry-run --json \
+   && grep -qF '"conflict":1' "$TEST_ENV_DIR/restore_anc_gone_json.log" \
+   && ! grep -qF '"already_restored":1' "$TEST_ENV_DIR/restore_anc_gone_json.log"; then
+  echo -e "${GREEN}PASS: A payload-less record behind a symlinked ancestor counts as one JSON conflict.${NC}"
+else
+  echo -e "${RED}FAIL: A payload-less record behind a symlinked ancestor did not count as one JSON conflict.${NC}"
+  cat "$TEST_ENV_DIR/restore_anc_gone_json.log" 2>/dev/null || true
+  exit 1
+fi
+
 # 15. Test Case: Invalid/Empty Exclusion Patterns
 setup_mock_env
 if run_test_case "Invalid Exclusions Dry Run" 0 "exclusions_invalid.log" --debug --config "$TEST_ENV_DIR/test_cleaner.conf" --exclude ",," --dry-run; then
