@@ -4230,6 +4230,72 @@ else
   exit 1
 fi
 
+# A cross-filesystem mv that fails mid-copy leaves a partial tree in the
+# session with no quarantine.meta line. The source is still in place, so that
+# unrecorded copy must be removed and the source left unchanged.
+setup_mock_env
+mkdir -p "$MOCK_HOME/.cache/partial_q_src/nested"
+printf 'keep-me\n' > "$MOCK_HOME/.cache/partial_q_src/keep.txt"
+printf 'also-keep\n' > "$MOCK_HOME/.cache/partial_q_src/nested/other.txt"
+cat << 'EOF' > "$TEST_ENV_DIR/partial_q.conf"
+safe|Partial Target|$HOME/.cache/partial_q_src|Whole target whose quarantine copy stops mid-way|0||
+EOF
+# Stub mv so only the quarantine move of this target copies one file and fails.
+# Every other mv is the real /usr/bin/mv. The stub sits first on PATH.
+cat << 'EOF' > "$TEST_ENV_DIR/bin/mv"
+#!/usr/bin/env bash
+if [[ $# -eq 2 && "$1" != -* && "$2" == *"/.cache/linux-cleaner/quarantine/"*/* ]]; then
+  case "$1" in
+    */.cache/partial_q_src)
+      mkdir -p -- "$2"
+      cp -- "$1/keep.txt" "$2/keep.txt"
+      exit 1
+      ;;
+  esac
+fi
+exec /usr/bin/mv "$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin/mv"
+partial_q_ok=true
+if ! run_test_case "Partial Quarantine Copy Removed" 1 "partial_q.log" \
+     --config "$TEST_ENV_DIR/partial_q.conf" --clean --force --trash; then
+  partial_q_ok=false
+fi
+rm -f "$TEST_ENV_DIR/bin/mv"
+partial_src="$MOCK_HOME/.cache/partial_q_src"
+partial_base="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+partial_session=""
+partial_left=""
+partial_meta_hit=""
+if [[ -d "$partial_base" ]]; then
+  partial_session=$(find "$partial_base" -mindepth 1 -maxdepth 1 -type d -print -quit)
+fi
+if [[ -n "$partial_session" ]]; then
+  partial_left=$(find "$partial_session" -mindepth 1 -maxdepth 1 ! -name quarantine.meta -print -quit)
+  if [[ -f "$partial_session/quarantine.meta" ]]; then
+    partial_meta_hit=$(grep -F 'partial_q_src' "$partial_session/quarantine.meta" || true)
+  fi
+fi
+if [[ "$partial_q_ok" == true ]] \
+   && [[ -d "$partial_src" && -f "$partial_src/keep.txt" && -f "$partial_src/nested/other.txt" ]] \
+   && grep -qx 'keep-me' "$partial_src/keep.txt" \
+   && grep -qx 'also-keep' "$partial_src/nested/other.txt" \
+   && [[ -n "$partial_session" && -z "$partial_left" && -z "$partial_meta_hit" ]]; then
+  echo -e "${GREEN}PASS: a failed whole-target quarantine move left the source intact and no unrecorded payload in the session.${NC}"
+else
+  echo -e "${RED}FAIL: partial quarantine copy remained or the source was changed.${NC}"
+  echo "session=${partial_session:-<none>} leftover=${partial_left:-<none>} meta=${partial_meta_hit:-<none>}"
+  find "$partial_src" -print 2>/dev/null || true
+  if [[ -n "$partial_session" ]]; then
+    find "$partial_session" -print
+    if [[ -f "$partial_session/quarantine.meta" ]]; then
+      cat "$partial_session/quarantine.meta"
+    fi
+  fi
+  cat "$TEST_ENV_DIR/partial_q.log"
+  exit 1
+fi
+
 # A move can succeed immediately before its quarantine.meta append fails. The
 # cleanup must report that failure, and restoring a recorded sibling must not
 # retire the session around the resulting unrecorded payload.

@@ -3479,10 +3479,14 @@ restore_ancestor_conflict() {
 # record is written ONLY after the move actually succeeded: a record for a file
 # that never moved makes every later --restore of the session fail on a missing
 # source (and keep the session forever), even though nothing was lost.
+# A cross-filesystem mv copies, then removes the source. A copy that stops
+# mid-way leaves a partial tree at the destination and no quarantine.meta line
+# while the source is still in place. That partial tree is removed only when
+# it is an immediate child of this session. The source is never touched.
 # Returns non-zero if the move (or the sudo chown that follows it) failed.
 quarantine_move_full() {
   local src="$1" dest="$2" rel="$3" use_sudo="$4" owner_info="$5"
-  local moved=false ok=true
+  local moved=false ok=true session_dir="" dest_leaf=""
 
   if with_sudo "$use_sudo" mv "$src" "$dest"; then
     moved=true
@@ -3491,6 +3495,26 @@ quarantine_move_full() {
     fi
   else
     ok=false
+    # Drop the unrecorded partial copy. Never remove dest outside the session,
+    # and never touch the source (it may be the only complete copy).
+    if path_present "$use_sudo" "$src"; then
+      session_dir="${QUARANTINE_DIR%/}"
+      dest_leaf=""
+      if [[ -n "$session_dir" ]]; then
+        case "$dest" in
+          "$session_dir"/*)
+            dest_leaf="${dest:$((${#session_dir} + 1))}"
+            ;;
+        esac
+      fi
+      if [[ -n "$dest_leaf" && "$dest_leaf" != */* && "$dest_leaf" != "." \
+            && "$dest_leaf" != ".." && "$dest_leaf" != *$'\n'* ]] \
+         && path_present "$use_sudo" "$dest"; then
+        if ! with_sudo "$use_sudo" rm -rf -- "$dest"; then
+          echo -e "${YELLOW}Warning: could not remove partial quarantine copy '$dest'.${NC}" >&2
+        fi
+      fi
+    fi
   fi
 
   if [[ "$moved" = true ]]; then
