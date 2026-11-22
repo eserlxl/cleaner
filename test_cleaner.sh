@@ -2029,6 +2029,30 @@ else
 fi
 
 setup_mock_env
+if run_test_case "Refuse Option Value (--force --max-reclaim --dry-run)" 1 "opt_val_max_reclaim.log" \
+     --config "$TEST_ENV_DIR/test_cleaner.conf" --force --max-reclaim --dry-run \
+   && grep -qF "Error: --max-reclaim requires a value, got option '--dry-run'." "$TEST_ENV_DIR/opt_val_max_reclaim.log" \
+   && [[ -f "$MOCK_HOME/.npm/_cacache/cache1.txt" ]]; then
+  echo -e "${GREEN}PASS: --force --max-reclaim --dry-run exited 1 with the expected message and left the target intact.${NC}"
+else
+  echo -e "${RED}FAIL: --force --max-reclaim --dry-run did not exit 1 with the expected message or deleted the target.${NC}"
+  cat "$TEST_ENV_DIR/opt_val_max_reclaim.log" 2>/dev/null || true
+  exit 1
+fi
+
+setup_mock_env
+if run_test_case "Refuse Dry-Run Short Flag Value (--force --max-reclaim -d)" 1 "opt_val_max_reclaim_short.log" \
+     --config "$TEST_ENV_DIR/test_cleaner.conf" --force --max-reclaim -d \
+   && grep -qF "Error: --max-reclaim requires a value, got option '-d'." "$TEST_ENV_DIR/opt_val_max_reclaim_short.log" \
+   && [[ -f "$MOCK_HOME/.npm/_cacache/cache1.txt" ]]; then
+  echo -e "${GREEN}PASS: --force --max-reclaim -d exited 1 with the expected message and left the target intact.${NC}"
+else
+  echo -e "${RED}FAIL: --force --max-reclaim -d was not refused with the expected message or deleted the target.${NC}"
+  cat "$TEST_ENV_DIR/opt_val_max_reclaim_short.log" 2>/dev/null || true
+  exit 1
+fi
+
+setup_mock_env
 if run_test_case "Refuse Option Value (--force --min-free --dry-run)" 1 "opt_val_min_free.log" \
      --config "$TEST_ENV_DIR/test_cleaner.conf" --force --min-free --dry-run \
    && grep -qF "Error: --min-free requires a value, got option '--dry-run'." "$TEST_ENV_DIR/opt_val_min_free.log" \
@@ -3430,7 +3454,7 @@ echo -e "\n${BOLD}Test Case: Value-taking Options Doc Parity${NC}"
 vt_expected=$(printf '%s\n' \
   --config --risk --exclude --exclude-from --restore --only --only-exact --only-target \
   --only-target-exact --exclude-target --exclude-target-exact --only-path \
-  --exclude-path --lock-wait --check-health --min-reclaim \
+  --exclude-path --lock-wait --check-health --min-reclaim --max-reclaim \
   --min-free --min-free-path --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --log-max-size --purge-sessions \
   --hold-session --release-session | sort)
 vt_parser=$(awk '
@@ -5639,6 +5663,8 @@ if [[ "$next_carry_ok" == true ]] \
    && grep -qxF "  cleaner --clean --risk safe" "$TEST_ENV_DIR/next_safe_risk.log" \
    && XDG_CONFIG_HOME="$TEST_ENV_DIR/next-xdg" run_test_case "Dry Run Next Min Reclaim" 0 "next_min_reclaim.log" --min-reclaim 1 --dry-run \
    && grep -qxF "  cleaner --clean --min-reclaim 1" "$TEST_ENV_DIR/next_min_reclaim.log" \
+   && XDG_CONFIG_HOME="$TEST_ENV_DIR/next-xdg" run_test_case "Dry Run Next Max Reclaim" 0 "next_max_reclaim.log" --max-reclaim 1G --dry-run \
+   && grep -qxF "  cleaner --clean --max-reclaim 1G" "$TEST_ENV_DIR/next_max_reclaim.log" \
    && run_test_case "Dry Run Next Carries Filters JSON" 0 "next_carry_json.log" \
      --config "$TEST_ENV_DIR/next carry.conf" --risk medium --json --dry-run \
    && ! grep -qF "Next:" "$TEST_ENV_DIR/next_carry_json.log"; then
@@ -5734,6 +5760,127 @@ if run_test_case "Min Reclaim With Restore Rejected" 1 "min_reclaim_norestore.lo
 else
   exit 1
 fi
+
+# --max-reclaim / LINUX_CLEANER_MAX_RECLAIM: skip cleanup when planned reclaim exceeds ceiling.
+echo -e "\n${BOLD}Test Case: Max Reclaim Gate (--max-reclaim / LINUX_CLEANER_MAX_RECLAIM)${NC}"
+if ! python3 - "$CLEANER_SH" <<'MAX_RECLAIM_PY'; then
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+cleaner = sys.argv[1]
+root = Path(tempfile.mkdtemp(prefix="test_max_reclaim_"))
+try:
+    home = root / "home"
+    state_dir = root / "state"
+    report_file = state_dir / "linux-cleaner" / "last-report.txt"
+    cache_dir = home / ".cache" / "app"
+    cache_dir.mkdir(parents=True)
+    target_file = cache_dir / "f"
+    target_file.write_text("ab\n", encoding="utf-8")
+
+    cfg = root / "c.conf"
+    cfg.write_text(f"safe|App Cache|{cache_dir}|app|0||\n", encoding="utf-8")
+
+    base_env = {
+        "HOME": str(home),
+        "XDG_STATE_HOME": str(state_dir),
+        "PATH": os.environ["PATH"],
+        "NO_COLOR": "1",
+    }
+
+    def run_cmd(*args, extra_env=None):
+        env = dict(base_env)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run([cleaner, "--config", str(cfg), *args], env=env, capture_output=True, text=True, check=False)
+
+    # Measure exact planned bytes first.
+    r_base = run_cmd("--dry-run", "--json")
+    assert r_base.returncode == 0, r_base
+    planned = json.loads(r_base.stdout)["total_reclaimable_bytes"]
+    assert planned > 1, planned
+
+    # 1. Dry-run above max-reclaim: prints skip note, omits Next:, returns 0 under --exit-code, JSON would_skip="skipped_above_max_reclaim".
+    r_dry_txt = run_cmd("--dry-run", "--max-reclaim", "1", "--exit-code")
+    assert r_dry_txt.returncode == 0, r_dry_txt
+    assert "Above --max-reclaim 1: a cleanup run would skip." in r_dry_txt.stdout, r_dry_txt.stdout
+    assert "Next: run" not in r_dry_txt.stdout, r_dry_txt.stdout
+
+    r_dry_json = run_cmd("--dry-run", "--json", "--max-reclaim", "1", "--exit-code")
+    assert r_dry_json.returncode == 0, r_dry_json
+    d_dry = json.loads(r_dry_json.stdout)
+    assert d_dry["would_skip"] == "skipped_above_max_reclaim", d_dry
+
+    # 2. Cleanup above max-reclaim (including 0 on positive plan): cleans nothing, saves report with zero accounted bytes, exits 0.
+    for ceil_val in ("1", "0"):
+        r_clean_skip = run_cmd("--clean", "--force", "--max-reclaim", ceil_val)
+        assert r_clean_skip.returncode == 0, (ceil_val, r_clean_skip)
+        assert f"exceeds --max-reclaim {ceil_val}; nothing was cleaned." in r_clean_skip.stdout, (ceil_val, r_clean_skip.stdout)
+        assert target_file.exists(), "target file must survive max-reclaim skip"
+        rep_txt = report_file.read_text(encoding="utf-8")
+        assert f"Result: skipped above --max-reclaim {ceil_val}" in rep_txt, rep_txt
+        assert "Accounted bytes: quarantined=0 permanent=0" in rep_txt, rep_txt
+        r_rep_json = run_cmd("--report", "--json", "--check-health", "60")
+        assert r_rep_json.returncode == 0, r_rep_json
+        d_rep = json.loads(r_rep_json.stdout)
+        assert d_rep["result"] == "skipped_above_max_reclaim", d_rep
+        assert d_rep["quarantined_bytes"] == 0 and d_rep["permanent_bytes"] == 0, d_rep
+
+    # 3. Env LINUX_CLEANER_MAX_RECLAIM skips when above ceiling; CLI --max-reclaim overrides env.
+    r_env_skip = run_cmd("--clean", "--force", extra_env={"LINUX_CLEANER_MAX_RECLAIM": "1"})
+    assert r_env_skip.returncode == 0 and target_file.exists(), r_env_skip
+    assert "exceeds --max-reclaim 1; nothing was cleaned." in r_env_skip.stdout, r_env_skip.stdout
+
+    # 4. Planned total equal to SIZE does not skip (dry-run exit 2 under --exit-code, would_skip=null, cleanup cleans).
+    r_eq_json = run_cmd("--dry-run", "--json", "--max-reclaim", str(planned), "--exit-code")
+    assert r_eq_json.returncode == 2, r_eq_json
+    assert json.loads(r_eq_json.stdout)["would_skip"] is None, r_eq_json.stdout
+
+    r_eq_clean = run_cmd("--clean", "--force", "--max-reclaim", str(planned), extra_env={"LINUX_CLEANER_MAX_RECLAIM": "1"})
+    assert r_eq_clean.returncode == 0, r_eq_clean
+    assert not target_file.exists(), "target should be cleaned when total == max-reclaim"
+
+    # Re-seed and test below max-reclaim cleans.
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    target_file.write_text("ab\n", encoding="utf-8")
+    r_below_clean = run_cmd("--clean", "--force", "--max-reclaim", "1G")
+    assert r_below_clean.returncode == 0 and not target_file.exists(), r_below_clean
+
+    # 5. 0 on an empty plan does not skip as above-max-reclaim (it hits nothing_to_clean).
+    r_empty_zero = run_cmd("--dry-run", "--json", "--max-reclaim", "0")
+    assert r_empty_zero.returncode == 0, r_empty_zero
+    assert json.loads(r_empty_zero.stdout)["would_skip"] == "nothing_to_clean", r_empty_zero.stdout
+
+    # 6. Validation: --min-reclaim > --max-reclaim rejected at startup; invalid/overflowing size rejected; mode mutex rejected.
+    r_conflict = run_cmd("--dry-run", "--min-reclaim", "2G", "--max-reclaim", "1G")
+    assert r_conflict.returncode == 1 and "cannot exceed --max-reclaim" in r_conflict.stderr, r_conflict
+
+    r_conflict_env = run_cmd("--dry-run", extra_env={"LINUX_CLEANER_MIN_RECLAIM": "500M", "LINUX_CLEANER_MAX_RECLAIM": "100M"})
+    assert r_conflict_env.returncode == 1 and "cannot exceed --max-reclaim" in r_conflict_env.stderr, r_conflict_env
+
+    r_bad_sz = run_cmd("--dry-run", "--max-reclaim", "10X")
+    assert r_bad_sz.returncode == 1 and "--max-reclaim expects a size" in r_bad_sz.stderr, r_bad_sz
+
+    r_ovf_sz = run_cmd("--dry-run", "--max-reclaim", "99999999999T")
+    assert r_ovf_sz.returncode == 1 and "is too large" in r_ovf_sz.stderr, r_ovf_sz
+
+    r_missing_arg = run_cmd("--max-reclaim")
+    assert r_missing_arg.returncode == 1 and "--max-reclaim requires a size argument" in r_missing_arg.stderr, r_missing_arg
+
+    r_mode_err = run_cmd("--max-reclaim", "1G", "--restore", "latest")
+    assert r_mode_err.returncode == 1 and "--max-reclaim applies only to cleanup runs" in r_mode_err.stderr, r_mode_err
+finally:
+    shutil.rmtree(root, ignore_errors=True)
+MAX_RECLAIM_PY
+  echo -e "${RED}FAIL: Max Reclaim Gate checks failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --max-reclaim and LINUX_CLEANER_MAX_RECLAIM enforce the ceiling gate across dry-run, cleanup, report, and validation.${NC}"
 
 # --min-free / LINUX_CLEANER_MIN_FREE: skip cleanup when home filesystem free space is at or above threshold.
 write_min_free_df_stub() {
@@ -6068,8 +6215,8 @@ else
 fi
 
 # JSON previews report cleanup gates in the same order as cleanup, including empty plans.
-for json_gate_case in "Min Reclaim" "Min Free" "Nothing To Clean" "Proceed" \
-                      "Empty Min Reclaim" "Empty Min Free" "Runtime Sized"; do
+for json_gate_case in "Min Reclaim" "Max Reclaim" "Min Free" "Nothing To Clean" "Proceed" \
+                      "Empty Min Reclaim" "Empty Max Reclaim" "Empty Min Free" "Runtime Sized"; do
   setup_mock_env
   mkdir -p "$MOCK_HOME/.cache/json_gate"
   printf 'cache\n' > "$MOCK_HOME/.cache/json_gate/file.txt"
@@ -6081,6 +6228,14 @@ for json_gate_case in "Min Reclaim" "Min Free" "Nothing To Clean" "Proceed" \
     "Min Reclaim"|"Empty Min Reclaim")
       json_gate_args=(--min-reclaim 1G --min-free 1G)
       json_gate_expected=skipped_below_min_reclaim
+      ;;
+    "Max Reclaim")
+      json_gate_args=(--min-reclaim 0 --max-reclaim 1 --min-free 1G)
+      json_gate_expected=skipped_above_max_reclaim
+      ;;
+    "Empty Max Reclaim")
+      json_gate_args=(--min-reclaim 0 --max-reclaim 0 --min-free 0)
+      json_gate_expected=nothing_to_clean
       ;;
     "Min Free"|"Empty Min Free")
       json_gate_args=(--min-reclaim 0 --min-free 1G)
@@ -9113,7 +9268,7 @@ fi
 echo -e "\n${BOLD}Test Case: Mode Flag Exclusion Docs Parity${NC}"
 : > "$TEST_ENV_DIR/mx_empty.excl"
 mx_flags=(--restore --purge-sessions --list-sessions --hold-session --release-session --list-targets --check-config --report --check-health
-  --init-config --init-env --doctor --exclude-from --skip-actions --no-sudo --only-target --only-target-exact --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --min-free --min-free-path --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --show-matches --exit-code)
+  --init-config --init-env --doctor --exclude-from --skip-actions --no-sudo --only-target --only-target-exact --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --show-matches --exit-code)
 mx_args() {
   case "$1" in
     --restore) echo "--restore 20200101_000000" ;;
@@ -9123,6 +9278,7 @@ mx_args() {
     --only-target|--only-target-exact|--exclude-target|--exclude-target-exact) echo "$1 NPM" ;;
     --only-path|--exclude-path) echo "$1 $MOCK_HOME" ;;
     --min-reclaim) echo "--min-reclaim 1G" ;;
+    --max-reclaim) echo "--max-reclaim 10G" ;;
     --min-free) echo "--min-free 1G" ;;
     --min-free-path) echo "--min-free-path $MOCK_HOME --min-free 1G" ;;
     --min-age) echo "--min-age 30" ;;
@@ -9134,7 +9290,7 @@ mx_args() {
     *) echo "$1" ;;
   esac
 }
-mx_subjects=(--exclude-from --skip-actions --no-sudo --only-target --only-target-exact --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --min-free --min-free-path --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --list-targets
+mx_subjects=(--exclude-from --skip-actions --no-sudo --only-target --only-target-exact --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --list-targets
   --check-config --init-config --init-env --doctor --report --check-health --restore --purge-sessions --list-sessions --hold-session --release-session --show-matches --exit-code)
 : > "$TEST_ENV_DIR/mx_refused.txt"
 for mx_s in "${mx_subjects[@]}"; do
@@ -9233,6 +9389,7 @@ do
 done
 for check_spec in \
   "Min Reclaim With Check Config Rejected|min_reclaim_check_config.log|--min-reclaim|1G" \
+  "Max Reclaim With Check Config Rejected|max_reclaim_check_config.log|--max-reclaim|10G" \
   "Min Free With Check Config Rejected|min_free_check_config.log|--min-free|1G" \
   "Min Free Path With Check Config Rejected|min_free_path_check_config.log|--min-free-path|$MOCK_HOME" \
   "Min Age With Check Config Rejected|min_age_check_config.log|--min-age|7" \
@@ -11044,6 +11201,7 @@ cases = [("fresh", success, 59, 0, ""),
          ("skipped targets", "Result: cleaned=0 skipped=2 failed=0 elapsed=0s", 0, 0, ""),
          ("nothing", "Result: nothing to clean", 0, 0, ""),
          ("min reclaim", "Result: skipped below --min-reclaim 1G", 0, 0, ""),
+         ("max reclaim", "Result: skipped above --max-reclaim 1G", 0, 0, ""),
          ("min free", "Result: skipped at or above --min-free 1G", 0, 0, ""),
          ("skip retention failed", "Result: nothing to clean\nRetention failed: true", 0, 1, "Retention failed: true"),
          ("unknown", "Result: unknown", 0, 1, "no successful result"),
@@ -15315,7 +15473,7 @@ if command -v fish > /dev/null 2>&1; then
   echo -e "${GREEN}PASS: fish completes only immediate quarantine directories and preserves selectors with no quarantine directory.${NC}"
   fish_comp_failed=""
   for fcase in --exclude --only --only-exact --only-target --only-target-exact --exclude-target --exclude-target-exact --lock-wait \
-               --min-reclaim --min-free --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --log-max-size; do
+               --min-reclaim --max-reclaim --min-free --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --log-max-size; do
     if [[ -n "$(cd "$TEST_ENV_DIR/comp_work" && XDG_CONFIG_HOME="$TEST_ENV_DIR/fish_cfg" XDG_DATA_HOME="$TEST_ENV_DIR/fish_data" \
                  fish --no-config -c "set -p fish_complete_path $SCRIPT_DIR/completions; complete -C 'cleaner $fcase '" 2>&1)" ]]; then
       fish_comp_failed+=" $fcase"
@@ -20194,6 +20352,7 @@ with tempfile.TemporaryDirectory() as td:
     # 1. Valid scheduler knobs keep status=ok and INFO daily timer plan unchanged.
     env_path.write_text(
         "LINUX_CLEANER_MIN_RECLAIM=500M\n"
+        "LINUX_CLEANER_MAX_RECLAIM=20G\n"
         "LINUX_CLEANER_MIN_FREE=10G\n"
         "LINUX_CLEANER_MIN_FREE_PATH=/tmp\n"
         "LINUX_CLEANER_MIN_AGE=0\n"
@@ -20216,6 +20375,7 @@ with tempfile.TemporaryDirectory() as td:
     # 2. All invalid scheduler settings together warn with exact suffixes and JSON problems.
     env_path.write_text(
         "LINUX_CLEANER_MIN_RECLAIM=bad\n"
+        "LINUX_CLEANER_MAX_RECLAIM=bad\n"
         "LINUX_CLEANER_MIN_FREE=99999999999T\n"
         "LINUX_CLEANER_MIN_FREE_PATH=$HOME/cache\n"
         "LINUX_CLEANER_MIN_AGE=-1\n"
@@ -20226,6 +20386,7 @@ with tempfile.TemporaryDirectory() as td:
     )
     expected_problems = {
         "invalid min-reclaim",
+        "invalid max-reclaim",
         "invalid min-free",
         "invalid min-free-path",
         "invalid min-age",
@@ -20710,6 +20871,7 @@ with tempfile.TemporaryDirectory() as td:
         'LINUX_CLEANER_TRASH_KEEP_DAYS="   "\n'
         'LINUX_CLEANER_TRASH_MAX_SIZE=1G\n'
         'LINUX_CLEANER_MIN_RECLAIM=500M\n'
+        'LINUX_CLEANER_MAX_RECLAIM=20G\n'
         'LINUX_CLEANER_MIN_FREE=5G\n'
         'LINUX_CLEANER_MIN_FREE_PATH=/tmp\n'
         'LINUX_CLEANER_MIN_AGE=7\n'
@@ -20732,6 +20894,7 @@ with tempfile.TemporaryDirectory() as td:
         "LINUX_CLEANER_TRASH_KEEP_DAYS=weekly\n"
         "LINUX_CLEANER_TRASH_MAX_SIZE=nope\n"
         "LINUX_CLEANER_MIN_RECLAIM=bad\n"
+        "LINUX_CLEANER_MAX_RECLAIM=bad\n"
         "LINUX_CLEANER_MIN_FREE=bad\n"
         "LINUX_CLEANER_MIN_FREE_PATH=relative/path\n"
         "LINUX_CLEANER_MIN_AGE=nope\n"
@@ -20755,6 +20918,7 @@ with tempfile.TemporaryDirectory() as td:
         "invalid trash-max-size",
         "config invalid",
         "invalid min-reclaim",
+        "invalid max-reclaim",
         "invalid min-free",
         "invalid min-free-path",
         "invalid min-age",

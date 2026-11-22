@@ -79,6 +79,7 @@ Options:
   --no-sudo                  With cleanup or --restore: never probe or invoke sudo; skip privileged paths/records cleanly (env: LINUX_CLEANER_NO_SUDO).
   --lock-wait SECONDS        With mutating runs: wait up to 0..2147483647 seconds for the lock (default: 0; env: LINUX_CLEANER_LOCK_WAIT).
   --min-reclaim SIZE         With cleanup: skip the run when the planned reclaim is below SIZE (e.g. 500M, 2G).
+  --max-reclaim SIZE         With cleanup: skip the run when the planned reclaim exceeds SIZE (e.g. 5G, 20G; env: LINUX_CLEANER_MAX_RECLAIM).
   --min-free SIZE            With cleanup: skip the run when the selected filesystem (default: HOME) has at least SIZE free (e.g. 10G).
   --min-free-path PATH       Measure PATH's filesystem for --min-free; requires an absolute existing path and --min-free.
   --min-age DAYS             With cleanup: raise every ordinary target's age threshold to at least DAYS days; skips action:* rows (env: LINUX_CLEANER_MIN_AGE).
@@ -152,6 +153,8 @@ EXCLUDE_PATH=""
 EXCLUDE_PATH_CANONICAL=""
 MIN_RECLAIM=""
 MIN_RECLAIM_BYTES=0
+MAX_RECLAIM=""
+MAX_RECLAIM_BYTES=0
 MIN_FREE=""
 MIN_FREE_BYTES=0
 MIN_FREE_PATH=""
@@ -247,6 +250,9 @@ if [[ -n "${LINUX_CLEANER_EXCLUDE_PATH:-}" ]]; then
 fi
 if [[ -n "${LINUX_CLEANER_MIN_RECLAIM:-}" ]]; then
   MIN_RECLAIM="$LINUX_CLEANER_MIN_RECLAIM"
+fi
+if [[ -n "${LINUX_CLEANER_MAX_RECLAIM:-}" ]]; then
+  MAX_RECLAIM="$LINUX_CLEANER_MAX_RECLAIM"
 fi
 if [[ -n "${LINUX_CLEANER_MIN_FREE:-}" ]]; then
   MIN_FREE="$LINUX_CLEANER_MIN_FREE"
@@ -625,6 +631,15 @@ while [[ $# -gt 0 ]]; do
       MIN_RECLAIM="$2"
       shift 2
       ;;
+    --max-reclaim)
+      if [[ -z "${2:-}" ]]; then
+        echo -e "${RED}Error: --max-reclaim requires a size argument.${NC}" >&2
+        exit 1
+      fi
+      require_non_option_value "$1" "$2"
+      MAX_RECLAIM="$2"
+      shift 2
+      ;;
     --min-free)
       if [[ -z "${2:-}" ]]; then
         echo -e "${RED}Error: --min-free requires a size argument.${NC}" >&2
@@ -884,6 +899,23 @@ if [[ -n "$MIN_RECLAIM" ]]; then
   fi
 fi
 
+if [[ -n "$MAX_RECLAIM" ]]; then
+  max_reclaim_rc=0
+  MAX_RECLAIM_BYTES=$(parse_size_bytes "$MAX_RECLAIM") || max_reclaim_rc=$?
+  if [[ "$max_reclaim_rc" -eq 1 ]]; then
+    echo -e "${RED}Error: --max-reclaim expects a size such as 500M or 2G, got '${MAX_RECLAIM}'.${NC}" >&2
+    exit 1
+  elif [[ "$max_reclaim_rc" -ne 0 ]]; then
+    echo -e "${RED}Error: --max-reclaim size '${MAX_RECLAIM}' is too large.${NC}" >&2
+    exit 1
+  fi
+fi
+
+if [[ -n "$MIN_RECLAIM" && -n "$MAX_RECLAIM" && "$MIN_RECLAIM_BYTES" -gt "$MAX_RECLAIM_BYTES" ]]; then
+  echo -e "${RED}Error: --min-reclaim (${MIN_RECLAIM}) cannot exceed --max-reclaim (${MAX_RECLAIM}).${NC}" >&2
+  exit 1
+fi
+
 if [[ -n "$MIN_FREE" ]]; then
   min_free_rc=0
   MIN_FREE_BYTES=$(parse_size_bytes "$MIN_FREE") || min_free_rc=$?
@@ -973,9 +1005,9 @@ if [[ -n "$HOLD_TARGET" || -n "$RELEASE_TARGET" ]]; then
   hold_flag=--hold-session hold_other=--release-session
   [[ -n "$HOLD_TARGET" ]] || { hold_flag=--release-session; hold_other=--hold-session; }
   if [[ ( -n "$HOLD_TARGET" && -n "$RELEASE_TARGET" ) || -n "$RESTORE_TARGET" || -n "$PURGE_TARGET" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true \
-        || "$EXCLUDE_FROM_CLI" == true || "$SKIP_ACTIONS_CLI" == true || "$NO_SUDO_CLI" == true || -n "$ONLY_TARGET" || -n "$ONLY_TARGET_EXACT" || -n "$EXCLUDE_TARGET" || -n "$EXCLUDE_TARGET_EXACT" || -n "$ONLY_PATH" || -n "$EXCLUDE_PATH" || -n "$MIN_RECLAIM" || -n "$MIN_FREE" || -n "$MIN_FREE_PATH" || -n "$MIN_AGE_OVERRIDE" || -n "$ACTION_TIMEOUT" || -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" || -n "$TRASH_KEEP_LATEST" \
+        || "$EXCLUDE_FROM_CLI" == true || "$SKIP_ACTIONS_CLI" == true || "$NO_SUDO_CLI" == true || -n "$ONLY_TARGET" || -n "$ONLY_TARGET_EXACT" || -n "$EXCLUDE_TARGET" || -n "$EXCLUDE_TARGET_EXACT" || -n "$ONLY_PATH" || -n "$EXCLUDE_PATH" || -n "$MIN_RECLAIM" || -n "$MAX_RECLAIM" || -n "$MIN_FREE" || -n "$MIN_FREE_PATH" || -n "$MIN_AGE_OVERRIDE" || -n "$ACTION_TIMEOUT" || -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" || -n "$TRASH_KEEP_LATEST" \
         || "$NOTIFY_CLI" == true || "$FAIL_FAST_CLI" == true || "$SHOW_MATCHES" == true || "$EXIT_CODE" == true || "$DRY_RUN_EXPLICIT" == true || "$CLEAN_EXPLICIT" == true || "$INTERACTIVE" == true || "$JSON_OUTPUT" == true ]]; then
-    echo -e "${RED}Error: ${hold_flag} cannot be combined with ${hold_other}, --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, --doctor, --exclude-from, --skip-actions, --no-sudo, --only-target, --only-target-exact, --exclude-target, --exclude-target-exact, --only-path, --exclude-path, --min-reclaim, --min-free, --min-free-path, --min-age, --action-timeout, --trash-keep-days, --trash-max-size, --trash-keep-latest, --notify, --fail-fast, --show-matches, --exit-code, --dry-run, --clean, --interactive, or --json.${NC}" >&2
+    echo -e "${RED}Error: ${hold_flag} cannot be combined with ${hold_other}, --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, --doctor, --exclude-from, --skip-actions, --no-sudo, --only-target, --only-target-exact, --exclude-target, --exclude-target-exact, --only-path, --exclude-path, --min-reclaim, --max-reclaim, --min-free, --min-free-path, --min-age, --action-timeout, --trash-keep-days, --trash-max-size, --trash-keep-latest, --notify, --fail-fast, --show-matches, --exit-code, --dry-run, --clean, --interactive, or --json.${NC}" >&2
     exit 1
   fi
 fi
@@ -1069,6 +1101,11 @@ fi
 
 if [[ -n "$MIN_RECLAIM" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
   echo -e "${RED}Error: --min-reclaim applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
+  exit 1
+fi
+
+if [[ -n "$MAX_RECLAIM" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
+  echo -e "${RED}Error: --max-reclaim applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
   exit 1
 fi
 
@@ -4965,6 +5002,9 @@ show_last_report() {
         "Result: skipped below --min-reclaim"*)
           result="skipped_below_min_reclaim"
           ;;
+        "Result: skipped above --max-reclaim"*)
+          result="skipped_above_max_reclaim"
+          ;;
         "Result: skipped at or above --min-free"*)
           result="skipped_at_or_above_min_free"
           ;;
@@ -5067,7 +5107,7 @@ show_last_report() {
       reason="Retention failed: true"
     elif [[ "$failed" != null && ! "$failed" =~ ^0+$ ]]; then
       reason="cleanup failed (failed=${failed})"
-    elif [[ "$result" != nothing_to_clean && "$result" != skipped_below_min_reclaim && "$result" != skipped_at_or_above_min_free \
+    elif [[ "$result" != nothing_to_clean && "$result" != skipped_below_min_reclaim && "$result" != skipped_above_max_reclaim && "$result" != skipped_at_or_above_min_free \
             && ( "$result" != completed || "$failed" == null ) ]]; then
       reason="cleanup report has no successful result"
     fi
@@ -5804,6 +5844,7 @@ _collect_scheduler_env_problems() {
   local _log="${_sched_vars[LINUX_CLEANER_LOG]:-}"
   local _log_max_size="${_sched_vars[LINUX_CLEANER_LOG_MAX_SIZE]:-}"
   local _min_reclaim="${_sched_vars[LINUX_CLEANER_MIN_RECLAIM]:-}"
+  local _max_reclaim="${_sched_vars[LINUX_CLEANER_MAX_RECLAIM]:-}"
   local _min_free="${_sched_vars[LINUX_CLEANER_MIN_FREE]:-}"
   local _min_free_path="${_sched_vars[LINUX_CLEANER_MIN_FREE_PATH]:-}"
   local _min_age="${_sched_vars[LINUX_CLEANER_MIN_AGE]:-}"
@@ -5876,6 +5917,9 @@ _collect_scheduler_env_problems() {
   fi
   if [[ -n "$_min_reclaim" ]] && ! parse_size_bytes "$_min_reclaim" >/dev/null 2>&1; then
     _out_problems+=("invalid min-reclaim")
+  fi
+  if [[ -n "$_max_reclaim" ]] && ! parse_size_bytes "$_max_reclaim" >/dev/null 2>&1; then
+    _out_problems+=("invalid max-reclaim")
   fi
   if [[ -n "$_min_free" ]] && ! parse_size_bytes "$_min_free" >/dev/null 2>&1; then
     _out_problems+=("invalid min-free")
@@ -6093,6 +6137,7 @@ run_doctor() {
     [LINUX_CLEANER_LOG]=""
     [LINUX_CLEANER_LOG_MAX_SIZE]=""
     [LINUX_CLEANER_MIN_RECLAIM]=""
+    [LINUX_CLEANER_MAX_RECLAIM]=""
     [LINUX_CLEANER_MIN_FREE]=""
     [LINUX_CLEANER_MIN_FREE_PATH]=""
     [LINUX_CLEANER_MIN_AGE]=""
@@ -6118,6 +6163,7 @@ run_doctor() {
     [LINUX_CLEANER_LOG]=""
     [LINUX_CLEANER_LOG_MAX_SIZE]=""
     [LINUX_CLEANER_MIN_RECLAIM]=""
+    [LINUX_CLEANER_MAX_RECLAIM]=""
     [LINUX_CLEANER_MIN_FREE]=""
     [LINUX_CLEANER_MIN_FREE_PATH]=""
     [LINUX_CLEANER_MIN_AGE]=""
@@ -6939,6 +6985,8 @@ fi
 preview_would_skip=null
 if [[ -n "$MIN_RECLAIM" && "$total_reclaimable_bytes" -lt "$MIN_RECLAIM_BYTES" ]]; then
   preview_would_skip='"skipped_below_min_reclaim"'
+elif [[ -n "$MAX_RECLAIM" && "$total_reclaimable_bytes" -gt "$MAX_RECLAIM_BYTES" ]]; then
+  preview_would_skip='"skipped_above_max_reclaim"'
 elif [[ "$MIN_FREE_BYTES" -gt 0 && "$home_free_bytes" -ge "$MIN_FREE_BYTES" ]]; then
   preview_would_skip='"skipped_at_or_above_min_free"'
 elif [[ "$total_reclaimable_bytes" -eq 0 && "$has_cleanable_target" != true ]]; then
@@ -6962,6 +7010,8 @@ if [[ "$DRY_RUN" = true ]]; then
   status_echo "${YELLOW}Dry-run mode active. No files were modified.${NC}"
   if [[ -n "$MIN_RECLAIM" && "$total_reclaimable_bytes" -lt "$MIN_RECLAIM_BYTES" ]]; then
     status_echo "Below --min-reclaim ${MIN_RECLAIM}: a cleanup run would skip."
+  elif [[ -n "$MAX_RECLAIM" && "$total_reclaimable_bytes" -gt "$MAX_RECLAIM_BYTES" ]]; then
+    status_echo "Above --max-reclaim ${MAX_RECLAIM}: a cleanup run would skip."
   elif [[ "$MIN_FREE_BYTES" -gt 0 && "$home_free_bytes" -ge "$MIN_FREE_BYTES" ]]; then
     status_echo "Free space $(format_bytes "$home_free_bytes") is at or above --min-free ${MIN_FREE}: a cleanup run would skip."
   elif [[ "$total_reclaimable_bytes" -gt 0 || "$has_cleanable_target" == true ]]; then
@@ -6980,6 +7030,7 @@ if [[ "$DRY_RUN" = true ]]; then
     [[ -n "$ONLY_PATH" ]] && next_args+=(--only-path "$ONLY_PATH")
     [[ -n "$EXCLUDE_PATH" ]] && next_args+=(--exclude-path "$EXCLUDE_PATH")
     [[ -n "$MIN_RECLAIM" ]] && next_args+=(--min-reclaim "$MIN_RECLAIM")
+    [[ -n "$MAX_RECLAIM" ]] && next_args+=(--max-reclaim "$MAX_RECLAIM")
     [[ -n "$MIN_FREE" ]] && next_args+=(--min-free "$MIN_FREE")
     [[ -n "$MIN_FREE_PATH" ]] && next_args+=(--min-free-path "$MIN_FREE_PATH")
     [[ -n "$MIN_AGE_OVERRIDE" ]] && next_args+=(--min-age "$MIN_AGE_OVERRIDE")
@@ -7048,6 +7099,20 @@ run_retention_trapped() {
 if [[ -n "$MIN_RECLAIM" && "$total_reclaimable_bytes" -lt "$MIN_RECLAIM_BYTES" ]]; then
   echo "Planned reclaim $(format_bytes "$total_reclaimable_bytes") is below --min-reclaim ${MIN_RECLAIM}; nothing was cleaned."
   RESULT_REPORT_TEXT="Result: skipped below --min-reclaim ${MIN_RECLAIM}"
+  RESULT_REPORT_TEXT+=$'\nAccounted bytes: quarantined=0 permanent=0'
+  save_last_cleanup_report
+  run_retention_trapped
+  notify_cleanup_result
+  if [[ "$OPERATION_FAILED" = true ]]; then
+    journal_error_line "Retention purge failed after the cleanup was skipped."
+    exit 1
+  fi
+  exit 0
+fi
+
+if [[ -n "$MAX_RECLAIM" && "$total_reclaimable_bytes" -gt "$MAX_RECLAIM_BYTES" ]]; then
+  echo "Planned reclaim $(format_bytes "$total_reclaimable_bytes") exceeds --max-reclaim ${MAX_RECLAIM}; nothing was cleaned."
+  RESULT_REPORT_TEXT="Result: skipped above --max-reclaim ${MAX_RECLAIM}"
   RESULT_REPORT_TEXT+=$'\nAccounted bytes: quarantined=0 permanent=0'
   save_last_cleanup_report
   run_retention_trapped

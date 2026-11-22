@@ -79,6 +79,7 @@ a non-default or environment-overridden
 .BR \-\-skip\-actions ,
 .BR \-\-no\-sudo ,
 .BR \-\-min\-reclaim ,
+.BR \-\-max\-reclaim ,
 .BR \-\-min\-free ,
 .BR \-\-min\-free\-path ,
 .BR \-\-min\-age ,
@@ -258,6 +259,8 @@ In a text or JSON cleanup dry run, exit 2 when cleanup would run (JSON
 .B would_skip
 is null), or 0 when below
 .BR \-\-min\-reclaim ,
+above
+.BR \-\-max\-reclaim ,
 at or above
 .BR \-\-min\-free ,
 or there is nothing to clean. Errors still exit 1. CLI-only (no environment
@@ -355,6 +358,7 @@ The top-level
 .B would_skip
 names the gate a cleanup run would stop at
 .RB ( skipped_below_min_reclaim ,
+.BR skipped_above_max_reclaim ,
 .BR skipped_at_or_above_min_free ,
 or
 .BR nothing_to_clean ,
@@ -397,7 +401,7 @@ emit a JSON summary of the saved last cleanup report
 .RB ( saved ,
 .BR result
 as
-.BR completed ", " nothing_to_clean ", " skipped_below_min_reclaim ", or " skipped_at_or_above_min_free ,
+.BR completed ", " nothing_to_clean ", " skipped_below_min_reclaim ", " skipped_above_max_reclaim ", or " skipped_at_or_above_min_free ,
 .BR cleaned / skipped / failed / elapsed_seconds ,
 .BR failed_targets ,
 .BR quarantine_session ,
@@ -410,7 +414,7 @@ field is true when inline retention failed, false when it did not fail
 (including cancellation), and null when no retention outcome was saved.
 Cleanup-target counts are unchanged.
 The byte fields are exact accounted integers, or null for historical or malformed
-byte records. New nothing-to-clean, minimum-reclaim and minimum-free skips
+byte records. New nothing-to-clean, minimum-reclaim, maximum-reclaim and minimum-free skips
 record zero.
 Ordinary targets credit planned sizes; system package actions credit the planned
 cache size minus a re-measure after the action; user prune actions
@@ -479,7 +483,7 @@ Requires
 .BR \-\-report ;
 keep the normal text or JSON output, then exit 0 only for a saved successful result
 whose file modification time is at most SECONDS old. Skipped targets,
-nothing-to-clean, minimum-reclaim and minimum-free skips count as success.
+nothing-to-clean, minimum-reclaim, maximum-reclaim and minimum-free skips count as success.
 Missing, unreadable, symlinked, stale, future-dated, failed (failed>0), interrupted,
 retention-failed (Retention failed: true), or unrecognized reports exit 1 with
 one reason line on stderr. Unavailable age information also fails. Symlinked
@@ -508,6 +512,7 @@ Cannot be combined with
 .BR \-\-skip\-actions ,
 .BR \-\-no\-sudo ,
 .BR \-\-min\-reclaim ,
+.BR \-\-max\-reclaim ,
 .BR \-\-min\-free ,
 .BR \-\-min\-free\-path ,
 .BR \-\-min\-age ,
@@ -643,6 +648,7 @@ combined with
 .BR \-\-skip\-actions ,
 .BR \-\-no\-sudo ,
 .BR \-\-min\-reclaim ,
+.BR \-\-max\-reclaim ,
 .BR \-\-min\-free ,
 .BR \-\-min\-free\-path ,
 .BR \-\-min\-age ,
@@ -724,6 +730,7 @@ Cannot be combined with
 .BR \-\-skip\-actions ,
 .BR \-\-no\-sudo ,
 .BR \-\-min\-reclaim ,
+.BR \-\-max\-reclaim ,
 .BR \-\-min\-free ,
 .BR \-\-min\-free\-path ,
 .BR \-\-min\-age ,
@@ -815,6 +822,8 @@ when the file sets both LINUX_CLEANER_EXCLUDE_TARGET and LINUX_CLEANER_EXCLUDE_T
 when LINUX_CLEANER_EXCLUDE_TARGET contains an empty comma-separated pattern;
 .B "; invalid min-reclaim"
 when LINUX_CLEANER_MIN_RECLAIM is not a valid size;
+.B "; invalid max-reclaim"
+when LINUX_CLEANER_MAX_RECLAIM is not a valid size;
 .B "; invalid min-free"
 when LINUX_CLEANER_MIN_FREE is not a valid size;
 .B "; min-free-path without min-free"
@@ -881,6 +890,7 @@ emit a machine-readable JSON summary instead of plain text. Cannot be combined w
 .BR \-\-skip\-actions ,
 .BR \-\-no\-sudo ,
 .BR \-\-min\-reclaim ,
+.BR \-\-max\-reclaim ,
 .BR \-\-min\-free ,
 .BR \-\-min\-free\-path ,
 .BR \-\-min\-age ,
@@ -1214,6 +1224,49 @@ nothing was cleaned, saves
 .BI "Result: skipped below \-\-min\-reclaim " SIZE
 in the last cleanup report, and exits 0. Exits 1 on a malformed
 .IR SIZE .
+Cannot be combined with
+.BR \-\-restore ,
+.BR \-\-purge\-sessions ,
+.BR \-\-list\-sessions ,
+.BR \-\-hold\-session ,
+.BR \-\-release\-session ,
+.BR \-\-list\-targets ,
+.BR \-\-check\-config ,
+.BR \-\-report ,
+.BR \-\-check\-health ,
+.BR \-\-init\-config ,
+.BR \-\-init\-env ,
+or
+.BR \-\-doctor .
+.TP
+.B \-\-max\-reclaim \fISIZE\fR
+Used with cleanup: skip the run when the planned reclaimable total exceeds
+.IR SIZE
+(an integer with an optional
+.BR K ", " M ", " G ", or " T
+1024-based unit, such as
+.B 5G
+or
+.BR 20G ;
+.B 0
+skips any positive plan).
+User-level prune actions
+.RB ( uv / pnpm / hf / nix\-store / flatpak )
+are sized at run time and do not count toward the threshold. Checked after
+.BR \-\-min\-reclaim ;
+if both are set,
+.B \-\-min\-reclaim
+must not exceed
+.BR \-\-max\-reclaim .
+In dry-run mode, prints a note when a cleanup run would skip; in a cleanup run,
+prints why nothing was cleaned, saves
+.BI "Result: skipped above \-\-max\-reclaim " SIZE
+in the last cleanup report, and exits 0. Exits 1 on a malformed or overflowing
+.IR SIZE
+or when
+.B \-\-min\-reclaim
+exceeds
+.BR \-\-max\-reclaim .
 Cannot be combined with
 .BR \-\-restore ,
 .BR \-\-purge\-sessions ,
@@ -1635,6 +1688,7 @@ Holding a held session is a no-op. Cannot be combined with
 .BR \-\-skip\-actions ,
 .BR \-\-no\-sudo ,
 .BR \-\-min\-reclaim ,
+.BR \-\-max\-reclaim ,
 .BR \-\-min\-free ,
 .BR \-\-min\-free\-path ,
 .BR \-\-min\-age ,
@@ -1679,6 +1733,7 @@ Cannot be combined with
 .BR \-\-skip\-actions ,
 .BR \-\-no\-sudo ,
 .BR \-\-min\-reclaim ,
+.BR \-\-max\-reclaim ,
 .BR \-\-min\-free ,
 .BR \-\-min\-free\-path ,
 .BR \-\-min\-age ,
@@ -1710,7 +1765,7 @@ Value-taking options
 .BR \-\-restore ", " \-\-hold\-session ", " \-\-release\-session ,
 .BR \-\-only ", " \-\-only\-exact ,
 .BR \-\-only\-target ", " \-\-only\-target\-exact ", " \-\-exclude\-target ", " \-\-exclude\-target\-exact ", " \-\-only\-path ,
-.BR \-\-exclude\-path ", " \-\-lock\-wait ", " \-\-min\-reclaim ,
+.BR \-\-exclude\-path ", " \-\-lock\-wait ", " \-\-min\-reclaim ", " \-\-max\-reclaim ,
 .BR \-\-check\-health ,
 .BR \-\-min\-free ", " \-\-min\-free\-path ", " \-\-min\-age ", " \-\-action\-timeout ,
 .BR \-\-trash\-keep\-days ", " \-\-trash\-max\-size ", " \-\-trash\-keep\-latest ", " \-\-log\-max\-size ,
@@ -1902,6 +1957,15 @@ enables
 .BR \-\-min\-reclaim .
 CLI flags override this variable.
 .TP
+.B LINUX_CLEANER_MAX_RECLAIM
+When set to a non-empty size threshold (such as
+.B 5G
+or
+.BR 20G ),
+enables
+.BR \-\-max\-reclaim .
+CLI flags override this variable.
+.TP
 .B LINUX_CLEANER_MIN_FREE
 When set to a non-empty size threshold (such as
 .BR 10G ),
@@ -2030,7 +2094,7 @@ atomically writes a Prometheus textfile with HELP and TYPE lines for three gauge
 .BR linux_cleaner_preview_reclaimable_bytes
 (the planned reclaimable total), and
 .BR linux_cleaner_preview_would_skip
-(1 for a minimum-reclaim/free skip or nothing to clean, otherwise 0).
+(1 for a minimum-reclaim, maximum-reclaim, or minimum-free skip or nothing to clean, otherwise 0).
 Requires a literal absolute file path without line feeds and an existing writable
 directory. Symlinked targets or parent directories are refused. Invalid paths,
 write errors, or a path equal to
@@ -2410,8 +2474,8 @@ returns 0 only for a recent successful saved report (including skips), otherwise
 .PP
 With
 .BR \-\-exit\-code ,
-a cleanup dry run returns 2 when cleanup would run, or 0 when a minimum-reclaim
-or minimum-free gate would skip it or there is nothing to clean. Errors still
+a cleanup dry run returns 2 when cleanup would run, or 0 when a minimum-reclaim,
+maximum-reclaim, or minimum-free gate would skip it or there is nothing to clean. Errors still
 return 1. Without this modifier, successful previews return 0.
 .PP
 Returns 0 on success, 130

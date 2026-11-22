@@ -29,9 +29,9 @@ With `--fail-fast` or truthy `LINUX_CLEANER_FAIL_FAST`, the first failed target 
 
 Saved reports append one `Failed target: NAME` record per failed target, preserving each configured NAME, including commas, quotes, backslashes, and control bytes. JSON uses these exact records for `failed_targets`; the on-screen comma-separated summary is unchanged. Historical reports without exact records retain legacy comma-summary parsing.
 
-When `--trash-keep-days`, `--trash-max-size`, or `--trash-keep-latest` is requested and retention is not skipped by `--fail-fast`, the saved cleanup report includes `Retention failed: true|false` after retention runs, including nothing-to-clean, minimum-reclaim and minimum-free exits. `--report --json` exposes this as the additive nullable `retention_failed` boolean. `false` means no retention failure, including cancellation; historical reports, runs without retention, and reports saved before retention finishes return `null`. The current cleanup report is saved before retention starts so an interruption during retention does not lose it, then updated once retention finishes. The `cleaned`, `skipped`, `failed`, and `failed_targets` fields continue to describe cleanup targets only.
+When `--trash-keep-days`, `--trash-max-size`, or `--trash-keep-latest` is requested and retention is not skipped by `--fail-fast`, the saved cleanup report includes `Retention failed: true|false` after retention runs, including nothing-to-clean, minimum-reclaim, maximum-reclaim and minimum-free exits. `--report --json` exposes this as the additive nullable `retention_failed` boolean. `false` means no retention failure, including cancellation; historical reports, runs without retention, and reports saved before retention finishes return `null`. The current cleanup report is saved before retention starts so an interruption during retention does not lose it, then updated once retention finishes. The `cleaned`, `skipped`, `failed`, and `failed_targets` fields continue to describe cleanup targets only.
 
-New reports retain an `Accounted bytes: quarantined=N permanent=N` record. The additive JSON integers `quarantined_bytes` and `permanent_bytes` preserve these values without human-readable rounding; historical or malformed records yield `null`. Nothing-to-clean, minimum-reclaim and minimum-free skips explicitly record zero. These are the existing cleanup estimates credited after successful work: ordinary targets use planned sizes, system package actions use the planned cache size minus a re-measure after the action (clamped at zero, since `paccache -rk1` keeps the newest packages), and user-level prune actions use the free-space delta clamped at zero. They do not guarantee physically freed blocks. Interrupted runs include only already-credited work, excluding any unfinished target; retention purge volume is excluded. A cancelled cleanup before work begins preserves the previous report.
+New reports retain an `Accounted bytes: quarantined=N permanent=N` record. The additive JSON integers `quarantined_bytes` and `permanent_bytes` preserve these values without human-readable rounding; historical or malformed records yield `null`. Nothing-to-clean, minimum-reclaim, maximum-reclaim and minimum-free skips explicitly record zero. These are the existing cleanup estimates credited after successful work: ordinary targets use planned sizes, system package actions use the planned cache size minus a re-measure after the action (clamped at zero, since `paccache -rk1` keeps the newest packages), and user-level prune actions use the free-space delta clamped at zero. They do not guarantee physically freed blocks. Interrupted runs include only already-credited work, excluding any unfinished target; retention purge volume is excluded. A cancelled cleanup before work begins preserves the previous report.
 
 ## Monitoring probe (`--report --check-health SECONDS`)
 
@@ -39,7 +39,7 @@ Run `cleaner --report --check-health 86400` to require a successful cleanup repo
 modified within the last day. Add `--json` for the usual JSON summary. Both forms
 keep their normal stdout unchanged and exit `0` only when the report's file mtime
 is at most the requested number of seconds old and its recorded result succeeded.
-Skipped targets, nothing-to-clean, minimum-reclaim and minimum-free skips succeed.
+Skipped targets, nothing-to-clean, minimum-reclaim, maximum-reclaim and minimum-free skips succeed.
 The probe does not require a config file or an enabled timer.
 
 A missing, unreadable, symlinked, stale, future-dated, failed (`failed>0`), interrupted, or
@@ -76,7 +76,7 @@ When `LINUX_CLEANER_METRICS_FILE` is set to a literal absolute file path without
 LINUX_CLEANER_METRICS_FILE=/var/lib/node_exporter/textfile_collector/linux_cleaner.prom cleaner --clean --force
 ```
 
-The file emits `# HELP` and `# TYPE` lines for eight gauge families. The run counts and reclaimed bytes come from the same `Result:` and `Accounted bytes:` values saved in `last-report.txt` (`0` on nothing-to-clean, `--min-reclaim`, and `--min-free` skips):
+The file emits `# HELP` and `# TYPE` lines for eight gauge families. The run counts and reclaimed bytes come from the same `Result:` and `Accounted bytes:` values saved in `last-report.txt` (`0` on nothing-to-clean, `--min-reclaim`, `--max-reclaim`, and `--min-free` skips):
 
 - `linux_cleaner_last_run_timestamp_seconds`: Unix timestamp of the cleanup exit.
 - `linux_cleaner_last_run_success`: `1` on a clean run, or `0` when any target or inline retention failed (`OPERATION_FAILED`), the cleanup was interrupted by a signal, or the cleanup exited non-zero after acquiring the mutation lock and before saving its report (with zero target and byte counts). Failures before acquiring the mutation lock on the cleanup path (for example invalid options, a missing or invalid configuration file, invalid `--only-path` / `--exclude-path`, lock contention, or non-cleanup modes such as `--restore` and `--purge-sessions`) exit without touching the file, so the previous values stay; alert on the age of `linux_cleaner_last_run_timestamp_seconds` as well.
@@ -101,7 +101,7 @@ The file contains HELP/TYPE lines and three gauges:
 
 - `linux_cleaner_preview_timestamp_seconds`: Unix timestamp of the preview.
 - `linux_cleaner_preview_reclaimable_bytes`: the planned total, matching JSON `total_reclaimable_bytes`, even when a threshold would skip cleanup.
-- `linux_cleaner_preview_would_skip`: `1` when `--min-reclaim`, `--min-free`, or nothing to clean would skip cleanup; `0` otherwise, matching whether JSON `would_skip` is non-null.
+- `linux_cleaner_preview_would_skip`: `1` when `--min-reclaim`, `--max-reclaim`, `--min-free`, or nothing to clean would skip cleanup; `0` otherwise, matching whether JSON `would_skip` is non-null.
 
 The path must be literal and absolute without line feeds, with an existing writable directory. The same path checks and atomic replacement as cleanup metrics apply; symlinked targets or parent directories are refused. Invalid paths and write errors warn on stderr without failing the dry run. A path equal to `LINUX_CLEANER_METRICS_FILE` warns and skips preview export, preserving cleanup metrics. Unset/empty writes nothing. Mutating cleanup, restore, purge, hold-session, release-session, list, report, check-config, init-config, init-env, and doctor modes ignore the variable. Dry runs still leave cleanup reports and cleanup metrics untouched.
 
