@@ -18736,7 +18736,9 @@ try:
     uv_stub.write_text(
         f"""#!/usr/bin/env bash
 if [[ -e /proc/self/fd/9 ]]; then echo OPEN > {str(fd_state_file)!r}; else echo CLOSED > {str(fd_state_file)!r}; fi
-sleep 10 </dev/null >/dev/null 2>&1 &
+# setsid: leave timeout(1)'s process group like a daemonizing helper; without a
+# terminal stdin, timeout signals its whole group and would kill a plain child.
+setsid sleep 10 </dev/null >/dev/null 2>&1 &
 echo $! > {str(uv_pid_file)!r}
 wait
 """,
