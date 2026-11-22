@@ -6743,6 +6743,75 @@ JSON_CLEAN_RUN_PY
   exit 1
 fi
 
+# --json on a cleanup run that exits nonzero (a failed target, or a SIGTERM mid-run)
+# still prints exactly one object: the saved report's --report --json.
+for json_nonzero_case in "JSON Mutating Cleanup Run Failed Target" "JSON Mutating Cleanup Run Interrupted"; do
+echo -e "\n${BOLD}Test Case: ${json_nonzero_case}${NC}"
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" "$json_nonzero_case" <<'JSON_CLEAN_NONZERO_PY'; then
+import json, os, pathlib, shutil, signal, subprocess, sys, time
+
+cleaner, test_env, case = sys.argv[1:]
+case = case.removeprefix("JSON Mutating Cleanup Run ")
+root = pathlib.Path(test_env) / "json_clean_nonzero"
+shutil.rmtree(root, ignore_errors=True)
+home, state, stub_bin = root / "home", root / "state", root / "bin"
+safe_dir, uv_dir = home / ".cache/jnz_safe", home / ".cache/jnz_uv"
+marker = root / "uv-started"
+conf = root / "c.conf"
+for d in (safe_dir, uv_dir, stub_bin):
+    d.mkdir(parents=True)
+(safe_dir / "payload").write_text("payload\n", encoding="utf-8")
+(uv_dir / "payload").write_text("payload\n", encoding="utf-8")
+conf.write_text(f"safe|JNZ Safe|{safe_dir}|safe fixture|0||\n"
+                f"safe|JNZ UV Cache|{uv_dir}|uv fixture|0||action:uv_cache_prune\n", encoding="utf-8")
+if case == "Failed Target":
+    stub = "#!/usr/bin/env bash\nexit 1\n"
+else:
+    # Slow action: mark the start, then stay busy long enough for the signal to land.
+    stub = f"#!/usr/bin/env bash\n: > '{marker}'\nsleep 5\nexit 0\n"
+(stub_bin / "uv").write_text(stub, encoding="utf-8")
+(stub_bin / "uv").chmod(0o755)
+env = {k: v for k, v in os.environ.items() if not k.startswith(("LINUX_CLEANER_", "XDG_", "JOURNAL_STREAM"))}
+env.update(HOME=str(home), XDG_STATE_HOME=str(state), PATH=f"{stub_bin}:{env.get('PATH', '')}")
+cmd = ["bash", cleaner, "--config", str(conf), "--clean", "--force", "--json"]
+
+if case == "Failed Target":
+    res = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    rc, out, err = res.returncode, res.stdout, res.stderr
+    expected_rc = 1
+else:
+    proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    deadline = time.monotonic() + 30
+    while not marker.exists():
+        assert proc.poll() is None, ("cleaner exited before the slow action started", proc.communicate())
+        assert time.monotonic() < deadline, "slow uv stub never started"
+        time.sleep(0.05)
+    proc.send_signal(signal.SIGTERM)
+    out, err = proc.communicate(timeout=60)
+    rc = proc.returncode
+    expected_rc = 143
+
+assert rc == expected_rc, (rc, out, err)
+assert out.count("\n") == 1 and out.startswith("{") and out.endswith("}\n"), (out, err)
+data = json.loads(out)
+rep = subprocess.run(["bash", cleaner, "--config", str(conf), "--report", "--json"], env=env,
+                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+assert rep.returncode == 0 and rep.stderr == "", rep
+assert out == rep.stdout, (out, rep.stdout)
+if case == "Failed Target":
+    assert data["failed"] >= 1 and data["failed_target_ids"] == ["jnz_uv_cache"], data
+    assert data["interrupted"] is None, data
+else:
+    assert data["interrupted"] == "SIGTERM", data
+shutil.rmtree(root)
+print(f"PASS: --json on a nonzero cleanup run ({case}) prints only that run's --report --json object", flush=True)
+JSON_CLEAN_NONZERO_PY
+  echo -e "${RED}FAIL: ${json_nonzero_case} failed.${NC}"
+  exit 1
+fi
+done
+
 # Restore, purge, and check-config are not JSON output modes. They leave the
 # default DRY_RUN flag true, so the partner guard must reject them explicitly
 # before restore/purge can mutate quarantine state.
