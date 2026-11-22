@@ -16,10 +16,10 @@ See [`cleaner.conf`](../cleaner.conf) for the authoritative list of targets, age
 
 ## Row format
 
-Each active target row in `cleaner.conf` has **5 to 7 pipe-delimited fields** (`RISK_LEVEL`, `NAME`, `PATH_EXPRESSION`, `DESCRIPTION`, and `MIN_AGE_DAYS` are required; `CHECK_PROCESSES` and `CUSTOM_ACTION` are optional):
+Each active target row in `cleaner.conf` has **5 to 8 pipe-delimited fields** (`RISK_LEVEL`, `NAME`, `PATH_EXPRESSION`, `DESCRIPTION`, and `MIN_AGE_DAYS` are required; `CHECK_PROCESSES`, `CUSTOM_ACTION`, and `TRASH_POLICY` are optional):
 
 ```text
-RISK_LEVEL|NAME|PATH_EXPRESSION|DESCRIPTION|MIN_AGE_DAYS|CHECK_PROCESSES|CUSTOM_ACTION
+RISK_LEVEL|NAME|PATH_EXPRESSION|DESCRIPTION|MIN_AGE_DAYS|CHECK_PROCESSES|CUSTOM_ACTION|TRASH_POLICY
 ```
 
 - **`RISK_LEVEL`**: `safe`, `medium`, or `danger`.
@@ -38,6 +38,14 @@ RISK_LEVEL|NAME|PATH_EXPRESSION|DESCRIPTION|MIN_AGE_DAYS|CHECK_PROCESSES|CUSTOM_
   - `action:uv_cache_prune` (`uv cache prune`), `action:pnpm_store_prune` (`pnpm store prune`), `action:hf_cache_prune` (`hf cache prune --yes`), `action:nix_store_gc` (`nix-store --gc`), `action:flatpak_unused` (`flatpak uninstall --user --unused --assumeyes --noninteractive`)
   - `filter:cxx_build`: Keeps a literal path or wildcard match only if it contains a C/C++ build-system marker (`CMakeCache.txt`, `CMakeFiles`, `build.ninja`, `meson-info`, `compile_commands.json`, or `.qmake.stash`) directly or one level below.
   - `exclude:NAME[,NAME...]`: Adds comma-separated `find` glob/path exclusions for this row only (merging with `-e/--exclude` / `LINUX_CLEANER_EXCLUDE` and `--exclude-from` / `LINUX_CLEANER_EXCLUDE_FROM`). Preserves matching files and directories during dry-run sizing, deletion, quarantine, and empty-directory pruning, and processes files individually even when `MIN_AGE_DAYS` is `0`.
+- **`TRASH_POLICY`**: (Optional) Empty (the default, `inherit`) or `quarantine`. A `quarantine` row is always moved to a restorable quarantine session, exactly as `--trash` would move it (same session, `quarantine.meta` record, free-space check, and `--restore`), even when the run has no `--trash`; every other row follows `--trash`. Only this safe direction exists: no value deletes a row permanently when `--trash` was requested, so under `--trash` every ordinary row is quarantined. Any other value, or `quarantine` on an `action:*` row (actions bypass quarantine), fails validation with a line-numbered error, including in `--check-config`. A session is created only when a row is actually moved to quarantine. JSON output (`--dry-run --json` and `--list-targets --json`) reports each target's `trash_policy` as `"quarantine"` or `"inherit"`, and the text plan marks a `quarantine` row with `(quarantined: TRASH_POLICY)` when the run has no `--trash`.
+
+For example, one unattended timer run without `--trash` can delete regenerable caches for good while keeping hard-to-recreate rows restorable:
+
+```text
+safe|NPM Cache|$HOME/.npm/_cacache|Regenerable npm cache|0||
+medium|Codex Sessions|$HOME/.codex/sessions|Session transcripts|30|||quarantine
+```
 
 > [!WARNING]
 > Predefined `action:*` commands bypass quarantine (`--trash`) and run directly, resulting in irreversible deletion. System package-cache actions run via `sudo`; user-level prune actions (`action:uv_cache_prune`, `action:pnpm_store_prune`, `action:hf_cache_prune`, `action:nix_store_gc`, `action:flatpak_unused`) run as the invoking user without `sudo` and measure their freed size on disk at run time. See [docs/action-registry-governance.md](action-registry-governance.md).

@@ -150,6 +150,13 @@ quarantine directory,
 checks free space on the quarantine filesystem first and refuses the target
 when its planned size exceeds available space, leaving it in place;
 same-filesystem moves are renames and need no check.
+Without this flag, rows whose optional
+.B TRASH_POLICY
+field is
+.B quarantine
+are still quarantined this way while every other row is deleted permanently;
+no row can opt out of
+.BR \-\-trash .
 .TP
 .BR \-r ", " \-\-risk " " \fILEVEL\fR
 Maximum risk level to clean: safe, medium, or danger (default: safe).
@@ -353,7 +360,9 @@ emit a machine-readable JSON summary instead of human-formatted output
 .BR would_skip ,
 .BR hidden_by_risk ,
 per-target
-.BR bytes /\: size_human /\: description /\: min_age_days /\: size_at_run_time /\: reason ).
+.BR bytes /\: size_human /\: description /\: min_age_days /\: size_at_run_time /\: reason ,
+and
+.BR trash_policy ).
 The top-level
 .B would_skip
 names the gate a cleanup run would stop at
@@ -381,7 +390,7 @@ emit a JSON inventory of configured targets
 .RB ( config ,
 per-target
 .BR name / risk / path / description ,
-.BR min_age_days / check_processes / custom_action ).
+.BR min_age_days / check_processes / custom_action / trash_policy ).
 With
 .BR \-\-list\-sessions ,
 emit a JSON inventory of quarantine sessions
@@ -2118,11 +2127,37 @@ When set to any non-empty value, disables ANSI color codes in output (see
 Targets are pipe-delimited lines:
 .PP
 .nf
-RISK_LEVEL|NAME|PATH_EXPRESSION|DESCRIPTION|MIN_AGE_DAYS|CHECK_PROCESSES|CUSTOM_ACTION
+RISK_LEVEL|NAME|PATH_EXPRESSION|DESCRIPTION|MIN_AGE_DAYS|CHECK_PROCESSES|CUSTOM_ACTION|TRASH_POLICY
 .fi
 .PP
-The first five fields are required; the last two are optional. A malformed line is
+The first five fields are required; the last three are optional. A malformed line is
 rejected with a line-numbered error.
+.PP
+.B TRASH_POLICY
+is empty (inherit
+.BR \-\-trash )
+or
+.BR quarantine .
+A
+.B quarantine
+row is always moved to a restorable quarantine session, exactly as
+.B \-\-trash
+would move it, even when the run has no
+.BR \-\-trash ;
+every other row follows
+.BR \-\-trash .
+No value deletes a row permanently when
+.B \-\-trash
+was requested. Any other value, or
+.B quarantine
+on an
+.B action:*
+row, is rejected with a line-numbered error. JSON output reports each target's
+.B trash_policy
+as
+.B quarantine
+or
+.BR inherit .
 .PP
 .I PATH_EXPRESSION
 resolves the

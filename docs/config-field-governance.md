@@ -1,11 +1,11 @@
 # Config field governance
 
 Rules for evolving the pipe-delimited config contract:
-`RISK_LEVEL|NAME|PATH_EXPRESSION|DESCRIPTION|MIN_AGE_DAYS|CHECK_PROCESSES|CUSTOM_ACTION`
+`RISK_LEVEL|NAME|PATH_EXPRESSION|DESCRIPTION|MIN_AGE_DAYS|CHECK_PROCESSES|CUSTOM_ACTION|TRASH_POLICY`
 
 ## Field evolution rules
 
-1. **Optional trailing additions (MINOR)** — New optional fields may only be appended after existing fields, and the new parser must still accept existing configs. Current parsers reject more than seven fields; configs using a new column require a parser version that supports it. Older parsers do not ignore unknown trailing columns.
+1. **Optional trailing additions (MINOR)** — New optional fields may only be appended after existing fields, and the new parser must still accept existing configs. Current parsers reject more than eight fields; configs using a new column require a parser version that supports it. Older parsers do not ignore unknown trailing columns: a row using `TRASH_POLICY` (field 8) fails validation on a parser that accepts only seven fields.
 
 2. **Required field count or semantics change (MAJOR)** — Changing which fields are required, reordering fields, or altering the meaning of an existing required field is a breaking change.
 
@@ -19,7 +19,7 @@ Rules for evolving the pipe-delimited config contract:
 
 - Field count validation: `cleaner.sh` config parser
 - Value validation: risk level, numeric age, non-empty name/path
-- Tests: `Malformed Too Few Fields`, `Malformed Too Many Fields`, `Positive Control Valid Config`, `Shipped Config Self-Validates`
+- Tests: `Malformed Too Few Fields`, `Malformed Too Many Fields`, `Positive Control Valid Config`, `Shipped Config Self-Validates`, `Trash Policy Unknown Value Rejected`, `Trash Policy On Action Row Rejected`, `Trash Policy Valid Values Accepted`
 
 ## SemVer classification
 
@@ -65,6 +65,29 @@ directory. Wildcard expansion passes the token through unchanged and keeps norma
 ancestor pruning; `filter:cxx_build` and `**` patterns disable that pruning, but a match
 nested inside an already accepted match is still not emitted again.
 
+## TRASH_POLICY: per-target quarantine (field 8)
+
+The optional eighth field decides whether an ordinary target is quarantined when the
+run has no `--trash`. Empty means `inherit` (follow `--trash`); `quarantine` always
+moves the target to the run's quarantine session, through the same session creation,
+`quarantine.meta` record, `move_has_room` free-space check, and `--restore` path as
+`--trash`.
+
+- **One direction only**: `quarantine` is the single accepted non-empty token. No
+  value may delete a target permanently when `--trash` was requested; adding one would
+  turn a reversible run irreversible and is out of contract.
+- **Validation**: Surrounding whitespace is trimmed. Any other value, or `quarantine`
+  on an `action:*` row (actions bypass quarantine), is rejected by
+  `validate_config_file` with `Error: <config-file>:<lineno>: ...`, including in
+  `--check-config`. An empty field 8 on any row, `action:*` included, is the same as
+  no field 8.
+- **Compatibility**: 5-7 field rows are unchanged. Wildcard expansion passes field 8
+  through to every match, and `filter:cxx_build` is still read from field 7.
+- **Reporting**: a run that quarantines some rows and deletes others credits both
+  (`Reclaimed: quarantined=... permanent=...`); JSON (`--dry-run --json`,
+  `--list-targets --json`) carries an additive per-target
+  `"trash_policy":"quarantine"|"inherit"`.
+
 ## CHECK_PROCESSES: name tokens and cmdline tokens
 
 A bare token matches the kernel `comm` field exactly (`pgrep -x`). The kernel keeps only
@@ -90,7 +113,7 @@ prefix would match every process and is rejected at config-validation time.
 
 ## `protect|PATH` directive lines
 
-Alongside 5–7 field target rows, the config accepts a two-field directive:
+Alongside 5–8 field target rows, the config accepts a two-field directive:
 `protect|PATH` (first field literally `protect`, case-sensitive).
 
 - **Validation**: Must have exactly 2 fields. `PATH` expands `$HOME`, `$USER`, leading `~`, `$XDG_CACHE_HOME`, `$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, and `$XDG_STATE_HOME` (`expand_path_safe`, falling back to XDG spec defaults when unset or relative); an empty `PATH`, a non-absolute `PATH` after expansion, a `PATH` containing glob characters (`*`, `?`, `[`), or extra fields is rejected by `validate_config_file` with `Error: <config-file>:<lineno>: ...`. `PATH` need not exist on disk.

@@ -1849,7 +1849,7 @@ emit_dry_run_json() {
     fi
     size_human=$(format_bytes "${json_bytes[$i]}")
     [[ "${json_runtime_sized[$i]:-false}" == true ]] && size_human="size at run time"
-    printf '{"name":"%s","path":"%s","risk":"%s","bytes":%s,"size_human":"%s","status":"%s","description":"%s","min_age_days":"%s","size_at_run_time":%s,"reason":"%s"}' \
+    printf '{"name":"%s","path":"%s","risk":"%s","bytes":%s,"size_human":"%s","status":"%s","description":"%s","min_age_days":"%s","size_at_run_time":%s,"reason":"%s","trash_policy":"%s"}' \
       "$(json_escape "${json_names[$i]}")" \
       "$(json_escape "${json_paths[$i]}")" \
       "$(json_escape "${json_risks[$i]}")" \
@@ -1859,16 +1859,17 @@ emit_dry_run_json() {
       "$(json_escape "${json_descs[$i]}")" \
       "$(json_escape "${json_ages[$i]}")" \
       "${json_runtime_sized[$i]:-false}" \
-      "$(json_escape "${json_reasons[$i]:-}")"
+      "$(json_escape "${json_reasons[$i]:-}")" \
+      "${json_trash_policies[$i]:-inherit}"
   done
   printf ']}'
   printf '\n'
 }
 
 emit_list_targets_json() {
-  local -a lt_names=() lt_risks=() lt_paths=() lt_descs=() lt_min_ages=() lt_procs=() lt_actions=()
+  local -a lt_names=() lt_risks=() lt_paths=() lt_descs=() lt_min_ages=() lt_procs=() lt_actions=() lt_policies=()
   local config_line
-  local risk name raw_path desc min_age check_procs custom_clean_cmd
+  local risk name raw_path desc min_age check_procs custom_clean_cmd trash_policy
   local i first=true
 
   if [[ "${_CFG_VALIDATED:-false}" == true && "${_CFG_VALIDATED_CONFIG:-}" == "$CONFIG_FILE" && "${_CFG_HAS_EXPANDABLE:-false}" != true ]]; then
@@ -1886,6 +1887,8 @@ emit_list_targets_json() {
       lt_min_ages+=("${CFG_TGT_MIN_AGES[$i]}")
       lt_procs+=("${CFG_TGT_PROCS[$i]}")
       lt_actions+=("$custom_clean_cmd")
+      # validate_config_file allows only '' or 'quarantine'; empty inherits --trash.
+      lt_policies+=("${CFG_TGT_POLICIES[$i]:-inherit}")
     done
   else
     if [[ "${_CFG_REC_LOADED:-false}" != true || "${_CFG_REC_LOADED_CONFIG:-}" != "$CONFIG_FILE" ]]; then
@@ -1893,7 +1896,7 @@ emit_list_targets_json() {
     fi
     while IFS= read -r -d '' _ && IFS= read -r -d '' _ && IFS= read -r -d '' config_line; do
       # validate_config_file already rejected malformed records before this runs.
-      IFS='|' read -r risk name raw_path desc min_age check_procs custom_clean_cmd <<< "$config_line"
+      IFS='|' read -r risk name raw_path desc min_age check_procs custom_clean_cmd trash_policy <<< "$config_line"
       trim_to risk "$risk"
       [[ -z "$risk" || "$risk" =~ ^# ]] && continue
       trim_to name "$name"
@@ -1903,6 +1906,7 @@ emit_list_targets_json() {
       trim_to min_age "$min_age"
       trim_to check_procs "${check_procs:-}"
       trim_to custom_clean_cmd "${custom_clean_cmd:-}"
+      trim_to trash_policy "${trash_policy:-}"
       select_target_path "$raw_path" "$custom_clean_cmd" || continue
       select_target_action "$custom_clean_cmd" || continue
       lt_names+=("$name")
@@ -1912,6 +1916,7 @@ emit_list_targets_json() {
       lt_min_ages+=("$min_age")
       lt_procs+=("$check_procs")
       lt_actions+=("$custom_clean_cmd")
+      lt_policies+=("${trash_policy:-inherit}")
     done < <(expand_config_globs)
   fi
 
@@ -1932,8 +1937,8 @@ emit_list_targets_json() {
     json_escape "${lt_min_ages[$i]}" min_age
     json_escape "${lt_procs[$i]}" check_procs
     json_escape "${lt_actions[$i]}" custom_clean_cmd
-    printf '{"name":"%s","risk":"%s","path":"%s","description":"%s","min_age_days":"%s","check_processes":"%s","custom_action":"%s"}' \
-      "$name" "$risk" "$raw_path" "$desc" "$min_age" "$check_procs" "$custom_clean_cmd"
+    printf '{"name":"%s","risk":"%s","path":"%s","description":"%s","min_age_days":"%s","check_processes":"%s","custom_action":"%s","trash_policy":"%s"}' \
+      "$name" "$risk" "$raw_path" "$desc" "$min_age" "$check_procs" "$custom_clean_cmd" "${lt_policies[$i]}"
   done
   printf ']}'
   printf '\n'
@@ -2114,6 +2119,7 @@ CFG_TGT_DESCS=()
 CFG_TGT_MIN_AGES=()
 CFG_TGT_PROCS=()
 CFG_TGT_ACTIONS=()
+CFG_TGT_POLICIES=()
 
 _cfg_report_error() {
   local err_file="$1" err_line="$2" use_red="$3" err_msg="$4"
@@ -2264,6 +2270,7 @@ load_config_lines() {
   CFG_TGT_MIN_AGES=()
   CFG_TGT_PROCS=()
   CFG_TGT_ACTIONS=()
+  CFG_TGT_POLICIES=()
   CFG_REC_FILES=()
   CFG_REC_LINENOS=()
   CFG_REC_LINES=()
@@ -2302,7 +2309,7 @@ expand_config_globs() {
     fields=$(( ${#pipes} + 1 ))
     IFS='|' read -r f1 f2 f3 frest <<< "$line"
     trim_to risk "$f1"
-    [[ "$risk" == "protect" || -z "$risk" || "$risk" =~ ^# || "$fields" -lt 5 || "$fields" -gt 7 ]] && continue
+    [[ "$risk" == "protect" || -z "$risk" || "$risk" =~ ^# || "$fields" -lt 5 || "$fields" -gt 8 ]] && continue
     trim_to raw_path "$f3"
     [[ "$raw_path" == *[*?]* ]] || continue
     trim_to name "$f2"
@@ -2334,13 +2341,17 @@ expand_config_globs() {
     [[ "$risk" == "protect" ]] && continue
     trim_to raw_path "$f3"
     # Leave malformed lines intact for the field-count validator.
-    if [[ -z "$risk" || "$risk" =~ ^# || "$fields" -lt 5 || "$fields" -gt 7 ]]; then
+    if [[ -z "$risk" || "$risk" =~ ^# || "$fields" -lt 5 || "$fields" -gt 8 ]]; then
       printf '%s\0%s\0%s\0' "$src_file" "$lineno" "$line"
       continue
     fi
 
     target_filter=""
-    [[ "$fields" -eq 7 ]] && trim_to target_filter "${frest##*|}"
+    if [[ "$fields" -ge 7 ]]; then
+      # frest holds fields 4 onward; CUSTOM_ACTION is field 7 even when field 8 follows.
+      IFS='|' read -r _ _ _ target_filter _ <<< "$frest"
+      trim_to target_filter "$target_filter"
+    fi
     if [[ "$raw_path" != *[*?]* ]]; then
       if [[ "$target_filter" == "filter:cxx_build" ]]; then
         if ! expand_path_safe "$raw_path" expanded_glob_path; then
@@ -2687,7 +2698,8 @@ list_config_targets() {
     fi
     while IFS= read -r -d '' _ && IFS= read -r -d '' _ && IFS= read -r -d '' config_line; do
       # validate_config_file already rejected malformed records before this runs.
-      IFS='|' read -r risk name raw_path desc min_age check_procs custom_clean_cmd <<< "$config_line"
+      # The trailing _ keeps an optional TRASH_POLICY (field 8) out of CUSTOM_ACTION.
+      IFS='|' read -r risk name raw_path desc min_age check_procs custom_clean_cmd _ <<< "$config_line"
       trim_to risk "$risk"
       [[ -z "$risk" || "$risk" =~ ^# ]] && continue
       trim_to name "$name"
@@ -2717,7 +2729,7 @@ print0_with_status() {
 
 validate_config_file() {
   local config_line config_src config_lineno=0 config_pipes field_count
-  local risk name raw_path desc min_age check_procs custom_clean_cmd
+  local risk name raw_path desc min_age check_procs custom_clean_cmd trash_policy
   local target_count=0 protect_count=0 exclusion_patterns rec_idx
   local risk_err="" risk_err_plain=""
 
@@ -2730,7 +2742,7 @@ validate_config_file() {
     config_line="${CFG_REC_LINES[$rec_idx]}"
     config_pipes="${config_line//[^|]/}"
     field_count=$(( ${#config_pipes} + 1 ))
-    IFS='|' read -r risk name raw_path desc min_age check_procs custom_clean_cmd <<< "$config_line"
+    IFS='|' read -r risk name raw_path desc min_age check_procs custom_clean_cmd trash_policy <<< "$config_line"
     trim_to risk "$risk"
     [[ -z "$risk" || "$risk" =~ ^# ]] && continue
     if [[ "$risk" == "protect" ]]; then
@@ -2758,8 +2770,8 @@ validate_config_file() {
       protect_count=$((protect_count + 1))
       continue
     fi
-    if [[ "$field_count" -lt 5 || "$field_count" -gt 7 ]]; then
-      _cfg_report_error "$config_src" "$config_lineno" true "Error: ${config_src}:${config_lineno}: expected 5-7 fields, found ${field_count}"
+    if [[ "$field_count" -lt 5 || "$field_count" -gt 8 ]]; then
+      _cfg_report_error "$config_src" "$config_lineno" true "Error: ${config_src}:${config_lineno}: expected 5-8 fields, found ${field_count}"
       return 1
     fi
     trim_to name "$name"
@@ -2768,6 +2780,7 @@ validate_config_file() {
     trim_to min_age "$min_age"
     if [[ -n "${check_procs:-}" ]]; then trim_to check_procs "$check_procs"; else check_procs=""; fi
     if [[ -n "${custom_clean_cmd:-}" ]]; then trim_to custom_clean_cmd "$custom_clean_cmd"; else custom_clean_cmd=""; fi
+    if [[ -n "${trash_policy:-}" ]]; then trim_to trash_policy "$trash_policy"; else trash_policy=""; fi
     if [[ -z "$name" ]]; then
       _cfg_report_error "$config_src" "$config_lineno" true "Error: ${config_src}:${config_lineno}: NAME (field 2) is empty"
       return 1
@@ -2809,6 +2822,18 @@ validate_config_file() {
           ;;
       esac
     fi
+    # TRASH_POLICY (field 8) only ever adds quarantine: no value can delete a row
+    # permanently when --trash was requested, so 'quarantine' is the only token.
+    if [[ -n "$trash_policy" ]]; then
+      if [[ "$trash_policy" != quarantine ]]; then
+        _cfg_report_error "$config_src" "$config_lineno" true "Error: ${config_src}:${config_lineno}: invalid TRASH_POLICY '${trash_policy}' (field 8 accepts only 'quarantine' or empty)"
+        return 1
+      fi
+      if [[ "$custom_clean_cmd" == action:* ]]; then
+        _cfg_report_error "$config_src" "$config_lineno" true "Error: ${config_src}:${config_lineno}: TRASH_POLICY 'quarantine' cannot be used with ${custom_clean_cmd} (actions bypass quarantine)"
+        return 1
+      fi
+    fi
     if ! _risk_to_int_to "" "$risk"; then
       risk_err=$(risk_to_int "$risk" "${config_src}:${config_lineno}: " 2>&1 >/dev/null) || true
       risk_err_plain=$(printf '%s' "$risk_err" | sed $'s/\033\\[[0-9;]*m//g')
@@ -2838,6 +2863,7 @@ validate_config_file() {
       CFG_TGT_MIN_AGES+=("$min_age")
       CFG_TGT_PROCS+=("$check_procs")
       CFG_TGT_ACTIONS+=("$custom_clean_cmd")
+      CFG_TGT_POLICIES+=("$trash_policy")
     fi
     target_count=$((target_count + 1))
   done
@@ -2853,6 +2879,7 @@ validate_config_file() {
     CFG_TGT_MIN_AGES=()
     CFG_TGT_PROCS=()
     CFG_TGT_ACTIONS=()
+    CFG_TGT_POLICIES=()
   fi
   _CFG_LAST_TARGET_COUNT="$target_count"
   _CFG_LAST_PROTECT_COUNT="$protect_count"
@@ -4519,11 +4546,18 @@ ensure_sudo() {
   fi
 }
 
+# True when an ordinary target moves to quarantine instead of being deleted:
+# run-wide --trash, or a row whose TRASH_POLICY (field 8) is "quarantine". There
+# is no per-row opt-out, so --trash always quarantines every ordinary target.
+target_uses_trash() {
+  [[ "$TRASH_MODE" == true || "${1:-inherit}" == quarantine ]]
+}
+
 # One stderr warning (--quiet does not hide it) and one opt-in log line.
 warn_root_skip() {
-  local name="$1" path="$2" risk="$3" mode=delete
+  local name="$1" path="$2" risk="$3" trash_policy="${4:-inherit}" mode=delete
   echo "Warning: skipping '$name' ($path): requires root privileges that are not available." >&2
-  if [[ "$TRASH_MODE" == true ]]; then
+  if target_uses_trash "$trash_policy"; then
     mode=quarantine
   fi
   log_operation "$(date '+%Y-%m-%dT%H:%M:%S') mode=${mode} risk=${risk} target='${name}' path='${path}' outcome=skipped reason=requires-root"
@@ -4917,6 +4951,10 @@ print_plan_report() {
       elif [[ "${parsed_cmds[$i]:-}" == action:* ]]; then
         age_note+=" (cache size; the action may keep part)"
       fi
+      # Under --trash every row is quarantined; mark only the rows that differ.
+      if [[ "$TRASH_MODE" != true && "${parsed_trash_policies[$i]:-inherit}" == quarantine ]]; then
+        age_note+=" (quarantined: TRASH_POLICY)"
+      fi
       printf '%s\n' "  ${size_label} ${parsed_risks[$i]} ${parsed_names[$i]} ${parsed_paths[$i]}${age_note}"
       shown=$((shown + 1))
     done
@@ -4935,12 +4973,11 @@ print_plan_report() {
 
 # Always printed, like the final summary. Counts are filled in by the cleanup loop.
 print_result_report() {
-  local quarantined=0 permanent="$total_deleted_bytes" elapsed
+  local quarantined="${total_quarantined_bytes:-0}" permanent elapsed
   local plan_blocked=0 blocked_n=0 in_use_total=0 i
-  if [[ "$TRASH_MODE" = true ]]; then
-    quarantined=$((total_deleted_bytes - total_action_bytes))
-    permanent=$total_action_bytes
-  fi
+  # One run can mix both: TRASH_POLICY=quarantine rows quarantine without --trash,
+  # while actions and plain rows reclaim permanently.
+  permanent=$((total_deleted_bytes - quarantined))
   elapsed=$((SECONDS - CLEANER_START_SECONDS))
   echo "Result: cleaned=${result_cleaned} skipped=${result_skipped} failed=${result_failed} elapsed=${elapsed}s"
   if [[ "$result_failed" -gt 0 ]]; then
@@ -6554,6 +6591,8 @@ parsed_ages=()
 parsed_idle=()
 parsed_risks=()
 parsed_cmds=()
+# Per-row TRASH_POLICY: "quarantine" (always quarantined) or "inherit" (follows --trash).
+parsed_trash_policies=()
 parsed_procs=()
 parsed_sudos=()
 parsed_statuses=()
@@ -6568,6 +6607,7 @@ json_statuses=()
 json_reasons=()
 json_descs=()
 json_ages=()
+json_trash_policies=()
 
 total_reclaimable_bytes=0
 total_in_use_bytes=0
@@ -6635,7 +6675,7 @@ config_lineno=0
 while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && IFS= read -r -d '' config_line; do
   # validate_config_file already rejected malformed records (field count, empty
   # NAME/PATH, CHECK_PROCESSES, CUSTOM_ACTION, risk, MIN_AGE_DAYS) before this runs.
-  IFS='|' read -r risk name raw_path desc min_age check_procs custom_clean_cmd <<< "$config_line"
+  IFS='|' read -r risk name raw_path desc min_age check_procs custom_clean_cmd trash_policy <<< "$config_line"
   trim_to risk "$risk"
   [[ -z "$risk" || "$risk" =~ ^# ]] && continue
 
@@ -6645,6 +6685,9 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
   trim_to min_age "$min_age"
   trim_to check_procs "${check_procs:-}"
   trim_to custom_clean_cmd "${custom_clean_cmd:-}"
+  trim_to trash_policy "${trash_policy:-}"
+  # validate_config_file allows only '' or 'quarantine'; empty inherits --trash.
+  trash_policy="${trash_policy:-inherit}"
   set_target_exclusions "$custom_clean_cmd"
 
   select_target_name "$name" || continue
@@ -6813,7 +6856,7 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
                 use_sudo=false
                 target_status=skipped
                 target_reason="requires root"
-                warn_root_skip "$name" "$path" "$risk"
+                warn_root_skip "$name" "$path" "$risk" "$trash_policy"
               fi
             elif [[ "${NO_SUDO:-false}" != true ]] && sudo -n true 2>/dev/null; then
               use_sudo=true
@@ -6922,6 +6965,7 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
     json_reasons+=("${target_reason:-}")
     json_descs+=("$desc")
     json_ages+=("$min_age")
+    json_trash_policies+=("$trash_policy")
   fi
 
   # Keep track of valid targets for execution
@@ -6937,6 +6981,7 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
   parsed_idle+=("$idle_age")
   parsed_risks+=("$risk")
   parsed_cmds+=("$custom_clean_cmd")
+  parsed_trash_policies+=("$trash_policy")
   parsed_procs+=("$check_procs")
   parsed_sudos+=("$use_sudo")
   parsed_statuses+=("${target_status:-skipped}")
@@ -7174,6 +7219,8 @@ fi
 status_echo "${BOLD}Starting cleanup...${NC}"
 total_deleted_bytes=0
 total_action_bytes=0
+# Bytes moved to quarantine; the rest of total_deleted_bytes was reclaimed for good.
+total_quarantined_bytes=0
 result_cleaned=0
 result_skipped=0
 # Analysis-time skips (requires root, git-tracked files, missing binary) never
@@ -7201,7 +7248,8 @@ for i in "${!parsed_names[@]}"; do
   safety="${parsed_safety[$i]}"
   age="${parsed_ages[$i]}"
   risk_level="${parsed_risks[$i]}"
-  
+  row_trash_policy="${parsed_trash_policies[$i]:-inherit}"
+
   # Skip targets that don't exist, are unsafe, or had 0 B reclaimable size
   if [[ "$exists" != true || "$safety" -eq 1 ]]; then
     continue
@@ -7209,7 +7257,7 @@ for i in "${!parsed_names[@]}"; do
 
   use_sudo="${parsed_sudos[$i]:-false}"
   if [[ "$use_sudo" == true ]] && ! ensure_sudo; then
-    warn_root_skip "$name" "$path" "$risk_level"
+    warn_root_skip "$name" "$path" "$risk_level" "$row_trash_policy"
     result_skipped=$((result_skipped + 1))
     continue
   fi
@@ -7436,11 +7484,13 @@ for i in "${!parsed_names[@]}"; do
     continue
   fi
 
-  if [[ "$TRASH_MODE" = true ]] && ! quarantine_has_room "$path" "$use_sudo" "$size"; then
+  row_uses_trash=false
+  target_uses_trash "$row_trash_policy" && row_uses_trash=true
+  if [[ "$row_uses_trash" = true ]] && ! quarantine_has_room "$path" "$use_sudo" "$size"; then
     echo "  ${RED}Error: Not enough free space to quarantine '$name' (needs $(format_bytes "$size"), $(format_bytes "$MOVE_AVAIL_BYTES") free); left in place.${NC}" >&2
     OPERATION_FAILED=true
     target_failed=true
-  elif [[ "$TRASH_MODE" = true ]]; then
+  elif [[ "$row_uses_trash" = true ]]; then
     # Allocate one session lazily, after confirmation and only for a target
     # that will actually be moved to quarantine.
     if [[ -z "$QUARANTINE_DIR" ]]; then
@@ -7539,6 +7589,7 @@ for i in "${!parsed_names[@]}"; do
     
     if [[ "$success" = true ]]; then
       total_deleted_bytes=$((total_deleted_bytes + size))
+      total_quarantined_bytes=$((total_quarantined_bytes + size))
     else
       echo "  ${RED}Error: Failed to move some files for '$name' to quarantine.${NC}" >&2
       OPERATION_FAILED=true
@@ -7584,7 +7635,7 @@ for i in "${!parsed_names[@]}"; do
     else
       op_outcome=success
     fi
-    if [[ "$TRASH_MODE" = true ]]; then
+    if [[ "$row_uses_trash" = true ]]; then
       log_operation "$(date '+%Y-%m-%dT%H:%M:%S') mode=quarantine risk=${risk_level} target='${name}' path='${path}' outcome=${op_outcome}"
     else
       log_operation "$(date '+%Y-%m-%dT%H:%M:%S') mode=delete risk=${risk_level} target='${name}' path='${path}' outcome=${op_outcome}"
@@ -7628,6 +7679,12 @@ if [[ "$TRASH_MODE" = true ]]; then
   fi
   # A session without metadata (e.g. an aged target with nothing old) has nothing to restore.
   if [[ -n "$QUARANTINE_DIR" && -s "$QUARANTINE_DIR/quarantine.meta" ]]; then
+    status_echo "Undo: cleaner --restore ${QUARANTINE_DIR##*/}"
+  fi
+elif [[ -n "$QUARANTINE_DIR" ]]; then
+  # Without --trash only TRASH_POLICY=quarantine rows open a session.
+  echo -e "${BOLD}${GREEN}Cleanup finished! Total space quarantined: $(format_bytes "$total_quarantined_bytes"); permanently reclaimed: $(format_bytes "$((total_deleted_bytes - total_quarantined_bytes))")${NC}"
+  if [[ -s "$QUARANTINE_DIR/quarantine.meta" ]]; then
     status_echo "Undo: cleaner --restore ${QUARANTINE_DIR##*/}"
   fi
 else

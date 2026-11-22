@@ -2555,7 +2555,7 @@ cat << EOF > "$TEST_ENV_DIR/too_few.conf"
 safe|Too Few Fields|\$HOME/.cache/aurman|Missing min_age and beyond
 EOF
 if run_test_case "Malformed Too Few Fields" 1 "too_few.log" --config "$TEST_ENV_DIR/too_few.conf" --dry-run; then
-  if grep -q ":2: expected 5-7 fields, found 4" "$TEST_ENV_DIR/too_few.log"; then
+  if grep -q ":2: expected 5-8 fields, found 4" "$TEST_ENV_DIR/too_few.log"; then
     echo -e "${GREEN}PASS: Too-few-fields line rejected with the correct line number.${NC}"
   else
     echo -e "${RED}FAIL: Too-few-fields error/line-number not found.${NC}"
@@ -2567,13 +2567,13 @@ else
   exit 1
 fi
 
-# B. Too many fields (8 > 7) on a known line number (row 2)
+# B. Too many fields (9 > 8) on a known line number (row 2)
 cat << EOF > "$TEST_ENV_DIR/too_many.conf"
 # header comment
-safe|Too Many Fields|\$HOME/.cache/aurman|desc|0|proc|action:pacman_clean|stray
+safe|Too Many Fields|\$HOME/.cache/aurman|desc|0|proc||quarantine|stray
 EOF
 if run_test_case "Malformed Too Many Fields" 1 "too_many.log" --config "$TEST_ENV_DIR/too_many.conf" --dry-run; then
-  if grep -q ":2: expected 5-7 fields, found 8" "$TEST_ENV_DIR/too_many.log"; then
+  if grep -q ":2: expected 5-8 fields, found 9" "$TEST_ENV_DIR/too_many.log"; then
     echo -e "${GREEN}PASS: Too-many-fields line rejected with the correct line number.${NC}"
   else
     echo -e "${RED}FAIL: Too-many-fields error/line-number not found.${NC}"
@@ -2582,6 +2582,137 @@ if run_test_case "Malformed Too Many Fields" 1 "too_many.log" --config "$TEST_EN
   fi
 else
   echo -e "${RED}FAIL: Too-many-fields config did not exit non-zero.${NC}"
+  exit 1
+fi
+
+# 25c. TRASH_POLICY (optional field 8): 'quarantine' is the only accepted value,
+# never on an action:* row, and an empty field 8 inherits --trash.
+setup_mock_env
+printf '%s\n' '# header' "safe|Bad Policy|\$HOME/.cache/aurman|desc|0|||never" > "$TEST_ENV_DIR/tp_bad.conf"
+if run_test_case "Trash Policy Unknown Value Rejected" 1 "tp_bad.log" \
+     --config "$TEST_ENV_DIR/tp_bad.conf" --check-config; then
+  if grep -qF "tp_bad.conf:2: invalid TRASH_POLICY 'never' (field 8 accepts only 'quarantine' or empty)" "$TEST_ENV_DIR/tp_bad.log"; then
+    echo -e "${GREEN}PASS: --check-config rejects an unknown TRASH_POLICY with file:line.${NC}"
+  else
+    echo -e "${RED}FAIL: unknown TRASH_POLICY error/line-number not found.${NC}"
+    cat "$TEST_ENV_DIR/tp_bad.log"
+    exit 1
+  fi
+else
+  exit 1
+fi
+printf '# header\nmedium|Action Policy|/var/cache/pacman/pkg|desc|0||action:pacman_clean|quarantine\n' > "$TEST_ENV_DIR/tp_action.conf"
+if run_test_case "Trash Policy On Action Row Rejected" 1 "tp_action.log" \
+     --config "$TEST_ENV_DIR/tp_action.conf" --check-config; then
+  if grep -qF "tp_action.conf:2: TRASH_POLICY 'quarantine' cannot be used with action:pacman_clean (actions bypass quarantine)" "$TEST_ENV_DIR/tp_action.log"; then
+    echo -e "${GREEN}PASS: --check-config rejects TRASH_POLICY on an action:* row.${NC}"
+  else
+    echo -e "${RED}FAIL: action-row TRASH_POLICY error/line-number not found.${NC}"
+    cat "$TEST_ENV_DIR/tp_action.log"
+    exit 1
+  fi
+else
+  exit 1
+fi
+printf '%s\n' "safe|Empty Policy|\$HOME/.cache/aurman|desc|0|||" \
+  "safe|Quarantine Policy|\$HOME/.cache/yarn|desc|0||| quarantine " > "$TEST_ENV_DIR/tp_ok.conf"
+if run_test_case "Trash Policy Valid Values Accepted" 0 "tp_ok.log" \
+     --config "$TEST_ENV_DIR/tp_ok.conf" --check-config; then
+  if grep -q "^OK: 2 targets in " "$TEST_ENV_DIR/tp_ok.log"; then
+    echo -e "${GREEN}PASS: --check-config accepts an empty and a trimmed 'quarantine' field 8.${NC}"
+  else
+    echo -e "${RED}FAIL: valid TRASH_POLICY rows were not accepted.${NC}"
+    cat "$TEST_ENV_DIR/tp_ok.log"
+    exit 1
+  fi
+else
+  exit 1
+fi
+
+# A mixed run without --trash: the plain row is deleted for good, the
+# TRASH_POLICY=quarantine row goes to a restorable quarantine session.
+setup_mock_env
+mkdir -p "$MOCK_HOME/data/drop" "$MOCK_HOME/data/keep"
+echo drop > "$MOCK_HOME/data/drop/drop.dat"
+echo keep > "$MOCK_HOME/data/keep/keep.dat"
+cat > "$TEST_ENV_DIR/tp_mixed.conf" << 'EOF'
+safe|Drop|$HOME/data/drop|Regenerable cache|0||
+safe|Keep|$HOME/data/keep|Hard to recreate|0|||quarantine
+EOF
+if ! run_test_case "Trash Policy JSON Dry Run" 0 "tp_dry.json" \
+       --config "$TEST_ENV_DIR/tp_mixed.conf" --dry-run --json \
+   || ! run_test_case "Trash Policy List Targets JSON" 0 "tp_list.json" \
+       --config "$TEST_ENV_DIR/tp_mixed.conf" --list-targets --json \
+   || ! python3 - "$TEST_ENV_DIR/tp_dry.json" "$TEST_ENV_DIR/tp_list.json" <<'PY'
+import json, sys
+for path in sys.argv[1:]:
+    with open(path, encoding="utf-8") as f:
+        targets = {t["name"]: t for t in json.load(f)["targets"]}
+    assert targets["Drop"]["trash_policy"] == "inherit", (path, targets)
+    assert targets["Keep"]["trash_policy"] == "quarantine", (path, targets)
+PY
+then
+  echo -e "${RED}FAIL: dry-run or --list-targets JSON lacks the per-target trash_policy field.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: dry-run and --list-targets JSON report trash_policy quarantine/inherit.${NC}"
+if ! run_test_case "Trash Policy Mixed Run Without Trash" 0 "tp_mixed.log" \
+       --config "$TEST_ENV_DIR/tp_mixed.conf" --force; then
+  exit 1
+fi
+tp_meta=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 2 -maxdepth 2 -name quarantine.meta -print -quit 2>/dev/null || true)
+if [[ ! -e "$MOCK_HOME/data/drop/drop.dat" && ! -e "$MOCK_HOME/data/keep/keep.dat" \
+      && -n "$tp_meta" ]] \
+   && grep -q "|$MOCK_HOME/data/keep|" "$tp_meta" \
+   && ! grep -q "/data/drop" "$tp_meta" \
+   && [[ -n "$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -type f -name keep.dat -print -quit)" ]] \
+   && [[ -z "$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -type f -name drop.dat -print -quit)" ]] \
+   && grep -q "^Accounted bytes: quarantined=5 permanent=5$" "$TEST_ENV_DIR/tp_mixed.log" \
+   && grep -q "Total space quarantined: 5 B; permanently reclaimed: 5 B" "$TEST_ENV_DIR/tp_mixed.log"; then
+  echo -e "${GREEN}PASS: without --trash, the plain row is deleted and the quarantine row is quarantined.${NC}"
+else
+  echo -e "${RED}FAIL: mixed TRASH_POLICY run did not split quarantine and permanent deletion.${NC}"
+  cat "$TEST_ENV_DIR/tp_mixed.log"
+  exit 1
+fi
+if run_test_case "Trash Policy Restore Latest" 0 "tp_restore.log" --restore latest \
+   && [[ "$(cat "$MOCK_HOME/data/keep/keep.dat" 2>/dev/null)" == keep && ! -e "$MOCK_HOME/data/drop/drop.dat" ]]; then
+  echo -e "${GREEN}PASS: --restore latest restores the TRASH_POLICY=quarantine row.${NC}"
+else
+  echo -e "${RED}FAIL: --restore latest did not restore the quarantined row.${NC}"
+  cat "$TEST_ENV_DIR/tp_restore.log"
+  exit 1
+fi
+
+# With --trash every ordinary row is quarantined, whatever field 8 says.
+mkdir -p "$MOCK_HOME/data/drop"
+echo drop > "$MOCK_HOME/data/drop/drop.dat"
+rm -rf "$MOCK_HOME/.cache/linux-cleaner/quarantine"
+if run_test_case "Trash Policy With Trash Quarantines All" 0 "tp_trash.log" \
+     --config "$TEST_ENV_DIR/tp_mixed.conf" --force --trash \
+   && [[ ! -e "$MOCK_HOME/data/drop/drop.dat" && ! -e "$MOCK_HOME/data/keep/keep.dat" ]] \
+   && [[ -n "$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -type f -name keep.dat -print -quit)" ]] \
+   && [[ -n "$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -type f -name drop.dat -print -quit)" ]] \
+   && grep -q "^Accounted bytes: quarantined=10 permanent=0$" "$TEST_ENV_DIR/tp_trash.log"; then
+  echo -e "${GREEN}PASS: with --trash both the plain and the quarantine row are quarantined.${NC}"
+else
+  echo -e "${RED}FAIL: --trash did not quarantine every ordinary row.${NC}"
+  cat "$TEST_ENV_DIR/tp_trash.log"
+  exit 1
+fi
+
+# No --trash and no quarantine row: no quarantine session is created.
+mkdir -p "$MOCK_HOME/data/drop"
+echo drop > "$MOCK_HOME/data/drop/drop.dat"
+rm -rf "$MOCK_HOME/.cache/linux-cleaner/quarantine"
+printf '%s\n' "safe|Drop|\$HOME/data/drop|Regenerable cache|0|||" > "$TEST_ENV_DIR/tp_plain.conf"
+if run_test_case "Trash Policy Inherit Without Trash" 0 "tp_plain.log" \
+     --config "$TEST_ENV_DIR/tp_plain.conf" --force \
+   && [[ ! -e "$MOCK_HOME/data/drop/drop.dat" && ! -e "$MOCK_HOME/.cache/linux-cleaner/quarantine" ]]; then
+  echo -e "${GREEN}PASS: an empty field 8 deletes permanently without creating a quarantine session.${NC}"
+else
+  echo -e "${RED}FAIL: an inherit row without --trash created a session or kept its files.${NC}"
+  cat "$TEST_ENV_DIR/tp_plain.log"
   exit 1
 fi
 
@@ -2648,7 +2779,7 @@ cat << EOF > "$TEST_ENV_DIR/positive_control.conf"
 safe|Positive Control|\$HOME/.cache/aurman|Valid target with trailing empties|0||
 EOF
 if run_test_case "Positive Control Valid Config" 0 "positive_control.log" --config "$TEST_ENV_DIR/positive_control.conf" --dry-run; then
-  if ! grep -q "expected 5-7 fields\|invalid MIN_AGE_DAYS\|is empty\|malformed CHECK_PROCESSES\|Unknown risk level\|Unknown action" "$TEST_ENV_DIR/positive_control.log"; then
+  if ! grep -q "expected 5-8 fields\|invalid MIN_AGE_DAYS\|is empty\|malformed CHECK_PROCESSES\|Unknown risk level\|Unknown action" "$TEST_ENV_DIR/positive_control.log"; then
     echo -e "${GREEN}PASS: Valid config with trailing-empty optional fields parsed and ran clean.${NC}"
   else
     echo -e "${RED}FAIL: A valid config triggered a validation error.${NC}"
@@ -2663,7 +2794,7 @@ fi
 # 28. Test Case: Self-consistency — the shipped cleaner.conf passes the validator
 setup_mock_env
 if run_test_case "Shipped Config Self-Validates" 0 "shipped_config.log" --config "$SCRIPT_DIR/cleaner.conf" --dry-run; then
-  if ! grep -q "expected 5-7 fields\|invalid MIN_AGE_DAYS\|is empty\|malformed CHECK_PROCESSES\|Unknown risk level\|Unknown action" "$TEST_ENV_DIR/shipped_config.log"; then
+  if ! grep -q "expected 5-8 fields\|invalid MIN_AGE_DAYS\|is empty\|malformed CHECK_PROCESSES\|Unknown risk level\|Unknown action" "$TEST_ENV_DIR/shipped_config.log"; then
     echo -e "${GREEN}PASS: The shipped cleaner.conf passes the field/value validator.${NC}"
   else
     echo -e "${RED}FAIL: The shipped cleaner.conf triggered a validation error.${NC}"
@@ -7182,7 +7313,7 @@ safe|Broken|path only|
 EOF
 if run_test_case "Check Config Invalid" 1 "check_config_bad.log" \
      --config "$TEST_ENV_DIR/bad_check.conf" --check-config; then
-  if grep -q "expected 5-7 fields" "$TEST_ENV_DIR/check_config_bad.log"; then
+  if grep -q "expected 5-8 fields" "$TEST_ENV_DIR/check_config_bad.log"; then
     echo -e "${GREEN}PASS: --check-config rejects a malformed config line.${NC}"
   else
     echo -e "${RED}FAIL: --check-config did not report the field-count error.${NC}"
@@ -9779,7 +9910,7 @@ safe|Broken|$HOME/x|too few fields
 GLOBLINENO
 if run_test_case "Wildcard Line Number Fidelity" 1 "glob_lineno.log" \
      --check-config --config "$TEST_ENV_DIR/glob_lineno.conf"; then
-  if grep -q ":2: expected 5-7 fields" "$TEST_ENV_DIR/glob_lineno.log"; then
+  if grep -q ":2: expected 5-8 fields" "$TEST_ENV_DIR/glob_lineno.log"; then
     echo -e "${GREEN}PASS: config errors still cite the real source line after expansion.${NC}"
   else
     echo -e "${RED}FAIL: expansion shifted the reported config line number.${NC}"
@@ -17226,7 +17357,7 @@ doc_schema_explicit() {
   doc_schema_assert "$label" "$doc_schema_cfg" "explicit" "$fragment" "$ec"
 }
 printf 'bad_line_only\n' > "$doc_schema_cfg"
-doc_schema_explicit "bad field count" "expected 5-7 fields"
+doc_schema_explicit "bad field count" "expected 5-8 fields"
 printf 'bogus|Name|/tmp/x|desc|0\n' > "$doc_schema_cfg"
 doc_schema_explicit "invalid risk" "Unknown risk level"
 printf 'safe|Name|/tmp/x|desc|0||action:not_a_real_action\n' > "$doc_schema_cfg"
@@ -17252,7 +17383,7 @@ printf 'bad_line_only\n' > "$doc_schema_xdg/linux-cleaner/cleaner.conf"
 doc_schema_ec=0
 env -u LINUX_CLEANER_CONFIG XDG_CONFIG_HOME="$doc_schema_xdg" HOME="$MOCK_HOME" \
   "$CLEANER_SH" --doctor < /dev/null > "$TEST_ENV_DIR/doctor_schema.log" 2> "$TEST_ENV_DIR/doctor_schema.err" || doc_schema_ec=$?
-doc_schema_assert "XDG source" "$doc_schema_xdg/linux-cleaner/cleaner.conf" "XDG" "expected 5-7 fields" "$doc_schema_ec"
+doc_schema_assert "XDG source" "$doc_schema_xdg/linux-cleaner/cleaner.conf" "XDG" "expected 5-8 fields" "$doc_schema_ec"
 doc_schema_root="$TEST_ENV_DIR/doctor_schema_src"
 mkdir -p "$doc_schema_root/etc" "$doc_schema_root/xdg-empty"
 sed 's|"/etc/linux-cleaner/cleaner.conf"|"'"$doc_schema_root"'/etc/cleaner.conf"|' "$CLEANER_SH" > "$doc_schema_root/cleaner.sh"
@@ -17260,13 +17391,13 @@ printf 'bad_line_only\n' > "$doc_schema_root/etc/cleaner.conf"
 doc_schema_ec=0
 env -u LINUX_CLEANER_CONFIG XDG_CONFIG_HOME="$doc_schema_root/xdg-empty" HOME="$MOCK_HOME" \
   bash "$doc_schema_root/cleaner.sh" --doctor < /dev/null > "$TEST_ENV_DIR/doctor_schema.log" 2> "$TEST_ENV_DIR/doctor_schema.err" || doc_schema_ec=$?
-doc_schema_assert "/etc source" "$doc_schema_root/etc/cleaner.conf" "/etc" "expected 5-7 fields" "$doc_schema_ec"
+doc_schema_assert "/etc source" "$doc_schema_root/etc/cleaner.conf" "/etc" "expected 5-8 fields" "$doc_schema_ec"
 rm -f "$doc_schema_root/etc/cleaner.conf"
 printf 'bad_line_only\n' > "$doc_schema_root/cleaner.conf"
 doc_schema_ec=0
 env -u LINUX_CLEANER_CONFIG XDG_CONFIG_HOME="$doc_schema_root/xdg-empty" HOME="$MOCK_HOME" \
   bash "$doc_schema_root/cleaner.sh" --doctor < /dev/null > "$TEST_ENV_DIR/doctor_schema.log" 2> "$TEST_ENV_DIR/doctor_schema.err" || doc_schema_ec=$?
-doc_schema_assert "checkout source" "$doc_schema_root/cleaner.conf" "checkout" "expected 5-7 fields" "$doc_schema_ec"
+doc_schema_assert "checkout source" "$doc_schema_root/cleaner.conf" "checkout" "expected 5-8 fields" "$doc_schema_ec"
 echo -e "${GREEN}PASS: --doctor exits 1 on an invalid config schema, still prints the later checklist, and keeps OK for a valid config.${NC}"
 
 # Failing GNU userland probe prints WARN and exits 1.
@@ -18874,7 +19005,7 @@ bad_inc.write_text("# comment\n# ok\nbad|line|only\n")
 wrap_bad = root / "wrap_bad.conf"
 wrap_bad.write_text(f"include|{bad_inc}\n")
 rb = subprocess.run(["bash", cleaner, "--config", str(wrap_bad), "--check-config"], env=env, capture_output=True, text=True)
-assert rb.returncode == 1 and f"{bad_inc}:3: expected 5-7 fields" in rb.stderr, (rb.returncode, rb.stderr)
+assert rb.returncode == 1 and f"{bad_inc}:3: expected 5-8 fields" in rb.stderr, (rb.returncode, rb.stderr)
 
 # Fail-closed validation cases.
 dir_inc = root / "dir_inc"
