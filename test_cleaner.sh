@@ -8297,6 +8297,107 @@ try:
     assert (home_dup / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines() == [
         "LINUX_CLEANER_RISK=safe", "LINUX_CLEANER_NOTIFY=1", "LINUX_CLEANER_RISK=medium", "LINUX_CLEANER_MIN_FREE=0",
     ]
+
+    # 9. --skip-actions and the three retention flags scaffold a quarantine-only timer in one
+    #    atomic write: --trash-keep-days replaces the --trash 30-day default line in place
+    #    (never a second line), the other examples are uncommented, every other template
+    #    line stays byte-identical, and --doctor reads back the requested budget.
+    qonly_home = root / "qonly-home"
+    qonly_home.mkdir()
+    r_qonly = run_env(
+        [cleaner_sh, "--init-env", "--trash", "--skip-actions", "--trash-keep-days", "14",
+         "--trash-max-size", "5G", "--trash-keep-latest", "7"],
+        qonly_home, xdg=other_xdg,
+    )
+    dest_qonly = qonly_home / ".config/linux-cleaner/env"
+    assert r_qonly.returncode == 0, r_qonly
+    assert not (other_xdg / "linux-cleaner/env").exists(), "should ignore XDG_CONFIG_HOME with retention flags"
+    qonly_lines = dest_qonly.read_text(encoding="utf-8").splitlines()
+    tpl_lines = template_bytes.decode("utf-8").splitlines()
+    qonly_map = {
+        "# LINUX_CLEANER_SKIP_ACTIONS=1": "LINUX_CLEANER_SKIP_ACTIONS=1",
+        "# LINUX_CLEANER_TRASH=1": "LINUX_CLEANER_TRASH=1",
+        "# LINUX_CLEANER_TRASH_KEEP_DAYS=30": "LINUX_CLEANER_TRASH_KEEP_DAYS=14",
+        "# LINUX_CLEANER_TRASH_MAX_SIZE=10G": "LINUX_CLEANER_TRASH_MAX_SIZE=5G",
+        "# LINUX_CLEANER_TRASH_KEEP_LATEST=14": "LINUX_CLEANER_TRASH_KEEP_LATEST=7",
+    }
+    assert all(k in tpl_lines for k in qonly_map), "template lost a commented example this test relies on"
+    expected_lines = [qonly_map.get(line, line) for line in tpl_lines]
+    assert qonly_lines == expected_lines, [(a, b) for a, b in zip(qonly_lines, expected_lines) if a != b] or (len(qonly_lines), len(expected_lines))
+    for key in ("LINUX_CLEANER_TRASH", "LINUX_CLEANER_SKIP_ACTIONS", "LINUX_CLEANER_TRASH_KEEP_DAYS",
+                "LINUX_CLEANER_TRASH_MAX_SIZE", "LINUX_CLEANER_TRASH_KEEP_LATEST"):
+        assert sum(1 for l in qonly_lines if l.lstrip(" \t").startswith(key + "=")) == 1, (key, qonly_lines)
+    assert "LINUX_CLEANER_TRASH_KEEP_DAYS=30" not in qonly_lines, qonly_lines
+    assert stat.S_IMODE(dest_qonly.stat().st_mode) == 0o644, oct(dest_qonly.stat().st_mode)
+    assert not list(dest_qonly.parent.glob("*.tmp*")), list(dest_qonly.parent.iterdir())
+    for needle in ("quarantine enabled (LINUX_CLEANER_TRASH=1)", "LINUX_CLEANER_SKIP_ACTIONS=1",
+                   "LINUX_CLEANER_TRASH_KEEP_DAYS=14", "LINUX_CLEANER_TRASH_MAX_SIZE=5G",
+                   "LINUX_CLEANER_TRASH_KEEP_LATEST=7", "cleaner --doctor"):
+        assert needle in r_qonly.stdout, (needle, r_qonly.stdout)
+    assert "KEEP_DAYS=30" not in r_qonly.stdout, r_qonly.stdout
+    r_qonly_doc = run_env(
+        [cleaner_sh, "--doctor", "--json", "--config", str(doc_cfg)], qonly_home,
+        extra_env={"PATH": f"{doc_bin}:{test_dir}/bin:" + os.environ.get("PATH", "")},
+    )
+    assert r_qonly_doc.returncode == 0, r_qonly_doc
+    qonly_plan = json.loads(r_qonly_doc.stdout)["daily_timer_plan"]
+    assert (qonly_plan["deletion"], qonly_plan["keep_days"], qonly_plan["max_size"], qonly_plan["keep_latest"]) \
+        == ("quarantine", "14", "5G", "7"), qonly_plan
+
+    # 9a. Without --trash, each flag uncomments only its own example; --trash stays commented.
+    keep_home = root / "keep-home"
+    keep_home.mkdir()
+    r_keep = run_env([cleaner_sh, "--init-env", "--trash-keep-latest", "3"], keep_home)
+    assert r_keep.returncode == 0, r_keep
+    keep_lines = (keep_home / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines()
+    assert keep_lines == [{"# LINUX_CLEANER_TRASH_KEEP_LATEST=14": "LINUX_CLEANER_TRASH_KEEP_LATEST=3"}.get(l, l) for l in tpl_lines], keep_lines
+    assert "Created " in r_keep.stdout and "LINUX_CLEANER_TRASH_KEEP_LATEST=3" in r_keep.stdout and "quarantine enabled" not in r_keep.stdout, r_keep.stdout
+
+    # 9b. Malformed retention values are refused before anything is created.
+    bad_ret_home = root / "bad-ret-home"
+    bad_ret_home.mkdir()
+    for label, args, needle in [
+        ("bad keep-days", ["--init-env", "--trash", "--trash-keep-days", "2w"], "--trash-keep-days expects a non-negative integer"),
+        ("bad max-size", ["--init-env", "--trash-max-size", "5X"], "--trash-max-size expects a size"),
+        ("huge max-size", ["--init-env", "--trash-max-size", "99999999999999999999T"], "--trash-max-size '99999999999999999999T' is too large"),
+        ("zero keep-latest", ["--init-env", "--trash-keep-latest", "000"], "--trash-keep-latest expects an integer count of at least 1"),
+    ]:
+        rb = run_env([cleaner_sh] + args, bad_ret_home)
+        assert rb.returncode == 1 and needle in rb.stderr, (label, rb)
+        assert not (bad_ret_home / ".config").exists(), (label, "created .config")
+
+    # 9c. Inherited LINUX_CLEANER_SKIP_ACTIONS and retention mirrors, valid or not, neither
+    #     change bare --init-env nor fail it (a valid inherited retention value used to trip
+    #     the --init-env mutex); with a flag, only the flag's own value is written.
+    for amb_label, amb_ret in (
+        ("valid", {"LINUX_CLEANER_SKIP_ACTIONS": "1", "LINUX_CLEANER_TRASH_KEEP_DAYS": "9",
+                   "LINUX_CLEANER_TRASH_MAX_SIZE": "2G", "LINUX_CLEANER_TRASH_KEEP_LATEST": "4"}),
+        ("invalid", {"LINUX_CLEANER_SKIP_ACTIONS": "yes", "LINUX_CLEANER_TRASH_KEEP_DAYS": "zz",
+                     "LINUX_CLEANER_TRASH_MAX_SIZE": "bad", "LINUX_CLEANER_TRASH_KEEP_LATEST": "0"}),
+    ):
+        amb_ret_home = root / f"ambient-ret-{amb_label}"
+        amb_ret_home.mkdir()
+        r_amb_ret = run_env([cleaner_sh, "--init-env"], amb_ret_home, extra_env=amb_ret)
+        assert r_amb_ret.returncode == 0, (amb_label, r_amb_ret)
+        assert (amb_ret_home / ".config/linux-cleaner/env").read_bytes() == template_bytes, amb_label
+        amb_trash_home = root / f"ambient-ret-trash-{amb_label}"
+        amb_trash_home.mkdir()
+        r_amb_trash = run_env([cleaner_sh, "--init-env", "--trash", "--trash-max-size", "8G"], amb_trash_home, extra_env=amb_ret)
+        assert r_amb_trash.returncode == 0, (amb_label, r_amb_trash)
+        amb_trash_lines = (amb_trash_home / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines()
+        assert {"LINUX_CLEANER_TRASH=1", "LINUX_CLEANER_TRASH_KEEP_DAYS=30", "LINUX_CLEANER_TRASH_MAX_SIZE=8G",
+                "# LINUX_CLEANER_SKIP_ACTIONS=1", "# LINUX_CLEANER_TRASH_KEEP_LATEST=14"} <= set(amb_trash_lines), (amb_label, amb_trash_lines)
+
+    # 9d. A minimal template without the retention examples gets each requested key appended
+    #     once, and --trash-keep-days rewrites the appended 30-day default in place.
+    home_min_ret = root / "home-min-ret"
+    home_min_ret.mkdir()
+    r_min_ret = run_env([str(copied_cleaner), "--init-env", "--trash", "--trash-keep-days", "5", "--skip-actions"], home_min_ret)
+    assert r_min_ret.returncode == 0, r_min_ret
+    assert (home_min_ret / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines() == [
+        "# staged share template", "LINUX_CLEANER_RISK=safe", "LINUX_CLEANER_TRASH=1",
+        "LINUX_CLEANER_TRASH_KEEP_DAYS=5", "LINUX_CLEANER_SKIP_ACTIONS=1",
+    ]
 finally:
     shutil.rmtree(root, ignore_errors=True)
 INIT_ENV_PY
@@ -9901,7 +10002,8 @@ for mx_s in "${mx_subjects[@]}"; do
   for mx_p in "${mx_flags[@]}"; do
     [[ "$mx_p" == "$mx_s" ]] && continue
     mx_ec=0
-    # --init-env accepts --no-sudo, --min-free, and --notify and then writes
+    # --init-env accepts --no-sudo, --min-free, --notify, --skip-actions, --trash-keep-days,
+    # --trash-max-size, and --trash-keep-latest and then writes
     # HOME/.config/linux-cleaner/env: run those pairs in a fresh throwaway HOME so
     # MOCK_HOME never gains a timer env file and every pair starts without one.
     mx_home="$MOCK_HOME"
@@ -9983,15 +10085,25 @@ fi
 echo -e "\n${BOLD}Test Case: Check Config Filter Exclusion Messages${NC}"
 for check_spec in \
   "Only Target With Check Config Rejected|only_target_check_config.log|--only-target|NPM" \
-  "Exclude Target With Check Config Rejected|exclude_target_check_config.log|--exclude-target|NPM"
+  "Exclude Target With Check Config Rejected|exclude_target_check_config.log|--exclude-target|NPM" \
+  "Skip Actions With Check Config Rejected|skip_actions_check_config.log|--skip-actions|"
 do
   IFS='|' read -r check_name check_log check_flag check_value <<< "$check_spec"
+  check_args=("$check_flag")
+  [[ -n "$check_value" ]] && check_args+=("$check_value")
+  # --skip-actions also scaffolds LINUX_CLEANER_SKIP_ACTIONS=1, so --init-env leaves its list.
+  check_expect="applies only to cleanup runs or --list-targets (not --restore, --purge-sessions, --list-sessions, --check-config, --report, --check-health, --init-config, --init-env, or --doctor)."
+  check_count=eight
+  if [[ "$check_flag" == --skip-actions ]]; then
+    check_expect="applies only to cleanup runs, --list-targets, or --init-env (not --restore, --purge-sessions, --list-sessions, --check-config, --report, --check-health, --init-config, or --doctor)."
+    check_count=seven
+  fi
   if run_test_case "$check_name" 1 "$check_log" \
-       "$check_flag" "$check_value" --check-config; then
-    if grep -qF "applies only to cleanup runs or --list-targets (not --restore, --purge-sessions, --list-sessions, --check-config, --report, --check-health, --init-config, --init-env, or --doctor)." "$TEST_ENV_DIR/$check_log"; then
-      echo -e "${GREEN}PASS: $check_flag with --check-config names the eight-mode list.${NC}"
+       "${check_args[@]}" --check-config; then
+    if grep -qF "$check_expect" "$TEST_ENV_DIR/$check_log"; then
+      echo -e "${GREEN}PASS: $check_flag with --check-config names the $check_count-mode list.${NC}"
     else
-      echo -e "${RED}FAIL: $check_flag with --check-config omitted the eight-mode list.${NC}"
+      echo -e "${RED}FAIL: $check_flag with --check-config omitted the $check_count-mode list.${NC}"
       cat "$TEST_ENV_DIR/$check_log"
       exit 1
     fi
@@ -10007,6 +10119,8 @@ for check_spec in \
   "Min Age With Check Config Rejected|min_age_check_config.log|--min-age|7" \
   "Action Timeout With Check Config Rejected|action_timeout_check_config.log|--action-timeout|60" \
   "Trash Keep Days With Check Config Rejected|trash_keep_check_config.log|--trash-keep-days|7" \
+  "Trash Max Size With Check Config Rejected|trash_max_size_check_config.log|--trash-max-size|1G" \
+  "Trash Keep Latest With Check Config Rejected|trash_keep_latest_check_config.log|--trash-keep-latest|3" \
   "Notify With Check Config Rejected|notify_check_config.log|--notify|" \
   "Fail Fast With Check Config Rejected|fail_fast_check_config.log|--fail-fast|"
 do
@@ -10017,10 +10131,15 @@ do
     check_args=("$check_flag" --check-config)
   fi
   [[ "$check_flag" == --min-free-path ]] && check_args+=(--min-free 1G)
-  # --min-free and --notify also scaffold timer env keys, so --init-env leaves their list.
+  # --min-free, --notify, and the three retention flags also scaffold timer env keys, so
+  # --init-env leaves their list.
   check_expect="applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor)."
   check_count=nine
-  if [[ "$check_flag" == --min-free || "$check_flag" == --notify ]]; then
+  case "$check_flag" in
+    --min-free|--notify|--trash-keep-days|--trash-max-size|--trash-keep-latest) check_init_env=true ;;
+    *) check_init_env=false ;;
+  esac
+  if [[ "$check_init_env" == true ]]; then
     check_expect="applies only to cleanup runs or --init-env (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, or --doctor)."
     check_count=eight
   fi
@@ -19996,10 +20115,12 @@ try:
     r_empty_combo = run_cli(["--only-target", "Action", "--skip-actions", "--list-targets"])
     assert r_empty_combo.returncode == 1 and "Error: --skip-actions left no config targets to process." in r_empty_combo.stderr, r_empty_combo
 
-    # 6. CLI mutexes with non-cleanup/non-inventory modes.
-    for bad_mode in ["--check-config", "--report", "--list-sessions", "--init-config", "--init-env", "--doctor"]:
+    # 6. CLI mutexes with non-cleanup/non-inventory modes (--init-env accepts the flag and
+    #    writes LINUX_CLEANER_SKIP_ACTIONS=1; see the Init Timer Env File And Guards suite).
+    for bad_mode in ["--check-config", "--report", "--list-sessions", "--init-config", "--doctor"]:
         r_mx = run_cli(["--skip-actions", bad_mode])
         assert r_mx.returncode == 1, (bad_mode, r_mx.returncode, r_mx.stderr)
+        assert "applies only to cleanup runs, --list-targets, or --init-env" in r_mx.stderr, (bad_mode, r_mx.stderr)
 
     # 7. --trash --clean --force --trash-keep-days 7 --skip-actions cleans ordinary+cxx, preserves uv cache, never runs actions/sudo.
     run_cli(["--skip-actions", "--trash", "--clean", "--force", "--trash-keep-days", "7"], check=True)

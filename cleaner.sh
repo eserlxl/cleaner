@@ -60,7 +60,7 @@ Options:
   --check-config             Validate the configuration file (supports --json) and exit (no disk analysis).
   --init-config              Copy the active config to your user config path (never overwrites).
   --overlay                  With --init-config: write a minimal include| overlay layered over the active config.
-  --init-env                 Copy the shipped systemd timer env template to ~/.config/linux-cleaner/env (add --trash for 30d quarantine, --risk, --min-free, --no-sudo, --notify to set those keys; never overwrites).
+  --init-env                 Copy the shipped systemd timer env template to ~/.config/linux-cleaner/env (add --trash for 30d quarantine, --risk, --min-free, --no-sudo, --notify, --skip-actions, --trash-keep-days, --trash-max-size, --trash-keep-latest to set those keys; never overwrites).
   --doctor                   Check the runtime environment a cleanup depends on (read-only; supports --json) and exit.
   --strict                   With --doctor: exit 1 if any diagnostic warning is present.
   --restore SESSION          Restore files from quarantine session (latest or timestamp); --dry-run previews.
@@ -172,6 +172,9 @@ ACTION_TIMEOUT=""
 TRASH_KEEP_DAYS=""
 TRASH_MAX_SIZE=""
 TRASH_KEEP_LATEST=""
+TRASH_KEEP_DAYS_CLI=false
+TRASH_MAX_SIZE_CLI=false
+TRASH_KEEP_LATEST_CLI=false
 LOCK_WAIT="${LINUX_CLEANER_LOCK_WAIT:-0}"
 PURGE_TARGET=""
 LIST_SESSIONS=false
@@ -707,6 +710,7 @@ while [[ $# -gt 0 ]]; do
       fi
       require_non_option_value "$1" "$2"
       TRASH_KEEP_DAYS="$2"
+      TRASH_KEEP_DAYS_CLI=true
       shift 2
       ;;
     --trash-max-size)
@@ -716,6 +720,7 @@ while [[ $# -gt 0 ]]; do
       fi
       require_non_option_value "$1" "$2"
       TRASH_MAX_SIZE="$2"
+      TRASH_MAX_SIZE_CLI=true
       shift 2
       ;;
     --trash-keep-latest)
@@ -725,6 +730,7 @@ while [[ $# -gt 0 ]]; do
       fi
       require_non_option_value "$1" "$2"
       TRASH_KEEP_LATEST="$2"
+      TRASH_KEEP_LATEST_CLI=true
       shift 2
       ;;
     --purge-sessions)
@@ -825,10 +831,14 @@ done
 
 # --init-env scaffolds only what its own flags ask for: an inherited LINUX_CLEANER_*
 # mirror neither changes the written file nor fails the scaffold. (An inherited
-# LINUX_CLEANER_RISK needs no reset: init_timer_env reads MAX_RISK only under RISK_CLI.)
+# LINUX_CLEANER_RISK or LINUX_CLEANER_SKIP_ACTIONS needs no reset: init_timer_env reads
+# them only under RISK_CLI or SKIP_ACTIONS_CLI.)
 if [[ "$INIT_ENV" == true ]]; then
   [[ "$MIN_FREE_CLI" == true ]] || MIN_FREE=""
   [[ "$MIN_FREE_PATH_CLI" == true ]] || MIN_FREE_PATH=""
+  [[ "$TRASH_KEEP_DAYS_CLI" == true ]] || TRASH_KEEP_DAYS=""
+  [[ "$TRASH_MAX_SIZE_CLI" == true ]] || TRASH_MAX_SIZE=""
+  [[ "$TRASH_KEEP_LATEST_CLI" == true ]] || TRASH_KEEP_LATEST=""
 fi
 
 if [[ -n "$CHECK_HEALTH" ]]; then
@@ -1135,8 +1145,8 @@ if [[ "$EXCLUDE_FROM_CLI" == true && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_T
   exit 1
 fi
 
-if [[ "$SKIP_ACTIONS_CLI" == true && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
-  echo -e "${RED}Error: --skip-actions applies only to cleanup runs or --list-targets (not --restore, --purge-sessions, --list-sessions, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
+if [[ "$SKIP_ACTIONS_CLI" == true && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$DOCTOR" == true ) ]]; then
+  echo -e "${RED}Error: --skip-actions applies only to cleanup runs, --list-targets, or --init-env (not --restore, --purge-sessions, --list-sessions, --check-config, --report, --check-health, --init-config, or --doctor).${NC}" >&2
   exit 1
 fi
 if [[ "$NO_SUDO_CLI" == true && ( -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$DOCTOR" == true ) ]]; then
@@ -1174,18 +1184,18 @@ if [[ -n "$ACTION_TIMEOUT" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-
   exit 1
 fi
 
-if [[ -n "$TRASH_KEEP_DAYS" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
-  echo -e "${RED}Error: --trash-keep-days applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
+if [[ -n "$TRASH_KEEP_DAYS" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$DOCTOR" == true ) ]]; then
+  echo -e "${RED}Error: --trash-keep-days applies only to cleanup runs or --init-env (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, or --doctor).${NC}" >&2
   exit 1
 fi
 
-if [[ -n "$TRASH_MAX_SIZE" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
-  echo -e "${RED}Error: --trash-max-size applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
+if [[ -n "$TRASH_MAX_SIZE" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$DOCTOR" == true ) ]]; then
+  echo -e "${RED}Error: --trash-max-size applies only to cleanup runs or --init-env (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, or --doctor).${NC}" >&2
   exit 1
 fi
 
-if [[ -n "$TRASH_KEEP_LATEST" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
-  echo -e "${RED}Error: --trash-keep-latest applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
+if [[ -n "$TRASH_KEEP_LATEST" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$DOCTOR" == true ) ]]; then
+  echo -e "${RED}Error: --trash-keep-latest applies only to cleanup runs or --init-env (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, or --doctor).${NC}" >&2
   exit 1
 fi
 
@@ -1515,8 +1525,9 @@ fi
 # Copy the shipped systemd timer environment template to ~/.config/linux-cleaner/env without overwriting.
 init_timer_env() {
   local dest_parent dest_dir dest src="" candidate tmp
-  # KEY=value settings requested by --risk, --min-free, --no-sudo, and --notify, validated
-  # before anything is created; values are plain tokens (no blanks or quotes) by construction.
+  # KEY=value settings requested by --risk, --min-free, --no-sudo, --notify, --skip-actions,
+  # --trash-keep-days, --trash-max-size, and --trash-keep-latest, validated before anything
+  # is created; values are plain tokens (no blanks or quotes) by construction.
   local -a set_keys=() set_vals=()
   local risk_int=0 risk_name=""
   if [[ "$RISK_CLI" == true ]]; then
@@ -1547,6 +1558,38 @@ init_timer_env() {
   if [[ "$NOTIFY_CLI" == true ]]; then
     set_keys+=(LINUX_CLEANER_NOTIFY)
     set_vals+=(1)
+  fi
+  if [[ "$SKIP_ACTIONS_CLI" == true ]]; then
+    set_keys+=(LINUX_CLEANER_SKIP_ACTIONS)
+    set_vals+=(1)
+  fi
+  # The global option checks already refused malformed retention values; these re-checks
+  # pin the ASCII plain-token form the awk writer below splits on. An explicit
+  # --trash-keep-days replaces the 30-day default that --trash stages below: the
+  # set_keys pass rewrites that single active line instead of adding a second one.
+  if [[ "$TRASH_KEEP_DAYS_CLI" == true ]]; then
+    if [[ -z "$TRASH_KEEP_DAYS" || "$TRASH_KEEP_DAYS" == *[!0123456789]* ]]; then
+      echo -e "${RED}Error: --trash-keep-days expects a non-negative integer day count, got '${TRASH_KEEP_DAYS}'.${NC}" >&2
+      return 1
+    fi
+    set_keys+=(LINUX_CLEANER_TRASH_KEEP_DAYS)
+    set_vals+=("$TRASH_KEEP_DAYS")
+  fi
+  if [[ "$TRASH_MAX_SIZE_CLI" == true ]]; then
+    if [[ "$TRASH_MAX_SIZE" == *[!0123456789KMGTkmgt]* ]] || ! parse_size_bytes "$TRASH_MAX_SIZE" >/dev/null; then
+      echo -e "${RED}Error: --trash-max-size expects a size such as 500M or 10G, got '${TRASH_MAX_SIZE}'.${NC}" >&2
+      return 1
+    fi
+    set_keys+=(LINUX_CLEANER_TRASH_MAX_SIZE)
+    set_vals+=("$TRASH_MAX_SIZE")
+  fi
+  if [[ "$TRASH_KEEP_LATEST_CLI" == true ]]; then
+    if [[ -z "$TRASH_KEEP_LATEST" || "$TRASH_KEEP_LATEST" == *[!0123456789]* || -z "${TRASH_KEEP_LATEST//0/}" ]]; then
+      echo -e "${RED}Error: --trash-keep-latest expects an integer count of at least 1, got '${TRASH_KEEP_LATEST}'.${NC}" >&2
+      return 1
+    fi
+    set_keys+=(LINUX_CLEANER_TRASH_KEEP_LATEST)
+    set_vals+=("$TRASH_KEEP_LATEST")
   fi
 
   dest_parent="${HOME%/}/.config"
@@ -1714,10 +1757,13 @@ init_timer_env() {
   if [[ "$risk_int" -gt 1 && "$TRASH_CLI" != true ]]; then
     echo "Warning: LINUX_CLEANER_RISK=${risk_name} makes the timer's unattended deletion of targets above safe irreversible; set LINUX_CLEANER_TRASH=1 (or scaffold with --trash) to quarantine them instead." >&2
   fi
+  # With --trash-keep-days the retention line is reported in set_summary, not as the default.
+  local trash_summary="LINUX_CLEANER_TRASH=1, LINUX_CLEANER_TRASH_KEEP_DAYS=30"
+  [[ "$TRASH_KEEP_DAYS_CLI" == true ]] && trash_summary="LINUX_CLEANER_TRASH=1"
   if [[ "$TRASH_CLI" == true && -n "$set_summary" ]]; then
-    echo "Created $dest from $src with quarantine enabled (LINUX_CLEANER_TRASH=1, LINUX_CLEANER_TRASH_KEEP_DAYS=30) and ${set_summary}; check with: cleaner --doctor"
+    echo "Created $dest from $src with quarantine enabled (${trash_summary}) and ${set_summary}; check with: cleaner --doctor"
   elif [[ "$TRASH_CLI" == true ]]; then
-    echo "Created $dest from $src with quarantine enabled (LINUX_CLEANER_TRASH=1, LINUX_CLEANER_TRASH_KEEP_DAYS=30); check with: cleaner --doctor"
+    echo "Created $dest from $src with quarantine enabled (${trash_summary}); check with: cleaner --doctor"
   elif [[ -n "$set_summary" ]]; then
     echo "Created $dest from $src with ${set_summary}; check with: cleaner --doctor"
   else

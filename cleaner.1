@@ -792,14 +792,30 @@ and
 in the same staged file: the one active line for each key is replaced, otherwise
 its first commented example is uncommented, otherwise the line is appended; two
 active lines for a requested key fail closed with exit 1 and nothing is written.
+.BR \-\-skip\-actions ,
+.BI \-\-trash\-keep\-days " " DAYS ,
+.BI \-\-trash\-max\-size " " SIZE ,
+and
+.BI \-\-trash\-keep\-latest " " N
+set their keys the same way (the skip key to 1, each retention key to the given
+value), so a quarantine-only timer with its own retention budget takes one
+command; with
+.BR \-\-trash ,
+an explicit
+.B \-\-trash\-keep\-days
+replaces the 30-day default line instead of adding a second one.
 Values are validated before anything is created, only these flags decide what is
 written (caller
 .BR LINUX_CLEANER_RISK ,
 .BR LINUX_CLEANER_MIN_FREE ,
 .BR LINUX_CLEANER_MIN_FREE_PATH ,
 .BR LINUX_CLEANER_NO_SUDO ,
+.BR LINUX_CLEANER_NOTIFY ,
+.BR LINUX_CLEANER_SKIP_ACTIONS ,
+.BR LINUX_CLEANER_TRASH_KEEP_DAYS ,
+.BR LINUX_CLEANER_TRASH_MAX_SIZE ,
 and
-.B LINUX_CLEANER_NOTIFY
+.B LINUX_CLEANER_TRASH_KEEP_LATEST
 are ignored), and a risk above safe without
 .B \-\-trash
 prints a warning on stderr that the timer's deletions stay permanent.
@@ -823,15 +839,11 @@ Cannot be combined with
 .BR \-\-exclude\-target\-exact ,
 .BR \-\-only\-path ,
 .BR \-\-exclude\-path ,
-.BR \-\-skip\-actions ,
 .BR \-\-min\-reclaim ,
 .BR \-\-max\-reclaim ,
 .BR \-\-min\-free\-path ,
 .BR \-\-min\-age ,
 .BR \-\-action\-timeout ,
-.BR \-\-trash\-keep\-days ,
-.BR \-\-trash\-max\-size ,
-.BR \-\-trash\-keep\-latest ,
 .BR \-\-fail\-fast ,
 or
 .BR \-\-json .
@@ -1250,7 +1262,11 @@ are omitted from
 and never invoke external package-manager binaries. Repeatable; overrides non-truthy
 environment values and is set by a truthy
 .BR LINUX_CLEANER_SKIP_ACTIONS .
-Exits 1 if excluding actions leaves no targets to process. Cannot be combined with
+Exits 1 if excluding actions leaves no targets to process. With
+.BR \-\-init\-env ,
+writes
+.B LINUX_CLEANER_SKIP_ACTIONS=1
+into the created timer env file instead. Cannot be combined with
 .BR \-\-restore ,
 .BR \-\-purge\-sessions ,
 .BR \-\-list\-sessions ,
@@ -1260,7 +1276,6 @@ Exits 1 if excluding actions leaves no targets to process. Cannot be combined wi
 .BR \-\-report ,
 .BR \-\-check\-health ,
 .BR \-\-init\-config ,
-.BR \-\-init\-env ,
 or
 .BR \-\-doctor .
 .TP
@@ -1528,7 +1543,13 @@ retention (confirming unless
 is set, and exiting 0 when no sessions match). A dry-run purges nothing. Exits 1
 on a malformed
 .IR DAYS
-or if any session purge fails. Cannot be combined with
+or if any session purge fails. With
+.BR \-\-init\-env ,
+writes
+.BI LINUX_CLEANER_TRASH_KEEP_DAYS= DAYS
+into the created timer env file instead (replacing the 30-day default that
+.B \-\-trash
+stages). Cannot be combined with
 .BR \-\-restore ,
 .BR \-\-purge\-sessions ,
 .BR \-\-list\-sessions ,
@@ -1540,7 +1561,6 @@ or if any session purge fails. Cannot be combined with
 .BR \-\-check\-health ,
 .BR \-\-only\-path ,
 .BR \-\-init\-config ,
-.BR \-\-init\-env ,
 or
 .BR \-\-doctor .
 .TP
@@ -1564,7 +1584,11 @@ and are skipped. A dry-run purges nothing. CLI flags override
 .BR LINUX_CLEANER_TRASH_MAX_SIZE .
 Exits 1 on a malformed or overflowing
 .IR SIZE
-or if any session purge fails. Cannot be combined with
+or if any session purge fails. With
+.BR \-\-init\-env ,
+writes
+.BI LINUX_CLEANER_TRASH_MAX_SIZE= SIZE
+into the created timer env file instead. Cannot be combined with
 .BR \-\-restore ,
 .BR \-\-purge\-sessions ,
 .BR \-\-list\-sessions ,
@@ -1576,7 +1600,6 @@ or if any session purge fails. Cannot be combined with
 .BR \-\-check\-health ,
 .BR \-\-only\-path ,
 .BR \-\-init\-config ,
-.BR \-\-init\-env ,
 or
 .BR \-\-doctor .
 .TP
@@ -1599,7 +1622,11 @@ Held sessions still count toward
 and are skipped. A dry-run purges nothing. CLI flags override
 .BR LINUX_CLEANER_TRASH_KEEP_LATEST .
 Exits 1 on a zero or non-ASCII count
-or if any session purge fails. Cannot be combined with
+or if any session purge fails. With
+.BR \-\-init\-env ,
+writes
+.BI LINUX_CLEANER_TRASH_KEEP_LATEST= N
+into the created timer env file instead. Cannot be combined with
 .BR \-\-restore ,
 .BR \-\-purge\-sessions ,
 .BR \-\-list\-sessions ,
@@ -1611,7 +1638,6 @@ or if any session purge fails. Cannot be combined with
 .BR \-\-check\-health ,
 .BR \-\-only\-path ,
 .BR \-\-init\-config ,
-.BR \-\-init\-env ,
 or
 .BR \-\-doctor .
 .TP
