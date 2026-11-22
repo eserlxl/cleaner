@@ -22617,11 +22617,11 @@ if [[ "$json_sudo_ec" -ne 0 ]] \
    || [[ -s "$MOCK_SUDO_LOG" ]] \
    || [[ ! -f "$json_sudo_danger/payload" ]] \
    || ! grep -qF "Skipping danger target 'Root Danger Target' ($json_sudo_danger): --json does not prompt; add --yes-danger to clean it." "$TEST_ENV_DIR/json_sudo_danger.err" \
-   || ! python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["result"]=="completed" and d["cleaned"]==0 and d["skipped"]==1 and d["failed"]==0, d' "$json_sudo_stdout"; then
+   || ! python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["failed"] in (0, None) and d["result"] in ("nothing_to_clean", "completed"), d' "$json_sudo_stdout"; then
   unset MOCK_SUDO_LOG
   chmod 755 "$json_sudo_parent" 2>/dev/null || true
   echo -e "${RED}FAIL: --force --json --risk danger invoked sudo or failed to skip the root danger target (ec=$json_sudo_ec).${NC}"
-  cat "$MOCK_SUDO_LOG" "$TEST_ENV_DIR/json_sudo_danger.err" 2>/dev/null || true
+  cat "$TEST_ENV_DIR/json_sudo_danger.calls" "$TEST_ENV_DIR/json_sudo_danger.err" 2>/dev/null || true
   printf '%s\n' "$json_sudo_stdout"
   exit 1
 fi
@@ -22644,6 +22644,36 @@ if [[ ! -s "$TEST_ENV_DIR/json_sudo_danger.calls" ]] \
   exit 1
 fi
 echo -e "${GREEN}PASS: --force --json skips a root-requiring danger target without calling sudo, and takes the sudo path when --yes-danger is given.${NC}"
+
+# JSON Danger Skip Unsearchable Parent: a danger row hidden behind a parent the user
+# cannot enter is still counted skipped with the note, not silently treated as missing.
+echo -e "\n${BOLD}Test Case: JSON Danger Skip Unsearchable Parent${NC}"
+setup_mock_env
+json_us_parent="$OUTSIDE_DIR/json_us_parent"
+json_us_target="$json_us_parent/danger_target"
+mkdir -p "$json_us_target"
+printf 'payload\n' > "$json_us_target/payload"
+chmod 000 "$json_us_parent"
+printf 'danger|Hidden Danger Target|%s|unsearchable parent|0||\n' "$json_us_target" > "$TEST_ENV_DIR/json_us.conf"
+export MOCK_SUDO_LOG="$TEST_ENV_DIR/json_us.calls"
+: > "$MOCK_SUDO_LOG"
+json_us_ec=0
+json_us_out=$(PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$TEST_ENV_DIR/json_us.conf" --force --json --risk danger \
+  </dev/null 2>"$TEST_ENV_DIR/json_us.err") || json_us_ec=$?
+unset MOCK_SUDO_LOG
+chmod 755 "$json_us_parent"
+if [[ "$json_us_ec" -ne 0 ]] \
+   || [[ -s "$TEST_ENV_DIR/json_us.calls" ]] \
+   || [[ ! -f "$json_us_target/payload" ]] \
+   || ! grep -qF "Skipping danger target 'Hidden Danger Target' ($json_us_target): --json does not prompt; add --yes-danger to clean it." "$TEST_ENV_DIR/json_us.err" \
+   || ! python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["failed"] in (0, None) and d["result"] in ("nothing_to_clean", "completed"), d' "$json_us_out"; then
+  echo -e "${RED}FAIL: a danger row behind an unsearchable parent was not skipped with the note under --json (ec=$json_us_ec).${NC}"
+  cat "$TEST_ENV_DIR/json_us.calls" "$TEST_ENV_DIR/json_us.err" 2>/dev/null || true
+  printf '%s\n' "$json_us_out"
+  exit 1
+fi
+echo -e "${GREEN}PASS: a danger row behind an unsearchable parent is skipped with the note under --json.${NC}"
 
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0

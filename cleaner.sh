@@ -6974,7 +6974,12 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
           if [[ "$requires_sudo" == true ]]; then
             if [[ "$DRY_RUN" = false ]]; then
               if [[ "$target_risk_int" -eq 3 && "$YES_DANGER" != true && -n "$JSON_RESULT_FD" ]]; then
+                # --json never prompts: skip now, before a path hidden without root reads as missing.
+                root_unavailable=true
                 use_sudo=false
+                target_status=skipped
+                target_reason="danger target needs --yes-danger under --json"
+                printf "  Skipping danger target '%s' (%s): --json does not prompt; add --yes-danger to clean it.\n" "$name" "$path" >&2
               elif ensure_sudo; then
                 use_sudo=true
               else
