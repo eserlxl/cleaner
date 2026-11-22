@@ -4125,7 +4125,8 @@ restore_quarantine() {
             local dest_file="$clean_aged_orig/$file_rel"
             local dest_parent check_dir="$clean_aged_orig" rel_dir part path_conflict=false
             local leaf_backup="" dir_backup="" dir_backup_target="" dir_backup_rc=0 leaf_backup_rc=0
-            dest_parent=$(dirname "$dest_file")
+            # Parameter expansion keeps a trailing line feed that $(dirname) would strip.
+            dest_parent="${dest_file%/*}"
             if [[ "$dest_parent" != "$clean_aged_orig" ]]; then
               rel_dir="${file_rel%/*}"
               while [[ -n "$rel_dir" ]]; do
@@ -7302,7 +7303,8 @@ for i in "${!parsed_names[@]}"; do
           fi
           rel_path="${file#"$path"/}"
           dest_file="$q_target/$rel_path"
-          if ! with_sudo "$use_sudo" mkdir -p "$(dirname "$dest_file")"; then
+          # ${dest_file%/*}, not $(dirname): keep a trailing line feed in a directory name.
+          if ! with_sudo "$use_sudo" mkdir -p "${dest_file%/*}"; then
             success=false
             continue
           fi
