@@ -19817,7 +19817,7 @@ import tempfile
 from pathlib import Path
 
 cleaner = os.path.abspath(os.sys.argv[1])
-has_tr_locale = "tr_TR.utf8" in subprocess.run(
+has_tr_locale = "tr_tr.utf8" in subprocess.run(
     ["locale", "-a"], capture_output=True, text=True, check=False
 ).stdout.lower()
 
@@ -19915,7 +19915,7 @@ import tempfile
 from pathlib import Path
 
 cleaner = os.path.abspath(os.sys.argv[1])
-has_tr_locale = "tr_TR.utf8" in subprocess.run(
+has_tr_locale = "tr_tr.utf8" in subprocess.run(
     ["locale", "-a"], capture_output=True, text=True, check=False
 ).stdout.lower()
 
@@ -20422,7 +20422,7 @@ import tempfile
 from pathlib import Path
 
 cleaner = os.path.abspath(os.sys.argv[1])
-has_tr_locale = "tr_TR.utf8" in subprocess.run(
+has_tr_locale = "tr_tr.utf8" in subprocess.run(
     ["locale", "-a"], capture_output=True, text=True, check=False
 ).stdout.lower()
 
@@ -20612,7 +20612,7 @@ import time
 from pathlib import Path
 
 cleaner = os.path.abspath(os.sys.argv[1])
-has_tr_locale = "tr_TR.utf8" in subprocess.run(
+has_tr_locale = "tr_tr.utf8" in subprocess.run(
     ["locale", "-a"], capture_output=True, text=True, check=False
 ).stdout.lower()
 
