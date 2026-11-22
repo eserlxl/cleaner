@@ -22265,6 +22265,7 @@ import json, pathlib, sys
 d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 assert d["quarantine_retention"]["warn"] is True, d["quarantine_retention"]
 assert any("config quarantines rows" in w for w in d["warnings"]), d["warnings"]
+assert d["quarantine_retention"]["env_file"] is None, d["quarantine_retention"]
 PY
   echo -e "${RED}FAIL: --doctor --json did not set quarantine_retention.warn=true for field-8 quarantine config (ec=$doc_tp_json_ec).${NC}"
   cat "$TEST_ENV_DIR/doc_tp_warn.json" 2>/dev/null || true

@@ -6161,7 +6161,7 @@ run_doctor() {
   # The monitor unit reads monitor.env beside it, under $HOME even when XDG_CONFIG_HOME differs.
   local timer_env="$HOME/.config/linux-cleaner/env" monitor_env="$HOME/.config/linux-cleaner/monitor.env" env_risk="" env_config="" env_trash="" env_keep="" env_max_size="" env_keep_latest=""
   local timer_env_source="no env file" timer_deletion=permanent
-  local ret_warn=false mon_present=false mon_readable=false mon_status="absent" mon_prob=""
+  local ret_warn=false ret_warn_env=false mon_present=false mon_readable=false mon_status="absent" mon_prob=""
   local plan_status="ok" plan_has_env=false plan_env_readable=true env_keep_valid=false env_max_size_valid=false env_keep_latest_valid=false
   local -a plan_problem_list=() mon_problems=()
   local -A doc_timer_vars=(
@@ -6238,6 +6238,7 @@ run_doctor() {
         timer_deletion=quarantine
         if [[ "$env_keep_valid" != true && "$env_max_size_valid" != true && "$env_keep_latest_valid" != true && "$retention_timer" != enabled ]]; then
           ret_warn=true
+          ret_warn_env=true
           doc_warnings+=("quarantine retention: $timer_env enables LINUX_CLEANER_TRASH for the daily timer but none of LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, LINUX_CLEANER_TRASH_KEEP_LATEST, or linux-cleaner-retention.timer bounds the quarantine")
           [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: quarantine retention: %s enables LINUX_CLEANER_TRASH for the daily timer but none of LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, LINUX_CLEANER_TRASH_KEEP_LATEST, or linux-cleaner-retention.timer bounds the quarantine\n' "$timer_env"
         fi
@@ -6422,7 +6423,7 @@ run_doctor() {
       printf ']},'
     fi
     printf '"quarantine_retention":{"warn":%s,"env_file":%s},' \
-      "$ret_warn" "$(_json_str_or_null "$ret_warn" "$timer_env")"
+      "$ret_warn" "$(_json_str_or_null "$ret_warn_env" "$timer_env")"
     local mon_read_json="null" mon_probs_json="" mon_prob_esc="" mon_first=true
     [[ "$mon_present" == true ]] && mon_read_json="$mon_readable"
     for mon_prob in "${mon_problems[@]}"; do
