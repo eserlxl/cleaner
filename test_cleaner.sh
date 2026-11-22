@@ -21159,5 +21159,31 @@ if command -v make >/dev/null 2>&1; then
 fi
 echo -e "${GREEN}PASS: expanded check-package and remaining installer/uninstaller paths passed cleanly.${NC}"
 
+# NUL-safe quarantine session enumeration: newline-named child under quarantine base is skipped with a warning and never purges a cwd fragment.
+echo -e "\n${BOLD}Test Case: NUL-Safe Quarantine Session Enumeration${NC}"
+setup_mock_env
+q_base="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+nl_sess_name=$'2026-01-01_00-00-00\nVictim'
+mkdir -p "$q_base/2026-01-01_00-00-00" "$q_base/$nl_sess_name" "$TEST_ENV_DIR/cwd_victim/Victim"
+printf 'keep\n' > "$TEST_ENV_DIR/cwd_victim/Victim/sentinel.txt"
+nl_rc=0
+(
+  cd "$TEST_ENV_DIR/cwd_victim"
+  PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+    --config "$TEST_ENV_DIR/test_cleaner.conf" --purge-sessions all --force \
+    < /dev/null > "$TEST_ENV_DIR/nl_purge.out" 2> "$TEST_ENV_DIR/nl_purge.err"
+) || nl_rc=$?
+if [[ "$nl_rc" -ne 0 ]] \
+   || [[ ! -d "$TEST_ENV_DIR/cwd_victim/Victim" ]] \
+   || [[ ! -f "$TEST_ENV_DIR/cwd_victim/Victim/sentinel.txt" ]] \
+   || [[ -d "$q_base/2026-01-01_00-00-00" ]] \
+   || [[ ! -d "$q_base/$nl_sess_name" ]] \
+   || ! grep -qF "Warning: Skipping quarantine entry with a line feed in its name." "$TEST_ENV_DIR/nl_purge.err"; then
+  echo -e "${RED}FAIL: newline-named quarantine session deleted cwd fragment or failed to purge valid session (rc=$nl_rc).${NC}"
+  cat "$TEST_ENV_DIR/nl_purge.out" "$TEST_ENV_DIR/nl_purge.err"
+  exit 1
+fi
+echo -e "${GREEN}PASS: newline-named quarantine entry is skipped with a warning and cwd fragment directory survives --purge-sessions all --force.${NC}"
+
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0
