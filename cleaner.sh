@@ -7361,7 +7361,7 @@ if [[ "$DRY_RUN" = true ]]; then
     user_config_parent=${user_config_parent%.}
     user_config="$user_config_parent/linux-cleaner/cleaner.conf"
     if [[ ! -e "$user_config" ]]; then
-      status_echo "Customize: run 'cleaner --init-config' to copy this config to $user_config and edit it."
+      status_echo "Customize: run 'cleaner --init-config --overlay' to keep the packaged defaults and add your rows in $user_config (or 'cleaner --init-config' for a full editable copy)."
     fi
   fi
   exit "$preview_exit_status"
