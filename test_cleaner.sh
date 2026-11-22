@@ -3431,7 +3431,7 @@ vt_expected=$(printf '%s\n' \
   --config --risk --exclude --exclude-from --restore --only --only-exact --only-target \
   --only-target-exact --exclude-target --exclude-target-exact --only-path \
   --exclude-path --lock-wait --check-health --min-reclaim \
-  --min-free --min-free-path --min-age --action-timeout --trash-keep-days --trash-max-size --log-max-size --purge-sessions \
+  --min-free --min-free-path --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --log-max-size --purge-sessions \
   --hold-session --release-session | sort)
 vt_parser=$(awk '
   function emit(    n, i, p) {
@@ -9113,7 +9113,7 @@ fi
 echo -e "\n${BOLD}Test Case: Mode Flag Exclusion Docs Parity${NC}"
 : > "$TEST_ENV_DIR/mx_empty.excl"
 mx_flags=(--restore --purge-sessions --list-sessions --hold-session --release-session --list-targets --check-config --report --check-health
-  --init-config --init-env --doctor --exclude-from --skip-actions --no-sudo --only-target --only-target-exact --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --min-free --min-free-path --min-age --action-timeout --trash-keep-days --trash-max-size --notify --fail-fast --show-matches --exit-code)
+  --init-config --init-env --doctor --exclude-from --skip-actions --no-sudo --only-target --only-target-exact --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --min-free --min-free-path --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --show-matches --exit-code)
 mx_args() {
   case "$1" in
     --restore) echo "--restore 20200101_000000" ;;
@@ -9130,10 +9130,11 @@ mx_args() {
     --check-health) echo "--check-health 60 --report" ;;
     --trash-keep-days) echo "--trash-keep-days 3" ;;
     --trash-max-size) echo "--trash-max-size 1M" ;;
+    --trash-keep-latest) echo "--trash-keep-latest 3" ;;
     *) echo "$1" ;;
   esac
 }
-mx_subjects=(--exclude-from --skip-actions --no-sudo --only-target --only-target-exact --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --min-free --min-free-path --min-age --action-timeout --trash-keep-days --trash-max-size --notify --fail-fast --list-targets
+mx_subjects=(--exclude-from --skip-actions --no-sudo --only-target --only-target-exact --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --min-free --min-free-path --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --list-targets
   --check-config --init-config --init-env --doctor --report --check-health --restore --purge-sessions --list-sessions --hold-session --release-session --show-matches --exit-code)
 : > "$TEST_ENV_DIR/mx_refused.txt"
 for mx_s in "${mx_subjects[@]}"; do
@@ -13504,6 +13505,182 @@ if ! run_test_case "Trash Keep Days Nothing To Clean" 0 "tkd_idle.log" \
 fi
 echo -e "${GREEN}PASS: --trash-keep-days also runs when there is nothing to clean.${NC}"
 
+# --trash-keep-latest / LINUX_CLEANER_TRASH_KEEP_LATEST: after cleanup, keep at most
+# the newest N quarantine sessions. Held sessions are skipped and still count toward N.
+echo -e "\n${BOLD}Test Case: Trash Keep Latest${NC}"
+setup_mock_env
+tkl_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+tkl_fail() {
+  echo -e "${RED}FAIL: $1${NC}"
+  shift
+  cat "$@" 2>/dev/null || true
+  exit 1
+}
+tkl_reset_sessions() {
+  rm -rf "$tkl_qbase"
+  local name
+  for name in 2026-01-01_00-00-00 2026-01-02_00-00-00 2026-01-03_00-00-00; do
+    mkdir -p "$tkl_qbase/$name"
+    printf 'x\n' > "$tkl_qbase/$name/payload"
+  done
+}
+cat > "$TEST_ENV_DIR/tkl_idle.conf" <<'EOF'
+safe|Absent Target|$HOME/.cache/tkl_absent|Never exists|0||
+EOF
+tkl_reset_sessions
+if ! run_test_case "Trash Keep Latest Dry Run" 0 "tkl_dry.log" \
+     --config "$TEST_ENV_DIR/test_cleaner.conf" --dry-run --trash --trash-keep-latest 2 \
+   || ! grep -qF -- "--trash-keep-latest 2" "$TEST_ENV_DIR/tkl_dry.log" \
+   || [[ ! -d "$tkl_qbase/2026-01-01_00-00-00" || ! -d "$tkl_qbase/2026-01-02_00-00-00" || ! -d "$tkl_qbase/2026-01-03_00-00-00" ]]; then
+  tkl_fail "--dry-run with --trash-keep-latest removed a session or omitted the flag from Next:." "$TEST_ENV_DIR/tkl_dry.log"
+fi
+echo -e "${GREEN}PASS: --trash-keep-latest replays in Next: and purges nothing during --dry-run.${NC}"
+if ! run_test_case "Trash Keep Latest Zero Rejected" 1 "tkl_zero.log" \
+     --config "$TEST_ENV_DIR/tkl_idle.conf" --trash-keep-latest 0 \
+   || ! grep -qF -- "--trash-keep-latest expects an integer count of at least 1" "$TEST_ENV_DIR/tkl_zero.log" \
+   || ! run_test_case "Trash Keep Latest Zero Padded Rejected" 1 "tkl_zeros.log" \
+     --config "$TEST_ENV_DIR/tkl_idle.conf" --trash-keep-latest 000 \
+   || ! grep -qF -- "--trash-keep-latest expects an integer count of at least 1" "$TEST_ENV_DIR/tkl_zeros.log" \
+   || ! run_test_case "Trash Keep Latest Word Rejected" 1 "tkl_word.log" \
+     --config "$TEST_ENV_DIR/tkl_idle.conf" --trash-keep-latest weekly \
+   || ! grep -qF -- "--trash-keep-latest expects an integer count of at least 1" "$TEST_ENV_DIR/tkl_word.log" \
+   || ! run_test_case "Trash Keep Latest Missing Value" 1 "tkl_missing.log" \
+     --config "$TEST_ENV_DIR/tkl_idle.conf" --trash-keep-latest \
+   || ! grep -qF -- "--trash-keep-latest requires a count argument" "$TEST_ENV_DIR/tkl_missing.log" \
+   || ! run_test_case "Trash Keep Latest Option Value" 1 "tkl_option.log" \
+     --config "$TEST_ENV_DIR/tkl_idle.conf" --trash-keep-latest --dry-run \
+   || ! grep -qF -- "Error: --trash-keep-latest requires a value, got option '--dry-run'." "$TEST_ENV_DIR/tkl_option.log" \
+   || [[ ! -d "$tkl_qbase/2026-01-01_00-00-00" || ! -d "$tkl_qbase/2026-01-03_00-00-00" ]]; then
+  tkl_fail "--trash-keep-latest accepted 0, 000, a word, or a missing value." \
+    "$TEST_ENV_DIR/tkl_zero.log" "$TEST_ENV_DIR/tkl_zeros.log" "$TEST_ENV_DIR/tkl_word.log" "$TEST_ENV_DIR/tkl_missing.log" "$TEST_ENV_DIR/tkl_option.log"
+fi
+echo -e "${GREEN}PASS: --trash-keep-latest rejects 0, 000, non-numeric counts, and a missing value.${NC}"
+if ! run_test_case "Trash Keep Latest Only Path Rejected" 1 "tkl_only_path.log" \
+     --config "$TEST_ENV_DIR/tkl_idle.conf" --only-path "$MOCK_HOME" --trash-keep-latest 2 \
+   || ! grep -qF -- "--trash-keep-latest" "$TEST_ENV_DIR/tkl_only_path.log" \
+   || ! run_test_case "Trash Keep Latest List Sessions Rejected" 1 "tkl_list.log" \
+     --trash-keep-latest 2 --list-sessions \
+   || ! grep -qF -- "--trash-keep-latest applies only to cleanup" "$TEST_ENV_DIR/tkl_list.log" \
+   || ! LINUX_CLEANER_TRASH_KEEP_LATEST=2 run_test_case "Trash Keep Latest Doctor Mode Rejected" 1 "tkl_doctor_mode.log" \
+     --doctor \
+   || ! grep -qF -- "--trash-keep-latest applies only to cleanup" "$TEST_ENV_DIR/tkl_doctor_mode.log"; then
+  tkl_fail "--trash-keep-latest was accepted with --only-path or a non-cleanup mode." \
+    "$TEST_ENV_DIR/tkl_only_path.log" "$TEST_ENV_DIR/tkl_list.log" "$TEST_ENV_DIR/tkl_doctor_mode.log"
+fi
+echo -e "${GREEN}PASS: --trash-keep-latest refuses --only-path and non-cleanup modes.${NC}"
+if ! run_test_case "Trash Keep Latest Keeps Newest" 0 "tkl_keep.log" \
+     --config "$TEST_ENV_DIR/tkl_idle.conf" --clean --trash --force --trash-keep-latest 2 \
+   || [[ -d "$tkl_qbase/2026-01-01_00-00-00" ]] \
+   || [[ ! -d "$tkl_qbase/2026-01-02_00-00-00" || ! -d "$tkl_qbase/2026-01-03_00-00-00" ]] \
+   || ! grep -qF "Purged 2026-01-01_00-00-00" "$TEST_ENV_DIR/tkl_keep.log"; then
+  tkl_fail "--trash-keep-latest 2 did not keep only the two newest sessions." "$TEST_ENV_DIR/tkl_keep.log"
+fi
+echo -e "${GREEN}PASS: --trash-keep-latest 2 keeps the two newest sessions when nothing needs cleaning.${NC}"
+tkl_reset_sessions
+: > "$tkl_qbase/2026-01-02_00-00-00/.hold"
+if ! run_test_case "Trash Keep Latest Skips Held" 0 "tkl_held.log" \
+     --config "$TEST_ENV_DIR/tkl_idle.conf" --clean --trash --force --trash-keep-latest 1 \
+   || [[ -d "$tkl_qbase/2026-01-01_00-00-00" ]] \
+   || [[ ! -d "$tkl_qbase/2026-01-02_00-00-00" || ! -f "$tkl_qbase/2026-01-02_00-00-00/.hold" ]] \
+   || [[ ! -d "$tkl_qbase/2026-01-03_00-00-00" ]] \
+   || ! grep -qF "Skipping held session 2026-01-02_00-00-00" "$TEST_ENV_DIR/tkl_held.log"; then
+  tkl_fail "--trash-keep-latest 1 purged a held session or the newest session." "$TEST_ENV_DIR/tkl_held.log"
+fi
+echo -e "${GREEN}PASS: --trash-keep-latest skips a held session and still counts it toward N.${NC}"
+tkl_reset_sessions
+: > "$tkl_qbase/2026-01-03_00-00-00/.hold"
+if ! run_test_case "Trash Keep Latest Held Counts Toward N" 0 "tkl_held_count.log" \
+     --config "$TEST_ENV_DIR/tkl_idle.conf" --clean --trash --force --trash-keep-latest 1 \
+   || [[ -d "$tkl_qbase/2026-01-01_00-00-00" || -d "$tkl_qbase/2026-01-02_00-00-00" ]] \
+   || [[ ! -d "$tkl_qbase/2026-01-03_00-00-00" || ! -f "$tkl_qbase/2026-01-03_00-00-00/.hold" ]]; then
+  tkl_fail "--trash-keep-latest 1 did not count the held newest session toward N." "$TEST_ENV_DIR/tkl_held_count.log"
+fi
+echo -e "${GREEN}PASS: a held newest session occupies the keep-latest slot.${NC}"
+tkl_reset_sessions
+if ! LINUX_CLEANER_TRASH_KEEP_LATEST=1 run_test_case "Trash Keep Latest CLI Overrides Env" 0 "tkl_override.log" \
+     --config "$TEST_ENV_DIR/tkl_idle.conf" --clean --trash --force --trash-keep-latest 3 \
+   || [[ ! -d "$tkl_qbase/2026-01-01_00-00-00" || ! -d "$tkl_qbase/2026-01-02_00-00-00" || ! -d "$tkl_qbase/2026-01-03_00-00-00" ]] \
+   || ! grep -qF "No quarantine sessions beyond the newest 3." "$TEST_ENV_DIR/tkl_override.log"; then
+  tkl_fail "--trash-keep-latest 3 did not override LINUX_CLEANER_TRASH_KEEP_LATEST=1." "$TEST_ENV_DIR/tkl_override.log"
+fi
+echo -e "${GREEN}PASS: CLI --trash-keep-latest overrides LINUX_CLEANER_TRASH_KEEP_LATEST.${NC}"
+if ! LINUX_CLEANER_TRASH_KEEP_LATEST=1 run_test_case "Trash Keep Latest Env Alone" 0 "tkl_env.log" \
+     --config "$TEST_ENV_DIR/tkl_idle.conf" --clean --trash --force \
+   || [[ -d "$tkl_qbase/2026-01-01_00-00-00" || -d "$tkl_qbase/2026-01-02_00-00-00" ]] \
+   || [[ ! -d "$tkl_qbase/2026-01-03_00-00-00" ]]; then
+  tkl_fail "LINUX_CLEANER_TRASH_KEEP_LATEST=1 did not keep only the newest session." "$TEST_ENV_DIR/tkl_env.log"
+fi
+echo -e "${GREEN}PASS: LINUX_CLEANER_TRASH_KEEP_LATEST keeps the newest session without a CLI flag.${NC}"
+tkl_reset_sessions
+if ! run_test_case "Trash Keep Latest Leading Zero" 0 "tkl_zero_ok.log" \
+     --config "$TEST_ENV_DIR/tkl_idle.conf" --clean --trash --force --trash-keep-latest 01 \
+   || [[ -d "$tkl_qbase/2026-01-01_00-00-00" || -d "$tkl_qbase/2026-01-02_00-00-00" ]] \
+   || [[ ! -d "$tkl_qbase/2026-01-03_00-00-00" ]]; then
+  tkl_fail "--trash-keep-latest 01 did not keep one session." "$TEST_ENV_DIR/tkl_zero_ok.log"
+fi
+echo -e "${GREEN}PASS: --trash-keep-latest 01 keeps the newest session.${NC}"
+tkl_bin="$TEST_ENV_DIR/tkl_bin"
+mkdir -p "$tkl_bin" "$MOCK_HOME/.config/linux-cleaner"
+cat > "$tkl_bin/systemctl" <<'TKL_SC'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "--user" && "${2:-}" == "is-enabled" ]]; then
+  case "${3:-}" in
+    linux-cleaner-clean.timer) echo "enabled"; exit 0 ;;
+    linux-cleaner-retention.timer) echo "disabled"; exit 1 ;;
+    linux-cleaner-monitor.timer) echo "disabled"; exit 1 ;;
+  esac
+fi
+exit 1
+TKL_SC
+chmod +x "$tkl_bin/systemctl"
+printf 'LINUX_CLEANER_TRASH=1\nLINUX_CLEANER_TRASH_KEEP_LATEST=2\n' > "$MOCK_HOME/.config/linux-cleaner/env"
+tkl_doc_ec=0
+PATH="$tkl_bin:$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --doctor --config "$TEST_ENV_DIR/test_cleaner.conf" \
+  < /dev/null > "$TEST_ENV_DIR/tkl_doc.txt" 2>&1 || tkl_doc_ec=$?
+if [[ "$tkl_doc_ec" -ne 0 ]] \
+   || ! grep -qF "keep-days=none keep-latest=2" "$TEST_ENV_DIR/tkl_doc.txt" \
+   || grep -q "quarantine retention" "$TEST_ENV_DIR/tkl_doc.txt"; then
+  tkl_fail "--doctor did not treat LINUX_CLEANER_TRASH_KEEP_LATEST=2 as a quarantine bound (ec=$tkl_doc_ec)." "$TEST_ENV_DIR/tkl_doc.txt"
+fi
+tkl_doc_ec=0
+PATH="$tkl_bin:$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --doctor --json --config "$TEST_ENV_DIR/test_cleaner.conf" \
+  < /dev/null > "$TEST_ENV_DIR/tkl_doc.json" 2>"$TEST_ENV_DIR/tkl_doc_json.err" || tkl_doc_ec=$?
+if [[ "$tkl_doc_ec" -ne 0 ]] || ! python3 - "$TEST_ENV_DIR/tkl_doc.json" <<'TKL_JSON'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+plan = doc["daily_timer_plan"]
+assert plan["keep_latest"] == "2", plan
+assert plan["keep_days"] is None, plan
+assert doc["quarantine_retention"]["warn"] is False, doc["quarantine_retention"]
+TKL_JSON
+then
+  tkl_fail "--doctor --json did not expose keep_latest or still warned about quarantine retention (ec=$tkl_doc_ec)." \
+    "$TEST_ENV_DIR/tkl_doc.json" "$TEST_ENV_DIR/tkl_doc_json.err"
+fi
+printf 'LINUX_CLEANER_TRASH=1\nLINUX_CLEANER_TRASH_KEEP_LATEST=0\n' > "$MOCK_HOME/.config/linux-cleaner/env"
+tkl_doc_ec=0
+PATH="$tkl_bin:$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --doctor --config "$TEST_ENV_DIR/test_cleaner.conf" \
+  < /dev/null > "$TEST_ENV_DIR/tkl_doc_bad.txt" 2>&1 || tkl_doc_ec=$?
+if [[ "$tkl_doc_ec" -ne 0 ]] \
+   || ! grep -qF "keep-latest=0" "$TEST_ENV_DIR/tkl_doc_bad.txt" \
+   || ! grep -qF "; invalid trash-keep-latest" "$TEST_ENV_DIR/tkl_doc_bad.txt" \
+   || ! grep -q "quarantine retention" "$TEST_ENV_DIR/tkl_doc_bad.txt"; then
+  tkl_fail "--doctor accepted LINUX_CLEANER_TRASH_KEEP_LATEST=0 as a retention bound (ec=$tkl_doc_ec)." "$TEST_ENV_DIR/tkl_doc_bad.txt"
+fi
+printf 'LINUX_CLEANER_ONLY_PATH=%s\nLINUX_CLEANER_TRASH_KEEP_LATEST=2\n' "$MOCK_HOME" > "$MOCK_HOME/.config/linux-cleaner/monitor.env"
+tkl_doc_ec=0
+PATH="$tkl_bin:$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --doctor --config "$TEST_ENV_DIR/test_cleaner.conf" \
+  < /dev/null > "$TEST_ENV_DIR/tkl_doc_mon.txt" 2>&1 || tkl_doc_ec=$?
+if [[ "$tkl_doc_ec" -ne 0 ]] \
+   || ! grep -qF "combines LINUX_CLEANER_ONLY_PATH with LINUX_CLEANER_TRASH_KEEP_LATEST" "$TEST_ENV_DIR/tkl_doc_mon.txt"; then
+  tkl_fail "--doctor did not warn when monitor.env combines only-path with trash-keep-latest (ec=$tkl_doc_ec)." "$TEST_ENV_DIR/tkl_doc_mon.txt"
+fi
+echo -e "${GREEN}PASS: --doctor accepts a valid LINUX_CLEANER_TRASH_KEEP_LATEST bound and rejects 0 and only-path conflicts.${NC}"
+
 # --hold-session / --release-session: a held session survives every purge selector and
 # inline retention (even with --force), keeps its original mtime, and still retires
 # through a complete restore.
@@ -15138,7 +15315,7 @@ if command -v fish > /dev/null 2>&1; then
   echo -e "${GREEN}PASS: fish completes only immediate quarantine directories and preserves selectors with no quarantine directory.${NC}"
   fish_comp_failed=""
   for fcase in --exclude --only --only-exact --only-target --only-target-exact --exclude-target --exclude-target-exact --lock-wait \
-               --min-reclaim --min-free --min-age --action-timeout --trash-keep-days --trash-max-size --log-max-size; do
+               --min-reclaim --min-free --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --log-max-size; do
     if [[ -n "$(cd "$TEST_ENV_DIR/comp_work" && XDG_CONFIG_HOME="$TEST_ENV_DIR/fish_cfg" XDG_DATA_HOME="$TEST_ENV_DIR/fish_data" \
                  fish --no-config -c "set -p fish_complete_path $SCRIPT_DIR/completions; complete -C 'cleaner $fcase '" 2>&1)" ]]; then
       fish_comp_failed+=" $fcase"
@@ -16587,6 +16764,7 @@ if locale -a 2>/dev/null | grep -qix 'tr_TR.utf8'; then
   # Under tr_TR, a bash [0-9] range also matches non-ASCII digits such as U+0661.
   for tr_digit_case in "--lock-wait|--lock-wait must be an integer" "--min-age|--min-age expects" \
       "--action-timeout|--action-timeout expects" "--trash-keep-days|--trash-keep-days expects" \
+      "--trash-keep-latest|--trash-keep-latest expects" \
       "--check-health|--check-health expects"; do
     tr_digit_flag=${tr_digit_case%%|*}
     tr_digit_args=("$tr_digit_flag" $'\xd9\xa1' --dry-run)

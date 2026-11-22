@@ -64,7 +64,7 @@ Options:
   --doctor                   Check the runtime environment a cleanup depends on (read-only; supports --json) and exit.
   --strict                   With --doctor: exit 1 if any diagnostic warning is present.
   --restore SESSION          Restore files from quarantine session (latest or timestamp); --dry-run previews.
-  --hold-session SESSION     Protect a quarantine session (latest or timestamp) from every purge, --trash-keep-days, and --trash-max-size retention.
+  --hold-session SESSION     Protect a quarantine session (latest or timestamp) from every purge, --trash-keep-days, --trash-max-size, and --trash-keep-latest retention.
   --release-session SESSION  Remove a session hold so normal purge and retention apply again.
   --only PATTERN             With --restore: restore only targets whose original path contains PATTERN; the rest stay quarantined.
   --only-exact PATH          With --restore: match a literal original path from session inventory; excludes --only.
@@ -85,6 +85,7 @@ Options:
   --action-timeout SECONDS   With cleanup: stop each action:* command after SECONDS seconds and count it failed (0: no limit; env: LINUX_CLEANER_ACTION_TIMEOUT).
   --trash-keep-days DAYS     With cleanup: purge quarantine sessions older than DAYS days after cleaning.
   --trash-max-size SIZE      With cleanup: purge oldest quarantine sessions beyond SIZE total after cleaning (env: LINUX_CLEANER_TRASH_MAX_SIZE).
+  --trash-keep-latest N      With cleanup: purge quarantine sessions beyond the newest N after cleaning (env: LINUX_CLEANER_TRASH_KEEP_LATEST).
   --purge-sessions SESSION   Permanently delete quarantine session(s) to reclaim space (latest, all, older-than:DAYS, max-size:SIZE, keep-latest:N, or timestamp); --dry-run previews. Irreversible.
   --allow-outside-home       Deprecated no-op; targets outside HOME are always allowed.
   --log [FILE]               Append an operation log (opt-in, off by default; kept under your HOME).
@@ -158,6 +159,7 @@ MIN_AGE_OVERRIDE=""
 ACTION_TIMEOUT=""
 TRASH_KEEP_DAYS=""
 TRASH_MAX_SIZE=""
+TRASH_KEEP_LATEST=""
 LOCK_WAIT="${LINUX_CLEANER_LOCK_WAIT:-0}"
 PURGE_TARGET=""
 LIST_SESSIONS=false
@@ -263,6 +265,9 @@ if [[ -n "${LINUX_CLEANER_TRASH_KEEP_DAYS:-}" ]]; then
 fi
 if [[ -n "${LINUX_CLEANER_TRASH_MAX_SIZE:-}" ]]; then
   TRASH_MAX_SIZE="$LINUX_CLEANER_TRASH_MAX_SIZE"
+fi
+if [[ -n "${LINUX_CLEANER_TRASH_KEEP_LATEST:-}" ]]; then
+  TRASH_KEEP_LATEST="$LINUX_CLEANER_TRASH_KEEP_LATEST"
 fi
 if [[ -n "${LINUX_CLEANER_RISK:-}" ]]; then
   MAX_RISK="$LINUX_CLEANER_RISK"
@@ -674,6 +679,15 @@ while [[ $# -gt 0 ]]; do
       TRASH_MAX_SIZE="$2"
       shift 2
       ;;
+    --trash-keep-latest)
+      if [[ -z "${2:-}" ]]; then
+        echo -e "${RED}Error: --trash-keep-latest requires a count argument.${NC}" >&2
+        exit 1
+      fi
+      require_non_option_value "$1" "$2"
+      TRASH_KEEP_LATEST="$2"
+      shift 2
+      ;;
     --purge-sessions)
       if [[ -z "${2:-}" ]]; then
         echo -e "${RED}Error: --purge-sessions requires a session argument (latest, all, older-than:DAYS, max-size:SIZE, keep-latest:N, or timestamp).${NC}" >&2
@@ -930,6 +944,13 @@ if [[ -n "$TRASH_MAX_SIZE" ]]; then
   fi
 fi
 
+if [[ -n "$TRASH_KEEP_LATEST" ]]; then
+  if [[ ! "$TRASH_KEEP_LATEST" =~ ^[0123456789]+$ || -z "${TRASH_KEEP_LATEST#"${TRASH_KEEP_LATEST%%[!0]*}"}" ]]; then
+    echo -e "${RED}Error: --trash-keep-latest expects an integer count of at least 1, got '${TRASH_KEEP_LATEST}'.${NC}" >&2
+    exit 1
+  fi
+fi
+
 if [[ -n "$LOG_MAX_SIZE" ]]; then
   if [[ "$LOG_ENABLED" != true ]]; then
     echo -e "${RED}Error: --log-max-size requires --log or LINUX_CLEANER_LOG.${NC}" >&2
@@ -952,9 +973,9 @@ if [[ -n "$HOLD_TARGET" || -n "$RELEASE_TARGET" ]]; then
   hold_flag=--hold-session hold_other=--release-session
   [[ -n "$HOLD_TARGET" ]] || { hold_flag=--release-session; hold_other=--hold-session; }
   if [[ ( -n "$HOLD_TARGET" && -n "$RELEASE_TARGET" ) || -n "$RESTORE_TARGET" || -n "$PURGE_TARGET" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true \
-        || "$EXCLUDE_FROM_CLI" == true || "$SKIP_ACTIONS_CLI" == true || "$NO_SUDO_CLI" == true || -n "$ONLY_TARGET" || -n "$ONLY_TARGET_EXACT" || -n "$EXCLUDE_TARGET" || -n "$EXCLUDE_TARGET_EXACT" || -n "$ONLY_PATH" || -n "$EXCLUDE_PATH" || -n "$MIN_RECLAIM" || -n "$MIN_FREE" || -n "$MIN_FREE_PATH" || -n "$MIN_AGE_OVERRIDE" || -n "$ACTION_TIMEOUT" || -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" \
+        || "$EXCLUDE_FROM_CLI" == true || "$SKIP_ACTIONS_CLI" == true || "$NO_SUDO_CLI" == true || -n "$ONLY_TARGET" || -n "$ONLY_TARGET_EXACT" || -n "$EXCLUDE_TARGET" || -n "$EXCLUDE_TARGET_EXACT" || -n "$ONLY_PATH" || -n "$EXCLUDE_PATH" || -n "$MIN_RECLAIM" || -n "$MIN_FREE" || -n "$MIN_FREE_PATH" || -n "$MIN_AGE_OVERRIDE" || -n "$ACTION_TIMEOUT" || -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" || -n "$TRASH_KEEP_LATEST" \
         || "$NOTIFY_CLI" == true || "$FAIL_FAST_CLI" == true || "$SHOW_MATCHES" == true || "$EXIT_CODE" == true || "$DRY_RUN_EXPLICIT" == true || "$CLEAN_EXPLICIT" == true || "$INTERACTIVE" == true || "$JSON_OUTPUT" == true ]]; then
-    echo -e "${RED}Error: ${hold_flag} cannot be combined with ${hold_other}, --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, --doctor, --exclude-from, --skip-actions, --no-sudo, --only-target, --only-target-exact, --exclude-target, --exclude-target-exact, --only-path, --exclude-path, --min-reclaim, --min-free, --min-free-path, --min-age, --action-timeout, --trash-keep-days, --trash-max-size, --notify, --fail-fast, --show-matches, --exit-code, --dry-run, --clean, --interactive, or --json.${NC}" >&2
+    echo -e "${RED}Error: ${hold_flag} cannot be combined with ${hold_other}, --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, --doctor, --exclude-from, --skip-actions, --no-sudo, --only-target, --only-target-exact, --exclude-target, --exclude-target-exact, --only-path, --exclude-path, --min-reclaim, --min-free, --min-free-path, --min-age, --action-timeout, --trash-keep-days, --trash-max-size, --trash-keep-latest, --notify, --fail-fast, --show-matches, --exit-code, --dry-run, --clean, --interactive, or --json.${NC}" >&2
     exit 1
   fi
 fi
@@ -1022,8 +1043,8 @@ if [[ -n "$EXCLUDE_TARGET_EXACT" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TA
   exit 1
 fi
 
-if [[ -n "$ONLY_PATH" && ( -n "$RESTORE_TARGET" || -n "$PURGE_TARGET" || "$LIST_SESSIONS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true || -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" ) ]]; then
-  echo "Error: --only-path applies only to cleanup runs or --list-targets and cannot be combined with --trash-keep-days or --trash-max-size." >&2
+if [[ -n "$ONLY_PATH" && ( -n "$RESTORE_TARGET" || -n "$PURGE_TARGET" || "$LIST_SESSIONS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true || -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" || -n "$TRASH_KEEP_LATEST" ) ]]; then
+  echo "Error: --only-path applies only to cleanup runs or --list-targets and cannot be combined with --trash-keep-days, --trash-max-size, or --trash-keep-latest." >&2
   exit 1
 fi
 
@@ -1075,6 +1096,11 @@ fi
 
 if [[ -n "$TRASH_MAX_SIZE" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
   echo -e "${RED}Error: --trash-max-size applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
+  exit 1
+fi
+
+if [[ -n "$TRASH_KEEP_LATEST" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
+  echo -e "${RED}Error: --trash-keep-latest applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
   exit 1
 fi
 
@@ -3385,12 +3411,13 @@ purge_quarantine_sessions() {
   return "$purge_status"
 }
 
-# --trash-keep-days and --trash-max-size: retire old or over-budget quarantine
-# sessions at the end of every cleanup run, including one that had nothing to clean,
-# so a skipped day still purges. Age runs first so expired sessions leave before
-# budget sizing counts remaining sessions. A failed purge sets OPERATION_FAILED.
+# --trash-keep-days, --trash-max-size, and --trash-keep-latest: retire old,
+# over-budget, or surplus quarantine sessions at the end of every cleanup run,
+# including one that had nothing to clean, so a skipped day still purges. Age runs
+# first so expired sessions leave before budget sizing counts remaining sessions,
+# then count retention keeps at most the newest N. A failed purge sets OPERATION_FAILED.
 apply_trash_retention() {
-  if [[ -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" ]]; then
+  if [[ -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" || -n "$TRASH_KEEP_LATEST" ]]; then
     local failed=false
     if [[ -n "$TRASH_KEEP_DAYS" ]]; then
       if ! purge_quarantine_sessions "older-than:$TRASH_KEEP_DAYS"; then
@@ -3401,6 +3428,13 @@ apply_trash_retention() {
     fi
     if [[ -n "$TRASH_MAX_SIZE" ]]; then
       if ! purge_quarantine_sessions "max-size:$TRASH_MAX_SIZE"; then
+        failed=true
+        OPERATION_FAILED=true
+        RETENTION_FAILED=true
+      fi
+    fi
+    if [[ -n "$TRASH_KEEP_LATEST" ]]; then
+      if ! purge_quarantine_sessions "keep-latest:$TRASH_KEEP_LATEST"; then
         failed=true
         OPERATION_FAILED=true
         RETENTION_FAILED=true
@@ -3633,8 +3667,9 @@ reset_session_mtime() {
 }
 
 # --hold-session / --release-session (ACTION is hold or release): create or remove
-# the private .hold marker that purge, --trash-keep-days, and --trash-max-size
-# retention honor. The session's mtime is put back, so a hold never changes its age.
+# the private .hold marker that purge, --trash-keep-days, --trash-max-size, and
+# --trash-keep-latest retention honor. The session's mtime is put back, so a hold
+# never changes its age.
 set_session_hold() {
   local action="$1" target="$2" dir="" session_mtime
   local quarantine_base="$HOME/.cache/linux-cleaner/quarantine"
@@ -3658,7 +3693,7 @@ set_session_hold() {
       exit 1
     fi
     reset_session_mtime "$dir" "$session_mtime"
-    echo "${GREEN}Held session $name; purges, --trash-keep-days, and --trash-max-size retention skip it until --release-session $name.${NC}"
+    echo "${GREEN}Held session $name; purges, --trash-keep-days, --trash-max-size, and --trash-keep-latest retention skip it until --release-session $name.${NC}"
     return 0
   fi
 
@@ -5765,6 +5800,7 @@ _collect_scheduler_env_problems() {
   local _excl_tgt_exact="${_sched_vars[LINUX_CLEANER_EXCLUDE_TARGET_EXACT]:-}"
   local _keep="${_sched_vars[LINUX_CLEANER_TRASH_KEEP_DAYS]:-}"
   local _max_size="${_sched_vars[LINUX_CLEANER_TRASH_MAX_SIZE]:-}"
+  local _keep_latest="${_sched_vars[LINUX_CLEANER_TRASH_KEEP_LATEST]:-}"
   local _log="${_sched_vars[LINUX_CLEANER_LOG]:-}"
   local _log_max_size="${_sched_vars[LINUX_CLEANER_LOG_MAX_SIZE]:-}"
   local _min_reclaim="${_sched_vars[LINUX_CLEANER_MIN_RECLAIM]:-}"
@@ -5778,7 +5814,7 @@ _collect_scheduler_env_problems() {
   if [[ -n "$_risk" ]] && ! _risk_to_int_to "" "$_risk"; then
     _out_problems+=("invalid risk")
   fi
-  # The clean run refuses --only-path together with --trash-keep-days or --trash-max-size.
+  # The clean run refuses --only-path together with --trash-keep-days, --trash-max-size, or --trash-keep-latest.
   if [[ -n "$_only" && -n "$_keep" ]]; then
     _out_problems+=("only-path with keep-days")
   fi
@@ -5791,6 +5827,14 @@ _collect_scheduler_env_problems() {
     fi
     if ! parse_size_bytes "$_max_size" >/dev/null 2>&1; then
       _out_problems+=("invalid trash-max-size")
+    fi
+  fi
+  if [[ -n "$_keep_latest" ]]; then
+    if [[ -n "$_only" ]]; then
+      _out_problems+=("only-path with trash-keep-latest")
+    fi
+    if [[ ! "$_keep_latest" =~ ^[0123456789]+$ || -z "${_keep_latest#"${_keep_latest%%[!0]*}"}" ]]; then
+      _out_problems+=("invalid trash-keep-latest")
     fi
   fi
   if [[ -n "$_only" ]] && { [[ "$_only" != /* || "$_only" == *$'\n'* ]] || ! resolve_existing_path "$_only"; }; then
@@ -6027,10 +6071,10 @@ run_doctor() {
 
   # The clean unit reads this env file; trash mode there needs a retention bound.
   # The monitor unit reads monitor.env beside it, under $HOME even when XDG_CONFIG_HOME differs.
-  local timer_env="$HOME/.config/linux-cleaner/env" monitor_env="$HOME/.config/linux-cleaner/monitor.env" env_risk="" env_config="" env_trash="" env_keep="" env_max_size=""
+  local timer_env="$HOME/.config/linux-cleaner/env" monitor_env="$HOME/.config/linux-cleaner/monitor.env" env_risk="" env_config="" env_trash="" env_keep="" env_max_size="" env_keep_latest=""
   local timer_env_source="no env file" timer_deletion=permanent
   local ret_warn=false mon_present=false mon_readable=false mon_status="absent" mon_prob=""
-  local plan_status="ok" plan_has_env=false plan_env_readable=true env_keep_valid=false env_max_size_valid=false
+  local plan_status="ok" plan_has_env=false plan_env_readable=true env_keep_valid=false env_max_size_valid=false env_keep_latest_valid=false
   local -a plan_problem_list=() mon_problems=()
   local -A doc_timer_vars=(
     [LINUX_CLEANER_RISK]=""
@@ -6045,6 +6089,7 @@ run_doctor() {
     [LINUX_CLEANER_TRASH]=""
     [LINUX_CLEANER_TRASH_KEEP_DAYS]=""
     [LINUX_CLEANER_TRASH_MAX_SIZE]=""
+    [LINUX_CLEANER_TRASH_KEEP_LATEST]=""
     [LINUX_CLEANER_LOG]=""
     [LINUX_CLEANER_LOG_MAX_SIZE]=""
     [LINUX_CLEANER_MIN_RECLAIM]=""
@@ -6069,6 +6114,7 @@ run_doctor() {
     [LINUX_CLEANER_TRASH]=""
     [LINUX_CLEANER_TRASH_KEEP_DAYS]=""
     [LINUX_CLEANER_TRASH_MAX_SIZE]=""
+    [LINUX_CLEANER_TRASH_KEEP_LATEST]=""
     [LINUX_CLEANER_LOG]=""
     [LINUX_CLEANER_LOG_MAX_SIZE]=""
     [LINUX_CLEANER_MIN_RECLAIM]=""
@@ -6087,16 +6133,20 @@ run_doctor() {
     env_trash="${doc_timer_vars[LINUX_CLEANER_TRASH]}"
     env_keep="${doc_timer_vars[LINUX_CLEANER_TRASH_KEEP_DAYS]}"
     env_max_size="${doc_timer_vars[LINUX_CLEANER_TRASH_MAX_SIZE]}"
+    env_keep_latest="${doc_timer_vars[LINUX_CLEANER_TRASH_KEEP_LATEST]}"
     if [[ -n "$env_keep" && "$env_keep" =~ ^[0123456789]+$ ]]; then
       env_keep_valid=true
     fi
     if [[ -n "$env_max_size" ]] && parse_size_bytes "$env_max_size" >/dev/null 2>&1; then
       env_max_size_valid=true
     fi
+    if [[ -n "$env_keep_latest" && "$env_keep_latest" =~ ^[0123456789]+$ ]]; then
+      [[ -n "${env_keep_latest#"${env_keep_latest%%[!0]*}"}" ]] && env_keep_latest_valid=true
+    fi
     case "$env_trash" in
       1|true|TRUE|yes|YES)
         timer_deletion=quarantine
-        if [[ "$env_keep_valid" != true && "$env_max_size_valid" != true && "$retention_timer" != enabled ]]; then
+        if [[ "$env_keep_valid" != true && "$env_max_size_valid" != true && "$env_keep_latest_valid" != true && "$retention_timer" != enabled ]]; then
           ret_warn=true
           doc_warnings+=("quarantine retention: $timer_env enables LINUX_CLEANER_TRASH for the daily timer but neither LINUX_CLEANER_TRASH_KEEP_DAYS nor linux-cleaner-retention.timer bounds the quarantine")
           [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: quarantine retention: %s enables LINUX_CLEANER_TRASH for the daily timer but neither LINUX_CLEANER_TRASH_KEEP_DAYS nor linux-cleaner-retention.timer bounds the quarantine\n' "$timer_env"
@@ -6113,8 +6163,9 @@ run_doctor() {
     doc_warnings+=("daily timer plan: env file not readable ($timer_env)")
     [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: daily timer plan: env file not readable (%s)\n' "$timer_env"
   elif [[ "$clean_timer" == enabled ]]; then
-    local plan_level=INFO plan_config="" plan_max_size="" plan_problems="" plan_prob=""
+    local plan_level=INFO plan_config="" plan_max_size="" plan_keep_latest="" plan_problems="" plan_prob=""
     [[ -n "$env_max_size" ]] && plan_max_size=" max-size=$env_max_size"
+    [[ -n "$env_keep_latest" ]] && plan_keep_latest=" keep-latest=$env_keep_latest"
     [[ -n "$env_config" ]] && plan_config=" config=$env_config"
     _collect_scheduler_env_problems doc_timer_vars "$HOME" plan_problem_list
     for plan_prob in "${plan_problem_list[@]}"; do
@@ -6123,9 +6174,9 @@ run_doctor() {
     done
     if [[ "$plan_level" == WARN ]]; then
       plan_status="warn"
-      doc_warnings+=("daily timer plan: risk=${env_risk:-safe} deletion=${timer_deletion} keep-days=${env_keep:-none}${plan_max_size}${plan_config} (${timer_env_source})${plan_problems}")
+      doc_warnings+=("daily timer plan: risk=${env_risk:-safe} deletion=${timer_deletion} keep-days=${env_keep:-none}${plan_max_size}${plan_keep_latest}${plan_config} (${timer_env_source})${plan_problems}")
     fi
-    [[ "$JSON_OUTPUT" == true ]] || printf '%s: daily timer plan: risk=%s deletion=%s keep-days=%s%s%s (%s)%s\n' "$plan_level" "${env_risk:-safe}" "$timer_deletion" "${env_keep:-none}" "$plan_max_size" "$plan_config" "$timer_env_source" "$plan_problems"
+    [[ "$JSON_OUTPUT" == true ]] || printf '%s: daily timer plan: risk=%s deletion=%s keep-days=%s%s%s%s (%s)%s\n' "$plan_level" "${env_risk:-safe}" "$timer_deletion" "${env_keep:-none}" "$plan_max_size" "$plan_keep_latest" "$plan_config" "$timer_env_source" "$plan_problems"
   fi
   if [[ -f "$monitor_env" && -r "$monitor_env" ]]; then
     mon_present=true
@@ -6145,6 +6196,11 @@ run_doctor() {
           mon_status="conflict"
           doc_warnings+=("monitor env: $monitor_env combines LINUX_CLEANER_ONLY_PATH with LINUX_CLEANER_TRASH_MAX_SIZE")
           [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: monitor env: %s combines LINUX_CLEANER_ONLY_PATH with LINUX_CLEANER_TRASH_MAX_SIZE\n' "$monitor_env"
+          ;;
+        "only-path with trash-keep-latest")
+          mon_status="conflict"
+          doc_warnings+=("monitor env: $monitor_env combines LINUX_CLEANER_ONLY_PATH with LINUX_CLEANER_TRASH_KEEP_LATEST")
+          [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: monitor env: %s combines LINUX_CLEANER_ONLY_PATH with LINUX_CLEANER_TRASH_KEEP_LATEST\n' "$monitor_env"
           ;;
         *)
           mon_other_problems+="; $mon_prob"
@@ -6210,18 +6266,19 @@ run_doctor() {
     if [[ "$clean_timer" != enabled ]]; then
       printf '"daily_timer_plan":null,'
     else
-      local plan_read_json="null" plan_has_risk=false plan_has_del=false plan_has_keep=false plan_has_max_size=false plan_has_cfg=false
+      local plan_read_json="null" plan_has_risk=false plan_has_del=false plan_has_keep=false plan_has_max_size=false plan_has_keep_latest=false plan_has_cfg=false
       if [[ "$plan_env_readable" == true ]]; then
         [[ "$plan_has_env" == true ]] && plan_read_json="true"
         plan_has_risk=true
         plan_has_del=true
         [[ -n "$env_keep" ]] && plan_has_keep=true
         [[ -n "$env_max_size" ]] && plan_has_max_size=true
+        [[ -n "$env_keep_latest" ]] && plan_has_keep_latest=true
         [[ -n "$env_config" ]] && plan_has_cfg=true
       else
         plan_read_json="false"
       fi
-      printf '"daily_timer_plan":{"status":"%s","env_file":%s,"readable":%s,"risk":%s,"deletion":%s,"keep_days":%s,"max_size":%s,"config":%s,"problems":[' \
+      printf '"daily_timer_plan":{"status":"%s","env_file":%s,"readable":%s,"risk":%s,"deletion":%s,"keep_days":%s,"max_size":%s,"keep_latest":%s,"config":%s,"problems":[' \
         "$plan_status" \
         "$(_json_str_or_null "$plan_has_env" "$timer_env")" \
         "$plan_read_json" \
@@ -6229,6 +6286,7 @@ run_doctor() {
         "$(_json_str_or_null "$plan_has_del" "$timer_deletion")" \
         "$(_json_str_or_null "$plan_has_keep" "$env_keep")" \
         "$(_json_str_or_null "$plan_has_max_size" "$env_max_size")" \
+        "$(_json_str_or_null "$plan_has_keep_latest" "$env_keep_latest")" \
         "$(_json_str_or_null "$plan_has_cfg" "$env_config")"
       first=true
       for p in "${plan_problem_list[@]}"; do
@@ -6910,6 +6968,7 @@ if [[ "$DRY_RUN" = true ]]; then
     [[ -n "$MIN_AGE_OVERRIDE" ]] && next_args+=(--min-age "$MIN_AGE_OVERRIDE")
     [[ -n "$TRASH_KEEP_DAYS" ]] && next_args+=(--trash-keep-days "$TRASH_KEEP_DAYS")
     [[ -n "$TRASH_MAX_SIZE" ]] && next_args+=(--trash-max-size "$TRASH_MAX_SIZE")
+    [[ -n "$TRASH_KEEP_LATEST" ]] && next_args+=(--trash-keep-latest "$TRASH_KEEP_LATEST")
     [[ "$FAIL_FAST" == true ]] && next_args+=(--fail-fast)
     [[ "$SKIP_ACTIONS" == true ]] && next_args+=(--skip-actions)
     [[ "$NO_SUDO" == true ]] && next_args+=(--no-sudo)
