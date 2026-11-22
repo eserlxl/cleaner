@@ -2863,8 +2863,8 @@ validate_config_file() {
       CFG_TGT_MIN_AGES+=("$min_age")
       CFG_TGT_PROCS+=("$check_procs")
       CFG_TGT_ACTIONS+=("$custom_clean_cmd")
-      CFG_TGT_POLICIES+=("$trash_policy")
     fi
+    CFG_TGT_POLICIES+=("$trash_policy")
     target_count=$((target_count + 1))
   done
 
@@ -2879,7 +2879,6 @@ validate_config_file() {
     CFG_TGT_MIN_AGES=()
     CFG_TGT_PROCS=()
     CFG_TGT_ACTIONS=()
-    CFG_TGT_POLICIES=()
   fi
   _CFG_LAST_TARGET_COUNT="$target_count"
   _CFG_LAST_PROTECT_COUNT="$protect_count"
@@ -6244,6 +6243,26 @@ run_doctor() {
         fi
         ;;
     esac
+  fi
+  if [[ "$clean_timer" == enabled && "$timer_deletion" != quarantine && ( ! -e "$timer_env" || "$plan_has_env" == true ) ]]; then
+    local timer_cfg_path="$cfg_path" _pol=""
+    if [[ -n "$env_config" ]]; then
+      timer_cfg_path="$env_config"
+      [[ "$timer_cfg_path" == /* ]] || timer_cfg_path="$HOME/$timer_cfg_path"
+    fi
+    if [[ "$env_keep_valid" != true && "$env_max_size_valid" != true && "$env_keep_latest_valid" != true && "$retention_timer" != enabled ]] \
+       && [[ -f "$timer_cfg_path" && -r "$timer_cfg_path" ]] \
+       && (
+         CONFIG_FILE="$timer_cfg_path" validate_config_file >/dev/null 2>&1 || exit 1
+         for _pol in "${CFG_TGT_POLICIES[@]}"; do
+           [[ "$_pol" == quarantine ]] && exit 0
+         done
+         exit 1
+       ); then
+      ret_warn=true
+      doc_warnings+=("quarantine retention: daily timer config quarantines rows ($timer_cfg_path) but none of LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, LINUX_CLEANER_TRASH_KEEP_LATEST, or linux-cleaner-retention.timer bounds the quarantine")
+      [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: quarantine retention: daily timer config quarantines rows (%s) but none of LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, LINUX_CLEANER_TRASH_KEEP_LATEST, or linux-cleaner-retention.timer bounds the quarantine\n' "$timer_cfg_path"
+    fi
   fi
   if [[ "$clean_timer" == enabled && -e "$timer_env" && "$timer_env_source" == "no env file" ]]; then
     # systemd's EnvironmentFile=- skips only a missing file, so every timer run fails.

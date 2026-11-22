@@ -56,6 +56,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ### Fixed
 
+- `--doctor` now also emits a `quarantine retention` warning (`WARN: quarantine retention: daily timer config quarantines rows (...) ...`, JSON `quarantine_retention.warn: true`, and exit `1` under `--strict`) when `linux-cleaner-clean.timer` is enabled without `LINUX_CLEANER_TRASH` and the timer's configuration file (`LINUX_CLEANER_CONFIG` resolved against `$HOME`, or the resolved `CONFIG_FILE`) carries any field-8 `quarantine` row while none of `LINUX_CLEANER_TRASH_KEEP_DAYS`, `LINUX_CLEANER_TRASH_MAX_SIZE`, `LINUX_CLEANER_TRASH_KEEP_LATEST`, or `linux-cleaner-retention.timer` bounds quarantine growth.
 - `--restore` no longer treats a payload-less `full` record as already restored (dropping its record and session) when the destination is a symlink or is reached through a symlinked or non-directory ancestor; it reports `conflict` in `--dry-run` text and `--json` and keeps the record.
 - `--doctor` and the manual-run `Daily timer:` note now read `KEY = value` and `KEY =value` lines in `~/.config/linux-cleaner/env` and `monitor.env` the way systemd's `EnvironmentFile=` does, instead of ignoring them and reporting defaults.
 - Aged and exclusion-filtered target sizing now sums `du -sb -0` records in bash, so a file name containing a line feed followed by digits can no longer inflate the planned reclaim total or open `--min-reclaim`, and the sum no longer depends on gawk (mawk read the NUL separator as paragraph mode and counted only the first file).

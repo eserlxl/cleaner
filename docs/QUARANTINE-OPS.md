@@ -25,7 +25,7 @@ this is not a power-loss durability guarantee. An interrupted rewrite can leave 
 
 ## Disk growth primer
 
-A `--trash` run creates a session when it starts quarantining an ordinary target; a session whose every move failed stays behind without payload. An action-only or nothing-to-clean run creates none, so `--restore latest` can select an older session; check `--list-sessions` first. Bound growth: `estimated_disk = sessions × average_session_size`. Pair daily trash with `older-than` retention (see [RUNBOOK.md](../RUNBOOK.md)).
+A `--trash` run (or a permanent-deletion run whose configuration carries any field-8 `TRASH_POLICY=quarantine` row) creates a session when it starts quarantining an ordinary target; a session whose every move failed stays behind without payload. An action-only or nothing-to-clean run creates none, so `--restore latest` can select an older session; check `--list-sessions` first. Bound growth: `estimated_disk = sessions × average_session_size`. Pair daily trash or per-target `quarantine` configs with `older-than`, `max-size`, or `keep-latest` retention (see [RUNBOOK.md](../RUNBOOK.md)); `--doctor` warns (`WARN: quarantine retention: ...`, JSON `quarantine_retention.warn: true`, and exit `1` under `--strict`) whenever `linux-cleaner-clean.timer` is enabled and either `~/.config/linux-cleaner/env` enables `LINUX_CLEANER_TRASH` or the timer's config quarantines rows (`config quarantines rows`) without valid `LINUX_CLEANER_TRASH_KEEP_DAYS`, `LINUX_CLEANER_TRASH_MAX_SIZE`, `LINUX_CLEANER_TRASH_KEEP_LATEST`, or an enabled `linux-cleaner-retention.timer`.
 
 ## Test contract cross-reference
 

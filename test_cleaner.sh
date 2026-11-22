@@ -22206,5 +22206,111 @@ PY
 fi
 echo -e "${GREEN}PASS: --doctor reports held quarantine session count in text and JSON, leaving --strict unaffected.${NC}"
 
+# --doctor warns when the enabled clean timer's config quarantines rows via field 8
+# without a retention bound, even when LINUX_CLEANER_TRASH is not enabled.
+echo -e "\n${BOLD}Test Case: Doctor Quarantine Retention Warning For Field-8 Quarantine Config${NC}"
+setup_mock_env
+doc_tp_env_dir="$MOCK_HOME/.config/linux-cleaner"
+doc_tp_target="$MOCK_HOME/tp_quarantine_dir"
+mkdir -p "$doc_tp_env_dir" "$doc_tp_target"
+doc_tp_q_conf="$TEST_ENV_DIR/doc_tp_quarantine.conf"
+doc_tp_plain_conf="$TEST_ENV_DIR/doc_tp_plain.conf"
+printf 'safe|KeepRow|%s|quarantined row|0|||quarantine\n' "$doc_tp_target" > "$doc_tp_q_conf"
+printf 'safe|PlainRow|%s|plain row|0||\n' "$doc_tp_target" > "$doc_tp_plain_conf"
+doc_tp_ret_state=disabled
+write_doc_tp_systemctl() {
+  cat > "$TEST_ENV_DIR/bin/systemctl" <<DOC_TP_SYSTEMCTL_EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "--user" && "\${2:-}" == "is-enabled" ]]; then
+  case "\${3:-}" in
+    linux-cleaner-clean.timer) echo "enabled"; exit 0 ;;
+    linux-cleaner-retention.timer) echo "$doc_tp_ret_state"; exit 0 ;;
+    linux-cleaner-monitor.timer) echo "disabled"; exit 1 ;;
+  esac
+fi
+exit 1
+DOC_TP_SYSTEMCTL_EOF
+  chmod +x "$TEST_ENV_DIR/bin/systemctl"
+}
+write_doc_tp_systemctl
+
+# 1. Warn without retention bound (text WARN, --strict exit 1, JSON quarantine_retention.warn true).
+printf 'LINUX_CLEANER_CONFIG=%s\n' "$doc_tp_q_conf" > "$doc_tp_env_dir/env"
+doc_tp_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$doc_tp_q_conf" --doctor \
+  < /dev/null > "$TEST_ENV_DIR/doc_tp_warn.log" 2>&1 || doc_tp_ec=$?
+if [[ "$doc_tp_ec" -ne 0 ]] || ! grep -q "config quarantines rows" "$TEST_ENV_DIR/doc_tp_warn.log"; then
+  echo -e "${RED}FAIL: --doctor did not warn when timer config quarantines rows without a retention bound (ec=$doc_tp_ec).${NC}"
+  cat "$TEST_ENV_DIR/doc_tp_warn.log" 2>/dev/null || true
+  exit 1
+fi
+
+doc_tp_strict_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$doc_tp_q_conf" --doctor --strict \
+  < /dev/null > "$TEST_ENV_DIR/doc_tp_strict.log" 2>&1 || doc_tp_strict_ec=$?
+if [[ "$doc_tp_strict_ec" -ne 1 ]]; then
+  echo -e "${RED}FAIL: --doctor --strict did not exit 1 when timer config quarantines rows without a retention bound (ec=$doc_tp_strict_ec).${NC}"
+  cat "$TEST_ENV_DIR/doc_tp_strict.log" 2>/dev/null || true
+  exit 1
+fi
+
+doc_tp_json_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$doc_tp_q_conf" --doctor --json \
+  < /dev/null > "$TEST_ENV_DIR/doc_tp_warn.json" 2>&1 || doc_tp_json_ec=$?
+if [[ "$doc_tp_json_ec" -ne 0 ]] || ! python3 - "$TEST_ENV_DIR/doc_tp_warn.json" <<'PY'; then
+import json, pathlib, sys
+d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert d["quarantine_retention"]["warn"] is True, d["quarantine_retention"]
+assert any("config quarantines rows" in w for w in d["warnings"]), d["warnings"]
+PY
+  echo -e "${RED}FAIL: --doctor --json did not set quarantine_retention.warn=true for field-8 quarantine config (ec=$doc_tp_json_ec).${NC}"
+  cat "$TEST_ENV_DIR/doc_tp_warn.json" 2>/dev/null || true
+  exit 1
+fi
+
+# 2. Cleared by LINUX_CLEANER_TRASH_KEEP_LATEST=3 (and by retention timer).
+printf 'LINUX_CLEANER_CONFIG=%s\nLINUX_CLEANER_TRASH_KEEP_LATEST=3\n' "$doc_tp_q_conf" > "$doc_tp_env_dir/env"
+doc_tp_bound_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$doc_tp_q_conf" --doctor --strict \
+  < /dev/null > "$TEST_ENV_DIR/doc_tp_bound.log" 2>&1 || doc_tp_bound_ec=$?
+if [[ "$doc_tp_bound_ec" -ne 0 ]] || grep -q "quarantine retention" "$TEST_ENV_DIR/doc_tp_bound.log"; then
+  echo -e "${RED}FAIL: LINUX_CLEANER_TRASH_KEEP_LATEST=3 did not clear the field-8 quarantine retention warning (ec=$doc_tp_bound_ec).${NC}"
+  cat "$TEST_ENV_DIR/doc_tp_bound.log" 2>/dev/null || true
+  exit 1
+fi
+
+printf 'LINUX_CLEANER_CONFIG=%s\n' "$doc_tp_q_conf" > "$doc_tp_env_dir/env"
+doc_tp_ret_state=enabled
+write_doc_tp_systemctl
+doc_tp_timer_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$doc_tp_q_conf" --doctor --strict \
+  < /dev/null > "$TEST_ENV_DIR/doc_tp_timer.log" 2>&1 || doc_tp_timer_ec=$?
+if [[ "$doc_tp_timer_ec" -ne 0 ]] || grep -q "quarantine retention" "$TEST_ENV_DIR/doc_tp_timer.log"; then
+  echo -e "${RED}FAIL: enabled retention timer did not clear the field-8 quarantine retention warning (ec=$doc_tp_timer_ec).${NC}"
+  cat "$TEST_ENV_DIR/doc_tp_timer.log" 2>/dev/null || true
+  exit 1
+fi
+doc_tp_ret_state=disabled
+write_doc_tp_systemctl
+
+# 3. No warning for a config without field-8 quarantine rows.
+printf 'LINUX_CLEANER_CONFIG=%s\n' "$doc_tp_plain_conf" > "$doc_tp_env_dir/env"
+doc_tp_plain_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$doc_tp_plain_conf" --doctor --strict \
+  < /dev/null > "$TEST_ENV_DIR/doc_tp_plain.log" 2>&1 || doc_tp_plain_ec=$?
+if [[ "$doc_tp_plain_ec" -ne 0 ]] || grep -q "quarantine retention" "$TEST_ENV_DIR/doc_tp_plain.log"; then
+  echo -e "${RED}FAIL: --doctor warned on a config without field-8 quarantine rows (ec=$doc_tp_plain_ec).${NC}"
+  cat "$TEST_ENV_DIR/doc_tp_plain.log" 2>/dev/null || true
+  exit 1
+fi
+rm -f "$doc_tp_env_dir/env"
+echo -e "${GREEN}PASS: --doctor warns when the timer config quarantines rows without a retention bound.${NC}"
+
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0
