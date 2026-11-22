@@ -833,6 +833,8 @@ when LINUX_CLEANER_EXCLUDE_TARGET contains an empty comma-separated pattern;
 when LINUX_CLEANER_MIN_RECLAIM is not a valid size;
 .B "; invalid max-reclaim"
 when LINUX_CLEANER_MAX_RECLAIM is not a valid size;
+.B "; min-reclaim exceeds max-reclaim"
+when LINUX_CLEANER_MIN_RECLAIM is larger than LINUX_CLEANER_MAX_RECLAIM;
 .B "; invalid min-free"
 when LINUX_CLEANER_MIN_FREE is not a valid size;
 .B "; min-free-path without min-free"

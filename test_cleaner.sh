@@ -20547,6 +20547,13 @@ with tempfile.TemporaryDirectory() as td:
     d_mfp = json.loads(r_mfp.stdout.decode("utf-8"))
     assert d_mfp["daily_timer_plan"]["problems"] == ["min-free-path without min-free"], d_mfp
 
+    # 3b. An inverted min/max reclaim pair is startup-fatal, so --doctor reports it.
+    env_path.write_text("LINUX_CLEANER_MIN_RECLAIM=2G\nLINUX_CLEANER_MAX_RECLAIM=1G\n", encoding="utf-8")
+    r_inv = run_doc("--json")
+    assert r_inv.returncode == 0, r_inv
+    d_inv = json.loads(r_inv.stdout.decode("utf-8"))
+    assert d_inv["daily_timer_plan"]["problems"] == ["min-reclaim exceeds max-reclaim"], d_inv
+
     # 4. Non-ASCII Arabic-Indic digits under tr_TR.UTF-8 fail integer and size checks.
     if has_tr_locale:
         env_path.write_bytes(

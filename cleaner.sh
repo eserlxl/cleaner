@@ -5958,6 +5958,14 @@ _collect_scheduler_env_problems() {
   if [[ -n "$_max_reclaim" ]] && ! parse_size_bytes "$_max_reclaim" >/dev/null 2>&1; then
     _out_problems+=("invalid max-reclaim")
   fi
+  # Startup refuses an inverted pair, so the timer would fail every run.
+  local _min_rc_bytes="" _max_rc_bytes=""
+  if [[ -n "$_min_reclaim" && -n "$_max_reclaim" ]] \
+     && _min_rc_bytes=$(parse_size_bytes "$_min_reclaim" 2>/dev/null) \
+     && _max_rc_bytes=$(parse_size_bytes "$_max_reclaim" 2>/dev/null) \
+     && (( _min_rc_bytes > _max_rc_bytes )); then
+    _out_problems+=("min-reclaim exceeds max-reclaim")
+  fi
   if [[ -n "$_min_free" ]] && ! parse_size_bytes "$_min_free" >/dev/null 2>&1; then
     _out_problems+=("invalid min-free")
   fi
