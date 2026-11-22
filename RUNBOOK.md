@@ -196,7 +196,7 @@ Revert to the daily schedule with `systemctl --user revert linux-cleaner-clean.t
 
 ## Env recipe: JSON monitoring
 
-`LINUX_CLEANER_JSON=1` enables `--json` for cleanup dry-run reclaim summaries, `--restore SESSION --dry-run` restore previews, `--purge-sessions SELECTOR --dry-run` retention previews, `--list-targets` inventories, `--list-sessions` quarantine inventories, the `--report` summary of the last cleanup, `--doctor` readiness checklists, or `--check-config` validation summaries. Examples:
+`LINUX_CLEANER_JSON=1` enables `--json` for cleanup dry-run reclaim summaries, the result object of a mutating `--clean`/`--force` run (not `--interactive`), `--restore SESSION --dry-run` restore previews, `--purge-sessions SELECTOR --dry-run` retention previews, `--list-targets` inventories, `--list-sessions` quarantine inventories, the `--report` summary of the last cleanup, `--doctor` readiness checklists, or `--check-config` validation summaries. Examples:
 
 ```sh
 LINUX_CLEANER_JSON=1 cleaner --dry-run
