@@ -4315,6 +4315,44 @@ else
   exit 1
 fi
 
+# GNU mv copies the whole tree, then removes the source. When that removal fails
+# part-way, the session copy is the only copy of what was already removed, so it
+# must be kept (with a warning), never deleted.
+setup_mock_env
+mkdir -p "$MOCK_HOME/.cache/lost_q_src"
+printf 'only-copy\n' > "$MOCK_HOME/.cache/lost_q_src/gone.txt"
+printf 'still-here\n' > "$MOCK_HOME/.cache/lost_q_src/stays.txt"
+printf 'safe|Lost Target|%s/.cache/lost_q_src|Whole target whose source removal fails part-way|0||\n' "$MOCK_HOME" > "$TEST_ENV_DIR/lost_q.conf"
+cat << 'LOST_MV' > "$TEST_ENV_DIR/bin/mv"
+#!/usr/bin/env bash
+if [[ $# -eq 2 && "$1" != -* && "$2" == *"/.cache/linux-cleaner/quarantine/"*/* ]]; then
+  case "$1" in
+    */.cache/lost_q_src)
+      cp -a -- "$1" "$2"
+      rm -f -- "$1/gone.txt"
+      exit 1
+      ;;
+  esac
+fi
+exec /usr/bin/mv "$@"
+LOST_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+lost_q_ok=true
+run_test_case "Partial Quarantine Copy Kept When Source Lost Files" 1 "lost_q.log" \
+  --config "$TEST_ENV_DIR/lost_q.conf" --clean --force --trash || lost_q_ok=false
+rm -f "$TEST_ENV_DIR/bin/mv"
+lost_q_copy=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -name gone.txt -print -quit 2>/dev/null || true)
+if [[ "$lost_q_ok" == true && -n "$lost_q_copy" ]] \
+   && grep -qx 'only-copy' "$lost_q_copy" \
+   && grep -qF "kept partial quarantine copy" "$TEST_ENV_DIR/lost_q.log" \
+   && [[ -f "$MOCK_HOME/.cache/lost_q_src/stays.txt" ]]; then
+  echo -e "${GREEN}PASS: a failed move whose source already lost files keeps the session copy.${NC}"
+else
+  echo -e "${RED}FAIL: a failed move deleted the only copy of files already removed from the source.${NC}"
+  cat "$TEST_ENV_DIR/lost_q.log" 2>/dev/null || true
+  exit 1
+fi
+
 # A move can succeed immediately before its quarantine.meta append fails. The
 # cleanup must report that failure, and restoring a recorded sibling must not
 # retire the session around the resulting unrecorded payload.

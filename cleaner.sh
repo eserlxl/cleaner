@@ -3475,14 +3475,33 @@ restore_ancestor_conflict() {
   return 1
 }
 
+# True when every entry under DEST (arg 2) still exists at the same relative path
+# under SRC (arg 3), so DEST is a redundant partial copy. Fails closed: an
+# unreadable listing counts as not redundant.
+partial_copy_still_in_source() {
+  local use_sudo="$1" dest="$2" src="$3" entry="" stream_rc="" rel
+  while IFS= read -r -d '' entry; do
+    if [[ -z "$entry" ]]; then
+      IFS= read -r -d '' stream_rc
+      break
+    fi
+    rel="${entry#"$dest"/}"
+    path_present "$use_sudo" "$src/$rel" || return 1
+  done < <(print0_with_status with_sudo "$use_sudo" find "$dest" -mindepth 1 -print0 2>/dev/null)
+  [[ "$stream_rc" == 0 ]]
+}
+
 # Move a whole target into quarantine and record it in quarantine.meta. The
 # record is written ONLY after the move actually succeeded: a record for a file
 # that never moved makes every later --restore of the session fail on a missing
 # source (and keep the session forever), even though nothing was lost.
-# A cross-filesystem mv copies, then removes the source. A copy that stops
-# mid-way leaves a partial tree at the destination and no quarantine.meta line
-# while the source is still in place. That partial tree is removed only when
-# it is an immediate child of this session. The source is never touched.
+# A cross-filesystem mv copies the whole tree, then removes the source. A copy
+# that stops mid-way leaves a partial tree at the destination and no
+# quarantine.meta line while the source is still in place; that partial tree is
+# removed only when it is an immediate child of this session and every entry in
+# it still exists in the source. A failure while removing the source can leave
+# the destination as the only copy of some files, so it is then kept. The source
+# is never touched.
 # Returns non-zero if the move (or the sudo chown that follows it) failed.
 quarantine_move_full() {
   local src="$1" dest="$2" rel="$3" use_sudo="$4" owner_info="$5"
@@ -3510,7 +3529,9 @@ quarantine_move_full() {
       if [[ -n "$dest_leaf" && "$dest_leaf" != */* && "$dest_leaf" != "." \
             && "$dest_leaf" != ".." && "$dest_leaf" != *$'\n'* ]] \
          && path_present "$use_sudo" "$dest"; then
-        if ! with_sudo "$use_sudo" rm -rf -- "$dest"; then
+        if ! partial_copy_still_in_source "$use_sudo" "$dest" "$src"; then
+          echo "${YELLOW}Warning: kept partial quarantine copy '$dest': it holds files no longer present in '$src'.${NC}" >&2
+        elif ! with_sudo "$use_sudo" rm -rf -- "$dest"; then
           echo "${YELLOW}Warning: could not remove partial quarantine copy '$dest'.${NC}" >&2
         fi
       fi
