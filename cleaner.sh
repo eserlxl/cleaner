@@ -2807,6 +2807,43 @@ validate_quarantine_session_name() {
   fi
 }
 
+# Resolve a named quarantine SESSION into OUTVAR after name and existence checks.
+resolve_named_quarantine_session_dir() {
+  local target="$1" outvar="$2"
+  local quarantine_base="$HOME/.cache/linux-cleaner/quarantine"
+  local resolved_dir="$quarantine_base/$target"
+  validate_quarantine_session_name "$target"
+  if [[ -L "$resolved_dir" || ! -d "$resolved_dir" ]]; then
+    echo -e "${RED}Error: Quarantine session directory '$resolved_dir' does not exist.${NC}" >&2
+    exit 1
+  fi
+  printf -v "$outvar" '%s' "$resolved_dir"
+}
+
+# Resolve a quarantine SESSION (latest or named) into OUTVAR, checking the base directory first.
+resolve_quarantine_session_dir() {
+  local target="$1" outvar="$2"
+  local quarantine_base="$HOME/.cache/linux-cleaner/quarantine"
+  local resolved_dir=""
+  if [[ ! -d "$quarantine_base" ]]; then
+    echo -e "${RED}Error: No quarantine directory exists at '$quarantine_base'.${NC}" >&2
+    exit 1
+  fi
+  if [[ "$target" == "latest" ]]; then
+    if ! resolved_dir=$(find "$quarantine_base" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort | tail -n 1); then
+      echo "Error: Failed to enumerate quarantine sessions." >&2
+      exit 1
+    fi
+    if [[ -z "$resolved_dir" ]]; then
+      echo -e "${RED}Error: No quarantined sessions found in '$quarantine_base'.${NC}" >&2
+      exit 1
+    fi
+    printf -v "$outvar" '%s' "$resolved_dir"
+  else
+    resolve_named_quarantine_session_dir "$target" "$outvar"
+  fi
+}
+
 # Any entry named .hold holds the session, whatever its type: purge fails closed.
 session_is_held() {
   [[ -e "$1/.hold" || -L "$1/.hold" ]]
@@ -3243,12 +3280,8 @@ purge_quarantine_sessions() {
     done
   else
     # A named session must be an immediate child of the base.
-    validate_quarantine_session_name "$target"
-    local dir="$quarantine_base/$target"
-    if [[ -L "$dir" || ! -d "$dir" ]]; then
-      echo -e "${RED}Error: Quarantine session directory '$dir' does not exist.${NC}" >&2
-      exit 1
-    fi
+    local dir=""
+    resolve_named_quarantine_session_dir "$target" dir
     targets+=("$dir")
   fi
 
@@ -3544,30 +3577,10 @@ reset_session_mtime() {
 # the private .hold marker that purge, --trash-keep-days, and --trash-max-size
 # retention honor. The session's mtime is put back, so a hold never changes its age.
 set_session_hold() {
-  local action="$1" target="$2" dir session_mtime
+  local action="$1" target="$2" dir="" session_mtime
   local quarantine_base="$HOME/.cache/linux-cleaner/quarantine"
   refuse_symlinked_quarantine "$quarantine_base" || exit 1
-  if [[ ! -d "$quarantine_base" ]]; then
-    echo -e "${RED}Error: No quarantine directory exists at '$quarantine_base'.${NC}" >&2
-    exit 1
-  fi
-  if [[ "$target" == "latest" ]]; then
-    if ! dir=$(find "$quarantine_base" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort | tail -n 1); then
-      echo "Error: Failed to enumerate quarantine sessions." >&2
-      exit 1
-    fi
-    if [[ -z "$dir" ]]; then
-      echo -e "${RED}Error: No quarantined sessions found in '$quarantine_base'.${NC}" >&2
-      exit 1
-    fi
-  else
-    validate_quarantine_session_name "$target"
-    dir="$quarantine_base/$target"
-    if [[ -L "$dir" || ! -d "$dir" ]]; then
-      echo -e "${RED}Error: Quarantine session directory '$dir' does not exist.${NC}" >&2
-      exit 1
-    fi
-  fi
+  resolve_quarantine_session_dir "$target" dir
   local name marker="$dir/.hold"
   name=$(basename "$dir")
   if ! session_mtime=$(stat -c %Y "$dir" 2>/dev/null); then
@@ -3693,34 +3706,9 @@ restore_quarantine() {
   local quarantine_base="$HOME/.cache/linux-cleaner/quarantine"
   refuse_symlinked_quarantine "$quarantine_base" || exit 1
 
-  if [[ ! -d "$quarantine_base" ]]; then
-    echo -e "${RED}Error: No quarantine directory exists at '$quarantine_base'.${NC}" >&2
-    exit 1
-  fi
-  
   local restore_dir=""
-  if [[ "$target" == "latest" ]]; then
-    # Find the latest subdirectory by sorting
-    local latest
-    if ! latest=$(find "$quarantine_base" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort | tail -n 1); then
-      echo "Error: Failed to enumerate quarantine sessions." >&2
-      exit 1
-    fi
-    if [[ -z "$latest" ]]; then
-      echo -e "${RED}Error: No quarantined sessions found in '$quarantine_base'.${NC}" >&2
-      exit 1
-    fi
-    restore_dir="$latest"
-  else
-    # Named session must be an immediate child of the base (same rule as purge).
-    validate_quarantine_session_name "$target"
-    restore_dir="$quarantine_base/$target"
-    if [[ -L "$restore_dir" || ! -d "$restore_dir" ]]; then
-      echo -e "${RED}Error: Quarantine session directory '$restore_dir' does not exist.${NC}" >&2
-      exit 1
-    fi
-  fi
-  
+  resolve_quarantine_session_dir "$target" restore_dir
+
   # A kept session must keep its retention age (older-than reads this mtime).
   local session_mtime=""
   session_mtime=$(stat -c %Y "$restore_dir" 2>/dev/null) || session_mtime=""
