@@ -8189,6 +8189,114 @@ try:
     assert r_conf.returncode == 1 and "conflicting" in r_conf.stderr, r_conf
     assert not (home_conflict / ".config/linux-cleaner/env").exists()
     assert not list((home_conflict / ".config/linux-cleaner").glob("*.tmp*"))
+
+    # 8. --risk, --min-free, --no-sudo, and --notify set their keys in one atomic scaffold:
+    #    the active RISK line is replaced, the commented examples are uncommented, every
+    #    other template line stays byte-identical, and --doctor accepts the result.
+    combo_home = root / "combo-home"
+    combo_home.mkdir()
+    r_combo = run_env(
+        [cleaner_sh, "--init-env", "--trash", "--risk", "MEDIUM", "--min-free", "10G", "--no-sudo", "--notify"],
+        combo_home, xdg=other_xdg,
+    )
+    dest_combo = combo_home / ".config/linux-cleaner/env"
+    assert r_combo.returncode == 0, r_combo
+    assert not (other_xdg / "linux-cleaner/env").exists(), "should ignore XDG_CONFIG_HOME with setting flags"
+    combo_lines = dest_combo.read_text(encoding="utf-8").splitlines()
+    tpl_lines = template_bytes.decode("utf-8").splitlines()
+    expected_lines = []
+    for line in tpl_lines:
+        expected_lines.append({
+            "LINUX_CLEANER_RISK=safe": "LINUX_CLEANER_RISK=medium",
+            "# LINUX_CLEANER_MIN_FREE=10G": "LINUX_CLEANER_MIN_FREE=10G",
+            "# LINUX_CLEANER_NO_SUDO=1": "LINUX_CLEANER_NO_SUDO=1",
+            "# LINUX_CLEANER_NOTIFY=1": "LINUX_CLEANER_NOTIFY=1",
+            "# LINUX_CLEANER_TRASH=1": "LINUX_CLEANER_TRASH=1",
+            "# LINUX_CLEANER_TRASH_KEEP_DAYS=30": "LINUX_CLEANER_TRASH_KEEP_DAYS=30",
+        }.get(line, line))
+    assert combo_lines == expected_lines, [(a, b) for a, b in zip(combo_lines, expected_lines) if a != b] or (len(combo_lines), len(expected_lines))
+    for key in ("LINUX_CLEANER_RISK", "LINUX_CLEANER_MIN_FREE", "LINUX_CLEANER_NO_SUDO", "LINUX_CLEANER_NOTIFY"):
+        assert sum(1 for l in combo_lines if l.lstrip(" \t").startswith(key + "=")) == 1, (key, combo_lines)
+    assert stat.S_IMODE(dest_combo.stat().st_mode) == 0o644, oct(dest_combo.stat().st_mode)
+    assert not list(dest_combo.parent.glob("*.tmp*")), list(dest_combo.parent.iterdir())
+    for needle in ("quarantine enabled", "LINUX_CLEANER_RISK=medium", "LINUX_CLEANER_MIN_FREE=10G",
+                   "LINUX_CLEANER_NO_SUDO=1", "LINUX_CLEANER_NOTIFY=1", "cleaner --doctor"):
+        assert needle in r_combo.stdout, (needle, r_combo.stdout)
+    assert "Warning:" not in r_combo.stderr, r_combo.stderr
+    r_combo_doc = run_env(
+        [cleaner_sh, "--doctor", "--config", str(doc_cfg)], combo_home,
+        extra_env={"PATH": f"{doc_bin}:{test_dir}/bin:" + os.environ.get("PATH", "")},
+    )
+    assert r_combo_doc.returncode == 0, r_combo_doc
+
+    # 8a. Without --trash, a risk above safe warns on stderr that timer deletions stay permanent.
+    risk_home = root / "risk-home"
+    risk_home.mkdir()
+    r_risk = run_env([cleaner_sh, "--init-env", "--risk", "danger"], risk_home)
+    assert r_risk.returncode == 0, r_risk
+    risk_lines = (risk_home / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines()
+    assert "LINUX_CLEANER_RISK=danger" in risk_lines and "LINUX_CLEANER_RISK=safe" not in risk_lines, risk_lines
+    assert "# LINUX_CLEANER_TRASH=1" in risk_lines, risk_lines
+    assert "Warning: LINUX_CLEANER_RISK=danger" in r_risk.stderr, r_risk.stderr
+
+    # 8b. An invalid --risk or --min-free value, or any --min-free-path, is refused before
+    #     anything is created.
+    bad_home = root / "bad-home"
+    bad_home.mkdir()
+    for label, args, needle in [
+        ("bad risk", ["--init-env", "--risk", "extreme"], "Unknown risk level 'extreme'"),
+        ("bad min-free", ["--init-env", "--min-free", "10X"], "--min-free expects a size"),
+        ("min-free-path", ["--init-env", "--min-free", "1G", "--min-free-path", str(root)], "--min-free-path applies only to cleanup runs"),
+        ("min-free-path alone", ["--init-env", "--min-free-path", str(root)], "--min-free-path requires --min-free"),
+    ]:
+        rb = run_env([cleaner_sh] + args, bad_home)
+        assert rb.returncode == 1 and needle in rb.stderr, (label, rb)
+        assert not (bad_home / ".config").exists(), (label, "created .config")
+
+    # 8c. Ambient LINUX_CLEANER_* mirrors neither change bare --init-env nor fail it, even
+    #     when invalid; only the flags decide what is written.
+    amb2_home = root / "ambient2-home"
+    amb2_home.mkdir()
+    amb2_env = {
+        "LINUX_CLEANER_RISK": "bogus",
+        "LINUX_CLEANER_MIN_FREE": "zz",
+        "LINUX_CLEANER_MIN_FREE_PATH": "/nonexistent-min-free-path",
+        "LINUX_CLEANER_NO_SUDO": "1",
+        "LINUX_CLEANER_NOTIFY": "1",
+    }
+    r_amb2 = run_env([cleaner_sh, "--init-env"], amb2_home, extra_env=amb2_env)
+    assert r_amb2.returncode == 0, r_amb2
+    assert (amb2_home / ".config/linux-cleaner/env").read_bytes() == template_bytes
+    amb3_home = root / "ambient3-home"
+    amb3_home.mkdir()
+    r_amb3 = run_env([cleaner_sh, "--init-env", "--notify"], amb3_home, extra_env=amb2_env)
+    assert r_amb3.returncode == 0, r_amb3
+    amb3_lines = (amb3_home / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines()
+    assert "LINUX_CLEANER_NOTIFY=1" in amb3_lines and "LINUX_CLEANER_RISK=safe" in amb3_lines, amb3_lines
+    assert "# LINUX_CLEANER_MIN_FREE=10G" in amb3_lines and "# LINUX_CLEANER_NO_SUDO=1" in amb3_lines, amb3_lines
+
+    # 8d. A template with two active lines for a requested key fails closed; a key the
+    #     template lacks is appended.
+    dup_prefix = root / "dup-prefix"
+    (dup_prefix / "bin").mkdir(parents=True)
+    (dup_prefix / "share/linux-cleaner").mkdir(parents=True)
+    dup_bin = dup_prefix / "bin/cleaner"
+    shutil.copy2(cleaner_sh, dup_bin)
+    dup_bin.chmod(0o755)
+    (dup_prefix / "share/linux-cleaner/linux-cleaner.env.example").write_bytes(
+        b"LINUX_CLEANER_RISK=safe\n# LINUX_CLEANER_NOTIFY=1\nLINUX_CLEANER_RISK=medium\n"
+    )
+    home_dup = root / "home-dup"
+    home_dup.mkdir()
+    r_dup_risk = run_env([str(dup_bin), "--init-env", "--risk", "medium"], home_dup)
+    assert r_dup_risk.returncode == 1 and "conflicting LINUX_CLEANER_RISK" in r_dup_risk.stderr, r_dup_risk
+    assert not (home_dup / ".config/linux-cleaner/env").exists()
+    assert not list((home_dup / ".config/linux-cleaner").glob("*.tmp*"))
+    r_append = run_env([str(dup_bin), "--init-env", "--notify", "--min-free", "0"], home_dup)
+    assert r_append.returncode == 0, r_append
+    assert (home_dup / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines() == [
+        "LINUX_CLEANER_RISK=safe", "LINUX_CLEANER_NOTIFY=1", "LINUX_CLEANER_RISK=medium", "LINUX_CLEANER_MIN_FREE=0",
+    ]
 finally:
     shutil.rmtree(root, ignore_errors=True)
 INIT_ENV_PY
@@ -9793,8 +9901,17 @@ for mx_s in "${mx_subjects[@]}"; do
   for mx_p in "${mx_flags[@]}"; do
     [[ "$mx_p" == "$mx_s" ]] && continue
     mx_ec=0
+    # --init-env accepts --no-sudo, --min-free, and --notify and then writes
+    # HOME/.config/linux-cleaner/env: run those pairs in a fresh throwaway HOME so
+    # MOCK_HOME never gains a timer env file and every pair starts without one.
+    mx_home="$MOCK_HOME"
+    if [[ "$mx_s" == --init-env || "$mx_p" == --init-env ]]; then
+      mx_home="$TEST_ENV_DIR/mx_init_env_home"
+      rm -rf "$mx_home"
+      mkdir -p "$mx_home"
+    fi
     # shellcheck disable=SC2046  # mx_args output is intentionally word-split into flag + value
-    PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" XDG_CONFIG_HOME="$TEST_ENV_DIR/mx_xdg" \
+    PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$mx_home" XDG_CONFIG_HOME="$TEST_ENV_DIR/mx_xdg" \
       "$CLEANER_SH" --config "$TEST_ENV_DIR/test_cleaner.conf" $(mx_args "$mx_s") $(mx_args "$mx_p") \
       < /dev/null > "$TEST_ENV_DIR/mx_pair.log" 2>&1 || mx_ec=$?
     if [[ $mx_ec -ne 0 ]] && grep -qiE 'cannot be combined|applies only to' "$TEST_ENV_DIR/mx_pair.log"; then
@@ -9900,11 +10017,18 @@ do
     check_args=("$check_flag" --check-config)
   fi
   [[ "$check_flag" == --min-free-path ]] && check_args+=(--min-free 1G)
+  # --min-free and --notify also scaffold timer env keys, so --init-env leaves their list.
+  check_expect="applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor)."
+  check_count=nine
+  if [[ "$check_flag" == --min-free || "$check_flag" == --notify ]]; then
+    check_expect="applies only to cleanup runs or --init-env (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, or --doctor)."
+    check_count=eight
+  fi
   if run_test_case "$check_name" 1 "$check_log" "${check_args[@]}"; then
-    if grep -qF "applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor)." "$TEST_ENV_DIR/$check_log"; then
-      echo -e "${GREEN}PASS: $check_flag with --check-config names the nine-mode list.${NC}"
+    if grep -qF "$check_expect" "$TEST_ENV_DIR/$check_log"; then
+      echo -e "${GREEN}PASS: $check_flag with --check-config names the $check_count-mode list.${NC}"
     else
-      echo -e "${RED}FAIL: $check_flag with --check-config omitted the nine-mode list.${NC}"
+      echo -e "${RED}FAIL: $check_flag with --check-config omitted the $check_count-mode list.${NC}"
       cat "$TEST_ENV_DIR/$check_log"
       exit 1
     fi
@@ -21191,17 +21315,17 @@ try:
     r_doc_env = run_cmd("--config", str(cfg), "--doctor", extra_env={"LINUX_CLEANER_NO_SUDO": "1"})
     assert r_doc_env.returncode == 0, r_doc_env
 
-    # 5. CLI --no-sudo rejects incompatible modes cleanly.
+    # 5. CLI --no-sudo rejects incompatible modes cleanly (--init-env accepts it and writes
+    #    LINUX_CLEANER_NO_SUDO=1; see the Init Timer Env File And Guards suite).
     for bad_args, needle in (
-        (["--config", str(cfg), "--no-sudo", "--doctor"], "applies only to cleanup runs or --restore"),
-        (["--config", str(cfg), "--no-sudo", "--check-config"], "applies only to cleanup runs or --restore"),
-        (["--config", str(cfg), "--no-sudo", "--report"], "applies only to cleanup runs or --restore"),
-        (["--config", str(cfg), "--no-sudo", "--report", "--check-health", "60"], "applies only to cleanup runs or --restore"),
-        (["--config", str(cfg), "--no-sudo", "--list-targets"], "applies only to cleanup runs or --restore"),
-        (["--config", str(cfg), "--no-sudo", "--list-sessions"], "applies only to cleanup runs or --restore"),
-        (["--config", str(cfg), "--no-sudo", "--purge-sessions", sess_dir.name], "applies only to cleanup runs or --restore"),
-        (["--config", str(cfg), "--no-sudo", "--init-config"], "applies only to cleanup runs or --restore"),
-        (["--config", str(cfg), "--no-sudo", "--init-env"], "applies only to cleanup runs or --restore"),
+        (["--config", str(cfg), "--no-sudo", "--doctor"], "applies only to cleanup runs, --restore, or --init-env"),
+        (["--config", str(cfg), "--no-sudo", "--check-config"], "applies only to cleanup runs, --restore, or --init-env"),
+        (["--config", str(cfg), "--no-sudo", "--report"], "applies only to cleanup runs, --restore, or --init-env"),
+        (["--config", str(cfg), "--no-sudo", "--report", "--check-health", "60"], "applies only to cleanup runs, --restore, or --init-env"),
+        (["--config", str(cfg), "--no-sudo", "--list-targets"], "applies only to cleanup runs, --restore, or --init-env"),
+        (["--config", str(cfg), "--no-sudo", "--list-sessions"], "applies only to cleanup runs, --restore, or --init-env"),
+        (["--config", str(cfg), "--no-sudo", "--purge-sessions", sess_dir.name], "applies only to cleanup runs, --restore, or --init-env"),
+        (["--config", str(cfg), "--no-sudo", "--init-config"], "applies only to cleanup runs, --restore, or --init-env"),
         (["--config", str(cfg), "--no-sudo", "--hold-session", sess_dir.name], "--no-sudo"),
         (["--config", str(cfg), "--no-sudo", "--release-session", sess_dir.name], "--no-sudo"),
     ):

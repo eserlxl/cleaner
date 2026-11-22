@@ -60,7 +60,7 @@ Options:
   --check-config             Validate the configuration file (supports --json) and exit (no disk analysis).
   --init-config              Copy the active config to your user config path (never overwrites).
   --overlay                  With --init-config: write a minimal include| overlay layered over the active config.
-  --init-env                 Copy the shipped systemd timer env template to ~/.config/linux-cleaner/env (add --trash for 30d quarantine; never overwrites).
+  --init-env                 Copy the shipped systemd timer env template to ~/.config/linux-cleaner/env (add --trash for 30d quarantine, --risk, --min-free, --no-sudo, --notify to set those keys; never overwrites).
   --doctor                   Check the runtime environment a cleanup depends on (read-only; supports --json) and exit.
   --strict                   With --doctor: exit 1 if any diagnostic warning is present.
   --restore SESSION          Restore files from quarantine session (latest or timestamp); --dry-run previews.
@@ -133,6 +133,8 @@ LAST_REPORT_WRITTEN=false
 TRASH_MODE=false
 TRASH_CLI=false
 MAX_RISK="safe"
+# Set by the flag itself, so --init-env writes only what its own flags asked for.
+RISK_CLI=false
 EXCLUDE_PATTERNS=""
 EXCLUDE_FROM=""
 EXCLUDE_FROM_CLI=false
@@ -163,6 +165,8 @@ MAX_RECLAIM_BYTES=0
 MIN_FREE=""
 MIN_FREE_BYTES=0
 MIN_FREE_PATH=""
+MIN_FREE_CLI=false
+MIN_FREE_PATH_CLI=false
 MIN_AGE_OVERRIDE=""
 ACTION_TIMEOUT=""
 TRASH_KEEP_DAYS=""
@@ -479,6 +483,7 @@ while [[ $# -gt 0 ]]; do
       fi
       require_non_option_value "$1" "$2"
       MAX_RISK="$2"
+      RISK_CLI=true
       shift 2
       ;;
     -e|--exclude)
@@ -664,6 +669,7 @@ while [[ $# -gt 0 ]]; do
       fi
       require_non_option_value "$1" "$2"
       MIN_FREE="$2"
+      MIN_FREE_CLI=true
       shift 2
       ;;
     --min-free-path)
@@ -673,6 +679,7 @@ while [[ $# -gt 0 ]]; do
       fi
       require_non_option_value "$1" "$2"
       MIN_FREE_PATH="$2"
+      MIN_FREE_PATH_CLI=true
       shift 2
       ;;
     --min-age)
@@ -816,6 +823,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# --init-env scaffolds only what its own flags ask for: an inherited LINUX_CLEANER_*
+# mirror neither changes the written file nor fails the scaffold. (An inherited
+# LINUX_CLEANER_RISK needs no reset: init_timer_env reads MAX_RISK only under RISK_CLI.)
+if [[ "$INIT_ENV" == true ]]; then
+  [[ "$MIN_FREE_CLI" == true ]] || MIN_FREE=""
+  [[ "$MIN_FREE_PATH_CLI" == true ]] || MIN_FREE_PATH=""
+fi
+
 if [[ -n "$CHECK_HEALTH" ]]; then
   if [[ "$REPORT" != true ]]; then
     echo "Error: --check-health requires --report." >&2
@@ -877,6 +892,19 @@ elif [[ "$HOME" != /* ]]; then
   exit 1
 fi
 USER="${USER:-$(id -un 2>/dev/null || true)}"
+
+# Map ASCII risk level (safe, medium, danger, dangerous) to 1..3 in-process
+# (tr_TR.UTF-8 safe: explicit ASCII brackets avoid dotted/dotless-I collation).
+# Pass an empty destination variable name to validate without assigning.
+# Defined before the --init-env exit, which validates --risk with it.
+_risk_to_int_to() {
+  case "$2" in
+    [sS][aA][fF][eE]) [[ -z "$1" ]] || printf -v "$1" '%s' 1 ;;
+    [mM][eE][dD][iI][uU][mM]) [[ -z "$1" ]] || printf -v "$1" '%s' 2 ;;
+    [dD][aA][nN][gG][eE][rR]|[dD][aA][nN][gG][eE][rR][oO][uU][sS]) [[ -z "$1" ]] || printf -v "$1" '%s' 3 ;;
+    *) return 1 ;;
+  esac
+}
 
 # Parse a human-friendly SIZE token (integer with optional 1024-based K/M/G/T unit)
 # into a byte count on stdout. Returns 1 on bad syntax, 2 on 64-bit overflow.
@@ -1111,8 +1139,8 @@ if [[ "$SKIP_ACTIONS_CLI" == true && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_T
   echo -e "${RED}Error: --skip-actions applies only to cleanup runs or --list-targets (not --restore, --purge-sessions, --list-sessions, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
   exit 1
 fi
-if [[ "$NO_SUDO_CLI" == true && ( -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
-  echo -e "${RED}Error: --no-sudo applies only to cleanup runs or --restore (not --purge-sessions, --list-sessions, --hold-session, --release-session, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
+if [[ "$NO_SUDO_CLI" == true && ( -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$DOCTOR" == true ) ]]; then
+  echo -e "${RED}Error: --no-sudo applies only to cleanup runs, --restore, or --init-env (not --purge-sessions, --list-sessions, --hold-session, --release-session, --list-targets, --check-config, --report, --check-health, --init-config, or --doctor).${NC}" >&2
   exit 1
 fi
 
@@ -1126,10 +1154,13 @@ if [[ -n "$MAX_RECLAIM" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" 
   exit 1
 fi
 
-if [[ ( -n "$MIN_FREE" || -n "$MIN_FREE_PATH" ) && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
-  min_free_flag=--min-free
-  [[ -n "$MIN_FREE_PATH" ]] && min_free_flag=--min-free-path
-  echo -e "${RED}Error: ${min_free_flag} applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
+# --init-env writes LINUX_CLEANER_MIN_FREE but never a path, so --min-free-path stays refused there.
+if [[ -n "$MIN_FREE_PATH" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
+  echo -e "${RED}Error: --min-free-path applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
+  exit 1
+fi
+if [[ -n "$MIN_FREE" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$DOCTOR" == true ) ]]; then
+  echo -e "${RED}Error: --min-free applies only to cleanup runs or --init-env (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, or --doctor).${NC}" >&2
   exit 1
 fi
 
@@ -1158,8 +1189,8 @@ if [[ -n "$TRASH_KEEP_LATEST" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGE
   exit 1
 fi
 
-if [[ "$NOTIFY_CLI" == true && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
-  echo -e "${RED}Error: --notify applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
+if [[ "$NOTIFY_CLI" == true && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$DOCTOR" == true ) ]]; then
+  echo -e "${RED}Error: --notify applies only to cleanup runs or --init-env (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, or --doctor).${NC}" >&2
   exit 1
 fi
 
@@ -1484,6 +1515,40 @@ fi
 # Copy the shipped systemd timer environment template to ~/.config/linux-cleaner/env without overwriting.
 init_timer_env() {
   local dest_parent dest_dir dest src="" candidate tmp
+  # KEY=value settings requested by --risk, --min-free, --no-sudo, and --notify, validated
+  # before anything is created; values are plain tokens (no blanks or quotes) by construction.
+  local -a set_keys=() set_vals=()
+  local risk_int=0 risk_name=""
+  if [[ "$RISK_CLI" == true ]]; then
+    if ! _risk_to_int_to risk_int "$MAX_RISK"; then
+      echo -e "${RED}Error: Unknown risk level '${MAX_RISK}'. Valid levels are: safe, medium, danger.${NC}" >&2
+      return 1
+    fi
+    case "$risk_int" in
+      1) risk_name=safe ;;
+      2) risk_name=medium ;;
+      *) risk_name=danger ;;
+    esac
+    set_keys+=(LINUX_CLEANER_RISK)
+    set_vals+=("$risk_name")
+  fi
+  if [[ "$MIN_FREE_CLI" == true ]]; then
+    if [[ "$MIN_FREE" == *[!0123456789KMGTkmgt]* ]] || ! parse_size_bytes "$MIN_FREE" >/dev/null; then
+      echo -e "${RED}Error: --min-free expects a size such as 500M or 2G, got '${MIN_FREE}'.${NC}" >&2
+      return 1
+    fi
+    set_keys+=(LINUX_CLEANER_MIN_FREE)
+    set_vals+=("$MIN_FREE")
+  fi
+  if [[ "$NO_SUDO_CLI" == true ]]; then
+    set_keys+=(LINUX_CLEANER_NO_SUDO)
+    set_vals+=(1)
+  fi
+  if [[ "$NOTIFY_CLI" == true ]]; then
+    set_keys+=(LINUX_CLEANER_NOTIFY)
+    set_vals+=(1)
+  fi
+
   dest_parent="${HOME%/}/.config"
   dest_dir="$dest_parent/linux-cleaner"
   dest="$dest_dir/env"
@@ -1580,10 +1645,81 @@ init_timer_env() {
     fi
   fi
 
+  local set_summary=""
+  if [[ "${#set_keys[@]}" -gt 0 ]]; then
+    local tmp_set set_rc=0 i set_line
+    tmp_set="$dest.tmp-set.$$"
+    # Two passes over the staged file: the first counts active KEY= lines, the second
+    # replaces the single active line, else uncomments the first "# KEY=" example, else
+    # appends KEY=value. More than one active line for a key fails closed (exit 2).
+    LC_ALL=C awk -v keys="${set_keys[*]}" -v vals="${set_vals[*]}" '
+      BEGIN { n = split(keys, k, " "); split(vals, v, " "); conflict = 0 }
+      NR == FNR {
+        for (i = 1; i <= n; i++) {
+          if ($0 ~ ("^[[:blank:]]*" k[i] "=")) { active[i]++ }
+        }
+        next
+      }
+      FNR == 1 {
+        for (i = 1; i <= n; i++) {
+          if (active[i] > 1) { conflict = 1 }
+        }
+        if (conflict) { exit 2 }
+      }
+      {
+        for (i = 1; i <= n; i++) {
+          if ($0 ~ ("^[[:blank:]]*" k[i] "=")) {
+            print k[i] "=" v[i]
+            done[i] = 1
+            next
+          }
+          if (!active[i] && !done[i] && $0 ~ ("^#[[:blank:]]*" k[i] "=")) {
+            print k[i] "=" v[i]
+            done[i] = 1
+            next
+          }
+        }
+        print
+      }
+      END {
+        if (conflict) { exit 2 }
+        for (i = 1; i <= n; i++) {
+          if (!done[i]) { print k[i] "=" v[i] }
+        }
+      }
+    ' "$tmp" "$tmp" > "$tmp_set" || set_rc=$?
+    if [[ "$set_rc" -ne 0 ]] || ! mv -f -- "$tmp_set" "$tmp"; then
+      rm -f -- "$tmp" "$tmp_set" || true
+      if [[ "$set_rc" -eq 2 ]]; then
+        echo -e "${RED}Error: Timer environment template '$src' has conflicting ${set_keys[*]} settings.${NC}" >&2
+      else
+        echo -e "${RED}Error: Failed to apply timer settings in '$tmp'.${NC}" >&2
+      fi
+      return 1
+    fi
+    for i in "${!set_keys[@]}"; do
+      set_line="${set_keys[$i]}=${set_vals[$i]}"
+      if ! LC_ALL=C grep -qxF -- "$set_line" "$tmp" \
+         || [[ "$(LC_ALL=C grep -cE "^[[:blank:]]*${set_keys[$i]}=" "$tmp")" != 1 ]]; then
+        rm -f -- "$tmp" || true
+        echo -e "${RED}Error: Staged timer environment file failed verification for ${set_line}.${NC}" >&2
+        return 1
+      fi
+      set_summary+="${set_summary:+, }$set_line"
+    done
+  fi
+
   _publish_staged_user_file "$tmp" "$dest" "Timer env file" || return 1
 
-  if [[ "$TRASH_CLI" == true ]]; then
+  if [[ "$risk_int" -gt 1 && "$TRASH_CLI" != true ]]; then
+    echo "Warning: LINUX_CLEANER_RISK=${risk_name} makes the timer's unattended deletion of targets above safe irreversible; set LINUX_CLEANER_TRASH=1 (or scaffold with --trash) to quarantine them instead." >&2
+  fi
+  if [[ "$TRASH_CLI" == true && -n "$set_summary" ]]; then
+    echo "Created $dest from $src with quarantine enabled (LINUX_CLEANER_TRASH=1, LINUX_CLEANER_TRASH_KEEP_DAYS=30) and ${set_summary}; check with: cleaner --doctor"
+  elif [[ "$TRASH_CLI" == true ]]; then
     echo "Created $dest from $src with quarantine enabled (LINUX_CLEANER_TRASH=1, LINUX_CLEANER_TRASH_KEEP_DAYS=30); check with: cleaner --doctor"
+  elif [[ -n "$set_summary" ]]; then
+    echo "Created $dest from $src with ${set_summary}; check with: cleaner --doctor"
   else
     echo "Created $dest from $src; edit it (for example set LINUX_CLEANER_TRASH=1 and LINUX_CLEANER_TRASH_KEEP_DAYS=30), then check with: cleaner --doctor"
   fi
@@ -5724,18 +5860,6 @@ sum_du0_records() {
     [[ "$size" =~ ^[0123456789]+$ ]] && total=$(( total + 10#$size ))
   done
   printf '%s\n' "$total"
-}
-
-# Map ASCII risk level (safe, medium, danger, dangerous) to 1..3 in-process
-# (tr_TR.UTF-8 safe: explicit ASCII brackets avoid dotted/dotless-I collation).
-# Pass an empty destination variable name to validate without assigning.
-_risk_to_int_to() {
-  case "$2" in
-    [sS][aA][fF][eE]) [[ -z "$1" ]] || printf -v "$1" '%s' 1 ;;
-    [mM][eE][dD][iI][uU][mM]) [[ -z "$1" ]] || printf -v "$1" '%s' 2 ;;
-    [dD][aA][nN][gG][eE][rR]|[dD][aA][nN][gG][eE][rR][oO][uU][sS]) [[ -z "$1" ]] || printf -v "$1" '%s' 3 ;;
-    *) return 1 ;;
-  esac
 }
 
 risk_to_int() {
