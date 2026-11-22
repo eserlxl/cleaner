@@ -5053,7 +5053,8 @@ read_systemd_env_file() {
   while IFS= read -r _rs_line || [[ -n "$_rs_line" ]]; do
     trim_to _rs_line "$_rs_line"
     [[ "$_rs_line" == *=* ]] || continue
-    _rs_key="${_rs_line%%=*}"
+    # systemd strips whitespace around '=', so "KEY = value" assigns KEY too.
+    trim_to _rs_key "${_rs_line%%=*}"
     [[ "$_rs_key" =~ ^LINUX_CLEANER_[ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]+$ ]] || continue
     [[ -n "${_rs_out[$_rs_key]+set}" ]] || continue
     unquote_env_value _rs_val "${_rs_line#*=}"

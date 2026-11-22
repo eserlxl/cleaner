@@ -17742,8 +17742,17 @@ if ! run_test_case "Timer Note Embedded Quote Preserved" 0 "envq_timer_note.log"
   cat "$TEST_ENV_DIR/envq_timer_note.log" 2>/dev/null || true
   exit 1
 fi
+# systemd strips whitespace around '=', so "KEY = value" must count as an assignment.
+printf 'LINUX_CLEANER_RISK = medium\n' > "$envq_env_dir/env"
+if ! run_test_case "Timer Note Spaced Assignment" 0 "envq_timer_spaced.log" \
+     --config "$TEST_ENV_DIR/test_cleaner.conf" --dry-run \
+   || ! grep -qxF "Daily timer: enabled risk=medium env=$envq_env_dir/env" "$TEST_ENV_DIR/envq_timer_spaced.log"; then
+  echo -e "${RED}FAIL: print_timer_note ignored a 'KEY = value' EnvironmentFile assignment.${NC}"
+  cat "$TEST_ENV_DIR/envq_timer_spaced.log" 2>/dev/null || true
+  exit 1
+fi
 rm -f "$envq_env_dir/env" "$TEST_ENV_DIR/bin/systemctl"
-echo -e "${GREEN}PASS: systemd EnvironmentFile outer quotes are stripped without corrupting embedded quotes.${NC}"
+echo -e "${GREEN}PASS: systemd EnvironmentFile outer quotes are stripped without corrupting embedded quotes, and spaced assignments are read.${NC}"
 
 echo -e "\n${BOLD}Test Case: Doctor Trailing-Newline XDG_STATE_HOME Preservation${NC}"
 setup_mock_env
