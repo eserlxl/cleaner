@@ -13109,22 +13109,32 @@ setup_mock_env
 xfs_target="$OUTSIDE_DIR/xfs_build"
 mkdir -p "$xfs_target"
 printf 'cross-fs-payload\n' > "$xfs_target/artifact.bin"
+bind_target="$OUTSIDE_DIR/bind_build"
+mkdir -p "$bind_target"
+printf 'bind-mount-payload\n' > "$bind_target/artifact.bin"
 xfs_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
 cat > "$TEST_ENV_DIR/xfs_trash.conf" <<EOF
 safe|XFS Build|$xfs_target|Cross-filesystem build target|0||
+EOF
+cat > "$TEST_ENV_DIR/bind_trash.conf" <<EOF
+safe|Bind Build|$bind_target|Same-device different-mount target|0||
 EOF
 
 cat > "$TEST_ENV_DIR/bin/stat" <<'MOCK_XFS_STAT'
 #!/usr/bin/env bash
 real_stat=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v stat)
-if [[ "${1:-}" == "-c" && "${2:-}" == "%d" ]]; then
+if [[ "${1:-}" == "-c" && ( "${2:-}" == "%d" || "${2:-}" == "%d %m" ) ]]; then
   case "${3:-}" in
     *xfs_build*)
-      echo 999991
+      if [[ "${2:-}" == "%d %m" ]]; then echo "999991 /mnt/xfs"; else echo 999991; fi
+      exit 0
+      ;;
+    *bind_build*)
+      if [[ "${2:-}" == "%d %m" ]]; then echo "999992 /mnt/bind"; else echo 999992; fi
       exit 0
       ;;
     */.cache/linux-cleaner/quarantine*)
-      echo 999992
+      if [[ "${2:-}" == "%d %m" ]]; then echo "999992 /home"; else echo 999992; fi
       exit 0
       ;;
   esac
@@ -13161,6 +13171,20 @@ if ! run_test_case "Trash Cross Filesystem Space Guard" 1 "xfs_trash_low.log" \
   rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df"
   echo -e "${RED}FAIL: cross-filesystem quarantine with 1 B free did not fail cleanly or modified the target/session.${NC}"
   cat "$TEST_ENV_DIR/xfs_trash_low.log" 2>/dev/null || true
+  exit 1
+fi
+
+if ! run_test_case "Trash Cross Mount Same Device Space Guard" 1 "bind_trash_low.log" \
+       --config "$TEST_ENV_DIR/bind_trash.conf" --clean --trash --force \
+   || ! grep -q "Error: Not enough free space to quarantine 'Bind Build' (needs .*, 1 B free); left in place\." "$TEST_ENV_DIR/bind_trash_low.log" \
+   || ! grep -q '^Result: cleaned=0 skipped=0 failed=1 ' "$TEST_ENV_DIR/bind_trash_low.log" \
+   || ! grep -qx 'Failed targets: Bind Build' "$TEST_ENV_DIR/bind_trash_low.log" \
+   || ! grep -qx 'bind-mount-payload' "$bind_target/artifact.bin" \
+   || [[ -n "$(find "$xfs_qbase" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null)" ]] \
+   || [[ -n "$(find "$xfs_qbase" -name quarantine.meta -print -quit 2>/dev/null)" ]]; then
+  rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df"
+  echo -e "${RED}FAIL: cross-mount same-device quarantine with 1 B free did not fail cleanly or modified the target/session.${NC}"
+  cat "$TEST_ENV_DIR/bind_trash_low.log" 2>/dev/null || true
   exit 1
 fi
 
@@ -13215,14 +13239,14 @@ for xfs_restore_type in Full Aged; do
   cat > "$TEST_ENV_DIR/bin/stat" <<'MOCK_XFS_RESTORE_STAT'
 #!/usr/bin/env bash
 real_stat=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v stat)
-if [[ "${1:-}" == "-c" && "${2:-}" == "%d" ]]; then
+if [[ "${1:-}" == "-c" && ( "${2:-}" == "%d" || "${2:-}" == "%d %m" ) ]]; then
   case "${3:-}" in
     */.cache/linux-cleaner/quarantine/*)
-      echo 999991
+      if [[ "${2:-}" == "%d %m" ]]; then echo "999991 /home"; else echo 999991; fi
       exit 0
       ;;
     */outside_dir/xfs_restore*)
-      echo 999992
+      if [[ "${2:-}" == "%d %m" ]]; then echo "999992 /mnt/xfs"; else echo 999992; fi
       exit 0
       ;;
   esac

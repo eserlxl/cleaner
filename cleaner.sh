@@ -3499,18 +3499,22 @@ quarantine_move_full() {
   [[ "$ok" = true ]]
 }
 
-# True unless SRC sits on another filesystem than DEST and is larger than DEST's
-# free space. A same-filesystem move is a rename and needs no room; a
-# cross-filesystem one copies, and running out mid-copy would fill DEST. An
-# empty BYTES sizes SRC only once the devices differ. An unreadable device or
-# free-space figure falls back to trying the move. Sets MOVE_NEED_BYTES and
-# MOVE_AVAIL_BYTES for the caller's message.
+# True unless SRC sits on another filesystem or mount point than DEST and is
+# larger than DEST's free space. A same-mount move is a rename and needs no
+# room; a cross-filesystem or cross-mount one copies, and running out mid-copy
+# would fill DEST. An empty BYTES sizes SRC only once the device or mount point
+# differs. An unreadable device, mount point, or free-space figure falls back
+# to trying the move. Sets MOVE_NEED_BYTES and MOVE_AVAIL_BYTES for the
+# caller's message.
 move_has_room() {
   local src="$1" src_sudo="$2" dest="$3" dest_sudo="$4" bytes="$5"
-  local src_dev dest_dev avail
-  src_dev=$(with_sudo "$src_sudo" stat -c '%d' "$src" 2>/dev/null) || return 0
-  dest_dev=$(with_sudo "$dest_sudo" stat -c '%d' "$dest" 2>/dev/null) || return 0
-  [[ "$src_dev" == "$dest_dev" ]] && return 0
+  local src_stat dest_stat src_dev src_mnt dest_dev dest_mnt avail
+  src_stat=$(with_sudo "$src_sudo" stat -c '%d %m' "$src" 2>/dev/null) || return 0
+  dest_stat=$(with_sudo "$dest_sudo" stat -c '%d %m' "$dest" 2>/dev/null) || return 0
+  read -r src_dev src_mnt <<< "$src_stat"
+  read -r dest_dev dest_mnt <<< "$dest_stat"
+  [[ -n "$src_dev" && -n "$src_mnt" && -n "$dest_dev" && -n "$dest_mnt" ]] || return 0
+  [[ "$src_dev" == "$dest_dev" && "$src_mnt" == "$dest_mnt" ]] && return 0
   if [[ -z "$bytes" ]]; then
     bytes=$({ with_sudo "$src_sudo" du -sb "$src" 2>/dev/null || true; } | awk '{s=$1} END {print s+0}')
   fi
