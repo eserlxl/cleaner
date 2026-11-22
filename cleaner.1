@@ -135,6 +135,11 @@ does not clear it).
 .TP
 .B \-\-yes\-danger
 Bypass the manual confirmation prompt for danger-risk targets.
+A
+.B \-\-json
+cleanup run never shows that prompt: without
+.B \-\-yes\-danger
+it skips each danger target with a note on stderr.
 .TP
 .BR \-t ", " \-\-trash
 Select quarantine instead of permanent deletion (with
@@ -431,6 +436,32 @@ credit free-space deltas; both deltas are clamped at zero. These estimates do no
 physically freed blocks. Interrupted runs include only already-credited work;
 retention purge volume is excluded. Cancelling cleanup before work preserves
 the previous report.
+With a mutating cleanup run
+.RB ( \-\-clean
+or
+.BR \-\-force ;
+.B \-\-interactive
+rejects
+.BR \-\-json ),
+the run cleans as usual, then prints on stdout exactly the object
+.B "cleaner \-\-report \-\-json"
+would print for the report this run saved, including after a skip gate,
+inline retention, or an interruption; exit codes are unchanged.
+Every other line the run would print on stdout (progress, the result block,
+retention output,
+.B Cleanup finished!
+and
+.B Undo:
+lines, action output) goes to stderr instead, and the plan stays in the saved report.
+A danger target without
+.B \-\-yes\-danger
+is skipped with a stderr note instead of prompting.
+.B \-\-clean
+without
+.B \-\-force
+still asks its summary confirmation on stderr; a run that saves no report
+(declined confirmation, refused before cleanup, unwritable state directory)
+prints nothing on stdout.
 With
 .BR \-\-doctor ,
 emit a machine-readable JSON readiness and environment checklist instead of plain text
@@ -1900,6 +1931,12 @@ Valid with dry-run (including
 .BR \-\-restore\ \fISESSION\fP\ \-\-dry\-run
 and
 .BR \-\-purge\-sessions\ \fISELECTOR\fP\ \-\-dry\-run ),
+a mutating cleanup run
+.RB ( \-\-clean
+or
+.BR \-\-force ,
+not
+.BR \-\-interactive ),
 .BR \-\-list\-targets ,
 .BR \-\-list\-sessions ,
 .BR \-\-report ,
@@ -2551,6 +2588,9 @@ Cron-friendly dry-run preview (2 when cleanup would run, 0 when it would skip):
 .TP
 Machine-readable dry-run summary for wrapper scripts:
 .B cleaner \-\-json \-\-dry\-run
+.TP
+Unattended cleanup that prints its own result as one JSON object on stdout:
+.B cleaner \-\-clean \-\-force \-\-json
 .TP
 Preview cleanup for a single config target by name:
 .B cleaner \-\-only\-target "NPM" \-\-dry\-run

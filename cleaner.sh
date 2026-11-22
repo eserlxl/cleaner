@@ -125,6 +125,11 @@ SKIP_ACTIONS_CLI=false
 NO_SUDO=false
 NO_SUDO_CLI=false
 JSON_OUTPUT=false
+# --json on a mutating cleanup run: fd holding the original stdout, set once stdout moves to stderr.
+JSON_RESULT_FD=""
+JSON_RESULT_EMITTED=false
+# Set when this run saved last-report.txt, so the --json result never shows an older run.
+LAST_REPORT_WRITTEN=false
 TRASH_MODE=false
 TRASH_CLI=false
 MAX_RISK="safe"
@@ -318,14 +323,26 @@ journal_error_line() {
 # cleaner.lock fd 9 so spawned notification helpers cannot hold the lock after exit.
 _send_desktop_notification() {
   if command -v timeout >/dev/null 2>&1; then
-    timeout 5 notify-send "$@" >/dev/null 2>&1 9>&- || true
+    timeout 5 notify-send "$@" >/dev/null 2>&1 9>&- 8>&- || true
   else
-    notify-send "$@" >/dev/null 2>&1 9>&- || true
+    notify-send "$@" >/dev/null 2>&1 9>&- 8>&- || true
   fi
+}
+
+# --json on a mutating cleanup run: print the saved report's --report --json object on
+# the kept stdout as the run ends, whatever exit it takes. Once, and only when this run
+# saved a report: an aborted or refused run prints nothing rather than an older run.
+emit_cleanup_run_json() {
+  [[ -n "${JSON_RESULT_FD:-}" && "${LAST_REPORT_WRITTEN:-false}" == true && "${JSON_RESULT_EMITTED:-false}" != true ]] || return 0
+  JSON_RESULT_EMITTED=true
+  declare -F show_last_report >/dev/null 2>&1 || return 0
+  # A subshell: show_last_report exits on a missing report, which must not end this trap.
+  ( show_last_report ) >&"$JSON_RESULT_FD" || true
 }
 
 notify_failed_exit() {
   local status=$?
+  emit_cleanup_run_json
   [[ "$status" -ne 0 ]] || return 0
   [[ "$status" -eq 2 && "${preview_exit_status:-0}" -eq 2 ]] && return "$status"
   # The retention unit runs purge mode; its early exits (lock timeout, bad selector) count too.
@@ -1192,14 +1209,22 @@ fi
 
 if [[ "$JSON_OUTPUT" == true && ( \
       ( ( -n "$RESTORE_TARGET" || -n "$PURGE_TARGET" ) && "$DRY_RUN_EXPLICIT" != true ) || "$INIT_CONFIG" == true || "$INIT_ENV" == true || \
-      ( "$DRY_RUN" != true && "$LIST_TARGETS" != true && "$LIST_SESSIONS" != true && "$REPORT" != true && "$DOCTOR" != true && "$CHECK_CONFIG" != true ) \
+      ( "$DRY_RUN" != true && "$INTERACTIVE" == true && "$LIST_TARGETS" != true && "$LIST_SESSIONS" != true && "$REPORT" != true && "$DOCTOR" != true && "$CHECK_CONFIG" != true ) \
     ) ]]; then
-  echo -e "${RED}Error: --json is valid only with --dry-run (cleanup, --restore, or --purge-sessions preview), --list-targets, --list-sessions, --report, --doctor, or --check-config.${NC}" >&2
+  echo -e "${RED}Error: --json is valid only with a cleanup run (--dry-run preview, or --clean/--force without --interactive), a --restore or --purge-sessions --dry-run preview, --list-targets, --list-sessions, --report, --doctor, or --check-config.${NC}" >&2
   exit 1
 fi
 
 if [[ "$JSON_OUTPUT" == true ]]; then
   QUIET=true
+  # A mutating cleanup run keeps stdout for its one result object: every other stdout
+  # write of the run (progress, result block, retention, helper output) goes to stderr.
+  if [[ "$DRY_RUN" != true && "$LIST_TARGETS" != true && "$LIST_SESSIONS" != true && "$REPORT" != true && "$DOCTOR" != true && "$CHECK_CONFIG" != true ]]; then
+    # A fixed fd (8) so every helper spawn can close it beside fd 9: a long-lived
+    # helper must not hold the caller's result pipe open after this run ends.
+    exec 8>&1 1>&2
+    JSON_RESULT_FD=8
+  fi
 fi
 
 # Print the effective XDG base directory for variable NAME (arg 1), using its
@@ -3516,9 +3541,9 @@ with_sudo() {
   local use_sudo="$1"
   shift
   if [[ "$use_sudo" = true ]]; then
-    sudo "$@" 9>&-
+    sudo "$@" 9>&- 8>&-
   else
-    "$@" 9>&-
+    "$@" 9>&- 8>&-
   fi
 }
 
@@ -4531,7 +4556,7 @@ ensure_sudo() {
   if [[ "$SUDO_AUTH_FAILED" == true ]]; then
     return 1
   fi
-  if sudo -n true 2>/dev/null 9>&-; then
+  if sudo -n true 2>/dev/null 9>&- 8>&-; then
     return 0
   fi
   if [[ ! -t 0 ]]; then
@@ -4539,7 +4564,7 @@ ensure_sudo() {
     return 1
   fi
   echo -e "${YELLOW}Target(s) require root privileges. Please authenticate for sudo:${NC}"
-  if ! sudo -v 9>&-; then
+  if ! sudo -v 9>&- 8>&-; then
     SUDO_AUTH_FAILED=true
     return 1
   fi
@@ -5512,6 +5537,7 @@ write_last_report_file() {
     echo "Warning: could not save the cleanup report." >&2
     return 0
   fi
+  LAST_REPORT_WRITTEN=true
 }
 
 # Every cleanup exit records its outcome in both the saved report and the metrics file.
@@ -5699,7 +5725,7 @@ now_us() {
 run_action() {
   ACTION_TIMED_OUT=false
   if [[ -z "$ACTION_TIMEOUT" || "$ACTION_TIMEOUT" == 0 ]]; then
-    "$@" 9>&-
+    "$@" 9>&- 8>&-
     return
   fi
   local rc=0 started elapsed_us elapsed_s
@@ -5707,7 +5733,7 @@ run_action() {
   local -a timeout_mode=()
   # On a terminal, stay in its process group so Ctrl-C still reaches the action.
   [[ -t 0 ]] && timeout_mode=(--foreground)
-  timeout "${timeout_mode[@]}" --kill-after=10 "$ACTION_TIMEOUT" "$@" 9>&- || rc=$?
+  timeout "${timeout_mode[@]}" --kill-after=10 "$ACTION_TIMEOUT" "$@" 9>&- 8>&- || rc=$?
   # 124/137 also come from an action's own status or an unrelated SIGKILL (OOM).
   # Microseconds: whole SECONDS ticks would call a 0.6 s exit a 1 s timeout.
   # Compare whole elapsed seconds as decimal text so large ACTION_TIMEOUT values
@@ -7033,6 +7059,9 @@ if [[ "$JSON_OUTPUT" != true ]]; then
     printf '%s\n\n' "$PLAN_REPORT_TEXT"
   fi
   print_timer_note
+elif [[ -n "$JSON_RESULT_FD" ]]; then
+  # Not shown, but saved: the report (and so the --json result) keeps the plan.
+  PLAN_REPORT_TEXT=$(print_plan_report)
 fi
 
 # Whether any analyzed target is cleanable (user-level prune rows count even at 0 B).
@@ -7073,7 +7102,7 @@ if [[ "$EXIT_CODE" == true && "$preview_would_skip" == null ]]; then
   preview_exit_status=2
 fi
 
-if [[ "$JSON_OUTPUT" == true ]]; then
+if [[ "$JSON_OUTPUT" == true && -z "$JSON_RESULT_FD" ]]; then
   emit_dry_run_json
   exit "$preview_exit_status"
 fi
@@ -7294,6 +7323,12 @@ for i in "${!parsed_names[@]}"; do
   danger_prompted=false
   _danger_risk=0
   _risk_to_int_to _danger_risk "$risk_level" || _danger_risk=0
+  if [[ "$_danger_risk" -eq 3 && "$YES_DANGER" != true && -n "$JSON_RESULT_FD" ]]; then
+    # --json never prompts mid-run: without --yes-danger the danger target is skipped.
+    printf "  Skipping danger target '%s' (%s): --json does not prompt; add --yes-danger to clean it.\n" "$name" "$path" >&2
+    result_skipped=$((result_skipped + 1))
+    continue
+  fi
   if [[ "$_danger_risk" -eq 3 && "$YES_DANGER" != true ]]; then
     # printf %s: a backslash in NAME or path must not rewrite or cut the prompt.
     printf "%bDanger target '%s' (%s) requires explicit confirmation. Clean anyway? [y/N]: %b" "$RED" "$name" "$path" "$NC"

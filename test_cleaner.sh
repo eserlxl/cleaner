@@ -5613,15 +5613,15 @@ with tempfile.TemporaryDirectory(prefix="cleaner-restore-exact-", dir="/tmp") as
     assert not (home / "relative-cache").exists() and (relative_session / "payload").is_file()
 RESTORE_EXACT_PY
 
-echo -e "\n${BOLD}Test Case: LINUX_CLEANER_JSON Requires Dry Run${NC}"
+echo -e "\n${BOLD}Test Case: LINUX_CLEANER_JSON Refuses Interactive Cleanup${NC}"
 LINUX_CLEANER_JSON=1 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
-  "$CLEANER_SH" --config "$TEST_ENV_DIR/test_cleaner.conf" --force --clean \
-  > "$TEST_ENV_DIR/json_env_nodry.log" 2>&1 || json_env_ec=$?
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/test_cleaner.conf" --interactive \
+  < /dev/null > "$TEST_ENV_DIR/json_env_nodry.log" 2>&1 || json_env_ec=$?
 if [[ ${json_env_ec:-0} -ne 0 ]] \
-   && grep -q "json is valid only with --dry-run" "$TEST_ENV_DIR/json_env_nodry.log"; then
-  echo -e "${GREEN}PASS: LINUX_CLEANER_JSON without dry-run is rejected.${NC}"
+   && grep -q "json is valid only with a cleanup run (--dry-run preview, or --clean/--force without --interactive)" "$TEST_ENV_DIR/json_env_nodry.log"; then
+  echo -e "${GREEN}PASS: LINUX_CLEANER_JSON on an --interactive cleanup is rejected.${NC}"
 else
-  echo -e "${RED}FAIL: LINUX_CLEANER_JSON enabled JSON on a non-dry-run run (ec=${json_env_ec:-0}).${NC}"
+  echo -e "${RED}FAIL: LINUX_CLEANER_JSON enabled JSON on an --interactive cleanup (ec=${json_env_ec:-0}).${NC}"
   cat "$TEST_ENV_DIR/json_env_nodry.log"
   exit 1
 fi
@@ -6628,16 +6628,117 @@ else
   exit 1
 fi
 
-if run_test_case "JSON Requires Dry Run" 1 "json_nodry.log" \
-     --config "$TEST_ENV_DIR/test_cleaner.conf" --json --force; then
-  if grep -q "json is valid only with --dry-run" "$TEST_ENV_DIR/json_nodry.log"; then
-    echo -e "${GREEN}PASS: --json without --dry-run is rejected.${NC}"
+if run_test_case "JSON Refuses Interactive Cleanup" 1 "json_nodry.log" \
+     --config "$TEST_ENV_DIR/test_cleaner.conf" --json --interactive; then
+  if grep -q "json is valid only with a cleanup run (--dry-run preview, or --clean/--force without --interactive)" "$TEST_ENV_DIR/json_nodry.log"; then
+    echo -e "${GREEN}PASS: --json with --interactive is rejected.${NC}"
   else
-    echo -e "${RED}FAIL: --json without --dry-run was not rejected.${NC}"
+    echo -e "${RED}FAIL: --json with --interactive was not rejected.${NC}"
     cat "$TEST_ENV_DIR/json_nodry.log"
     exit 1
   fi
 else
+  exit 1
+fi
+
+# --json on a mutating cleanup run: stdout carries only the run's own --report --json
+# object, danger targets are skipped instead of prompting, and --interactive stays refused.
+echo -e "\n${BOLD}Test Case: JSON Mutating Cleanup Run${NC}"
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'JSON_CLEAN_RUN_PY'; then
+import json, os, pathlib, shutil, subprocess, sys
+
+cleaner, test_env = sys.argv[1:]
+root = pathlib.Path(test_env) / "json_clean_run"
+shutil.rmtree(root, ignore_errors=True)
+home, state = root / "home", root / "state"
+safe_dir, danger_dir = home / ".cache/jsafe", home / ".cache/jdanger"
+conf = root / "c.conf"
+root.mkdir(parents=True)
+conf.write_text(f"safe|JSafe|{safe_dir}|safe fixture|0||\ndanger|JDanger|{danger_dir}|danger fixture|0||\n", encoding="utf-8")
+env = {k: v for k, v in os.environ.items() if not k.startswith(("LINUX_CLEANER_", "XDG_", "JOURNAL_STREAM"))}
+env.update(HOME=str(home), XDG_STATE_HOME=str(state))
+
+
+def fill():
+    for d in (safe_dir, danger_dir):
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "payload").write_text("payload\n", encoding="utf-8")
+
+
+def run(args, extra=None, stdin=subprocess.DEVNULL, data=None):
+    kw = {"input": data} if data is not None else {"stdin": stdin}
+    return subprocess.run(["bash", cleaner, "--config", str(conf), *args], env=env | (extra or {}),
+                          capture_output=True, text=True, timeout=60, **kw)
+
+
+def report():
+    rep = run(["--report", "--json"])
+    assert rep.returncode == 0 and rep.stderr == "", rep
+    return rep.stdout
+
+
+# Danger row without --yes-danger: skipped with a stderr note, never prompted.
+fill()
+res = run(["--clean", "--force", "--risk", "danger", "--json"])
+assert res.returncode == 0, res
+assert res.stdout.count("\n") == 1 and res.stdout.endswith("}\n"), res
+data = json.loads(res.stdout)
+assert res.stdout == report(), (res.stdout, report())
+assert data["result"] == "completed" and data["cleaned"] == 1 and data["skipped"] == 1 and data["failed"] == 0, data
+assert data["permanent_bytes"] > 0 and data["quarantine_session"] is None, data
+assert not safe_dir.exists() and (danger_dir / "payload").is_file(), "danger target cleaned without --yes-danger"
+assert "Skipping danger target 'JDanger'" in res.stderr and "add --yes-danger" in res.stderr, res.stderr
+assert "Clean anyway?" not in res.stderr + res.stdout, res
+# Human lines moved to stderr instead of being lost or mixed into stdout.
+assert "Result: cleaned=1 skipped=1 failed=0" in res.stderr and "Cleanup finished!" in res.stderr, res.stderr
+# The saved report keeps the plan, as a text run's does, though --json never shows it.
+saved = (state / "linux-cleaner/last-report.txt").read_text(encoding="utf-8")
+assert "\nPlan: mode=clean risk=danger " in saved and "Plan: mode=" not in res.stderr, saved
+
+# --yes-danger cleans it; the env mirror enables the same result object.
+fill()
+res = run(["--force", "--risk", "danger", "--yes-danger"], {"LINUX_CLEANER_JSON": "1"})
+assert res.returncode == 0 and res.stdout == report(), res
+assert json.loads(res.stdout)["cleaned"] == 2 and not danger_dir.exists(), res
+
+# Quarantine with inline retention: still one object, retention outcome included.
+fill()
+res = run(["--force", "--trash", "--trash-keep-latest", "1", "--json"])
+assert res.returncode == 0 and res.stdout == report(), res
+data = json.loads(res.stdout)
+assert data["retention_failed"] is False and data["quarantined_bytes"] > 0, data
+assert data["quarantine_session"] and pathlib.Path(data["quarantine_session"]).is_dir(), data
+assert "Retention failed: false" in res.stderr, res.stderr
+
+# A skip gate still saves and prints its own result.
+res = run(["--force", "--json"])
+assert res.returncode == 0 and json.loads(res.stdout)["result"] == "nothing_to_clean" and res.stdout == report(), res
+
+# A declined --clean summary saves nothing, so stdout stays empty (no older run's object).
+fill()
+before = report()
+res = run(["--clean", "--json"], data="n\n")
+assert res.returncode == 0 and res.stdout == "" and "Cleanup aborted." in res.stderr, res
+assert (safe_dir / "payload").is_file() and report() == before, "declined run changed data or the report"
+
+# --interactive stays refused before any mutation; --interactive --dry-run stays a preview.
+for args, extra in ((["--interactive", "--json"], {}), (["--interactive"], {"LINUX_CLEANER_JSON": "1"})):
+    res = run(args, extra)
+    assert res.returncode == 1 and res.stdout == "" and "json is valid only with a cleanup run" in res.stderr, (args, res)
+assert (safe_dir / "payload").is_file() and report() == before, "refused run changed data or the report"
+res = run(["--interactive", "--dry-run", "--json"])
+assert res.returncode == 0 and "total_reclaimable_bytes" in json.loads(res.stdout), res
+assert (safe_dir / "payload").is_file(), "preview mutated data"
+
+# Without --json the text run is unchanged: human result on stdout.
+res = run(["--force"])
+assert res.returncode == 0 and "Cleanup finished!" in res.stdout and "Result: cleaned=1" in res.stdout, res
+assert not res.stdout.lstrip().startswith("{"), res
+
+shutil.rmtree(root)
+print("PASS: --json on a mutating cleanup prints only that run's --report --json object", flush=True)
+JSON_CLEAN_RUN_PY
+  echo -e "${RED}FAIL: JSON Mutating Cleanup Run failed.${NC}"
   exit 1
 fi
 
@@ -22351,6 +22452,33 @@ if [[ "$doc_tp_rel_ec" -ne 0 ]] || ! grep -q "config quarantines rows ($MOCK_HOM
 fi
 rm -f "$doc_tp_env_dir/env"
 echo -e "${GREEN}PASS: --doctor warns when the timer config quarantines rows without a retention bound.${NC}"
+
+# A long-lived helper must not hold the --json result pipe open after the run ends.
+echo -e "\n${BOLD}Test Case: JSON Result Pipe Not Held By Helpers${NC}"
+setup_mock_env
+mkdir -p "$MOCK_HOME/.cache/json_fd_t"
+printf 'x\n' > "$MOCK_HOME/.cache/json_fd_t/f"
+printf 'safe|JSON FD|%s/.cache/json_fd_t|json fd test|0||\n' "$MOCK_HOME" > "$TEST_ENV_DIR/json_fd.conf"
+cat > "$TEST_ENV_DIR/bin/notify-send" <<JSON_FD_NOTIFY
+#!/usr/bin/env bash
+sleep 20 </dev/null >/dev/null 2>&1 &
+echo \$! > "$TEST_ENV_DIR/json_fd.pid"
+exit 0
+JSON_FD_NOTIFY
+chmod +x "$TEST_ENV_DIR/bin/notify-send"
+json_fd_start=$(date +%s)
+json_fd_out=$(PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" timeout 15 "$CLEANER_SH" \
+  --config "$TEST_ENV_DIR/json_fd.conf" --clean --force --json --notify </dev/null 2>/dev/null) || true
+json_fd_elapsed=$(( $(date +%s) - json_fd_start ))
+rm -f "$TEST_ENV_DIR/bin/notify-send"
+[[ -s "$TEST_ENV_DIR/json_fd.pid" ]] && kill "$(cat "$TEST_ENV_DIR/json_fd.pid")" 2>/dev/null || true
+if [[ "$json_fd_elapsed" -ge 10 ]] \
+   || ! python3 -c 'import json,sys; json.loads(sys.argv[1])' "$json_fd_out" 2>/dev/null; then
+  echo -e "${RED}FAIL: --json result pipe stayed open behind a helper (${json_fd_elapsed}s) or was not one JSON object.${NC}"
+  printf '%s\n' "$json_fd_out"
+  exit 1
+fi
+echo -e "${GREEN}PASS: a --json cleanup run closes its result pipe even when a helper outlives it.${NC}"
 
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0
