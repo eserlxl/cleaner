@@ -92,6 +92,11 @@ EOF
 #!/usr/bin/env bash
 # Mock sudo command
 
+# Optional call log, so a test can prove whether sudo was invoked (including -n / -v probes).
+if [[ -n "${MOCK_SUDO_LOG:-}" ]]; then
+  printf '%s\n' "$*" >> "$MOCK_SUDO_LOG"
+fi
+
 # Handle flags
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -108,11 +113,6 @@ done
 # cleaner reaches it through its sudo branch.
 if [[ -n "${MOCK_SUDO_UNLOCK_PATH:-}" && "${1:-}" == "find" ]]; then
   chmod u+rwx "$MOCK_SUDO_UNLOCK_PATH"
-fi
-
-# Optional call log, so a test can prove a command was routed through sudo.
-if [[ -n "${MOCK_SUDO_LOG:-}" ]]; then
-  printf '%s\n' "$*" >> "$MOCK_SUDO_LOG"
 fi
 
 exec "$@"
@@ -22528,6 +22528,53 @@ if [[ "$json_fd_elapsed" -ge 10 ]] \
   exit 1
 fi
 echo -e "${GREEN}PASS: a --json cleanup run closes its result pipe even when a helper outlives it.${NC}"
+
+# A root-owned danger row that --json will skip without --yes-danger must not call ensure_sudo.
+echo -e "\n${BOLD}Test Case: JSON Danger Skip Does Not Invoke Sudo${NC}"
+setup_mock_env
+json_sudo_parent="$OUTSIDE_DIR/json_sudo_danger_parent"
+json_sudo_danger="$json_sudo_parent/danger_target"
+mkdir -p "$json_sudo_danger"
+printf 'danger payload\n' > "$json_sudo_danger/payload"
+chmod 555 "$json_sudo_parent"
+printf 'danger|Root Danger Target|%s|root-owned danger target|0||\n' "$json_sudo_danger" > "$TEST_ENV_DIR/json_sudo_danger.conf"
+export MOCK_SUDO_LOG="$TEST_ENV_DIR/json_sudo_danger.calls"
+: > "$MOCK_SUDO_LOG"
+json_sudo_ec=0
+json_sudo_stdout=$(PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$TEST_ENV_DIR/json_sudo_danger.conf" --force --json --risk danger \
+  </dev/null 2>"$TEST_ENV_DIR/json_sudo_danger.err") || json_sudo_ec=$?
+if [[ "$json_sudo_ec" -ne 0 ]] \
+   || [[ -s "$MOCK_SUDO_LOG" ]] \
+   || [[ ! -f "$json_sudo_danger/payload" ]] \
+   || ! grep -qF "Skipping danger target 'Root Danger Target' ($json_sudo_danger): --json does not prompt; add --yes-danger to clean it." "$TEST_ENV_DIR/json_sudo_danger.err" \
+   || ! python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["result"]=="completed" and d["cleaned"]==0 and d["skipped"]==1 and d["failed"]==0, d' "$json_sudo_stdout"; then
+  unset MOCK_SUDO_LOG
+  chmod 755 "$json_sudo_parent" 2>/dev/null || true
+  echo -e "${RED}FAIL: --force --json --risk danger invoked sudo or failed to skip the root danger target (ec=$json_sudo_ec).${NC}"
+  cat "$MOCK_SUDO_LOG" "$TEST_ENV_DIR/json_sudo_danger.err" 2>/dev/null || true
+  printf '%s\n' "$json_sudo_stdout"
+  exit 1
+fi
+: > "$MOCK_SUDO_LOG"
+export MOCK_SUDO_LOG="$TEST_ENV_DIR/json_sudo_danger.calls"
+json_sudo_yes_ec=0
+json_sudo_yes_stdout=$(PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$TEST_ENV_DIR/json_sudo_danger.conf" --force --json --risk danger --yes-danger \
+  </dev/null 2>"$TEST_ENV_DIR/json_sudo_danger_yes.err") || json_sudo_yes_ec=$?
+unset MOCK_SUDO_LOG
+chmod 755 "$json_sudo_parent" 2>/dev/null || true
+# The mock sudo cannot really elevate, so the removal itself may fail; what matters
+# is that --yes-danger takes the sudo path instead of the --json danger skip.
+if [[ ! -s "$TEST_ENV_DIR/json_sudo_danger.calls" ]] \
+   || grep -qF "Skipping danger target 'Root Danger Target'" "$TEST_ENV_DIR/json_sudo_danger_yes.err" \
+   || ! python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["skipped"]==0, d' "$json_sudo_yes_stdout"; then
+  echo -e "${RED}FAIL: --force --json --risk danger --yes-danger did not take the sudo path for the root danger target (ec=$json_sudo_yes_ec).${NC}"
+  cat "$TEST_ENV_DIR/json_sudo_danger.calls" "$TEST_ENV_DIR/json_sudo_danger_yes.err" 2>/dev/null || true
+  printf '%s\n' "$json_sudo_yes_stdout"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --force --json skips a root-requiring danger target without calling sudo, and takes the sudo path when --yes-danger is given.${NC}"
 
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0

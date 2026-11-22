@@ -6973,7 +6973,9 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
           fi
           if [[ "$requires_sudo" == true ]]; then
             if [[ "$DRY_RUN" = false ]]; then
-              if ensure_sudo; then
+              if [[ "$target_risk_int" -eq 3 && "$YES_DANGER" != true && -n "$JSON_RESULT_FD" ]]; then
+                use_sudo=false
+              elif ensure_sudo; then
                 use_sudo=true
               else
                 root_unavailable=true
