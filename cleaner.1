@@ -72,6 +72,7 @@ a non-default or environment-overridden
 .BR \-\-exclude\-from ,
 .BR \-\-only\-target ,
 .BR \-\-only\-target\-exact ,
+.BR \-\-retry\-failed ,
 .BR \-\-exclude\-target ,
 .BR \-\-exclude\-target\-exact ,
 .BR \-\-only\-path ,
@@ -578,6 +579,7 @@ Cannot be combined with
 .BR \-\-exclude\-from ,
 .BR \-\-only\-target ,
 .BR \-\-only\-target\-exact ,
+.BR \-\-retry\-failed ,
 .BR \-\-exclude\-target ,
 .BR \-\-exclude\-target\-exact ,
 .BR \-\-only\-path ,
@@ -669,6 +671,7 @@ List targets defined in the configuration file
 without analyzing disk usage or modifying anything. NAME selection with
 .BR \-\-only\-target ,
 .BR \-\-only\-target\-exact ,
+.BR \-\-retry\-failed ,
 .BR \-\-exclude\-target ,
 and
 .BR \-\-exclude\-target\-exact
@@ -737,6 +740,7 @@ combined with
 .BR \-\-exclude\-from ,
 .BR \-\-only\-target ,
 .BR \-\-only\-target\-exact ,
+.BR \-\-retry\-failed ,
 .BR \-\-exclude\-target ,
 .BR \-\-exclude\-target\-exact ,
 .BR \-\-only\-path ,
@@ -878,6 +882,7 @@ Cannot be combined with
 .BR \-\-exclude\-from ,
 .BR \-\-only\-target ,
 .BR \-\-only\-target\-exact ,
+.BR \-\-retry\-failed ,
 .BR \-\-exclude\-target ,
 .BR \-\-exclude\-target\-exact ,
 .BR \-\-only\-path ,
@@ -1047,6 +1052,7 @@ emit a machine-readable JSON summary instead of plain text. Cannot be combined w
 .BR \-\-exclude\-from ,
 .BR \-\-only\-target ,
 .BR \-\-only\-target\-exact ,
+.BR \-\-retry\-failed ,
 .BR \-\-exclude\-target ,
 .BR \-\-exclude\-target\-exact ,
 .BR \-\-only\-path ,
@@ -1155,6 +1161,7 @@ may be a comma-separated list: a target matches when its
 contains any listed substring, and empty entries are rejected). Other targets are skipped. Exits 1 if no target name matches.
 Cannot be combined with
 .BR \-\-only\-target\-exact ,
+.BR \-\-retry\-failed ,
 .BR \-\-restore ,
 .BR \-\-purge\-sessions ,
 .BR \-\-list\-sessions ,
@@ -1181,6 +1188,41 @@ and
 Other targets are skipped. Exits 1 if no target name matches.
 Cannot be combined with
 .BR \-\-only\-target ,
+.BR \-\-retry\-failed ,
+.BR \-\-restore ,
+.BR \-\-purge\-sessions ,
+.BR \-\-list\-sessions ,
+.BR \-\-hold\-session ,
+.BR \-\-release\-session ,
+.BR \-\-check\-config ,
+.BR \-\-report ,
+.BR \-\-check\-health ,
+.BR \-\-init\-config ,
+.BR \-\-init\-env ,
+or
+.BR \-\-doctor .
+.TP
+.B \-\-retry\-failed
+Used with cleanup or configured-target inventory: process only config targets whose
+.B NAME
+is recorded as failed in the saved cleanup report
+.RI ( last\-report.txt
+under the state directory; reading exact
+.B "Failed target: " \fINAME\fR
+lines, or falling back to comma-separated
+.B "Failed targets:"
+entries on legacy reports; set by a truthy
+.BR LINUX_CLEANER_RETRY_FAILED ).
+Refuses symlinked, missing, or unreadable report paths, reports with zero recorded
+failed targets, or any recorded failed target
+.B NAME
+that does not match at least one active configuration row with exit 1, and replays
+.B \-\-retry\-failed
+in dry-run
+.B Next:
+commands. Cannot be combined with
+.BR \-\-only\-target ,
+.BR \-\-only\-target\-exact ,
 .BR \-\-restore ,
 .BR \-\-purge\-sessions ,
 .BR \-\-list\-sessions ,
@@ -1870,6 +1912,7 @@ Holding a held session is a no-op. Cannot be combined with
 .BR \-\-exclude\-from ,
 .BR \-\-only\-target ,
 .BR \-\-only\-target\-exact ,
+.BR \-\-retry\-failed ,
 .BR \-\-exclude\-target ,
 .BR \-\-exclude\-target\-exact ,
 .BR \-\-only\-path ,
@@ -1915,6 +1958,7 @@ Cannot be combined with
 .BR \-\-exclude\-from ,
 .BR \-\-only\-target ,
 .BR \-\-only\-target\-exact ,
+.BR \-\-retry\-failed ,
 .BR \-\-exclude\-target ,
 .BR \-\-exclude\-target\-exact ,
 .BR \-\-only\-path ,
@@ -2103,6 +2147,21 @@ When set to a non-empty literal name, enables
 (exact literal match on config target
 .BR NAME
 with no comma splitting). CLI flags override this variable.
+.TP
+.B LINUX_CLEANER_RETRY_FAILED
+When set to
+.BR 1 ", " true ", " TRUE ", " yes ", or " YES ,
+enables
+.B \-\-retry\-failed
+(select only targets recorded as failed in
+.I last\-report.txt
+for cleanup runs or
+.BR \-\-list\-targets ;
+cannot be combined with
+.B \-\-only\-target
+or
+.BR \-\-only\-target\-exact ).
+No CLI flag disables it; set it to 0 or unset it.
 .TP
 .B LINUX_CLEANER_EXCLUDE_TARGET
 When set to a non-empty pattern (or comma-separated list; empty entries are rejected), enables

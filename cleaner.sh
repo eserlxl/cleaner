@@ -71,6 +71,7 @@ Options:
   --backup-conflicts         With --restore: move colliding non-symlink destinations to .pre-restore-<session> backups before restoring.
   --only-target PATTERN      With cleanup or --list-targets: select config targets whose NAME contains PATTERN.
   --only-target-exact NAME   With cleanup or --list-targets: select config targets whose NAME equals literal NAME.
+  --retry-failed             With cleanup or --list-targets: select only targets recorded as failed in the saved last cleanup report (env: LINUX_CLEANER_RETRY_FAILED).
   --exclude-target PATTERN   With cleanup or --list-targets: skip config targets whose NAME contains PATTERN.
   --exclude-target-exact NAME With cleanup or --list-targets: skip config targets whose NAME equals literal NAME.
   --only-path PATH           With cleanup or --list-targets: select ordinary targets at/below an existing absolute path; excludes action:* rows (env: LINUX_CLEANER_ONLY_PATH).
@@ -150,6 +151,11 @@ HOLD_TARGET=""
 RELEASE_TARGET=""
 ONLY_TARGET=""
 ONLY_TARGET_EXACT=""
+RETRY_FAILED=false
+RETRY_FAILED_CLI=false
+declare -A RETRY_FAILED_SET=()
+declare -A RETRY_FAILED_MATCHED=()
+RETRY_FAILED_LIST=()
 EXCLUDE_TARGET=""
 EXCLUDE_TARGET_EXACT=""
 ONLY_TARGET_CLI=false
@@ -254,6 +260,9 @@ fi
 if [[ -n "${LINUX_CLEANER_ONLY_TARGET_EXACT:-}" ]]; then
   ONLY_TARGET_EXACT="$LINUX_CLEANER_ONLY_TARGET_EXACT"
 fi
+case "${LINUX_CLEANER_RETRY_FAILED:-}" in
+  1|true|TRUE|yes|YES) RETRY_FAILED=true ;;
+esac
 if [[ -n "${LINUX_CLEANER_EXCLUDE_TARGET:-}" ]]; then
   EXCLUDE_TARGET="$LINUX_CLEANER_EXCLUDE_TARGET"
 fi
@@ -571,6 +580,10 @@ while [[ $# -gt 0 ]]; do
         echo -e "${RED}Error: --only-target and --only-target-exact cannot be combined.${NC}" >&2
         exit 1
       fi
+      if [[ "$RETRY_FAILED_CLI" == true ]]; then
+        echo -e "${RED}Error: --retry-failed cannot be combined with --only-target or --only-target-exact.${NC}" >&2
+        exit 1
+      fi
       ONLY_TARGET_CLI=true
       ONLY_TARGET="$2"
       ONLY_TARGET_EXACT=""
@@ -586,10 +599,23 @@ while [[ $# -gt 0 ]]; do
         echo -e "${RED}Error: --only-target and --only-target-exact cannot be combined.${NC}" >&2
         exit 1
       fi
+      if [[ "$RETRY_FAILED_CLI" == true ]]; then
+        echo -e "${RED}Error: --retry-failed cannot be combined with --only-target or --only-target-exact.${NC}" >&2
+        exit 1
+      fi
       ONLY_TARGET_EXACT_CLI=true
       ONLY_TARGET_EXACT="$2"
       ONLY_TARGET=""
       shift 2
+      ;;
+    --retry-failed)
+      if [[ "$ONLY_TARGET_CLI" == true || "$ONLY_TARGET_EXACT_CLI" == true ]]; then
+        echo -e "${RED}Error: --retry-failed cannot be combined with --only-target or --only-target-exact.${NC}" >&2
+        exit 1
+      fi
+      RETRY_FAILED=true
+      RETRY_FAILED_CLI=true
+      shift
       ;;
     --exclude-target)
       if [[ -z "${2:-}" ]]; then
@@ -1074,9 +1100,9 @@ if [[ -n "$HOLD_TARGET" || -n "$RELEASE_TARGET" ]]; then
   hold_flag=--hold-session hold_other=--release-session
   [[ -n "$HOLD_TARGET" ]] || { hold_flag=--release-session; hold_other=--hold-session; }
   if [[ ( -n "$HOLD_TARGET" && -n "$RELEASE_TARGET" ) || -n "$RESTORE_TARGET" || -n "$PURGE_TARGET" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true \
-        || "$EXCLUDE_FROM_CLI" == true || "$SKIP_ACTIONS_CLI" == true || "$NO_SUDO_CLI" == true || -n "$ONLY_TARGET" || -n "$ONLY_TARGET_EXACT" || -n "$EXCLUDE_TARGET" || -n "$EXCLUDE_TARGET_EXACT" || -n "$ONLY_PATH" || -n "$EXCLUDE_PATH" || -n "$MIN_RECLAIM" || -n "$MAX_RECLAIM" || -n "$MIN_FREE" || -n "$MIN_FREE_PATH" || -n "$MIN_AGE_OVERRIDE" || -n "$ACTION_TIMEOUT" || -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" || -n "$TRASH_KEEP_LATEST" \
+        || "$EXCLUDE_FROM_CLI" == true || "$SKIP_ACTIONS_CLI" == true || "$NO_SUDO_CLI" == true || "$RETRY_FAILED" == true || -n "$ONLY_TARGET" || -n "$ONLY_TARGET_EXACT" || -n "$EXCLUDE_TARGET" || -n "$EXCLUDE_TARGET_EXACT" || -n "$ONLY_PATH" || -n "$EXCLUDE_PATH" || -n "$MIN_RECLAIM" || -n "$MAX_RECLAIM" || -n "$MIN_FREE" || -n "$MIN_FREE_PATH" || -n "$MIN_AGE_OVERRIDE" || -n "$ACTION_TIMEOUT" || -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" || -n "$TRASH_KEEP_LATEST" \
         || "$NOTIFY_CLI" == true || "$FAIL_FAST_CLI" == true || "$SHOW_MATCHES" == true || "$EXIT_CODE" == true || "$DRY_RUN_EXPLICIT" == true || "$CLEAN_EXPLICIT" == true || "$INTERACTIVE" == true || "$JSON_OUTPUT" == true ]]; then
-    echo -e "${RED}Error: ${hold_flag} cannot be combined with ${hold_other}, --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, --doctor, --exclude-from, --skip-actions, --no-sudo, --only-target, --only-target-exact, --exclude-target, --exclude-target-exact, --only-path, --exclude-path, --min-reclaim, --max-reclaim, --min-free, --min-free-path, --min-age, --action-timeout, --trash-keep-days, --trash-max-size, --trash-keep-latest, --notify, --fail-fast, --show-matches, --exit-code, --dry-run, --clean, --interactive, or --json.${NC}" >&2
+    echo -e "${RED}Error: ${hold_flag} cannot be combined with ${hold_other}, --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, --doctor, --exclude-from, --skip-actions, --no-sudo, --only-target, --only-target-exact, --retry-failed, --exclude-target, --exclude-target-exact, --only-path, --exclude-path, --min-reclaim, --max-reclaim, --min-free, --min-free-path, --min-age, --action-timeout, --trash-keep-days, --trash-max-size, --trash-keep-latest, --notify, --fail-fast, --show-matches, --exit-code, --dry-run, --clean, --interactive, or --json.${NC}" >&2
     exit 1
   fi
 fi
@@ -1119,6 +1145,11 @@ if [[ -n "$ONLY_TARGET" && -n "$ONLY_TARGET_EXACT" ]]; then
   exit 1
 fi
 
+if [[ "$RETRY_FAILED" == true && ( -n "$ONLY_TARGET" || -n "$ONLY_TARGET_EXACT" ) ]]; then
+  echo -e "${RED}Error: --retry-failed cannot be combined with --only-target or --only-target-exact.${NC}" >&2
+  exit 1
+fi
+
 if [[ -n "$EXCLUDE_TARGET" && -n "$EXCLUDE_TARGET_EXACT" ]]; then
   echo -e "${RED}Error: --exclude-target and --exclude-target-exact cannot be combined.${NC}" >&2
   exit 1
@@ -1131,6 +1162,11 @@ fi
 
 if [[ -n "$ONLY_TARGET_EXACT" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
   echo -e "${RED}Error: --only-target-exact applies only to cleanup runs or --list-targets (not --restore, --purge-sessions, --list-sessions, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
+  exit 1
+fi
+
+if [[ "$RETRY_FAILED" == true && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
+  echo -e "${RED}Error: --retry-failed applies only to cleanup runs or --list-targets (not --restore, --purge-sessions, --list-sessions, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
   exit 1
 fi
 
@@ -1904,7 +1940,9 @@ SELECTED_TARGET_PATH=""
 
 target_name_included() {
   local name="$1"
-  if [[ -n "$ONLY_TARGET" ]]; then
+  if [[ "$RETRY_FAILED" == true ]]; then
+    [[ -n "${RETRY_FAILED_SET[$name]+set}" ]] || return 1
+  elif [[ -n "$ONLY_TARGET" ]]; then
     name_matches_any "$name" "${ONLY_TARGET_PATTERNS[@]}" || return 1
   elif [[ -n "$ONLY_TARGET_EXACT" ]]; then
     [[ "$name" == "$ONLY_TARGET_EXACT" ]] || return 1
@@ -1925,7 +1963,11 @@ target_name_excluded() {
 
 select_target_name() {
   local name="$1"
-  if [[ -n "$ONLY_TARGET" || -n "$ONLY_TARGET_EXACT" ]]; then
+  if [[ "$RETRY_FAILED" == true ]]; then
+    target_name_included "$name" || return 1
+    RETRY_FAILED_MATCHED["$name"]=1
+    only_target_matched=true
+  elif [[ -n "$ONLY_TARGET" || -n "$ONLY_TARGET_EXACT" ]]; then
     target_name_included "$name" || return 1
     only_target_matched=true
   fi
@@ -1985,6 +2027,15 @@ select_target_action() {
 }
 
 check_target_selection() {
+  if [[ "$RETRY_FAILED" == true ]]; then
+    local rf_name
+    for rf_name in "${RETRY_FAILED_LIST[@]}"; do
+      if [[ -z "${RETRY_FAILED_MATCHED[$rf_name]+set}" ]]; then
+        echo -e "${RED}Error: No config target NAME matches '--retry-failed' entry '${rf_name}'.${NC}" >&2
+        return 1
+      fi
+    done
+  fi
   if [[ -n "$ONLY_TARGET" && "$only_target_matched" != true ]]; then
     echo -e "${RED}Error: No config target NAME matches '--only-target ${ONLY_TARGET}'.${NC}" >&2
     return 1
@@ -5369,6 +5420,70 @@ print_result_report() {
   fi
 }
 
+# Read failed targets from the last saved cleanup report into RETRY_FAILED_SET and RETRY_FAILED_LIST.
+# Refuses symlinks, missing/unreadable files, or reports with zero failed targets with exit 1.
+load_retry_failed_targets() {
+  local state_dir report_file line failed_raw rest item
+  local -a failed_targets=() exact_failed_targets=()
+  state_dir=$(_xdg_dir XDG_STATE_HOME "$HOME/.local/state" && printf '.') || return 1
+  state_dir="${state_dir%.}/linux-cleaner"
+  report_file="${state_dir}/last-report.txt"
+  if [[ -L "$state_dir" || -L "$report_file" ]]; then
+    echo -e "${RED}Error: --retry-failed refuses symlinked cleanup report or state directory ('$report_file').${NC}" >&2
+    return 1
+  fi
+  if [[ ! -e "$report_file" ]]; then
+    echo -e "${RED}Error: --retry-failed found no saved cleanup report at '$report_file'.${NC}" >&2
+    return 1
+  fi
+  if [[ ! -f "$report_file" || ! -r "$report_file" ]]; then
+    echo -e "${RED}Error: --retry-failed cannot read cleanup report '$report_file'.${NC}" >&2
+    return 1
+  fi
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    case "$line" in
+      "Failed targets: "*)
+        failed_raw="${line#Failed targets: }"
+        rest="$failed_raw"
+        while [[ -n "$rest" ]]; do
+          if [[ "$rest" == *", "* ]]; then
+            item="${rest%%, *}"
+            rest="${rest#*, }"
+          else
+            item="$rest"
+            rest=""
+          fi
+          [[ -n "$item" ]] && failed_targets+=("$item")
+        done
+        ;;
+      "Failed target: "*)
+        item="${line#Failed target: }"
+        [[ -n "$item" ]] && exact_failed_targets+=("$item")
+        ;;
+    esac
+  done < "$report_file" || {
+    echo -e "${RED}Error: --retry-failed cannot read cleanup report '$report_file'.${NC}" >&2
+    return 1
+  }
+  if [[ ${#exact_failed_targets[@]} -gt 0 ]]; then
+    failed_targets=("${exact_failed_targets[@]}")
+  fi
+  if [[ ${#failed_targets[@]} -eq 0 ]]; then
+    echo -e "${RED}Error: --retry-failed found no failed targets in '$report_file'.${NC}" >&2
+    return 1
+  fi
+  RETRY_FAILED_SET=()
+  RETRY_FAILED_MATCHED=()
+  RETRY_FAILED_LIST=()
+  for item in "${failed_targets[@]}"; do
+    if [[ -z "${RETRY_FAILED_SET[$item]+set}" ]]; then
+      RETRY_FAILED_SET["$item"]=1
+      RETRY_FAILED_LIST+=("$item")
+    fi
+  done
+  return 0
+}
+
 # Read-only print of the last saved cleanup report. A symlink is not followed.
 show_last_report() {
   local state_dir report_file
@@ -6242,6 +6357,7 @@ _collect_scheduler_env_problems() {
   local _exclude_from="${_sched_vars[LINUX_CLEANER_EXCLUDE_FROM]:-}"
   local _only_tgt="${_sched_vars[LINUX_CLEANER_ONLY_TARGET]:-}"
   local _only_tgt_exact="${_sched_vars[LINUX_CLEANER_ONLY_TARGET_EXACT]:-}"
+  local _retry_failed="${_sched_vars[LINUX_CLEANER_RETRY_FAILED]:-}"
   local _excl_tgt="${_sched_vars[LINUX_CLEANER_EXCLUDE_TARGET]:-}"
   local _excl_tgt_exact="${_sched_vars[LINUX_CLEANER_EXCLUDE_TARGET_EXACT]:-}"
   local _keep="${_sched_vars[LINUX_CLEANER_TRASH_KEEP_DAYS]:-}"
@@ -6302,6 +6418,13 @@ _collect_scheduler_env_problems() {
   if [[ -n "$_only_tgt" && -n "$_only_tgt_exact" ]]; then
     _out_problems+=("conflicting only-target")
   fi
+  case "$_retry_failed" in
+    1|true|TRUE|yes|YES)
+      if [[ -n "$_only_tgt" || -n "$_only_tgt_exact" ]]; then
+        _out_problems+=("conflicting only-target")
+      fi
+      ;;
+  esac
   if [[ -n "$_only_tgt" ]] && ! _split_name_patterns_status "$_only_tgt" _sched_pats; then
     _out_problems+=("invalid only-target")
   fi
@@ -6542,6 +6665,7 @@ run_doctor() {
     [LINUX_CLEANER_EXCLUDE_FROM]=""
     [LINUX_CLEANER_ONLY_TARGET]=""
     [LINUX_CLEANER_ONLY_TARGET_EXACT]=""
+    [LINUX_CLEANER_RETRY_FAILED]=""
     [LINUX_CLEANER_EXCLUDE_TARGET]=""
     [LINUX_CLEANER_EXCLUDE_TARGET_EXACT]=""
     [LINUX_CLEANER_TRASH]=""
@@ -6568,6 +6692,7 @@ run_doctor() {
     [LINUX_CLEANER_EXCLUDE_FROM]=""
     [LINUX_CLEANER_ONLY_TARGET]=""
     [LINUX_CLEANER_ONLY_TARGET_EXACT]=""
+    [LINUX_CLEANER_RETRY_FAILED]=""
     [LINUX_CLEANER_EXCLUDE_TARGET]=""
     [LINUX_CLEANER_EXCLUDE_TARGET_EXACT]=""
     [LINUX_CLEANER_TRASH]=""
@@ -6855,6 +6980,10 @@ fi
 if [[ "$LIST_SESSIONS" == true ]]; then
   list_quarantine_sessions
   exit 0
+fi
+
+if [[ "$RETRY_FAILED" == true ]]; then
+  load_retry_failed_targets || exit 1
 fi
 
 # Validate physical records before an unmatched wildcard or a filter can remove
@@ -7485,6 +7614,7 @@ if [[ "$DRY_RUN" = true ]]; then
     [[ -n "$EXCLUDE_FROM" ]] && next_args+=(--exclude-from "$EXCLUDE_FROM")
     [[ -n "$ONLY_TARGET" ]] && next_args+=(--only-target "$ONLY_TARGET")
     [[ -n "$ONLY_TARGET_EXACT" ]] && next_args+=(--only-target-exact "$ONLY_TARGET_EXACT")
+    [[ "$RETRY_FAILED" == true ]] && next_args+=(--retry-failed)
     [[ -n "$EXCLUDE_TARGET" ]] && next_args+=(--exclude-target "$EXCLUDE_TARGET")
     [[ -n "$EXCLUDE_TARGET_EXACT" ]] && next_args+=(--exclude-target-exact "$EXCLUDE_TARGET_EXACT")
     [[ -n "$ONLY_PATH" ]] && next_args+=(--only-path "$ONLY_PATH")

@@ -37,6 +37,7 @@ _cleaner() {
     '--backup-conflicts[With --restore: move colliding non-symlink destinations to .pre-restore-<session> backups before restoring]' \
     '--only-target[With cleanup or --list-targets: select config targets whose NAME contains PATTERN]:pattern:' \
     '--only-target-exact[With cleanup or --list-targets: select config targets whose NAME equals literal NAME]:name:' \
+    '--retry-failed[With cleanup or --list-targets: select only targets recorded as failed in the saved last cleanup report (env: LINUX_CLEANER_RETRY_FAILED)]' \
     '--exclude-target[With cleanup or --list-targets: skip config targets whose NAME contains PATTERN]:pattern:' \
     '--exclude-target-exact[With cleanup or --list-targets: skip config targets whose NAME equals literal NAME]:name:' \
     '--only-path[With cleanup or --list-targets: select ordinary targets at/below an existing absolute path; excludes action:* rows (env: LINUX_CLEANER_ONLY_PATH)]:file:_files' \

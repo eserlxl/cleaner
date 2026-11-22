@@ -43,6 +43,7 @@ complete -c cleaner -l only-exact -x -d 'With --restore: match a literal origina
 complete -c cleaner -l backup-conflicts -d 'With --restore: move colliding non-symlink destinations to .pre-restore-<session> backups before restoring'
 complete -c cleaner -l only-target -x -d 'With cleanup or --list-targets: select config targets whose NAME contains PATTERN'
 complete -c cleaner -l only-target-exact -x -d 'With cleanup or --list-targets: select config targets whose NAME equals literal NAME'
+complete -c cleaner -l retry-failed -d 'With cleanup or --list-targets: select only targets recorded as failed in the saved last cleanup report (env: LINUX_CLEANER_RETRY_FAILED)'
 complete -c cleaner -l exclude-target -x -d 'With cleanup or --list-targets: skip config targets whose NAME contains PATTERN'
 complete -c cleaner -l exclude-target-exact -x -d 'With cleanup or --list-targets: skip config targets whose NAME equals literal NAME'
 complete -c cleaner -l only-path -r -F -d 'With cleanup or --list-targets: select ordinary targets at/below an existing absolute path; excludes action:* rows (env: LINUX_CLEANER_ONLY_PATH)'

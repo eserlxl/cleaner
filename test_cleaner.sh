@@ -10017,7 +10017,7 @@ fi
 echo -e "\n${BOLD}Test Case: Mode Flag Exclusion Docs Parity${NC}"
 : > "$TEST_ENV_DIR/mx_empty.excl"
 mx_flags=(--restore --purge-sessions --list-sessions --hold-session --release-session --list-targets --check-config --report --check-health
-  --init-config --init-env --doctor --exclude-from --skip-actions --no-sudo --only-target --only-target-exact --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --show-matches --exit-code)
+  --init-config --init-env --doctor --exclude-from --skip-actions --no-sudo --only-target --only-target-exact --retry-failed --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --show-matches --exit-code)
 mx_args() {
   case "$1" in
     --config) echo "--config $TEST_ENV_DIR/test_cleaner.conf" ;;
@@ -10044,7 +10044,7 @@ mx_args() {
     *) echo "$1" ;;
   esac
 }
-mx_subjects=(--exclude-from --skip-actions --no-sudo --only-target --only-target-exact --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --list-targets
+mx_subjects=(--exclude-from --skip-actions --no-sudo --only-target --only-target-exact --retry-failed --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --list-targets
   --check-config --init-config --init-env --doctor --report --check-health --restore --purge-sessions --list-sessions --hold-session --release-session --show-matches --exit-code)
 : > "$TEST_ENV_DIR/mx_refused.txt"
 for mx_s in "${mx_subjects[@]}"; do
@@ -23147,6 +23147,145 @@ if [[ "$ied_ec" -ne 0 ]] \
   exit 1
 fi
 echo -e "${GREEN}PASS: --init-env --risk danger notes the unattended danger skip and --yes-danger is refused.${NC}"
+
+# --retry-failed / LINUX_CLEANER_RETRY_FAILED selects only targets recorded as failed in last-report.txt.
+echo -e "\n${BOLD}Test Case: Retry Failed Targets Selector And Env Mirror${NC}"
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'RETRY_FAILED_PY'; then
+import json, os, pathlib, shutil, subprocess, sys, tempfile
+
+cleaner, test_env = sys.argv[1], sys.argv[2]
+tmp = pathlib.Path(tempfile.mkdtemp(dir=test_env, prefix="retry_failed_"))
+try:
+    home = tmp / "home"
+    state_dir = tmp / "state" / "linux-cleaner"
+    report_file = state_dir / "last-report.txt"
+    for rel in [".cache/alpha", ".cache/beta", ".cache/comma", ".cache/glob_a/sub", ".cache/glob_b/sub"]:
+        d = home / rel
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "item.bin").write_text("payload")
+    cfg = tmp / "retry.conf"
+    cfg.write_text(
+        "safe|Alpha|$HOME/.cache/alpha|Alpha cache|0||\n"
+        "safe|Beta|$HOME/.cache/beta|Beta cache|0||\n"
+        "safe|Comma, Target|$HOME/.cache/comma|Comma cache|0||\n"
+        "safe|Glob Target|$HOME/.cache/glob_*/sub|Glob cache|0||\n",
+        encoding="utf-8",
+    )
+    base_env = {k: v for k, v in os.environ.items() if not k.startswith("LINUX_CLEANER_")}
+    base_env.update({
+        "HOME": str(home),
+        "NO_COLOR": "1",
+        "XDG_CONFIG_HOME": str(tmp / "xdg_cfg"),
+        "XDG_STATE_HOME": str(tmp / "state"),
+        "XDG_CACHE_HOME": str(tmp / "xdg_cache"),
+    })
+
+    def run_cli(args, extra_env=None, check=False):
+        env = dict(base_env)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(["bash", cleaner, "--config", str(cfg), *args], env=env, capture_output=True, text=True, check=check)
+
+    # 1. Missing report -> exit 1 with explicit error.
+    r_missing = run_cli(["--retry-failed", "--list-targets"])
+    assert r_missing.returncode == 1 and "--retry-failed found no saved cleanup report" in r_missing.stderr, r_missing
+
+    # 2. Symlinked state dir or symlinked report file -> exit 1.
+    real_rep = tmp / "real_report.txt"
+    real_rep.write_text("Saved: 2026-11-22T00:00:00\nResult: cleaned=0 skipped=0 failed=1 elapsed=1s\nFailed target: Alpha\n", encoding="utf-8")
+    state_dir.mkdir(parents=True, exist_ok=True)
+    report_file.symlink_to(real_rep)
+    r_sym_file = run_cli(["--retry-failed", "--list-targets"])
+    assert r_sym_file.returncode == 1 and "refuses symlinked cleanup report" in r_sym_file.stderr, r_sym_file
+    report_file.unlink()
+    state_dir.rmdir()
+    state_dir.symlink_to(tmp)
+    r_sym_dir = run_cli(["--retry-failed", "--list-targets"])
+    assert r_sym_dir.returncode == 1 and "refuses symlinked cleanup report" in r_sym_dir.stderr, r_sym_dir
+    state_dir.unlink()
+
+    # 3. Unreadable / non-regular report -> exit 1.
+    state_dir.mkdir(parents=True, exist_ok=True)
+    report_file.mkdir()
+    r_dir_rep = run_cli(["--retry-failed", "--list-targets"])
+    assert r_dir_rep.returncode == 1 and "cannot read cleanup report" in r_dir_rep.stderr, r_dir_rep
+    report_file.rmdir()
+
+    # 4. Report with zero failed targets -> exit 1.
+    report_file.write_text("Saved: 2026-11-22T00:00:00\nResult: cleaned=2 skipped=0 failed=0 elapsed=1s\nAccounted bytes: quarantined=0 permanent=10\n", encoding="utf-8")
+    r_zero = run_cli(["--retry-failed", "--list-targets"])
+    assert r_zero.returncode == 1 and "--retry-failed found no failed targets" in r_zero.stderr, r_zero
+
+    # 5. Exact Failed target: <NAME> lines (including commas) select only matching targets across --list-targets, --dry-run, and --clean.
+    report_file.write_text(
+        "Saved: 2026-11-22T00:00:00\n"
+        "Result: cleaned=1 skipped=0 failed=2 elapsed=1s\n"
+        "Failed targets: Alpha, Comma, Target\n"
+        "Accounted bytes: quarantined=0 permanent=0\n"
+        "Failed target: Alpha\n"
+        "Failed target: Comma, Target\n",
+        encoding="utf-8",
+    )
+    r_lt = run_cli(["--list-targets", "--retry-failed"], check=True)
+    assert "Alpha" in r_lt.stdout and "Comma, Target" in r_lt.stdout and "Beta" not in r_lt.stdout and "Glob Target" not in r_lt.stdout, r_lt.stdout
+    r_lt_json = json.loads(run_cli(["--list-targets", "--json", "--retry-failed"], check=True).stdout)
+    assert [t["name"] for t in r_lt_json["targets"]] == ["Alpha", "Comma, Target"], r_lt_json
+
+    # 6. Env mirror LINUX_CLEANER_RETRY_FAILED truthy values and dry-run Next: replay.
+    for truthy in ("1", "true", "TRUE", "yes", "YES"):
+        r_dr_json = json.loads(run_cli(["--dry-run", "--json"], extra_env={"LINUX_CLEANER_RETRY_FAILED": truthy}, check=True).stdout)
+        assert [t["name"] for t in r_dr_json["targets"]] == ["Alpha", "Comma, Target"], (truthy, r_dr_json)
+    r_dr_text = run_cli(["--dry-run", "--retry-failed"], check=True)
+    assert "Next: run 'cleaner --clean' to apply this plan" in r_dr_text.stdout and "--retry-failed" in r_dr_text.stdout, r_dr_text.stdout
+
+    # 7. Real cleanup with --retry-failed cleans only the failed targets and leaves Beta and Glob Target untouched.
+    run_cli(["--clean", "--force", "--retry-failed"], check=True)
+    assert not (home / ".cache/alpha/item.bin").exists()
+    assert not (home / ".cache/comma/item.bin").exists()
+    assert (home / ".cache/beta/item.bin").exists()
+    assert (home / ".cache/glob_a/sub/item.bin").exists()
+
+    # 8. Recorded failed target absent from active config -> exit 1.
+    report_file.write_text(
+        "Saved: 2026-11-22T00:00:00\n"
+        "Result: cleaned=0 skipped=0 failed=2 elapsed=1s\n"
+        "Failed target: Beta\n"
+        "Failed target: Nonexistent Target\n",
+        encoding="utf-8",
+    )
+    r_unmatched = run_cli(["--list-targets", "--retry-failed"])
+    assert r_unmatched.returncode == 1 and "No config target NAME matches '--retry-failed' entry 'Nonexistent Target'" in r_unmatched.stderr, r_unmatched
+
+    # 9. Legacy report with only 'Failed targets: Beta, Glob Target' fallback works too.
+    report_file.write_text(
+        "Saved: 2026-11-22T00:00:00\n"
+        "Result: cleaned=0 skipped=0 failed=2 elapsed=1s\n"
+        "Failed targets: Beta, Glob Target\n",
+        encoding="utf-8",
+    )
+    r_legacy = json.loads(run_cli(["--list-targets", "--json", "--retry-failed"], check=True).stdout)
+    assert [t["name"] for t in r_legacy["targets"]] == ["Beta", "Glob Target", "Glob Target"], r_legacy
+
+    # 10. Mutex with --only-target and --only-target-exact (CLI and env).
+    for bad_args, bad_env in [
+        (["--retry-failed", "--only-target", "Beta"], None),
+        (["--only-target", "Beta", "--retry-failed"], None),
+        (["--retry-failed", "--only-target-exact", "Beta"], None),
+        (["--only-target-exact", "Beta", "--retry-failed"], None),
+        (["--only-target", "Beta"], {"LINUX_CLEANER_RETRY_FAILED": "1"}),
+        (["--only-target-exact", "Beta"], {"LINUX_CLEANER_RETRY_FAILED": "1"}),
+        (["--retry-failed"], {"LINUX_CLEANER_ONLY_TARGET": "Beta"}),
+        (["--retry-failed"], {"LINUX_CLEANER_ONLY_TARGET_EXACT": "Beta"}),
+    ]:
+        rb = run_cli(bad_args, extra_env=bad_env)
+        assert rb.returncode == 1 and "cannot be combined" in rb.stderr, (bad_args, bad_env, rb.returncode, rb.stderr)
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+RETRY_FAILED_PY
+  echo -e "${RED}FAIL: --retry-failed selector tests failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --retry-failed and LINUX_CLEANER_RETRY_FAILED select only recorded failed targets and enforce report and mutex checks.${NC}"
 
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0

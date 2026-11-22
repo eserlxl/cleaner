@@ -160,6 +160,7 @@ _cleaner() {
       --backup-conflicts
       --only-target
       --only-target-exact
+      --retry-failed
       --exclude-target
       --exclude-target-exact
       --only-path
