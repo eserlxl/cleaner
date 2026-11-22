@@ -2852,6 +2852,25 @@ for bs_args in "--list-sessions" "--purge-sessions 2026-01-03_00-00-00 --dry-run
 done
 echo -e "${GREEN}PASS: session inventory and purge preview print recorded backslash paths literally.${NC}"
 
+# A literal \c in a recorded restore path must not cut the conflict sentence.
+setup_mock_env
+bs_restore_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-06_00-00-00"
+bs_restore_dest="$MOCK_HOME/.cache/a\\cb"
+mkdir -p "$bs_restore_session/0_A" "$bs_restore_dest"
+printf 'x\n' > "$bs_restore_session/0_A/f"
+printf 'full|0_A|%s|false||\n' "$bs_restore_dest" > "$bs_restore_session/quarantine.meta"
+if run_test_case "Restore Messages Print Backslash Paths Literally" 1 "restore_bslash_conflict.log" \
+     --config "$SCRIPT_DIR/cleaner.conf" --restore 2026-03-06_00-00-00 --force \
+   && grep -qF "Error: Restore destination '$bs_restore_dest' already exists. Conflict detected, skipping." \
+        "$TEST_ENV_DIR/restore_bslash_conflict.log" \
+   && [[ -d "$bs_restore_dest" && -f "$bs_restore_session/0_A/f" ]]; then
+  echo -e "${GREEN}PASS: restore conflict lines print a backslash-c path and the full skipping sentence.${NC}"
+else
+  echo -e "${RED}FAIL: restore conflict line dropped the skipping sentence or rewrote the backslash path.${NC}"
+  cat "$TEST_ENV_DIR/restore_bslash_conflict.log" 2>/dev/null || true
+  exit 1
+fi
+
 # A failed inventory scan must not publish a successful empty or partial list.
 for inventory_format in human json; do
   for inventory_failure in total partial; do

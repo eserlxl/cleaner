@@ -3106,10 +3106,10 @@ list_quarantine_sessions() {
   fi
   # Empty/missing quarantine is not an error for an informational query.
   if [[ ${#sessions[@]} -eq 0 ]]; then
-    echo -e "${YELLOW}No quarantine sessions found.${NC}"
+    echo "${YELLOW}No quarantine sessions found.${NC}"
     return 0
   fi
-  echo -e "${BOLD}${BLUE}=== Quarantine Sessions ===${NC}"
+  echo "${BOLD}${BLUE}=== Quarantine Sessions ===${NC}"
   local session ts size mdate held
   for session in "${sessions[@]}"; do
     ts=$(basename "$session")
@@ -3117,7 +3117,7 @@ list_quarantine_sessions() {
     mdate=$(stat -c '%y' "$session" 2>/dev/null | cut -d'.' -f1)
     held=""
     session_is_held "$session" && held="  held"
-    echo -e "  ${ts}  size=${size:-?}  date=${mdate:-?}${held}"
+    echo "  ${ts}  size=${size:-?}  date=${mdate:-?}${held}"
     print_session_contents "$session" || return 1
   done
 }
@@ -3145,14 +3145,14 @@ purge_quarantine_sessions() {
     # would hold the very space it claims to reclaim.
     days="${target#older-than:}"
     if [[ ! "$days" =~ ^[[:digit:]]+$ ]]; then
-      echo -e "${RED}Error: Invalid day count in '$target'. Use older-than:<days>, e.g. older-than:30.${NC}" >&2
+      echo "${RED}Error: Invalid day count in '$target'. Use older-than:<days>, e.g. older-than:30.${NC}" >&2
       exit 1
     fi
     if [[ ! -d "$quarantine_base" ]]; then
       if [[ "$json_preview" == true ]]; then
         _emit_purge_preview_json "$target" 0
       else
-        echo -e "${YELLOW}No quarantine sessions older than ${days} day(s).${NC}"
+        echo "${YELLOW}No quarantine sessions older than ${days} day(s).${NC}"
       fi
       return 0
     fi
@@ -3160,17 +3160,17 @@ purge_quarantine_sessions() {
     max_size_spec="${target#max-size:}"
     max_size_bytes=$(parse_size_bytes "$max_size_spec") || max_size_rc=$?
     if [[ "$max_size_rc" -eq 1 ]]; then
-      echo -e "${RED}Error: Invalid size in '$target'. Use max-size:<size>, e.g. max-size:5G.${NC}" >&2
+      echo "${RED}Error: Invalid size in '$target'. Use max-size:<size>, e.g. max-size:5G.${NC}" >&2
       exit 1
     elif [[ "$max_size_rc" -ne 0 ]]; then
-      echo -e "${RED}Error: max-size '${max_size_spec}' in '$target' is too large.${NC}" >&2
+      echo "${RED}Error: max-size '${max_size_spec}' in '$target' is too large.${NC}" >&2
       exit 1
     fi
     if [[ ! -d "$quarantine_base" ]]; then
       if [[ "$json_preview" == true ]]; then
         _emit_purge_preview_json "$target" 0
       else
-        echo -e "${YELLOW}No quarantine sessions beyond the max-size:${max_size_spec} budget.${NC}"
+        echo "${YELLOW}No quarantine sessions beyond the max-size:${max_size_spec} budget.${NC}"
       fi
       return 0
     fi
@@ -3178,21 +3178,21 @@ purge_quarantine_sessions() {
     keep_count="${target#keep-latest:}"
     local keep_n_norm="${keep_count#"${keep_count%%[!0]*}"}"
     if [[ ! "$keep_count" =~ ^[[:digit:]]+$ || -z "$keep_n_norm" ]]; then
-      echo -e "${RED}Error: Invalid count in '$target'. Use keep-latest:<count> with a count of at least 1, e.g. keep-latest:5.${NC}" >&2
+      echo "${RED}Error: Invalid count in '$target'. Use keep-latest:<count> with a count of at least 1, e.g. keep-latest:5.${NC}" >&2
       exit 1
     fi
     if [[ ! -d "$quarantine_base" ]]; then
       if [[ "$json_preview" == true ]]; then
         _emit_purge_preview_json "$target" 0
       else
-        echo -e "${YELLOW}No quarantine sessions beyond the newest ${keep_count}.${NC}"
+        echo "${YELLOW}No quarantine sessions beyond the newest ${keep_count}.${NC}"
       fi
       return 0
     fi
   fi
 
   if [[ ! -d "$quarantine_base" ]]; then
-    echo -e "${RED}Error: No quarantine directory exists at '$quarantine_base'.${NC}" >&2
+    echo "${RED}Error: No quarantine directory exists at '$quarantine_base'.${NC}" >&2
     exit 1
   fi
 
@@ -3207,7 +3207,7 @@ purge_quarantine_sessions() {
       if [[ "$json_preview" == true ]]; then
         _emit_purge_preview_json "$target" 0
       else
-        echo -e "${YELLOW}No quarantine sessions found.${NC}"
+        echo "${YELLOW}No quarantine sessions found.${NC}"
       fi
       return 0
     fi
@@ -3218,7 +3218,7 @@ purge_quarantine_sessions() {
       return 1
     fi
     if [[ ${#all_sessions[@]} -eq 0 ]]; then
-      echo -e "${RED}Error: No quarantined sessions found in '$quarantine_base'.${NC}" >&2
+      echo "${RED}Error: No quarantined sessions found in '$quarantine_base'.${NC}" >&2
       exit 1
     fi
     targets+=("${all_sessions[${#all_sessions[@]}-1]}")
@@ -3232,7 +3232,7 @@ purge_quarantine_sessions() {
       if [[ "$json_preview" == true ]]; then
         _emit_purge_preview_json "$target" 0
       else
-        echo -e "${YELLOW}No quarantine sessions older than ${days} day(s).${NC}"
+        echo "${YELLOW}No quarantine sessions older than ${days} day(s).${NC}"
       fi
       return 0
     fi
@@ -3254,7 +3254,7 @@ purge_quarantine_sessions() {
       if [[ "$json_preview" == true ]]; then
         _emit_purge_preview_json "$target" 0
       else
-        echo -e "${YELLOW}No quarantine sessions beyond the max-size:${max_size_spec} budget.${NC}"
+        echo "${YELLOW}No quarantine sessions beyond the max-size:${max_size_spec} budget.${NC}"
       fi
       return 0
     fi
@@ -3281,7 +3281,7 @@ purge_quarantine_sessions() {
       if [[ "$json_preview" == true ]]; then
         _emit_purge_preview_json "$target" 0
       else
-        echo -e "${YELLOW}No quarantine sessions beyond the newest ${keep_count}.${NC}"
+        echo "${YELLOW}No quarantine sessions beyond the newest ${keep_count}.${NC}"
       fi
       return 0
     fi
@@ -3296,7 +3296,7 @@ purge_quarantine_sessions() {
   fi
 
   if [[ "$DRY_RUN_EXPLICIT" == true && "$json_preview" != true ]]; then
-    echo -e "${BOLD}${BLUE}=== Would purge Quarantine Sessions ===${NC}"
+    echo "${BOLD}${BLUE}=== Would purge Quarantine Sessions ===${NC}"
   fi
 
   # A hold only ever shrinks the purge set, even under --force: bulk selectors and
@@ -3313,11 +3313,11 @@ purge_quarantine_sessions() {
       all|older-than:*|max-size:*|keep-latest:*)
         held_skipped+=("$(basename "$d")")
         if [[ "$json_preview" != true ]]; then
-          echo -e "${YELLOW}Skipping held session $(basename "$d") (release it with --release-session $(basename "$d")).${NC}"
+          echo "${YELLOW}Skipping held session $(basename "$d") (release it with --release-session $(basename "$d")).${NC}"
         fi
         ;;
       *)
-        echo -e "${RED}Error: Quarantine session '$(basename "$d")' is held; run --release-session $(basename "$d") before purging it.${NC}" >&2
+        echo "${RED}Error: Quarantine session '$(basename "$d")' is held; run --release-session $(basename "$d") before purging it.${NC}" >&2
         exit 1
         ;;
     esac
@@ -3326,7 +3326,7 @@ purge_quarantine_sessions() {
     if [[ "$json_preview" == true ]]; then
       _emit_purge_preview_json "$target" 0 "${held_skipped[@]}" || return 1
     else
-      echo -e "${YELLOW}No quarantine sessions to purge; every selected session is held.${NC}"
+      echo "${YELLOW}No quarantine sessions to purge; every selected session is held.${NC}"
     fi
     return 0
   fi
@@ -3341,13 +3341,13 @@ purge_quarantine_sessions() {
   # -- before touching anything. This is the last thing a user sees before the
   # data is gone, so it names every item, not just the session size.
   if [[ "$DRY_RUN_EXPLICIT" != true ]]; then
-    echo -e "${BOLD}${BLUE}=== Purge Quarantine Sessions ===${NC}"
+    echo "${BOLD}${BLUE}=== Purge Quarantine Sessions ===${NC}"
   fi
   local ts size
   for d in "${targets[@]}"; do
     ts=$(basename "$d")
     size=$({ du -sh "$d" 2>/dev/null || true; } | awk '{print $1}')
-    echo -e "  ${ts}  size=${size:-?}"
+    echo "  ${ts}  size=${size:-?}"
     print_session_contents "$d" || return 1
   done
 
@@ -3355,11 +3355,11 @@ purge_quarantine_sessions() {
 
   # Confirm unless forced -- purge is irreversible.
   if [[ "$FORCE" != true ]]; then
-    echo -n -e "${RED}Permanently delete the above quarantine session(s)? This cannot be undone. [y/N]: ${NC}"
+    echo -n "${RED}Permanently delete the above quarantine session(s)? This cannot be undone. [y/N]: ${NC}"
     local reply
     read -r reply || true
     if [[ ! "$reply" =~ ^[yY](es)?$ ]]; then
-      echo -e "${YELLOW}Aborted. No sessions were purged.${NC}"
+      echo "${YELLOW}Aborted. No sessions were purged.${NC}"
       return 0
     fi
   fi
@@ -3367,11 +3367,11 @@ purge_quarantine_sessions() {
   local purged=0 purge_status=0
   for d in "${targets[@]}"; do
     if rm -rf "$d"; then
-      echo -e "${GREEN}Purged $(basename "$d")${NC}"
+      echo "${GREEN}Purged $(basename "$d")${NC}"
       purged=$((purged + 1))
       log_operation "$(date '+%Y-%m-%dT%H:%M:%S') mode=purge session='$(basename "$d")' outcome=success"
     else
-      echo -e "${RED}Error: Failed to purge '$d'.${NC}" >&2
+      echo "${RED}Error: Failed to purge '$d'.${NC}" >&2
       OPERATION_FAILED=true
       purge_status=1
       log_operation "$(date '+%Y-%m-%dT%H:%M:%S') mode=purge session='$(basename "$d")' outcome=failed"
@@ -3381,7 +3381,7 @@ purge_quarantine_sessions() {
   # Remove the base directory if it is now empty (mirrors restore cleanup).
   rmdir "$quarantine_base" 2>/dev/null || true
 
-  echo -e "${BOLD}Purged ${purged} session(s).${NC}"
+  echo "${BOLD}Purged ${purged} session(s).${NC}"
   return "$purge_status"
 }
 
@@ -3511,7 +3511,7 @@ quarantine_move_full() {
             && "$dest_leaf" != ".." && "$dest_leaf" != *$'\n'* ]] \
          && path_present "$use_sudo" "$dest"; then
         if ! with_sudo "$use_sudo" rm -rf -- "$dest"; then
-          echo -e "${YELLOW}Warning: could not remove partial quarantine copy '$dest'.${NC}" >&2
+          echo "${YELLOW}Warning: could not remove partial quarantine copy '$dest'.${NC}" >&2
         fi
       fi
     fi
@@ -3622,7 +3622,7 @@ set_session_hold() {
   local name marker="$dir/.hold"
   name=$(basename "$dir")
   if ! session_mtime=$(stat -c %Y "$dir" 2>/dev/null); then
-    echo -e "${RED}Error: Failed to read the age of quarantine session '$dir'.${NC}" >&2
+    echo "${RED}Error: Failed to read the age of quarantine session '$dir'.${NC}" >&2
     exit 1
   fi
 
@@ -3633,11 +3633,11 @@ set_session_hold() {
     fi
     # noclobber opens with O_EXCL, so a racing symlink is never followed.
     if ! (umask 077; set -C; : > "$marker") 2>/dev/null; then
-      echo -e "${RED}Error: Failed to create hold marker '$marker'.${NC}" >&2
+      echo "${RED}Error: Failed to create hold marker '$marker'.${NC}" >&2
       exit 1
     fi
     reset_session_mtime "$dir" "$session_mtime"
-    echo -e "${GREEN}Held session $name; purges, --trash-keep-days, and --trash-max-size retention skip it until --release-session $name.${NC}"
+    echo "${GREEN}Held session $name; purges, --trash-keep-days, and --trash-max-size retention skip it until --release-session $name.${NC}"
     return 0
   fi
 
@@ -3646,11 +3646,11 @@ set_session_hold() {
     return 0
   fi
   if [[ -d "$marker" && ! -L "$marker" ]] || ! rm -f -- "$marker"; then
-    echo -e "${RED}Error: Failed to remove hold marker '$marker'; the session is still held.${NC}" >&2
+    echo "${RED}Error: Failed to remove hold marker '$marker'; the session is still held.${NC}" >&2
     exit 1
   fi
   reset_session_mtime "$dir" "$session_mtime"
-  echo -e "${GREEN}Released session $name; normal purge and retention apply again.${NC}"
+  echo "${GREEN}Released session $name; normal purge and retention apply again.${NC}"
 }
 
 # Structural check on a trimmed quarantine.meta record before path probes or sudo.
@@ -3687,11 +3687,11 @@ _backup_restore_conflict() {
   RESTORE_BACKUP_PATH=""
   clean_dest=$(strip_trailing_slashes "$dest")
   if [[ -z "$clean_dest" || "$clean_dest" == "/" ]]; then
-    echo -e "${RED}Error: Refusing to back up unsafe restore destination '$dest'.${NC}" >&2
+    echo "${RED}Error: Refusing to back up unsafe restore destination '$dest'.${NC}" >&2
     return 1
   fi
   if with_sudo "$use_sudo" test -L "$clean_dest"; then
-    echo -e "${RED}Error: Restore destination '$clean_dest' is a symlink. Conflict detected, skipping.${NC}" >&2
+    echo "${RED}Error: Restore destination '$clean_dest' is a symlink. Conflict detected, skipping.${NC}" >&2
     return 2
   fi
   base="${clean_dest}.pre-restore-${session_name}"
@@ -3699,13 +3699,13 @@ _backup_restore_conflict() {
   while path_present "$use_sudo" "$cand"; do
     suffix=$((suffix + 1))
     if [[ "$suffix" -gt 999 ]]; then
-      echo -e "${RED}Error: Too many existing pre-restore backups beside '$clean_dest'.${NC}" >&2
+      echo "${RED}Error: Too many existing pre-restore backups beside '$clean_dest'.${NC}" >&2
       return 1
     fi
     cand="${base}.${suffix}"
   done
   if ! with_sudo "$use_sudo" mv -T -- "$clean_dest" "$cand"; then
-    echo -e "${RED}Error: Failed to back up existing restore conflict '$clean_dest' to '$cand'.${NC}" >&2
+    echo "${RED}Error: Failed to back up existing restore conflict '$clean_dest' to '$cand'.${NC}" >&2
     return 1
   fi
   RESTORE_BACKUP_PATH="$cand"
@@ -3721,7 +3721,7 @@ _rollback_aged_backups() {
     if with_sudo "$use_sudo" mv -T -- "$leaf_backup" "$dest_file" 2>/dev/null; then
       echo "Rolled back pre-restore backup '$leaf_backup' to '$dest_file'." >&2
     else
-      echo -e "${RED}Error: Failed to roll back pre-restore backup '$leaf_backup' to '$dest_file'.${NC}" >&2
+      echo "${RED}Error: Failed to roll back pre-restore backup '$leaf_backup' to '$dest_file'.${NC}" >&2
     fi
   fi
   if [[ -n "$dir_backup" && -n "$dir_target" ]]; then
@@ -3732,7 +3732,7 @@ _rollback_aged_backups() {
       if with_sudo "$use_sudo" mv -T -- "$dir_backup" "$dir_target" 2>/dev/null; then
         echo "Rolled back pre-restore backup '$dir_backup' to '$dir_target'." >&2
       else
-        echo -e "${RED}Error: Failed to roll back pre-restore backup '$dir_backup' to '$dir_target'.${NC}" >&2
+        echo "${RED}Error: Failed to roll back pre-restore backup '$dir_backup' to '$dir_target'.${NC}" >&2
       fi
     fi
   fi
@@ -3753,14 +3753,14 @@ restore_quarantine() {
 
   local meta_file="$restore_dir/quarantine.meta"
   if [[ ! -f "$meta_file" ]]; then
-    echo -e "${RED}Error: Metadata file 'quarantine.meta' not found in '$restore_dir'.${NC}" >&2
+    echo "${RED}Error: Metadata file 'quarantine.meta' not found in '$restore_dir'.${NC}" >&2
     exit 1
   fi
   
   local session_name
   session_name=$(basename "$restore_dir")
   if [[ "$DRY_RUN_EXPLICIT" != true || "$JSON_OUTPUT" != true ]]; then
-    echo -e "${BOLD}${BLUE}=== Restoring from Quarantine Session: ${session_name} ===${NC}"
+    echo "${BOLD}${BLUE}=== Restoring from Quarantine Session: ${session_name} ===${NC}"
   fi
   
   # Read metadata line by line
@@ -3814,7 +3814,7 @@ restore_quarantine() {
           printf 'invalid record  %s\n' "$original_path"
         fi
       else
-        echo -e "${RED}Error: Refusing malformed quarantine.meta record for '$original_path' (${RESTORE_RECORD_ERROR}). Skipping.${NC}" >&2
+        echo "${RED}Error: Refusing malformed quarantine.meta record for '$original_path' (${RESTORE_RECORD_ERROR}). Skipping.${NC}" >&2
         overall_success=false
         log_restore_outcome "$restore_dir" "$original_path" failed
       fi
@@ -3959,7 +3959,7 @@ restore_quarantine() {
         restored_rels+=("$rel_path")
         log_restore_outcome "$restore_dir" "$original_path" success
       else
-        echo -e "${RED}Error: Completed restore staging '$src_path' still contains payload or could not be removed. Keeping its recovery record.${NC}" >&2
+        echo "${RED}Error: Completed restore staging '$src_path' still contains payload or could not be removed. Keeping its recovery record.${NC}" >&2
         overall_success=false
         log_restore_outcome "$restore_dir" "$original_path" failed
       fi
@@ -3975,7 +3975,7 @@ restore_quarantine() {
           already_restored=true
         elif [[ "$use_sudo" = true ]]; then
           if ! ensure_sudo; then
-            echo -e "${RED}Error: sudo authentication failed; '$original_path' was not restored.${NC}" >&2
+            echo "${RED}Error: sudo authentication failed; '$original_path' was not restored.${NC}" >&2
             overall_success=false
             log_restore_outcome "$restore_dir" "$original_path" failed
             continue
@@ -3990,18 +3990,18 @@ restore_quarantine() {
           clean_missing_orig=$(strip_trailing_slashes "$original_path")
           if with_sudo "$probe_sudo" test -L "$clean_missing_orig" \
              || restore_ancestor_conflict "$probe_sudo" "$clean_missing_orig"; then
-            echo -e "${RED}Error: Restore destination '$original_path' is a symlink or lies below a symlinked or non-directory ancestor, so it was not restored from this session. Conflict detected, skipping.${NC}" >&2
+            echo "${RED}Error: Restore destination '$original_path' is a symlink or lies below a symlinked or non-directory ancestor, so it was not restored from this session. Conflict detected, skipping.${NC}" >&2
             overall_success=false
             log_restore_outcome "$restore_dir" "$original_path" conflict
             continue
           fi
-          echo -e "Note: '$original_path' is already restored; dropping its stale record."
+          echo "Note: '$original_path' is already restored; dropping its stale record."
           restored_rels+=("$rel_path")
           log_restore_outcome "$restore_dir" "$original_path" success
           continue
         fi
       fi
-      echo -e "${YELLOW}Warning: Quarantined source path '$src_path' not found. Skipping.${NC}"
+      echo "${YELLOW}Warning: Quarantined source path '$src_path' not found. Skipping.${NC}"
       overall_success=false
       log_restore_outcome "$restore_dir" "$original_path" missing
       continue
@@ -4014,7 +4014,7 @@ restore_quarantine() {
     # without the tool's explanation. A failed authentication fails this record
     # only: exiting here would skip the metadata reconciliation below.
     if [[ "$use_sudo" = true ]] && ! ensure_sudo; then
-      echo -e "${RED}Error: sudo authentication failed; '$original_path' was not restored.${NC}" >&2
+      echo "${RED}Error: sudo authentication failed; '$original_path' was not restored.${NC}" >&2
       overall_success=false
       log_restore_outcome "$restore_dir" "$original_path" failed
       continue
@@ -4023,26 +4023,26 @@ restore_quarantine() {
       local full_backup="" RESTORE_BACKUP_PATH="" clean_full_orig=""
       clean_full_orig=$(strip_trailing_slashes "$original_path")
       if restore_ancestor_conflict "$use_sudo" "$clean_full_orig"; then
-        echo -e "${RED}Error: Restore destination ancestor '$RESTORE_ANCESTOR_CONFLICT' for '$original_path' is a symlink or not a directory. Conflict detected, skipping.${NC}" >&2
+        echo "${RED}Error: Restore destination ancestor '$RESTORE_ANCESTOR_CONFLICT' for '$original_path' is a symlink or not a directory. Conflict detected, skipping.${NC}" >&2
         overall_success=false
         log_restore_outcome "$restore_dir" "$original_path" conflict
         continue
       fi
       if path_present "$use_sudo" "$original_path"; then
         if [[ "$BACKUP_CONFLICTS" != true ]]; then
-          echo -e "${RED}Error: Restore destination '$original_path' already exists. Conflict detected, skipping.${NC}" >&2
+          echo "${RED}Error: Restore destination '$original_path' already exists. Conflict detected, skipping.${NC}" >&2
           overall_success=false
           log_restore_outcome "$restore_dir" "$original_path" conflict
           continue
         fi
         if with_sudo "$use_sudo" test -L "$clean_full_orig"; then
-          echo -e "${RED}Error: Restore destination '$original_path' is a symlink. Conflict detected, skipping.${NC}" >&2
+          echo "${RED}Error: Restore destination '$original_path' is a symlink. Conflict detected, skipping.${NC}" >&2
           overall_success=false
           log_restore_outcome "$restore_dir" "$original_path" conflict
           continue
         fi
         if ! move_has_room "$src_path" "$use_sudo" "$(dirname "$clean_full_orig")" "$use_sudo" ""; then
-          echo -e "${RED}Error: Not enough free space to restore '$original_path' (needs $(format_bytes "$MOVE_NEED_BYTES"), $(format_bytes "$MOVE_AVAIL_BYTES") free); kept in quarantine.${NC}" >&2
+          echo "${RED}Error: Not enough free space to restore '$original_path' (needs $(format_bytes "$MOVE_NEED_BYTES"), $(format_bytes "$MOVE_AVAIL_BYTES") free); kept in quarantine.${NC}" >&2
           overall_success=false
           log_restore_outcome "$restore_dir" "$original_path" failed
           continue
@@ -4068,7 +4068,7 @@ restore_quarantine() {
         success=false
       else
         if ! move_has_room "$src_path" "$use_sudo" "$(dirname "$original_path")" "$use_sudo" ""; then
-          echo -e "${RED}Error: Not enough free space to restore '$original_path' (needs $(format_bytes "$MOVE_NEED_BYTES"), $(format_bytes "$MOVE_AVAIL_BYTES") free); kept in quarantine.${NC}" >&2
+          echo "${RED}Error: Not enough free space to restore '$original_path' (needs $(format_bytes "$MOVE_NEED_BYTES"), $(format_bytes "$MOVE_AVAIL_BYTES") free); kept in quarantine.${NC}" >&2
           success=false
         elif with_sudo "$use_sudo" mv "$src_path" "$original_path"; then
           with_sudo "$use_sudo" chown -hR "$uid:$gid" "$original_path" 2>/dev/null || true
@@ -4080,32 +4080,32 @@ restore_quarantine() {
         if with_sudo "$use_sudo" mv -T -- "$full_backup" "$clean_full_orig" 2>/dev/null; then
           echo "Rolled back pre-restore backup '$full_backup' to '$clean_full_orig'." >&2
         else
-          echo -e "${RED}Error: Failed to roll back pre-restore backup '$full_backup' to '$clean_full_orig'.${NC}" >&2
+          echo "${RED}Error: Failed to roll back pre-restore backup '$full_backup' to '$clean_full_orig'.${NC}" >&2
         fi
       fi
     elif [[ "$type" == "aged" ]]; then
       local clean_aged_orig="" aged_root_backup="" RESTORE_BACKUP_PATH=""
       clean_aged_orig=$(strip_trailing_slashes "$original_path")
       if restore_ancestor_conflict "$use_sudo" "$clean_aged_orig"; then
-        echo -e "${RED}Error: Restore destination ancestor '$RESTORE_ANCESTOR_CONFLICT' for '$original_path' is a symlink or not a directory. Conflict detected, skipping.${NC}" >&2
+        echo "${RED}Error: Restore destination ancestor '$RESTORE_ANCESTOR_CONFLICT' for '$original_path' is a symlink or not a directory. Conflict detected, skipping.${NC}" >&2
         overall_success=false
         log_restore_outcome "$restore_dir" "$original_path" conflict
         continue
       fi
       if with_sudo "$use_sudo" test -L "$clean_aged_orig"; then
-        echo -e "${RED}Error: Restore destination '$original_path' is a symlink. Conflict detected, skipping.${NC}" >&2
+        echo "${RED}Error: Restore destination '$original_path' is a symlink. Conflict detected, skipping.${NC}" >&2
         overall_success=false
         log_restore_outcome "$restore_dir" "$original_path" conflict
         continue
       elif with_sudo "$use_sudo" test -e "$clean_aged_orig" && ! with_sudo "$use_sudo" test -d "$clean_aged_orig"; then
         if [[ "$BACKUP_CONFLICTS" != true ]]; then
-          echo -e "${RED}Error: Restore destination '$original_path' exists and is not a directory. Conflict detected, skipping.${NC}" >&2
+          echo "${RED}Error: Restore destination '$original_path' exists and is not a directory. Conflict detected, skipping.${NC}" >&2
           overall_success=false
           log_restore_outcome "$restore_dir" "$original_path" conflict
           continue
         fi
         if ! move_has_room "$src_path" "$use_sudo" "$(dirname "$clean_aged_orig")" "$use_sudo" ""; then
-          echo -e "${RED}Error: Not enough free space to restore '$original_path' (needs $(format_bytes "$MOVE_NEED_BYTES"), $(format_bytes "$MOVE_AVAIL_BYTES") free); kept in quarantine.${NC}" >&2
+          echo "${RED}Error: Not enough free space to restore '$original_path' (needs $(format_bytes "$MOVE_NEED_BYTES"), $(format_bytes "$MOVE_AVAIL_BYTES") free); kept in quarantine.${NC}" >&2
           overall_success=false
           log_restore_outcome "$restore_dir" "$original_path" failed
           continue
@@ -4130,12 +4130,12 @@ restore_quarantine() {
           if with_sudo "$use_sudo" mv -T -- "$aged_root_backup" "$clean_aged_orig" 2>/dev/null; then
             echo "Rolled back pre-restore backup '$aged_root_backup' to '$clean_aged_orig'." >&2
           else
-            echo -e "${RED}Error: Failed to roll back pre-restore backup '$aged_root_backup' to '$clean_aged_orig'.${NC}" >&2
+            echo "${RED}Error: Failed to roll back pre-restore backup '$aged_root_backup' to '$clean_aged_orig'.${NC}" >&2
           fi
         fi
       else
         if ! move_has_room "$src_path" "$use_sudo" "$clean_aged_orig" "$use_sudo" ""; then
-          echo -e "${RED}Error: Not enough free space to restore '$original_path' (needs $(format_bytes "$MOVE_NEED_BYTES"), $(format_bytes "$MOVE_AVAIL_BYTES") free); kept in quarantine.${NC}" >&2
+          echo "${RED}Error: Not enough free space to restore '$original_path' (needs $(format_bytes "$MOVE_NEED_BYTES"), $(format_bytes "$MOVE_AVAIL_BYTES") free); kept in quarantine.${NC}" >&2
           success=false
           if [[ -n "$aged_root_backup" ]] \
              && with_sudo "$use_sudo" rmdir -- "$clean_aged_orig" 2>/dev/null \
@@ -4161,7 +4161,7 @@ restore_quarantine() {
                 part="${rel_dir%%/*}"
                 check_dir="$check_dir/$part"
                 if with_sudo "$use_sudo" test -L "$check_dir"; then
-                  echo -e "${RED}Error: Restore destination path '$check_dir' is a symlink. Conflict detected, skipping '$dest_file'.${NC}" >&2
+                  echo "${RED}Error: Restore destination path '$check_dir' is a symlink. Conflict detected, skipping '$dest_file'.${NC}" >&2
                   path_conflict=true
                   break
                 elif with_sudo "$use_sudo" test -e "$check_dir" && ! with_sudo "$use_sudo" test -d "$check_dir"; then
@@ -4183,7 +4183,7 @@ restore_quarantine() {
                       break
                     fi
                   else
-                    echo -e "${RED}Error: Restore destination path '$check_dir' exists and is not a directory. Conflict detected, skipping '$dest_file'.${NC}" >&2
+                    echo "${RED}Error: Restore destination path '$check_dir' exists and is not a directory. Conflict detected, skipping '$dest_file'.${NC}" >&2
                     path_conflict=true
                     break
                   fi
@@ -4206,14 +4206,14 @@ restore_quarantine() {
             fi
             if path_present "$use_sudo" "$dest_file"; then
               if [[ "$BACKUP_CONFLICTS" != true ]]; then
-                echo -e "${RED}Error: Restore destination file '$dest_file' already exists. Conflict detected, skipping.${NC}" >&2
+                echo "${RED}Error: Restore destination file '$dest_file' already exists. Conflict detected, skipping.${NC}" >&2
                 success=false
                 had_conflict=true
                 _rollback_aged_backups "$use_sudo" "$dest_file" "" "$dir_backup_target" "$dir_backup"
                 continue
               fi
               if with_sudo "$use_sudo" test -L "$dest_file"; then
-                echo -e "${RED}Error: Restore destination file '$dest_file' is a symlink. Conflict detected, skipping.${NC}" >&2
+                echo "${RED}Error: Restore destination file '$dest_file' is a symlink. Conflict detected, skipping.${NC}" >&2
                 success=false
                 had_conflict=true
                 _rollback_aged_backups "$use_sudo" "$dest_file" "" "$dir_backup_target" "$dir_backup"
@@ -4243,14 +4243,14 @@ restore_quarantine() {
               if with_sudo "$use_sudo" mv -T -- "$aged_root_backup" "$clean_aged_orig" 2>/dev/null; then
                 echo "Rolled back pre-restore backup '$aged_root_backup' to '$clean_aged_orig'." >&2
               else
-                echo -e "${RED}Error: Failed to roll back pre-restore backup '$aged_root_backup' to '$clean_aged_orig'.${NC}" >&2
+                echo "${RED}Error: Failed to roll back pre-restore backup '$aged_root_backup' to '$clean_aged_orig'.${NC}" >&2
               fi
             fi
           fi
         fi
       fi
     else
-      echo -e "${RED}Error: Unknown restore type '$type' for '$original_path'. Skipping.${NC}" >&2
+      echo "${RED}Error: Unknown restore type '$type' for '$original_path'. Skipping.${NC}" >&2
       overall_success=false
       log_restore_outcome "$restore_dir" "$original_path" failed
       continue
@@ -4275,7 +4275,7 @@ restore_quarantine() {
     fi
 
     if [[ "$success" = false ]]; then
-      echo -e "${RED}Error: Failed to restore '$original_path'.${NC}" >&2
+      echo "${RED}Error: Failed to restore '$original_path'.${NC}" >&2
       overall_success=false
       if [[ "$had_conflict" = true ]]; then
         log_restore_outcome "$restore_dir" "$original_path" conflict
@@ -4290,7 +4290,7 @@ restore_quarantine() {
 
   # A selector that matched nothing restored nothing: fail instead of succeeding silently.
   if [[ -n "${RESTORE_ONLY:-}" && "$matched_any" != true ]]; then
-    echo -e "${RED}Error: No quarantined target in this session matches '${RESTORE_ONLY_MODE} ${RESTORE_ONLY}'.${NC}" >&2
+    echo "${RED}Error: No quarantined target in this session matches '${RESTORE_ONLY_MODE} ${RESTORE_ONLY}'.${NC}" >&2
     exit 1
   fi
 
@@ -4359,14 +4359,14 @@ restore_quarantine() {
     done < "$meta_file"
 
     if ! write_quarantine_metadata "$meta_file" "${retained[@]}"; then
-      echo -e "${RED}Error: Failed to reconcile restore metadata; recovery records have been kept.${NC}" >&2
+      echo "${RED}Error: Failed to reconcile restore metadata; recovery records have been kept.${NC}" >&2
       overall_success=false
     fi
   fi
 
   if [[ "$overall_success" != true ]]; then
     reset_session_mtime "$restore_dir" "$session_mtime"
-    echo -e "${RED}Error: Restoration completed with some errors. The quarantine session has been kept at '$restore_dir' for recovery.${NC}" >&2
+    echo "${RED}Error: Restoration completed with some errors. The quarantine session has been kept at '$restore_dir' for recovery.${NC}" >&2
     exit 1
   fi
 
@@ -4377,24 +4377,24 @@ restore_quarantine() {
     local remaining_path=""
     if ! remaining_path=$(find "$restore_dir" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) -print -quit 2>/dev/null); then
       reset_session_mtime "$restore_dir" "$session_mtime"
-      echo -e "${RED}Error: Unable to verify quarantine session contents. The session and metadata have been kept for recovery at '$restore_dir'.${NC}" >&2
+      echo "${RED}Error: Unable to verify quarantine session contents. The session and metadata have been kept for recovery at '$restore_dir'.${NC}" >&2
       exit 1
     fi
     if [[ -n "$remaining_path" ]]; then
       reset_session_mtime "$restore_dir" "$session_mtime"
-      echo -e "${RED}Error: Unrecorded quarantine payload remains at '$remaining_path'. The session and metadata have been kept for manual recovery.${NC}" >&2
+      echo "${RED}Error: Unrecorded quarantine payload remains at '$remaining_path'. The session and metadata have been kept for manual recovery.${NC}" >&2
       exit 1
     fi
     rm -rf "$restore_dir"
     rmdir "$quarantine_base" 2>/dev/null || true
-    echo -e "${BOLD}${GREEN}Restoration complete!${NC}"
+    echo "${BOLD}${GREEN}Restoration complete!${NC}"
     return 0
   fi
 
   reset_session_mtime "$restore_dir" "$session_mtime"
-  echo -e "${BOLD}${GREEN}Restoration complete!${NC}"
+  echo "${BOLD}${GREEN}Restoration complete!${NC}"
   if [[ ${#retained[@]} -gt 0 ]]; then
-    echo -e "Session ${YELLOW}$(basename "$restore_dir")${NC} kept: ${#retained[@]} target(s) still quarantined."
+    echo "Session ${YELLOW}$(basename "$restore_dir")${NC} kept: ${#retained[@]} target(s) still quarantined."
   fi
 }
 
@@ -7257,9 +7257,9 @@ for i in "${!parsed_names[@]}"; do
       log_operation "$(date '+%Y-%m-%dT%H:%M:%S') mode=action risk=${risk_level} target='${name}' path='${path}' action=${custom_clean_cmd} outcome=success"
     else
       if [[ "$ACTION_TIMED_OUT" == true ]]; then
-        echo -e "  ${RED}Error: Action '$custom_clean_cmd' for '$name' timed out after ${ACTION_TIMEOUT} seconds.${NC}" >&2
+        echo "  ${RED}Error: Action '$custom_clean_cmd' for '$name' timed out after ${ACTION_TIMEOUT} seconds.${NC}" >&2
       else
-        echo -e "  ${RED}Error: Action '$custom_clean_cmd' for '$name' failed.${NC}" >&2
+        echo "  ${RED}Error: Action '$custom_clean_cmd' for '$name' failed.${NC}" >&2
       fi
       OPERATION_FAILED=true
       result_failed=$((result_failed + 1))
@@ -7275,7 +7275,7 @@ for i in "${!parsed_names[@]}"; do
   fi
 
   if [[ "$TRASH_MODE" = true ]] && ! quarantine_has_room "$path" "$use_sudo" "$size"; then
-    echo -e "  ${RED}Error: Not enough free space to quarantine '$name' (needs $(format_bytes "$size"), $(format_bytes "$MOVE_AVAIL_BYTES") free); left in place.${NC}" >&2
+    echo "  ${RED}Error: Not enough free space to quarantine '$name' (needs $(format_bytes "$size"), $(format_bytes "$MOVE_AVAIL_BYTES") free); left in place.${NC}" >&2
     OPERATION_FAILED=true
     target_failed=true
   elif [[ "$TRASH_MODE" = true ]]; then
@@ -7378,7 +7378,7 @@ for i in "${!parsed_names[@]}"; do
     if [[ "$success" = true ]]; then
       total_deleted_bytes=$((total_deleted_bytes + size))
     else
-      echo -e "  ${RED}Error: Failed to move some files for '$name' to quarantine.${NC}" >&2
+      echo "  ${RED}Error: Failed to move some files for '$name' to quarantine.${NC}" >&2
       OPERATION_FAILED=true
       target_failed=true
     fi
