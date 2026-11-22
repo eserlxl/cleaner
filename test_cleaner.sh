@@ -22310,6 +22310,45 @@ if [[ "$doc_tp_plain_ec" -ne 0 ]] || grep -q "quarantine retention" "$TEST_ENV_D
   cat "$TEST_ENV_DIR/doc_tp_plain.log" 2>/dev/null || true
   exit 1
 fi
+# 4. Doctor Field8 Glob Config: a glob row in the same config must not hide the quarantine row.
+mkdir -p "$MOCK_HOME/tp_glob_a"
+doc_tp_glob_conf="$TEST_ENV_DIR/doc_tp_glob.conf"
+printf 'safe|GlobRow|%s/tp_glob_*|glob row|0||\nsafe|KeepRow|%s|quarantined row|0|||quarantine\n' "$MOCK_HOME" "$doc_tp_target" > "$doc_tp_glob_conf"
+printf 'LINUX_CLEANER_CONFIG=%s\n' "$doc_tp_glob_conf" > "$doc_tp_env_dir/env"
+doc_tp_glob_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$doc_tp_glob_conf" --doctor \
+  < /dev/null > "$TEST_ENV_DIR/doc_tp_glob.log" 2>&1 || doc_tp_glob_ec=$?
+if [[ "$doc_tp_glob_ec" -ne 0 ]] || ! grep -q "config quarantines rows" "$TEST_ENV_DIR/doc_tp_glob.log"; then
+  echo -e "${RED}FAIL: Doctor Field8 Glob Config: a glob row hid the field-8 quarantine row (ec=$doc_tp_glob_ec).${NC}"
+  cat "$TEST_ENV_DIR/doc_tp_glob.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 5. No env file: the probe falls back to the resolved --config.
+rm -f "$doc_tp_env_dir/env"
+doc_tp_noenv_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$doc_tp_q_conf" --doctor \
+  < /dev/null > "$TEST_ENV_DIR/doc_tp_noenv.log" 2>&1 || doc_tp_noenv_ec=$?
+if [[ "$doc_tp_noenv_ec" -ne 0 ]] || ! grep -q "config quarantines rows ($doc_tp_q_conf)" "$TEST_ENV_DIR/doc_tp_noenv.log"; then
+  echo -e "${RED}FAIL: without an env file --doctor did not probe the resolved --config (ec=$doc_tp_noenv_ec).${NC}"
+  cat "$TEST_ENV_DIR/doc_tp_noenv.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 6. A relative LINUX_CLEANER_CONFIG resolves under $HOME, as the user service does.
+cp "$doc_tp_q_conf" "$MOCK_HOME/tp_rel.conf"
+printf 'LINUX_CLEANER_CONFIG=tp_rel.conf\n' > "$doc_tp_env_dir/env"
+doc_tp_rel_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$doc_tp_plain_conf" --doctor \
+  < /dev/null > "$TEST_ENV_DIR/doc_tp_rel.log" 2>&1 || doc_tp_rel_ec=$?
+if [[ "$doc_tp_rel_ec" -ne 0 ]] || ! grep -q "config quarantines rows ($MOCK_HOME/tp_rel.conf)" "$TEST_ENV_DIR/doc_tp_rel.log"; then
+  echo -e "${RED}FAIL: a relative LINUX_CLEANER_CONFIG was not resolved under HOME for the field-8 probe (ec=$doc_tp_rel_ec).${NC}"
+  cat "$TEST_ENV_DIR/doc_tp_rel.log" 2>/dev/null || true
+  exit 1
+fi
 rm -f "$doc_tp_env_dir/env"
 echo -e "${GREEN}PASS: --doctor warns when the timer config quarantines rows without a retention bound.${NC}"
 
