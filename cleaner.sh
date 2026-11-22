@@ -4596,15 +4596,16 @@ get_size_bytes() {
   if path_is_real_dir "$use_sudo" "$target_path"; then
     # Sum size of files/symlinks older than age_days within the directory
     # Exclusions require file-by-file handling even when age_days is 0.
+    # du -0 keeps a line feed in a file name from adding a bogus size record.
     if [[ "$TARGET_EXCLUDE_ACTIVE" == true ]]; then
       local find_mtime_args=()
       if has_positive_age "$age_days"; then
         find_mtime_args+=("-mtime" "+$age_days")
       fi
-      { with_sudo "$use_sudo" find "$target_path" -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" \( -type f -o -type l \) "${find_mtime_args[@]}" -exec du -sb {} + 2>/dev/null || true; } | awk '{sum+=$1} END {print sum+0}'
+      { with_sudo "$use_sudo" find "$target_path" -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" \( -type f -o -type l \) "${find_mtime_args[@]}" -exec du -sb -0 {} + 2>/dev/null || true; } | awk 'BEGIN {RS="\0"} {sum+=$1} END {print sum+0}'
     else
       if has_positive_age "$age_days"; then
-        { with_sudo "$use_sudo" find "$target_path" -mindepth 1 \( -type f -o -type l \) -mtime +"$age_days" -exec du -sb {} + 2>/dev/null || true; } | awk '{sum+=$1} END {print sum+0}'
+        { with_sudo "$use_sudo" find "$target_path" -mindepth 1 \( -type f -o -type l \) -mtime +"$age_days" -exec du -sb -0 {} + 2>/dev/null || true; } | awk 'BEGIN {RS="\0"} {sum+=$1} END {print sum+0}'
       else
         { with_sudo "$use_sudo" du -sb "$target_path" 2>/dev/null || true; } | awk '{s=$1} END {print s+0}'
       fi

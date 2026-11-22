@@ -21185,5 +21185,21 @@ if [[ "$nl_rc" -ne 0 ]] \
 fi
 echo -e "${GREEN}PASS: newline-named quarantine entry is skipped with a warning and cwd fragment directory survives --purge-sessions all --force.${NC}"
 
+# A line feed plus digits in a file name must not add a bogus du record to the planned size.
+echo -e "\n${BOLD}Test Case: Newline File Name Does Not Inflate Aged Size${NC}"
+setup_mock_env
+nlsz_dir="$MOCK_HOME/.cache/nl_size"
+mkdir -p "$nlsz_dir"
+printf 'a' > "$nlsz_dir/x"$'\n''999999999999'
+touch -d '2020-01-01' "$nlsz_dir/x"$'\n''999999999999'
+printf 'safe|NL Size|%s|newline size test|1||\n' "$nlsz_dir" > "$TEST_ENV_DIR/nl_size.conf"
+if ! run_test_case "Newline File Name Size" 0 "nl_size.json" --config "$TEST_ENV_DIR/nl_size.conf" --dry-run --json \
+   || ! grep -qE '"total_reclaimable_bytes":1[,}]' "$TEST_ENV_DIR/nl_size.json"; then
+  echo -e "${RED}FAIL: a line feed in a file name inflated the aged target size.${NC}"
+  cat "$TEST_ENV_DIR/nl_size.json" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: a line feed in a file name does not inflate the aged target size.${NC}"
+
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0
