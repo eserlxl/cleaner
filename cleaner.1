@@ -1186,7 +1186,7 @@ Used with cleanup: skip the run when the planned reclaimable total is below
 or
 .BR 2G ).
 User-level prune actions
-.RB ( uv / pnpm / hf / nix\-store )
+.RB ( uv / pnpm / hf / nix\-store / flatpak )
 are sized at run time and do not count toward the threshold. In dry-run mode,
 prints a note when a cleanup run would skip; in a cleanup run, prints why
 nothing was cleaned, saves
@@ -1713,28 +1713,28 @@ without enabling logging exits
 .TP
 .B LINUX_CLEANER_QUIET
 When set to
-.BR 1 ", " true ", or " yes ,
+.BR 1 ", " true ", " TRUE ", " yes ", or " YES ,
 enables
 .BR \-\-quiet
 (suppress per-target status lines). No CLI flag disables it; set it to 0 or unset it.
 .TP
 .B LINUX_CLEANER_DEBUG
 When set to
-.BR 1 ", " true ", or " yes ,
+.BR 1 ", " true ", " TRUE ", " yes ", or " YES ,
 enables
 .BR \-\-debug
 (show per-target FOUND, CLEAN and PROTECTED lines). No CLI flag disables it; set it to 0 or unset it.
 .TP
 .B LINUX_CLEANER_NOTIFY
 When set to
-.BR 1 ", " true ", or " yes ,
+.BR 1 ", " true ", " TRUE ", " yes ", or " YES ,
 enables
 .BR \-\-notify
 (send a desktop notification summarizing the cleanup result; no-op on dry-run). Non-cleanup modes ignore it. No CLI flag disables it; set it to 0 or unset it.
 .TP
 .B LINUX_CLEANER_FAIL_FAST
 When set to
-.BR 1 ", " true ", or " yes ,
+.BR 1 ", " true ", " TRUE ", " yes ", or " YES ,
 enables
 .BR \-\-fail\-fast
 (stop after the first failed cleanup target and skip inline retention).
@@ -1764,7 +1764,7 @@ No CLI flag disables it; set it to 0 or unset it.
 .TP
 .B LINUX_CLEANER_JSON
 When set to
-.BR 1 ", " true ", or " yes ,
+.BR 1 ", " true ", " TRUE ", " yes ", or " YES ,
 enables
 .BR \-\-json .
 Valid with dry-run (including
@@ -1885,7 +1885,7 @@ ceiling. CLI flags override this variable.
 .TP
 .B LINUX_CLEANER_TRASH
 When set to
-.BR 1 ", " true ", or " yes ,
+.BR 1 ", " true ", " TRUE ", " yes ", or " YES ,
 enables
 .BR \-\-trash
 (quarantine mode). No CLI flag disables it; set it to 0 or unset it.
@@ -1904,7 +1904,7 @@ overrides this variable.
 .TP
 .B LINUX_CLEANER_FORCE
 When set to
-.BR 1 ", " true ", or " yes ,
+.BR 1 ", " true ", " TRUE ", " yes ", or " YES ,
 enables
 .BR \-\-force
 (non-interactive clean). An explicit
@@ -1915,7 +1915,7 @@ switches to per-target confirmation; otherwise set it to 0 or unset it.
 .TP
 .B LINUX_CLEANER_YES_DANGER
 When set to
-.BR 1 ", " true ", or " yes ,
+.BR 1 ", " true ", " TRUE ", " yes ", or " YES ,
 enables
 .BR \-\-yes\-danger
 (bypass danger confirmation). No CLI flag disables it; set it to 0 or unset it.
@@ -1972,7 +1972,7 @@ doctor modes ignore it.
 .TP
 .B LINUX_CLEANER_ALLOW_OUTSIDE_HOME
 Deprecated no-op. When set to
-.BR 1 ", " true ", or " yes ,
+.BR 1 ", " true ", " TRUE ", " yes ", or " YES ,
 prints one warning. Targets outside
 .BR $HOME
 are always allowed.
