@@ -1164,16 +1164,7 @@ set_default_config_candidates() {
     "$SCRIPT_DIR/cleaner.conf")
 }
 
-# Trim whitespace from variables
-trim() {
-  local var="$*"
-  # remove leading whitespace
-  var="${var#"${var%%[![:space:]]*}"}"
-  # remove trailing whitespace
-  var="${var%"${var##*[![:space:]]}"}"
-  printf '%s' "$var"
-}
-
+# Trim leading/trailing whitespace from arg 2 into the variable named by arg 1.
 trim_to() {
   local trimmed="$2"
   if [[ "$trimmed" == [[:space:]]* ]]; then
@@ -4998,7 +4989,8 @@ user_unit_state() {
   else
     state=$(systemctl --user is-enabled "$1" 2>/dev/null || true)
   fi
-  trim "${state%%$'\n'*}"
+  trim_to state "${state%%$'\n'*}"
+  printf '%s' "$state"
 }
 
 # Parse a systemd EnvironmentFile value: trim outer whitespace and strip at most
