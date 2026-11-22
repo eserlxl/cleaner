@@ -45,6 +45,17 @@ Session JSON adds boolean `held` (MINOR, additive): `true` when the session hold
 `.hold` entry written by `--hold-session`, otherwise `false`. The marker is never
 counted in `unrecorded_entry_count`.
 
+Target JSON adds string `id` (MINOR, additive) to every object in the
+`--list-targets --json` and `--dry-run --json` `targets` arrays, and the
+`--report --json` object (also printed by a `--json` cleanup run) adds the
+`failed_target_ids` array, one entry per `failed_targets` entry in the same order.
+An id is the `NAME` with ASCII letters lowercased by explicit character mapping
+(never `${x,,}` or `[A-Z]` ranges, so `tr_TR.UTF-8` cannot fold `I` to `ı`),
+each run of other characters (non-ASCII included) replaced by `_`, leading and
+trailing `_` trimmed, and `target` when nothing is left. Ids are unique per output:
+later duplicates get `_2`, `_3`, ... in output order (config order for targets,
+report order for failures). `name` and `failed_targets` are unchanged.
+
 ## 4. Mutex flags
 
 Documented mutual exclusions (enforced in code):
@@ -96,4 +107,5 @@ When adding CLI/env/JSON surface:
 - Environment mirror block (`LINUX_CLEANER_*` tests)
 - `Bash Completion Drift and Functional Check` and `Zsh and Fish Completion Functional Check` (add the flag to `completions/cleaner.bash`, `completions/_cleaner`, and `completions/cleaner.fish`)
 - JSON output cases (`JSON Dry Run` / `JSON Dry Run Output`, `List Targets JSON` / `List Targets JSON Output`, `List Sessions JSON`, `List Sessions JSON Empty`, `Report JSON After Cleanup`, `Report JSON After Interrupted Cleanup`, `Report JSON Without Report`, `JSON Mutating Cleanup Run`, `Restore Dry Run JSON Preview`, `Purge Sessions Dry Run JSON Preview`, `Check Config JSON Output`, `Doctor JSON Output`)
-- `List Targets JSON` asserts the shipped inventory keys (`description`, `min_age_days`, `check_processes`, `custom_action`)
+- `List Targets JSON` asserts the shipped inventory keys (`description`, `min_age_days`, `check_processes`, `custom_action`, `id`)
+- `Target Id Slugs In JSON` pins the `id` slug rule (duplicate suffixes, Turkish-locale case folding) for `--list-targets --json` and `--dry-run --json`; `Report JSON After Interrupted Cleanup` and `Report JSON Exact Failed Names` pin `failed_target_ids`

@@ -365,7 +365,7 @@ emit a machine-readable JSON summary instead of human-formatted output
 .BR would_skip ,
 .BR hidden_by_risk ,
 per-target
-.BR bytes /\: size_human /\: description /\: min_age_days /\: size_at_run_time /\: reason ,
+.BR id /\: bytes /\: size_human /\: description /\: min_age_days /\: size_at_run_time /\: reason ,
 and
 .BR trash_policy ).
 The top-level
@@ -394,8 +394,24 @@ With
 emit a JSON inventory of configured targets
 .RB ( config ,
 per-target
-.BR name / risk / path / description ,
+.BR name / id / risk / path / description ,
 .BR min_age_days / check_processes / custom_action / trash_policy ).
+A target
+.B id
+is a machine slug of
+.BR NAME :
+ASCII letters lowercased by explicit mapping (the locale never changes it),
+every run of other characters replaced by
+.BR _ ,
+leading and trailing
+.B _
+trimmed, and
+.B target
+when nothing is left.
+Ids are unique within one output: a later duplicate gets
+.BR _2 ,
+.BR _3 ,
+and so on, in output order.
 With
 .BR \-\-list\-sessions ,
 emit a JSON inventory of quarantine sessions
@@ -418,6 +434,10 @@ as
 .BR completed ", " nothing_to_clean ", " skipped_below_min_reclaim ", " skipped_above_max_reclaim ", or " skipped_at_or_above_min_free ,
 .BR cleaned / skipped / failed / elapsed_seconds ,
 .BR failed_targets ,
+.B failed_target_ids
+(the ids of
+.BR failed_targets ,
+in report order),
 .BR quarantine_session ,
 .BR interrupted ,
 .BR retention_failed ,

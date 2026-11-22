@@ -1852,8 +1852,63 @@ json_escape() {
   fi
 }
 
+# Store in variable $1 the machine id slug of target NAME $2: ASCII letters
+# lowercased, each run of other bytes (including non-ASCII characters) collapsed
+# to "_", leading/trailing "_" trimmed, and "target" when nothing is left. Case
+# folding maps letters explicitly, never through ${x,,} or [A-Z] ranges, so a
+# Turkish locale cannot fold "I" to dotless "ı".
+target_name_slug_to() {
+  local __src="$2" __out="" __c __head __i __pending=false
+  local __upper=ABCDEFGHIJKLMNOPQRSTUVWXYZ __lower=abcdefghijklmnopqrstuvwxyz
+  for ((__i = 0; __i < ${#__src}; __i++)); do
+    __c=${__src:__i:1}
+    case "$__c" in
+      [abcdefghijklmnopqrstuvwxyz0123456789]) ;;
+      [ABCDEFGHIJKLMNOPQRSTUVWXYZ])
+        __head=${__upper%%"$__c"*}
+        __c=${__lower:${#__head}:1}
+        ;;
+      *)
+        __pending=true
+        continue
+        ;;
+    esac
+    if [[ "$__pending" == true && -n "$__out" ]]; then
+      __out+="_"
+    fi
+    __pending=false
+    __out+="$__c"
+  done
+  printf -v "$1" '%s' "${__out:-target}"
+}
+
+# Fill array $1 with one unique id per element of the remaining arguments
+# (target names, in output order): the slug of each name, with later duplicates
+# suffixed _2, _3, ... until unused within this list.
+target_ids_to() {
+  local -n _tid_out="$1"
+  local __name __base __id __n
+  shift
+  local -A __used=()
+  local -a __ids=()
+  for __name in "$@"; do
+    target_name_slug_to __base "$__name"
+    __id="$__base"
+    __n=1
+    while [[ -n "${__used[$__id]+set}" ]]; do
+      __n=$((__n + 1))
+      __id="${__base}_${__n}"
+    done
+    __used[$__id]=1
+    __ids+=("$__id")
+  done
+  _tid_out=("${__ids[@]}")
+}
+
 emit_dry_run_json() {
   local i first=true size_human
+  local -a dr_ids=()
+  target_ids_to dr_ids "${json_names[@]}"
   printf '{'
   printf '"config":"%s",' "$(json_escape "$CONFIG_FILE")"
   printf '"total_reclaimable_bytes":%s,' "$total_reclaimable_bytes"
@@ -1874,8 +1929,9 @@ emit_dry_run_json() {
     fi
     size_human=$(format_bytes "${json_bytes[$i]}")
     [[ "${json_runtime_sized[$i]:-false}" == true ]] && size_human="size at run time"
-    printf '{"name":"%s","path":"%s","risk":"%s","bytes":%s,"size_human":"%s","status":"%s","description":"%s","min_age_days":"%s","size_at_run_time":%s,"reason":"%s","trash_policy":"%s"}' \
+    printf '{"name":"%s","id":"%s","path":"%s","risk":"%s","bytes":%s,"size_human":"%s","status":"%s","description":"%s","min_age_days":"%s","size_at_run_time":%s,"reason":"%s","trash_policy":"%s"}' \
       "$(json_escape "${json_names[$i]}")" \
+      "${dr_ids[$i]}" \
       "$(json_escape "${json_paths[$i]}")" \
       "$(json_escape "${json_risks[$i]}")" \
       "${json_bytes[$i]}" \
@@ -1946,6 +2002,8 @@ emit_list_targets_json() {
   fi
 
   check_target_selection || return 1
+  local -a lt_ids=()
+  target_ids_to lt_ids "${lt_names[@]}"
   printf '{'
   printf '"config":"%s",' "$(json_escape "$CONFIG_FILE")"
   printf '"targets":['
@@ -1962,8 +2020,8 @@ emit_list_targets_json() {
     json_escape "${lt_min_ages[$i]}" min_age
     json_escape "${lt_procs[$i]}" check_procs
     json_escape "${lt_actions[$i]}" custom_clean_cmd
-    printf '{"name":"%s","risk":"%s","path":"%s","description":"%s","min_age_days":"%s","check_processes":"%s","custom_action":"%s","trash_policy":"%s"}' \
-      "$name" "$risk" "$raw_path" "$desc" "$min_age" "$check_procs" "$custom_clean_cmd" "${lt_policies[$i]}"
+    printf '{"name":"%s","id":"%s","risk":"%s","path":"%s","description":"%s","min_age_days":"%s","check_processes":"%s","custom_action":"%s","trash_policy":"%s"}' \
+      "$name" "${lt_ids[$i]}" "$risk" "$raw_path" "$desc" "$min_age" "$check_procs" "$custom_clean_cmd" "${lt_policies[$i]}"
   done
   printf ']}'
   printf '\n'
@@ -5131,6 +5189,18 @@ show_last_report() {
           printf ','
         fi
         printf '"%s"' "$(json_escape "$item")"
+      done
+      printf '],"failed_target_ids":['
+      local -a failed_target_ids=()
+      target_ids_to failed_target_ids "${failed_targets[@]}"
+      first=true
+      for item in "${failed_target_ids[@]}"; do
+        if [[ "$first" == true ]]; then
+          first=false
+        else
+          printf ','
+        fi
+        printf '"%s"' "$item"
       done
       printf '],"quarantine_session":'
       if [[ -n "$quarantine_session" ]]; then

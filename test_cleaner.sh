@@ -6471,6 +6471,7 @@ if run_test_case "JSON Dry Run" 0 "json_dry.log" \
        && grep -q '"description": "Mock NPM cache"' "$TEST_ENV_DIR/json_parsed.out" \
        && grep -q '"min_age_days": "0"' "$TEST_ENV_DIR/json_parsed.out" \
        && grep -q '"NPM Cache"' "$TEST_ENV_DIR/json_parsed.out" \
+       && grep -q '"id": "npm_cache"' "$TEST_ENV_DIR/json_parsed.out" \
        && grep -q '"status": "found"' "$TEST_ENV_DIR/json_parsed.out" \
        && grep -q '"size_at_run_time": false' "$TEST_ENV_DIR/json_parsed.out" \
        && grep -q '"reason": ""' "$TEST_ENV_DIR/json_parsed.out" \
@@ -8165,6 +8166,11 @@ assert isinstance(npm.get("description"), str) and len(npm["description"]) > 0
 assert isinstance(npm.get("min_age_days"), str)
 assert npm.get("check_processes") == "node,npm"
 assert npm.get("custom_action") == ""
+assert npm.get("id") == "npm_cache"
+import re
+ids = [t.get("id") for t in targets]
+assert all(isinstance(i, str) and re.fullmatch(r"[a-z0-9]+(_[a-z0-9]+)*", i) for i in ids), ids
+assert len(set(ids)) == len(ids), ids
 PY
     then
       echo -e "${GREEN}PASS: --list-targets --json emits valid JSON inventory.${NC}"
@@ -8182,6 +8188,47 @@ PY
 else
   exit 1
 fi
+
+# Target ids: locale-safe ASCII slugs, unique per output with _2, _3 in config order.
+echo -e "\n${BOLD}Test Case: Target Id Slugs In JSON${NC}"
+setup_mock_env
+mkdir -p "$MOCK_HOME/.cache/id_a" "$MOCK_HOME/.cache/id_b" "$MOCK_HOME/.cache/id_c" "$MOCK_HOME/.cache/id_d"
+printf 'payload\n' > "$MOCK_HOME/.cache/id_a/f"
+printf '%s\n' \
+  "safe|NPM Cache|\$HOME/.cache/id_a|Id fixture|0||" \
+  "safe|Pip İIıi Cache|\$HOME/.cache/id_b|Id fixture|0||" \
+  "safe|NPM Cache|\$HOME/.cache/id_c|Id fixture|0||" \
+  "safe|npm-cache|\$HOME/.cache/id_d|Id fixture|0||" > "$TEST_ENV_DIR/target_ids.conf"
+target_ids_locale=C.UTF-8
+if locale -a 2>/dev/null | grep -qiE '^tr_TR\.utf-?8$'; then
+  target_ids_locale=tr_TR.UTF-8
+fi
+target_ids_ok=true
+for target_ids_mode in --list-targets --dry-run; do
+  target_ids_ec=0
+  LC_ALL="$target_ids_locale" PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+    --config "$TEST_ENV_DIR/target_ids.conf" "$target_ids_mode" --json \
+    < /dev/null > "$TEST_ENV_DIR/target_ids.json" 2> "$TEST_ENV_DIR/target_ids.err" || target_ids_ec=$?
+  if [[ "$target_ids_ec" -ne 0 ]] || ! python3 - "$TEST_ENV_DIR/target_ids.json" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    d = json.load(fh)
+pairs = [(t["name"], t["id"]) for t in d["targets"]]
+assert pairs == [
+    ("NPM Cache", "npm_cache"),
+    ("Pip İIıi Cache", "pip_i_i_cache"),
+    ("NPM Cache", "npm_cache_2"),
+    ("npm-cache", "npm_cache_3"),
+], pairs
+PY
+  then
+    echo -e "${RED}FAIL: $target_ids_mode --json target ids wrong under LC_ALL=$target_ids_locale (ec=$target_ids_ec).${NC}"
+    cat "$TEST_ENV_DIR/target_ids.json" "$TEST_ENV_DIR/target_ids.err"
+    target_ids_ok=false
+  fi
+done
+[[ "$target_ids_ok" == true ]] || exit 1
+echo -e "${GREEN}PASS: --list-targets and --dry-run JSON emit unique locale-safe target ids.${NC}"
 
 # Inventory NAME Selection: share cleanup matching without disk or process analysis.
 setup_mock_env
@@ -14571,6 +14618,7 @@ assert d == {
     "failed": 2,
     "elapsed_seconds": 4,
     "failed_targets": ["Alpha Cache", "Beta Build"],
+    "failed_target_ids": ["alpha_cache", "beta_build"],
     "quarantine_session": None,
     "interrupted": "SIGTERM",
     "retention_failed": None,
@@ -14644,6 +14692,7 @@ root, state = map(pathlib.Path, sys.argv[1:3])
 expected = json.loads((root / "failed_names_expected.json").read_text())
 report = json.loads((root / "failed_names_report.json").read_text())
 assert report["failed_targets"] == expected["names"], report
+assert report["failed_target_ids"] == ["comma_cache", "ordinary_quoted_name_inside_31mred_0m_end"], report
 assert report["failed"] == len(expected["names"]) == 2 and report["cleaned"] == 0, report
 assert report["interrupted"] == ("SIGTERM" if sys.argv[3] == "interrupted" else None), report
 assert report["retention_failed"] is (False if sys.argv[3] == "retention" else None), report
