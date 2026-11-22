@@ -831,8 +831,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# --init-env scaffolds only what its own flags ask for: an inherited LINUX_CLEANER_*
-# mirror neither changes the written file nor fails the scaffold. (An inherited
+# --init-env scaffolds only what its own flags ask for: an inherited LINUX_CLEANER_RISK,
+# _MIN_FREE, _MIN_FREE_PATH, _NO_SUDO, _NOTIFY, _SKIP_ACTIONS or _TRASH_* mirror neither
+# changes the written file nor fails the scaffold (other cleanup-only mirrors keep the
+# documented mode mutex). (An inherited
 # LINUX_CLEANER_RISK or LINUX_CLEANER_SKIP_ACTIONS needs no reset: init_timer_env reads
 # them only under RISK_CLI or SKIP_ACTIONS_CLI.)
 if [[ "$INIT_ENV" == true ]]; then
