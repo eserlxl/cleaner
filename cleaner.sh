@@ -6239,8 +6239,8 @@ run_doctor() {
         timer_deletion=quarantine
         if [[ "$env_keep_valid" != true && "$env_max_size_valid" != true && "$env_keep_latest_valid" != true && "$retention_timer" != enabled ]]; then
           ret_warn=true
-          doc_warnings+=("quarantine retention: $timer_env enables LINUX_CLEANER_TRASH for the daily timer but neither LINUX_CLEANER_TRASH_KEEP_DAYS nor linux-cleaner-retention.timer bounds the quarantine")
-          [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: quarantine retention: %s enables LINUX_CLEANER_TRASH for the daily timer but neither LINUX_CLEANER_TRASH_KEEP_DAYS nor linux-cleaner-retention.timer bounds the quarantine\n' "$timer_env"
+          doc_warnings+=("quarantine retention: $timer_env enables LINUX_CLEANER_TRASH for the daily timer but none of LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, LINUX_CLEANER_TRASH_KEEP_LATEST, or linux-cleaner-retention.timer bounds the quarantine")
+          [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: quarantine retention: %s enables LINUX_CLEANER_TRASH for the daily timer but none of LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, LINUX_CLEANER_TRASH_KEEP_LATEST, or linux-cleaner-retention.timer bounds the quarantine\n' "$timer_env"
         fi
         ;;
     esac

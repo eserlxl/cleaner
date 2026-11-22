@@ -17122,7 +17122,7 @@ DOC_RET_SYSTEMCTL_EOF
     "$CLEANER_SH" --doctor --config "$TEST_ENV_DIR/test_cleaner.conf" \
     < /dev/null > "$TEST_ENV_DIR/doctor_retention.log" 2>&1 || ec=$?
   if [[ "$ec" -ne 0 ]] \
-     || { [[ "$expect" == warn ]] && ! grep -qxF "WARN: quarantine retention: $doc_env_dir/env enables LINUX_CLEANER_TRASH for the daily timer but neither LINUX_CLEANER_TRASH_KEEP_DAYS nor linux-cleaner-retention.timer bounds the quarantine" "$TEST_ENV_DIR/doctor_retention.log"; } \
+     || { [[ "$expect" == warn ]] && ! grep -qxF "WARN: quarantine retention: $doc_env_dir/env enables LINUX_CLEANER_TRASH for the daily timer but none of LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, LINUX_CLEANER_TRASH_KEEP_LATEST, or linux-cleaner-retention.timer bounds the quarantine" "$TEST_ENV_DIR/doctor_retention.log"; } \
      || { [[ "$expect" == none ]] && grep -q "quarantine retention" "$TEST_ENV_DIR/doctor_retention.log"; }; then
     echo -e "${RED}FAIL: --doctor quarantine retention check ($label) expected '$expect' (ec=$ec).${NC}"
     cat "$TEST_ENV_DIR/doctor_retention.log" 2>/dev/null || true
@@ -17168,7 +17168,7 @@ XDG_CONFIG_HOME="$doc_mon_xdg" PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" 
   < /dev/null > "$TEST_ENV_DIR/doctor_monitor.log" 2>&1 || doc_mon_ec=$?
 if [[ "$doc_mon_ec" -ne 0 ]] \
    || ! grep -qxF "WARN: monitor env: $doc_env_dir/monitor.env combines LINUX_CLEANER_ONLY_PATH with LINUX_CLEANER_TRASH_KEEP_DAYS" "$TEST_ENV_DIR/doctor_monitor.log" \
-   || ! grep -qxF "WARN: quarantine retention: $doc_env_dir/env enables LINUX_CLEANER_TRASH for the daily timer but neither LINUX_CLEANER_TRASH_KEEP_DAYS nor linux-cleaner-retention.timer bounds the quarantine" "$TEST_ENV_DIR/doctor_monitor.log"; then
+   || ! grep -qxF "WARN: quarantine retention: $doc_env_dir/env enables LINUX_CLEANER_TRASH for the daily timer but none of LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, LINUX_CLEANER_TRASH_KEEP_LATEST, or linux-cleaner-retention.timer bounds the quarantine" "$TEST_ENV_DIR/doctor_monitor.log"; then
   echo -e "${RED}FAIL: --doctor did not warn about a conflicting monitor.env and the home timer env (ec=$doc_mon_ec).${NC}"
   cat "$TEST_ENV_DIR/doctor_monitor.log" 2>/dev/null || true
   exit 1
