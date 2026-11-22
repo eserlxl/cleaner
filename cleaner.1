@@ -432,8 +432,12 @@ array of objects with
 .BR date ,
 .BR unrecorded_entry_count ,
 .BR held ,
+.BR problem_record_count ,
+.BR healthy ,
 and
-.BR targets ).
+.BR targets ,
+plus top-level integer
+.BR corrupted_count ).
 With
 .BR \-\-report ,
 emit a JSON summary of the saved last cleanup report
@@ -622,7 +626,30 @@ ends its human line with
 .B held
 and has
 .B held
-set to true in JSON (false otherwise). Cannot be combined with
+set to true in JSON (false otherwise).
+Each session is also audited read-only, without sudo, with the record rules of
+.BR \-\-restore :
+unreadable metadata, a missing or record-less quarantine.meta while the session
+still holds payload, a record that fails validation or has an unknown type, and a
+.B full
+or
+.B aged
+record whose payload is missing each count as one problem. A payload-less
+.B full
+record whose original path exists again is already restored, an
+aged-restored checkpoint carries no payload, and a session holding nothing has
+nothing to recover, so none of these count. A session with problems ends its
+human line with
+.B corrupted
+and prints a
+.B Corrupted:
+warning; in JSON its
+.B problem_record_count
+holds the count and
+.B healthy
+is false, and top-level
+.B corrupted_count
+counts such sessions. Cannot be combined with
 .BR \-\-restore ,
 .BR \-\-purge\-sessions ,
 .BR \-\-hold\-session ,
@@ -988,6 +1015,15 @@ and
 .BR quarantine.held_count ;
 both null when symlinked or unreadable). Held sessions add no warning and do not affect
 .BR \-\-strict .
+When the
+.B \-\-list\-sessions
+integrity audit finds corrupted sessions, it also prints
+.BR "WARN: quarantine: <K> corrupted session(s) detected (<path>)" ,
+which fails
+.BR \-\-strict ;
+JSON
+.B quarantine.corrupted_count
+holds K (0 when none, null when symlinked or unreadable).
 Exit 0 when cleanup can run (and, with
 .BR \-\-strict ,
 no diagnostic warnings are present) or 1 when the configuration file is missing,

@@ -3311,17 +3311,82 @@ quarantine_unrecorded_entry_count() {
   printf '%s\n' "$count"
 }
 
+# Count the recoverability defects of one quarantine session, read-only and
+# without sudo, using the same record rules as --restore: unreadable metadata,
+# missing or record-less metadata while the session still holds payload, records
+# validate_restore_record rejects or of unknown type, and full/aged records whose
+# payload is gone. A payload-less full record whose original path exists again is
+# the "already restored" state --restore drops, and an aged-restored checkpoint
+# has no payload, so neither counts. A session holding nothing at all (an aged
+# target with nothing old) has nothing to recover and counts zero. Always prints
+# a count: an unreadable session counts as a defect, never as an error.
+quarantine_session_problem_count() {
+  local session="$1" meta="$1/quarantine.meta" records="" meta_line payload=""
+  local type rel_path original_path use_sudo uid gid src count=0 active=0
+  local RESTORE_RECORD_ERROR=""
+  if [[ -f "$meta" ]]; then
+    if ! records=$(cat -- "$meta" 2>/dev/null && printf '.'); then
+      printf '1\n'
+      return 0
+    fi
+    records=${records%.}
+  fi
+  while IFS= read -r meta_line || [[ -n "$meta_line" ]]; do
+    IFS='|' read -r type rel_path original_path use_sudo uid gid _ <<< "$meta_line"
+    trim_to type "$type"
+    [[ -z "$type" || "$type" =~ ^# ]] && continue
+    active=$((active + 1))
+    trim_to rel_path "$rel_path"
+    trim_to original_path "$original_path"
+    trim_to use_sudo "$use_sudo"
+    trim_to uid "${uid:-}"
+    trim_to gid "${gid:-}"
+    if ! validate_restore_record "$rel_path" "$original_path" "$use_sudo" "$uid" "$gid"; then
+      count=$((count + 1))
+      continue
+    fi
+    case "$type" in
+      aged-restored) continue ;;
+      full|aged) ;;
+      *)
+        count=$((count + 1))
+        continue
+        ;;
+    esac
+    src="$session/$rel_path"
+    if [[ -e "$src" || -L "$src" ]]; then
+      continue
+    fi
+    if [[ "$type" == full ]] && path_present false "$original_path"; then
+      continue
+    fi
+    count=$((count + 1))
+  done <<< "$records"
+  if (( active == 0 )); then
+    if ! payload=$(find "$session" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! -name .hold -print -quit 2>/dev/null) \
+       || [[ -n "$payload" ]]; then
+      count=$((count + 1))
+    fi
+  fi
+  printf '%s\n' "$count"
+}
+
 # Print what one quarantine session holds -- the type (full/aged) and original
 # path of every record in its quarantine.meta. Strictly read-only. Shared by the
 # --list-sessions query and the irreversible purge confirmation, so the safety
-# prompt can never be less informative than the read-only one.
+# prompt can never be less informative than the read-only one. An optional
+# second argument passes an already computed quarantine_session_problem_count.
 print_session_contents() {
-  local session="$1"
+  local session="$1" problems="${2:-}"
   local meta="$session/quarantine.meta"
   local mtype morig unrecorded
   unrecorded=$(quarantine_unrecorded_entry_count "$session") || return 1
   if (( unrecorded > 0 )); then
     printf '      Unrecorded entries: %s — inspect this session manually before restore or purge.\n' "$unrecorded"
+  fi
+  [[ -n "$problems" ]] || problems=$(quarantine_session_problem_count "$session")
+  if (( problems > 0 )); then
+    printf '      %sCorrupted: %s problem record(s) — missing metadata or payload, or malformed records; this session cannot be fully restored.%s\n' "$YELLOW" "$problems" "$NC"
   fi
 
   if [[ ! -f "$meta" ]]; then
@@ -3422,9 +3487,9 @@ _emit_purge_preview_json() {
 # With --json, emit a machine-readable inventory instead of human banners.
 emit_list_sessions_json() {
   local quarantine_base="$HOME/.cache/linux-cleaner/quarantine"
-  local -a sessions=() session_sizes=() session_unrecorded=()
-  local session idx ts size_bytes size_human mdate unrecorded held
-  local sess_first=true
+  local -a sessions=() session_sizes=() session_unrecorded=() session_problems=()
+  local session idx ts size_bytes size_human mdate unrecorded held problems healthy
+  local sess_first=true corrupted_count=0
 
   if [[ -d "$quarantine_base" ]]; then
     if ! collect_quarantine_sessions sessions "$quarantine_base"; then
@@ -3438,6 +3503,9 @@ emit_list_sessions_json() {
     session_sizes+=("$size_bytes")
     unrecorded=$(quarantine_unrecorded_entry_count "$session") || return 1
     session_unrecorded+=("$unrecorded")
+    problems=$(quarantine_session_problem_count "$session")
+    session_problems+=("$problems")
+    (( problems == 0 )) || corrupted_count=$((corrupted_count + 1))
   done
 
   printf '{'
@@ -3455,12 +3523,14 @@ emit_list_sessions_json() {
     mdate=$(stat -c '%y' "$session" 2>/dev/null | cut -d'.' -f1)
     held=false
     session_is_held "$session" && held=true
-    printf '{"timestamp":"%s","size_bytes":%s,"size_human":"%s","date":"%s","unrecorded_entry_count":%s,"held":%s,"targets":[' \
-      "$(json_escape "$ts")" "$size_bytes" "$(json_escape "$size_human")" "$(json_escape "${mdate:-}")" "${session_unrecorded[idx]}" "$held"
+    healthy=true
+    (( session_problems[idx] == 0 )) || healthy=false
+    printf '{"timestamp":"%s","size_bytes":%s,"size_human":"%s","date":"%s","unrecorded_entry_count":%s,"held":%s,"problem_record_count":%s,"healthy":%s,"targets":[' \
+      "$(json_escape "$ts")" "$size_bytes" "$(json_escape "$size_human")" "$(json_escape "${mdate:-}")" "${session_unrecorded[idx]}" "$held" "${session_problems[idx]}" "$healthy"
     _emit_session_targets_json "$session/quarantine.meta"
     printf ']}'
   done
-  printf ']}\n'
+  printf '],"corrupted_count":%d}\n' "$corrupted_count"
 }
 
 # find does not descend a symlinked start point, so a link at the quarantine
@@ -3495,15 +3565,18 @@ list_quarantine_sessions() {
     return 0
   fi
   echo "${BOLD}${BLUE}=== Quarantine Sessions ===${NC}"
-  local session ts size mdate held
+  local session ts size mdate held problems corrupted
   for session in "${sessions[@]}"; do
     ts=$(basename "$session")
     size=$({ du -sh "$session" 2>/dev/null || true; } | awk '{print $1}')
     mdate=$(stat -c '%y' "$session" 2>/dev/null | cut -d'.' -f1)
     held=""
     session_is_held "$session" && held="  held"
-    echo "  ${ts}  size=${size:-?}  date=${mdate:-?}${held}"
-    print_session_contents "$session" || return 1
+    problems=$(quarantine_session_problem_count "$session")
+    corrupted=""
+    (( problems == 0 )) || corrupted="  corrupted"
+    echo "  ${ts}  size=${size:-?}  date=${mdate:-?}${held}${corrupted}"
+    print_session_contents "$session" "$problems" || return 1
   done
 }
 
@@ -6631,7 +6704,7 @@ run_doctor() {
 
   local quarantine_base="$HOME/.cache/linux-cleaner/quarantine" q_status="ok" q_has_count=true
   local -a q_sessions=()
-  local q_session_count=0 q_held_count=0 q_sess=""
+  local q_session_count=0 q_held_count=0 q_corrupted_count=0 q_problems=0 q_sess=""
   if [[ -L "$quarantine_base" ]]; then
     q_status="symlinked"
     q_has_count=false
@@ -6648,6 +6721,8 @@ run_doctor() {
       q_session_count=${#q_sessions[@]}
       for q_sess in "${q_sessions[@]}"; do
         session_is_held "$q_sess" && q_held_count=$((q_held_count + 1))
+        q_problems=$(quarantine_session_problem_count "$q_sess")
+        (( q_problems == 0 )) || q_corrupted_count=$((q_corrupted_count + 1))
       done
     fi
     if [[ "$JSON_OUTPUT" != true ]]; then
@@ -6656,6 +6731,10 @@ run_doctor() {
       else
         printf 'INFO: quarantine: %d session(s) (%s)\n' "$q_session_count" "$quarantine_base"
       fi
+    fi
+    if (( q_corrupted_count > 0 )); then
+      doc_warnings+=("quarantine: $q_corrupted_count corrupted session(s) detected ($quarantine_base)")
+      [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: quarantine: %d corrupted session(s) detected (%s)\n' "$q_corrupted_count" "$quarantine_base"
     fi
   fi
 
@@ -6731,13 +6810,14 @@ run_doctor() {
     done
     printf '"monitor_env":{"present":%s,"path":"%s","readable":%s,"status":"%s","problems":[%s]},' \
       "$mon_present" "$(json_escape "$monitor_env")" "$mon_read_json" "$mon_status" "$mon_probs_json"
-    local q_cnt_json="null" q_held_json="null"
+    local q_cnt_json="null" q_held_json="null" q_corrupted_json="null"
     if [[ "$q_has_count" == true ]]; then
       q_cnt_json="$q_session_count"
       q_held_json="$q_held_count"
+      q_corrupted_json="$q_corrupted_count"
     fi
-    printf '"quarantine":{"path":"%s","status":"%s","session_count":%s,"held_count":%s},' \
-      "$(json_escape "$quarantine_base")" "$q_status" "$q_cnt_json" "$q_held_json"
+    printf '"quarantine":{"path":"%s","status":"%s","session_count":%s,"held_count":%s,"corrupted_count":%s},' \
+      "$(json_escape "$quarantine_base")" "$q_status" "$q_cnt_json" "$q_held_json" "$q_corrupted_json"
     printf '"warnings":['
     first=true
     for p in "${doc_warnings[@]}"; do

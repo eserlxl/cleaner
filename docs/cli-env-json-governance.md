@@ -45,6 +45,19 @@ Session JSON adds boolean `held` (MINOR, additive): `true` when the session hold
 `.hold` entry written by `--hold-session`, otherwise `false`. The marker is never
 counted in `unrecorded_entry_count`.
 
+Session JSON adds integer `problem_record_count` and boolean `healthy` (MINOR,
+additive), and the `--list-sessions --json` object adds top-level integer
+`corrupted_count`, the number of sessions whose `healthy` is `false`. The read-only
+audit counts unreadable metadata, missing or record-less metadata beside payload,
+records that fail the `--restore` record check or have an unknown type, and
+`full`/`aged` records whose payload is missing; an already-restored `full` record,
+an `aged-restored` checkpoint, and an empty session count zero. Unlike
+`unrecorded_entry_count`, it never fails the inventory: an unreadable session
+counts as a problem. `--doctor --json` adds `quarantine.corrupted_count` (MINOR,
+additive; `null` when the quarantine directory is symlinked or unreadable), and a
+positive count adds a `quarantine:` entry to `warnings`, so `--doctor --strict`
+exits `1`. The purge preview JSON is unchanged.
+
 Target JSON adds string `id` (MINOR, additive) to every object in the
 `--list-targets --json` and `--dry-run --json` `targets` arrays, and the
 `--report --json` object (also printed by a `--json` cleanup run) adds the

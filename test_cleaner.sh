@@ -3092,9 +3092,10 @@ else
   exit 1
 fi
 
-# --list-sessions --json: empty inventory is {"sessions":[]} with no human banners.
+# --list-sessions --json: empty inventory has an empty sessions array (plus the additive
+# corrupted_count) with no human banners.
 if run_test_case "List Sessions JSON Empty" 0 "list_sessions_json_empty.log" --list-sessions --json; then
-  if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d=={"sessions":[]}' \
+  if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d=={"sessions":[],"corrupted_count":0}' \
        "$TEST_ENV_DIR/list_sessions_json_empty.log" 2>/dev/null \
      && ! grep -q "Quarantine Sessions" "$TEST_ENV_DIR/list_sessions_json_empty.log"; then
     echo -e "${GREEN}PASS: --list-sessions --json emits an empty sessions array.${NC}"
@@ -14714,6 +14715,8 @@ sessions = {s["timestamp"]: s for s in json.load(open(sys.argv[1]))["sessions"]}
 assert sessions["2020-01-01_00-00-00"]["held"] is True, sessions
 assert sessions["2020-01-02_00-00-00"]["held"] is False, sessions
 assert all(s["unrecorded_entry_count"] == 0 for s in sessions.values()), sessions
+assert all(s["healthy"] is True and s["problem_record_count"] == 0 for s in sessions.values()), sessions
+assert json.load(open(sys.argv[1]))["corrupted_count"] == 0
 HOLD_JSON
 then
   hold_fail "--list-sessions did not show the hold or counted the marker as unrecorded." "$TEST_ENV_DIR/hold_list.log" "$TEST_ENV_DIR/hold_list.json"
@@ -22613,6 +22616,7 @@ try:
     assert d_empty["quarantine"]["status"] == "ok", d_empty["quarantine"]
     assert d_empty["quarantine"]["session_count"] == 0, d_empty["quarantine"]
     assert d_empty["quarantine"]["held_count"] == 0, d_empty["quarantine"]
+    assert d_empty["quarantine"]["corrupted_count"] == 0, d_empty["quarantine"]
 
     r_empty_txt = run_cmd("--doctor")
     assert r_empty_txt.returncode == 0, r_empty_txt
@@ -22635,6 +22639,7 @@ try:
     assert d_unheld["quarantine"]["status"] == "ok", d_unheld["quarantine"]
     assert d_unheld["quarantine"]["session_count"] == 2, d_unheld["quarantine"]
     assert d_unheld["quarantine"]["held_count"] == 0, d_unheld["quarantine"]
+    assert d_unheld["quarantine"]["corrupted_count"] == 0, d_unheld["quarantine"]
 
     r_unheld_txt = run_cmd("--doctor")
     assert r_unheld_txt.returncode == 0, r_unheld_txt
@@ -22699,6 +22704,7 @@ try:
     assert d_sym["quarantine"]["status"] == "symlinked", d_sym["quarantine"]
     assert d_sym["quarantine"]["session_count"] is None, d_sym["quarantine"]
     assert d_sym["quarantine"]["held_count"] is None, d_sym["quarantine"]
+    assert d_sym["quarantine"]["corrupted_count"] is None, d_sym["quarantine"]
 
     r_sym_strict = run_cmd("--doctor", "--strict")
     assert r_sym_strict.returncode == 1, r_sym_strict
@@ -22716,6 +22722,7 @@ try:
             assert d_unr["quarantine"]["status"] == "unreadable", d_unr
             assert d_unr["quarantine"]["session_count"] is None, d_unr["quarantine"]
             assert d_unr["quarantine"]["held_count"] is None, d_unr["quarantine"]
+            assert d_unr["quarantine"]["corrupted_count"] is None, d_unr["quarantine"]
             r_unr_strict = run_cmd("--doctor", "--strict")
             assert r_unr_strict.returncode == 1, r_unr_strict
         finally:
@@ -22728,6 +22735,145 @@ PY
   exit 1
 fi
 echo -e "${GREEN}PASS: --doctor reports held quarantine session count in text and JSON, leaving --strict unaffected.${NC}"
+
+# --list-sessions and --doctor audit session recoverability read-only: a missing
+# payload, a malformed or unknown-type record, or missing metadata beside payload
+# marks a session corrupted, while an already-restored full record, an
+# aged-restored checkpoint, and an empty session stay healthy.
+echo -e "\n${BOLD}Test Case: Quarantine Session Integrity Audit${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" <<'PY'; then
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+cleaner = sys.argv[1]
+root = Path(tempfile.mkdtemp(prefix="test_q_integrity_"))
+try:
+    home = root / "home"
+    cfg_dir = home / ".config" / "linux-cleaner"
+    cfg_dir.mkdir(parents=True)
+    cfg = cfg_dir / "cleaner.conf"
+    dummy = home / "dummy"
+    dummy.mkdir()
+    cfg.write_text(f"safe|Dummy|{dummy}|dummy desc|0||\n", encoding="utf-8")
+    env = {"HOME": str(home), "PATH": os.environ["PATH"], "NO_COLOR": "1"}
+    uid, gid = os.getuid(), os.getgid()
+    q_base = home / ".cache" / "linux-cleaner" / "quarantine"
+
+    def run(*args):
+        return subprocess.run([cleaner, "--config", str(cfg), *args], env=env,
+                              capture_output=True, text=True, check=False, timeout=30)
+
+    def make(name, records, payloads=()):
+        sess = q_base / name
+        sess.mkdir(parents=True)
+        for rel in payloads:
+            (sess / rel).mkdir(parents=True, exist_ok=True)
+            (sess / rel / "f").write_text("data\n", encoding="utf-8")
+        if records is not None:
+            (sess / "quarantine.meta").write_text("".join(r + "\n" for r in records), encoding="utf-8")
+        return sess
+
+    def snapshot():
+        out = {}
+        for p in [q_base, *q_base.rglob("*")]:
+            st = p.lstat()
+            out[str(p)] = (st.st_mode, st.st_size, st.st_mtime_ns,
+                           hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None)
+        return out
+
+    def rec(kind, rel, orig, sudo="false"):
+        return f"{kind}|{rel}|{orig}|{sudo}|{uid}|{gid}"
+
+    # Healthy sessions only: recorded payload, already-restored full record
+    # (payload gone, original back), aged-restored checkpoint, empty session.
+    restored_orig = home / "restored_back"
+    restored_orig.mkdir()
+    make("2026-01-01_00-00-00", [rec("full", "0_ok", home / "ok"), rec("aged", "1_aged", home / "aged")],
+         payloads=("0_ok", "1_aged"))
+    make("2026-01-02_00-00-00", ["# comment", rec("full", "0_back", restored_orig),
+                                 rec("aged-restored", "1_done", home / "done")])
+    (q_base / "2026-01-03_00-00-00").mkdir()
+
+    r = run("--doctor", "--strict", "--json")
+    assert r.returncode == 0, r
+    d = json.loads(r.stdout)
+    assert d["quarantine"]["corrupted_count"] == 0 and d["quarantine"]["session_count"] == 3, d["quarantine"]
+    assert d["warnings"] == [], d["warnings"]
+    r = run("--doctor")
+    assert r.returncode == 0 and "corrupted" not in r.stdout, r
+    r = run("--list-sessions", "--json")
+    assert r.returncode == 0, r
+    lj = json.loads(r.stdout)
+    assert lj["corrupted_count"] == 0, lj
+    assert all(s["healthy"] is True and s["problem_record_count"] == 0 for s in lj["sessions"]), lj
+    r = run("--list-sessions")
+    assert r.returncode == 0 and "corrupted" not in r.stdout and "Corrupted:" not in r.stdout, r
+
+    # Corrupted sessions: missing full and aged payloads (2 problems), a malformed
+    # record beside a healthy one (1), payload without metadata (1), unknown type (1).
+    make("2026-02-01_00-00-00", [rec("full", "0_gone", home / "gone"), rec("aged", "1_gone", home / "agone")])
+    make("2026-02-02_00-00-00", [rec("full", "0_bad", home / "bad", sudo="maybe"), rec("full", "1_fine", home / "fine")],
+         payloads=("0_bad", "1_fine"))
+    make("2026-02-03_00-00-00", None, payloads=("0_orphan",))
+    make("2026-02-04_00-00-00", [rec("weird", "0_u", home / "u")], payloads=("0_u",))
+    expected = {
+        "2026-01-01_00-00-00": 0, "2026-01-02_00-00-00": 0, "2026-01-03_00-00-00": 0,
+        "2026-02-01_00-00-00": 2, "2026-02-02_00-00-00": 1, "2026-02-03_00-00-00": 1,
+        "2026-02-04_00-00-00": 1,
+    }
+    before = snapshot()
+
+    r = run("--list-sessions", "--json")
+    assert r.returncode == 0, r
+    lj = json.loads(r.stdout)
+    got = {s["timestamp"]: (s["problem_record_count"], s["healthy"]) for s in lj["sessions"]}
+    assert got == {k: (v, v == 0) for k, v in expected.items()}, got
+    assert lj["corrupted_count"] == 4, lj
+
+    r = run("--list-sessions")
+    assert r.returncode == 0, r
+    headers = {line.split()[0]: line for line in r.stdout.splitlines() if line.startswith("  2026-")}
+    for name, count in expected.items():
+        assert headers[name].endswith("  corrupted") == (count > 0), (name, headers[name])
+    assert r.stdout.count("Corrupted: ") == 4, r.stdout
+    assert "Corrupted: 2 problem record(s)" in r.stdout, r.stdout
+
+    q_line = f"WARN: quarantine: 4 corrupted session(s) detected ({q_base})"
+    r = run("--doctor")
+    assert r.returncode == 0 and q_line in r.stdout, r
+    assert f"INFO: quarantine: 7 session(s) ({q_base})" in r.stdout, r.stdout
+    r = run("--doctor", "--strict")
+    assert r.returncode == 1 and q_line in r.stdout, r
+    r = run("--doctor", "--strict", "--json")
+    assert r.returncode == 1, r
+    d = json.loads(r.stdout)
+    assert d["quarantine"]["corrupted_count"] == 4 and d["ready"] is False and d["exit_code"] == 1, d
+    assert q_line[len("WARN: "):] in d["warnings"], d["warnings"]
+
+    # The audit never writes: every session, payload, and metadata file is unchanged.
+    assert snapshot() == before, "integrity audit mutated quarantine state"
+
+    # A symlinked quarantine base leaves the corrupted count unknown, like the other counts.
+    shutil.rmtree(q_base)
+    elsewhere = root / "elsewhere"
+    elsewhere.mkdir()
+    q_base.symlink_to(elsewhere)
+    d = json.loads(run("--doctor", "--json").stdout)
+    assert d["quarantine"]["status"] == "symlinked" and d["quarantine"]["corrupted_count"] is None, d["quarantine"]
+finally:
+    shutil.rmtree(root, ignore_errors=True)
+PY
+  echo -e "${RED}FAIL: Quarantine Session Integrity Audit checks failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --list-sessions and --doctor flag corrupted quarantine sessions read-only and keep already-restored records healthy.${NC}"
 
 # --doctor warns when the enabled clean timer's config quarantines rows via field 8
 # without a retention bound, even when LINUX_CLEANER_TRASH is not enabled.

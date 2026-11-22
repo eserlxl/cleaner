@@ -2,7 +2,7 @@
 
 ## On-disk layout
 
-Sessions under `~/.cache/linux-cleaner/quarantine/<timestamp>/` with `quarantine.meta` recording original paths and ownership. Each session directory is created with mode `0700` (and any missing parent directories under `~/.cache/linux-cleaner/quarantine` are created `0700` when created by the tool). A symlink at that quarantine directory is refused: trash cleanup, `--list-sessions`, `--restore`, and `--purge-sessions` exit non-zero and move nothing, and `--doctor` prints a warning (leaving JSON `session_count` and `held_count` as `null`).
+Sessions under `~/.cache/linux-cleaner/quarantine/<timestamp>/` with `quarantine.meta` recording original paths and ownership. Each session directory is created with mode `0700` (and any missing parent directories under `~/.cache/linux-cleaner/quarantine` are created `0700` when created by the tool). A symlink at that quarantine directory is refused: trash cleanup, `--list-sessions`, `--restore`, and `--purge-sessions` exit non-zero and move nothing, and `--doctor` prints a warning (leaving JSON `session_count`, `held_count`, and `corrupted_count` as `null`).
 
 Per-artifact default paths, overrides, `$HOME` confinement, runtime permissions, and failure behavior are summarized in [Artifact locations](reports-and-logs.md#artifact-locations).
 
@@ -17,11 +17,12 @@ do not understand the checkpoint; finish recovery with the version that created 
 Metadata rewrites use private scratch files beside the session, outside its payload
 directory. Process interruption preserves a complete old or new metadata file;
 this is not a power-loss durability guarantee. An interrupted rewrite can leave a
-`.restore-meta.*` scratch file in the quarantine base; it is not session payload.
+`.restore-meta.*` scratch file in the quarantine base; it is not session payload,
+and the [session integrity audit](#session-integrity-audit) does not count it.
 
 ## Session inventory workflow
 
-`cleaner --list-sessions` lists timestamp, size, and per-target paths (tests: `List Sessions`, `List Sessions Empty`, `List Sessions Shows Contents`).
+`cleaner --list-sessions` lists timestamp, size, and per-target paths (tests: `List Sessions`, `List Sessions Empty`, `List Sessions Shows Contents`), and flags sessions that `--restore` cannot fully recover (see [Session integrity audit](#session-integrity-audit)).
 
 ## Disk growth primer
 
@@ -34,6 +35,7 @@ A `--trash` run (or a permanent-deletion run whose configuration carries any fie
 | List sessions | List Sessions |
 | Empty state | List Sessions Empty |
 | Content listing | List Sessions Shows Contents |
+| Corrupted session audit | Quarantine Session Integrity Audit |
 
 ## Retention (older-than)
 
@@ -52,7 +54,7 @@ cleaner --release-session 2026-01-02_03-04-05  # normal expiry resumes on the or
 
 A hold writes a private `.hold` marker into the session under the mutation lock and leaves the session mtime unchanged. Every bulk purge selector (`all`, `older-than:DAYS`, `max-size:SIZE`, `keep-latest:N`) and inline `--trash-keep-days` / `--trash-max-size` / `--trash-keep-latest` retention skip a held session with a `Skipping held session <name>` note, even with `--force`; a held session still counts toward the `max-size` / `--trash-max-size` budget and the `keep-latest` count (including `--trash-keep-latest`), so a hold only ever makes a purge delete less. Purging a held session by name or as `latest` exits 1 instead of picking another session. A complete `--restore` removes the marker together with the session; a partial restore keeps both (tests: `Session Hold`).
 
-In `--doctor` (human and `--json`), quarantine session diagnostics enumerate sessions under the quarantine base and report both total and held session counts (`INFO: quarantine: <N> session(s), <M> held (<path>)` when held sessions exist, keeping `INFO: quarantine: <N> session(s) (<path>)` when zero, and additive JSON `quarantine.held_count`). A hold is a deliberate act, so held sessions emit informational output rather than warnings and do not affect `--doctor --strict`.
+In `--doctor` (human and `--json`), quarantine session diagnostics enumerate sessions under the quarantine base and report both total and held session counts (`INFO: quarantine: <N> session(s), <M> held (<path>)` when held sessions exist, keeping `INFO: quarantine: <N> session(s) (<path>)` when zero, and additive JSON `quarantine.held_count`). A hold is a deliberate act, so held sessions emit informational output rather than warnings and do not affect `--doctor --strict`. Corrupted sessions are not deliberate: they add `WARN: quarantine: <K> corrupted session(s) detected (<path>)` and JSON `quarantine.corrupted_count` (see [Session integrity audit](#session-integrity-audit)).
 
 ### Exit-code automation matrix
 
@@ -137,6 +139,41 @@ recoverability or safe purge. A positive count does not prevent a confirmed or
 forced purge. Failed metadata reads or entry enumeration fail inventory and stop
 purge before confirmation/deletion, including inline retention.
 
+### Session integrity audit
+
+A crash mid-run, a disk-full truncation, or lost payload can leave a session that
+`--restore` cannot fully recover. `--list-sessions` and `--doctor` audit every
+session read-only, without `sudo`, with the record rules `--restore` applies, so a
+broken backup shows up before you rely on it or let retention purge the sessions
+around it (tests: `Quarantine Session Integrity Audit`). Each of these counts as
+one problem:
+
+- `quarantine.meta` exists but cannot be read;
+- `quarantine.meta` is missing or holds no active record while the session still
+  holds payload (any entry other than `quarantine.meta` and `.hold`);
+- a record fails the structural record check (relative path, original path,
+  `use_sudo`, uid/gid) or has a type other than `full`, `aged`, or `aged-restored`;
+- a `full` or `aged` record whose payload is missing from the session.
+
+These do not count: a payload-less `full` record whose original path exists again
+(the "already restored" state a retried `--restore` drops), an `aged-restored`
+checkpoint (it carries no payload), and a session holding nothing at all (an aged
+target with nothing old leaves one; it has nothing to recover). The original path
+is probed without `sudo`, so a restored root-owned path the user cannot see still
+counts.
+
+```
+cleaner --list-sessions          # a corrupted session's line ends with "corrupted" and prints "Corrupted: <N> problem record(s) ..."
+cleaner --list-sessions --json   # per session "problem_record_count" and "healthy"; top-level "corrupted_count"
+cleaner --doctor --strict        # "WARN: quarantine: <K> corrupted session(s) detected (<path>)" and exit 1
+```
+
+`--doctor --json` reports the count as `quarantine.corrupted_count` (`0` when none,
+`null` when the quarantine directory is symlinked or unreadable). The warning is
+the only `--doctor` change: a clean audit adds no line. Purge and retention
+policy are unchanged; a corrupted session is still purged by the same selectors,
+and its purge confirmation shows the same `Corrupted:` line.
+
 ### Restore exit / flag matrix
 
 | Flag combination | Exit | Test |
@@ -184,11 +221,12 @@ cross-filesystem target refused? → free space in HOME, or clean it without --t
 wrong target cleaned? → selective restore --only
 retention too aggressive? → increase DAYS; restore from remaining sessions if any
 still resolving a partial restore? → hold-session SESSION; release-session SESSION when done
+doctor reports corrupted session(s)? → list-sessions; hold the session if its remaining payload matters, recover it by hand
 ```
 
 ## Test contract appendix
 
-Purge Older-Than Retention, Purge Older-Than No Match, Purge Older-Than Invalid Days, Restore Only One Target, Full Restore After Selective Restore, Restore with Conflict, Restore with Partial Failure, Failed Quarantine Move Not Recorded, Trash Action Warning, Purge Missing Session, Only Target With Restore Rejected, Only Without Restore Rejected, Only Target With List Targets, Only Target With List Sessions Rejected, Only Target With Purge Rejected, Restore Retry After Interrupted Restore, Restore Missing Source Still Fails, Trash Aged Interrupted Keeps Metadata, Concurrent Run Lock Restore, Concurrent Run Lock Purge, Purge Sessions Max Size Keeps Newest, Trash Keep Days Purges Old Sessions, Trash Cross Filesystem Space Guard.
+Purge Older-Than Retention, Purge Older-Than No Match, Purge Older-Than Invalid Days, Restore Only One Target, Full Restore After Selective Restore, Restore with Conflict, Restore with Partial Failure, Failed Quarantine Move Not Recorded, Trash Action Warning, Purge Missing Session, Only Target With Restore Rejected, Only Without Restore Rejected, Only Target With List Targets, Only Target With List Sessions Rejected, Only Target With Purge Rejected, Restore Retry After Interrupted Restore, Restore Missing Source Still Fails, Trash Aged Interrupted Keeps Metadata, Concurrent Run Lock Restore, Concurrent Run Lock Purge, Purge Sessions Max Size Keeps Newest, Trash Keep Days Purges Old Sessions, Trash Cross Filesystem Space Guard, Quarantine Session Integrity Audit.
 
 ## Maintainer sign-off
 
