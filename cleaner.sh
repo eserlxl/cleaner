@@ -3883,6 +3883,12 @@ cleaner_lock_held_by_other() {
   return 1
 }
 
+# An aged record's payload is the run's own staging directory: a symlink or a
+# non-directory there holds nothing --restore can walk, so it counts as missing.
+aged_payload_unusable() {
+  [[ "$1" == aged ]] && { [[ -L "$2" ]] || [[ -e "$2" && ! -d "$2" ]]; }
+}
+
 # Count the recoverability defects of one quarantine session, read-only and
 # without sudo, using the same record rules as --restore: unreadable metadata,
 # missing or record-less metadata while the session still holds payload (unless
@@ -4924,7 +4930,7 @@ restore_quarantine() {
       clean_prev_orig=$(strip_trailing_slashes "$original_path")
       if [[ "$type" == aged-restored ]]; then
         preview_status="already restored"
-      elif [[ ! -e "$src_path" ]]; then
+      elif [[ ! -e "$src_path" ]] || aged_payload_unusable "$type" "$src_path"; then
         if [[ "$type" == full ]] && path_present false "$original_path"; then
           # A symlinked destination or ancestor points elsewhere: not this record's restore.
           if [[ -L "$clean_prev_orig" ]] || restore_ancestor_conflict false "$clean_prev_orig"; then
@@ -5050,7 +5056,7 @@ restore_quarantine() {
       fi
       continue
     fi
-    if [[ ! -e "$src_path" ]]; then
+    if [[ ! -e "$src_path" ]] || aged_payload_unusable "$type" "$src_path"; then
       # A whole-target payload that is gone while its original path is back was
       # restored by an interrupted earlier run. An aged target's directory always
       # survives quarantine, so its presence proves nothing there.

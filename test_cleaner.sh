@@ -24721,6 +24721,27 @@ if ! python3 -c 'import json,sys; d=json.loads(sys.argv[1]); s=d["sessions"][0];
 fi
 echo -e "${GREEN}PASS: a symlinked aged payload makes the session unhealthy, matching --restore.${NC}"
 
+# An aged record whose payload is a symlink holds nothing --restore can walk: the
+# preview says missing and a real restore fails without marking the record restored.
+echo -e "\n${BOLD}Test Case: Restore Treats A Symlinked Aged Payload As Missing${NC}"
+setup_mock_env
+asp_q="$MOCK_HOME/.cache/linux-cleaner/quarantine/20260101-000000-1"
+mkdir -p "$asp_q" "$MOCK_HOME/asp_real" "$MOCK_HOME/asp_orig"
+printf 'x\n' > "$MOCK_HOME/asp_real/f"
+ln -s "$MOCK_HOME/asp_real" "$asp_q/0_aged"
+printf 'aged|0_aged|%s/asp_orig|false|%s|%s\n' "$MOCK_HOME" "$(id -u)" "$(id -g)" > "$asp_q/quarantine.meta"
+asp_prev=$(HOME="$MOCK_HOME" "$CLEANER_SH" --restore latest --dry-run --json </dev/null 2>/dev/null) || true
+asp_ec=0
+HOME="$MOCK_HOME" "$CLEANER_SH" --restore latest --force </dev/null >"$TEST_ENV_DIR/asp.log" 2>&1 || asp_ec=$?
+if ! python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert [r["status"] for r in d["records"]]==["missing"], d' "$asp_prev" \
+   || [[ "$asp_ec" -ne 1 ]] || ! grep -q '^aged|0_aged|' "$asp_q/quarantine.meta"; then
+  echo -e "${RED}FAIL: a symlinked aged payload was previewed or restored as restorable (ec=$asp_ec).${NC}"
+  printf '%s\n' "$asp_prev"; cat "$TEST_ENV_DIR/asp.log" "$asp_q/quarantine.meta"
+  exit 1
+fi
+echo -e "${GREEN}PASS: a symlinked aged payload is missing for --restore and its record is kept.${NC}"
+
+
 # --doctor warns when the enabled clean timer's config quarantines rows via field 8
 # without a retention bound, even when LINUX_CLEANER_TRASH is not enabled.
 echo -e "\n${BOLD}Test Case: Doctor Quarantine Retention Warning For Field-8 Quarantine Config${NC}"
