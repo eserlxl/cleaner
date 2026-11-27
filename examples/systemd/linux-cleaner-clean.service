@@ -11,5 +11,7 @@ SyslogIdentifier=linux-cleaner
 Nice=19
 IOSchedulingClass=idle
 # Oneshot units default to no start timeout: bound a hung run so later timer slots still fire.
+# To stop cleanly between targets well before this hard limit, set LINUX_CLEANER_MAX_DURATION
+# in the env file; LINUX_CLEANER_MIN_INTERVAL skips a catch-up run soon after a success.
 TimeoutStartSec=2h
 EnvironmentFile=-%h/.config/linux-cleaner/env

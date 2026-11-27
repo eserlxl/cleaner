@@ -1734,7 +1734,11 @@ whose modification time satisfies
 is a literal ASCII decimal integer from 0 to 9223372036854775807; leading zeros
 are normalized; 0 disables the gate). Refuses symlinked state directories or
 report files, ignores future modification times, and never suppresses cleanup
-after failed, interrupted, provisional incomplete, or prior skip-gate reports.
+after failed, interrupted, provisional incomplete, budget-stopped
+.RB ( "Budget stopped: true" ,
+from
+.BR \-\-max\-duration ),
+or prior skip-gate reports.
 Checked before
 .BR \-\-min\-reclaim ,
 .BR \-\-max\-reclaim ,
