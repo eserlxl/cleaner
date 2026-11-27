@@ -13360,6 +13360,23 @@ if [[ "$dnq_ec" -ne 1 ]] || ! python3 -c 'import json,sys; q=json.loads(sys.argv
 fi
 echo -e "${GREEN}PASS: --doctor flags a non-directory quarantine path.${NC}"
 
+# Counters with leading zeros (a hand-edited report) are not JSON numbers: --report
+# --json must stay valid JSON and --check-health must not call it healthy.
+echo -e "\n${BOLD}Test Case: Report JSON Rejects Leading-Zero Counters${NC}"
+setup_mock_env
+mkdir -p "$XDG_STATE_HOME/linux-cleaner"
+printf 'Saved: %s\nPlan: mode=clean\n\nResult: cleaned=01 skipped=00 failed=00 elapsed=02s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" > "$XDG_STATE_HOME/linux-cleaner/last-report.txt"
+rlz_json=$(HOME="$MOCK_HOME" "$CLEANER_SH" --report --json </dev/null 2>/dev/null) || true
+rlz_ec=0
+HOME="$MOCK_HOME" "$CLEANER_SH" --report --check-health 60 </dev/null >/dev/null 2>&1 || rlz_ec=$?
+rm -f "$XDG_STATE_HOME/linux-cleaner/last-report.txt"
+if [[ "$rlz_ec" -ne 1 ]] || ! python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["cleaned"] is None, d' "$rlz_json"; then
+  echo -e "${RED}FAIL: a leading-zero report produced invalid JSON or passed --check-health (ec=$rlz_ec).${NC}"
+  printf '%s\n' "$rlz_json"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --report --json stays valid and --check-health fails on leading-zero counters.${NC}"
+
 
 
 

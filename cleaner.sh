@@ -4035,7 +4035,7 @@ quarantine_size_bytes() {
   local output size
   if output=$(du -sb -- "$1" 2>/dev/null); then
     size=${output%%[[:space:]]*}
-    if [[ "$size" =~ ^([[:digit:]]+)$ ]]; then
+    if [[ "$size" =~ ^(0|[123456789][[:digit:]]*)$ ]]; then
       printf '%s\n' "$size"
       return 0
     fi
@@ -6157,7 +6157,8 @@ show_last_report() {
           ;;
         "Result: cleaned="*)
           result="completed"
-          if [[ "$line" =~ ^Result:\ cleaned=([[:digit:]]+)\ skipped=([[:digit:]]+)\ failed=([[:digit:]]+)\ elapsed=([[:digit:]]+)s$ ]]; then
+          # Leading zeros are not valid JSON numbers: such a hand-edited line parses as malformed.
+          if [[ "$line" =~ ^Result:\ cleaned=(0|[123456789][[:digit:]]*)\ skipped=(0|[123456789][[:digit:]]*)\ failed=(0|[123456789][[:digit:]]*)\ elapsed=(0|[123456789][[:digit:]]*)s$ ]]; then
             cleaned="${BASH_REMATCH[1]}"
             skipped="${BASH_REMATCH[2]}"
             failed="${BASH_REMATCH[3]}"
@@ -6200,7 +6201,7 @@ show_last_report() {
         "Accounted bytes:"*)
           quarantined_bytes=null
           permanent_bytes=null
-          if [[ "$line" =~ ^Accounted\ bytes:\ quarantined=([[:digit:]]+)\ permanent=([[:digit:]]+)$ ]]; then
+          if [[ "$line" =~ ^Accounted\ bytes:\ quarantined=(0|[123456789][[:digit:]]*)\ permanent=(0|[123456789][[:digit:]]*)$ ]]; then
             quarantined_bytes="${BASH_REMATCH[1]}"
             permanent_bytes="${BASH_REMATCH[2]}"
           fi
@@ -6526,7 +6527,7 @@ write_cleanup_metrics() {
         fi
         ;;
       "Accounted bytes:"*)
-        if [[ "$line" =~ ^Accounted\ bytes:\ quarantined=([[:digit:]]+)\ permanent=([[:digit:]]+)$ ]]; then
+        if [[ "$line" =~ ^Accounted\ bytes:\ quarantined=(0|[123456789][[:digit:]]*)\ permanent=(0|[123456789][[:digit:]]*)$ ]]; then
           quarantined_bytes="${BASH_REMATCH[1]}"
           permanent_bytes="${BASH_REMATCH[2]}"
         fi

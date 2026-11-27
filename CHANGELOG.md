@@ -75,6 +75,9 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 - Replaced `$(trim ...)` subshell forks with in-process `trim_to` across config validation, target listing, protected path collection, `--only-target`/`--exclude`/process-pattern trimming, quarantine inspection/restore loops, `--doctor` error formatting, and cleanup target loops, cutting subprocess forks on multi-hundred-target runs.
 
 ### Fixed
+- `--init-config` now refuses a symlinked `XDG_CONFIG_HOME` parent also when the variable ends in `/`; the trailing slash made the symlink check follow the link and write through it.
+- `--doctor` warns (and fails `--strict`) when `~/.cache/linux-cleaner/quarantine` exists but is not a directory, instead of reporting zero sessions.
+- `--report --json` treats `Result:` counters with leading zeros (a hand-edited report) as malformed (`null`) instead of emitting invalid JSON numbers, so `--check-health` fails on them.
 - `--min-age` now skips `action:*` rows before the risk ceiling: a selected ordinary row above `--risk` no longer makes the run fail with "No eligible config target remains", and an action row is no longer counted in `hidden_by_risk`.
 - `--quiet` now also hides the per-target `Cleaning <target> at <path>...` line of a cleanup run.
 - An aged (file-by-file) quarantine move that fails mid-copy across filesystems no longer leaves a truncated copy in the session for a later restore to put over the intact file.
