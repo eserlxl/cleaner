@@ -8114,6 +8114,14 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
     target_reason="protected by config"
     debug_echo "  [PROTECTED] $name: '$path' is protected by the config. Skipping."
     safety_status=1 # Treat as unsafe to skip deletion later
+  elif [[ "$custom_clean_cmd" != action:* && "/${path%/}/" == */.git/* ]] \
+       && { path_present false "$path" || path_lookup_blocked "$path"; }; then
+    # Refused by name before any sudo probe or prompt: the answer cannot change
+    # with privileges, even when the .git or its parent is unreadable.
+    target_status=skipped
+    target_reason="git repository metadata"
+    status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: '$path' is git repository metadata."
+    safety_status=1
   else
     # safety_status 2 (outside HOME) is cleaned like an in-HOME target.
     if [[ "$custom_clean_cmd" == action:* ]] \
@@ -8196,11 +8204,7 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
 
         git_tracked_count=0
         git_tracked_status=0
-        # The .git name refusal needs no read access: an unreadable .git must not
-        # bypass it and be removed through sudo.
-        if [[ "$root_unavailable" != true && "/${path%/}/" == */.git/* ]] && path_present "$use_sudo" "$path"; then
-          git_tracked_status=2
-        elif [[ "$root_unavailable" != true && -e "$path" && -r "$path" && ( ! -d "$path" || -x "$path" ) ]]; then
+        if [[ "$root_unavailable" != true && -e "$path" && -r "$path" && ( ! -d "$path" || -x "$path" ) ]]; then
           git_tracked_count=$(count_git_tracked "$path") || git_tracked_status=$?
         fi
         if [[ "$root_unavailable" == true ]]; then

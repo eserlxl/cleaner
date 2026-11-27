@@ -13465,9 +13465,22 @@ printf 'safe|G Locked|%s/locked/.git|g|0||\n' "$grm" > "$TEST_ENV_DIR/grm_locked
 grm_locked_ec=0
 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/grm_locked.conf" --dry-run --no-sudo --exit-code </dev/null >"$TEST_ENV_DIR/grm_locked.log" 2>&1 || grm_locked_ec=$?
 chmod 755 "$grm/locked/.git"
+# A .git under an unsearchable parent, and a real run: refused by name, never
+# reported as needing root.
+mkdir -p "$grm/lockedp/.git"
+chmod 000 "$grm/lockedp"
+printf 'safe|G LockedP|%s/lockedp/.git|g|0||\n' "$grm" >> "$TEST_ENV_DIR/grm_locked.conf"
+chmod 000 "$grm/locked/.git"
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/grm_locked.conf" --dry-run --no-sudo --exit-code </dev/null >>"$TEST_ENV_DIR/grm_locked.log" 2>&1 || grm_locked_ec=$?
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/grm_locked.conf" --clean --force --no-sudo </dev/null >"$TEST_ENV_DIR/grm_locked_real.log" 2>&1 || grm_locked_ec=$?
+chmod 755 "$grm/locked/.git" "$grm/lockedp"
+if [[ "$(grep -c 'is git repository metadata' "$TEST_ENV_DIR/grm_locked_real.log")" -ne 2 ]] \
+   || grep -qi 'requires root' "$TEST_ENV_DIR/grm_locked_real.log" "$TEST_ENV_DIR/grm_locked.log"; then
+  grm_locked_ec=99
+fi
 if [[ "$grm_locked_ec" -ne 0 ]] || ! grep -q 'is git repository metadata' "$TEST_ENV_DIR/grm_locked.log"; then
   echo -e "${RED}FAIL: an unreadable .git was not refused as git repository metadata (ec=$grm_locked_ec).${NC}"
-  cat "$TEST_ENV_DIR/grm_locked.log"
+  cat "$TEST_ENV_DIR/grm_locked.log" "$TEST_ENV_DIR/grm_locked_real.log"
   exit 1
 fi
 echo -e "${GREEN}PASS: .git directories, paths inside them and bare repositories are refused, with or without git.${NC}"
