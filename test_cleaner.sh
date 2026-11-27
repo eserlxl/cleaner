@@ -16602,6 +16602,27 @@ else
   echo -e "${GREEN}PASS (skipped): fish is not installed; cannot run the fish completion check.${NC}"
 fi
 
+# Completion edge cases: bash quotes a session name that holds a space and still lists
+# sessions when HOME contains a quote; fish never suggests bundled short options, which
+# cleaner's exact-token parser rejects.
+echo -e "\n${BOLD}Test Case: Completion Quoting And Short Options${NC}"
+setup_mock_env
+cq_home="$TEST_ENV_DIR/o'q home"
+mkdir -p "$cq_home/.cache/linux-cleaner/quarantine/my session" "$cq_home/.cache/linux-cleaner/quarantine/20260101-000000-1"
+cq_out=$(HOME="$cq_home" bash -c 'source "$1"; for w in my "my\\ " 2026; do COMP_WORDS=(cleaner --restore "$w"); COMP_CWORD=2; COMP_LINE="cleaner --restore $w"; COMP_POINT=${#COMP_LINE}; _cleaner; printf "<%s>" "${COMPREPLY[@]}"; printf "\n"; done' _ "$SCRIPT_DIR/completions/cleaner.bash" 2>&1)
+cq_expected=$'<my\\ session>\n<my\\ session>\n<20260101-000000-1>'
+cq_fish_ok=true
+if command -v fish > /dev/null 2>&1; then
+  cq_fish=$(fish --no-config -c "set -p fish_complete_path $SCRIPT_DIR/completions; complete -C 'cleaner -d'" 2>&1 | cut -f1)
+  [[ "$cq_fish" == "-d" ]] || cq_fish_ok=false
+fi
+if [[ "$cq_out" != "$cq_expected" || "$cq_fish_ok" != true ]]; then
+  echo -e "${RED}FAIL: bash session completion quoting/HOME handling or fish short-option bundling is wrong.${NC}"
+  printf 'bash:\n%s\nfish:\n%s\n' "$cq_out" "${cq_fish:-skipped}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: bash quotes spaced session names and survives a quoted HOME; fish offers no bundled short options.${NC}"
+
 # Match stderr directly: run_test_case merges it into stdout's log stream.
 echo -e "\n${BOLD}Test Case: Journal Error Priority Line${NC}"
 setup_mock_env

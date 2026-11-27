@@ -82,13 +82,24 @@ _cleaner() {
   if [[ "$prev" == --restore || "$prev" == --purge-sessions || "$prev" == --hold-session || "$prev" == --release-session ]]; then
     local quarantine_dir="${HOME:-}/.cache/linux-cleaner/quarantine"
     if [[ -n "${HOME:-}" && "$cur" != */* && -d "$quarantine_dir" && ! -L "$quarantine_dir" ]]; then
-      local session
-      while IFS= read -r session; do
+      # A literal glob, not compgen -d: compgen dequotes the whole path, so a quote or
+      # backslash in HOME would hide every session. Replies are shell-quoted so a
+      # session name with a space stays one argument; a typed escaped prefix matches too.
+      local session quoted
+      local -a session_dirs=()
+      local restore_nullglob restore_dotglob
+      restore_nullglob=$(shopt -p nullglob)
+      restore_dotglob=$(shopt -p dotglob)
+      shopt -s nullglob dotglob
+      session_dirs=("$quarantine_dir"/*)
+      eval "$restore_nullglob"
+      eval "$restore_dotglob"
+      for session in "${session_dirs[@]}"; do
         [[ -d "$session" && ! -L "$session" ]] || continue
         session="${session##*/}"
-        [[ "$session" == "." || "$session" == ".." ]] && continue
-        [[ "$session" == "$cur"* ]] && sessions+=("$session")
-      done < <(compgen -d -- "$quarantine_dir/$cur")
+        printf -v quoted '%q' "$session"
+        [[ "$session" == "$cur"* || "$quoted" == "$cur"* ]] && sessions+=("$quoted")
+      done
     fi
   fi
 
