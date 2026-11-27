@@ -11744,6 +11744,53 @@ if [[ "$aged_restore_ok" != true ]] \
 fi
 echo -e "${GREEN}PASS: sudo-owned aged restore moves files through sudo and keeps conflicts quarantined.${NC}"
 
+# A privileged aged restore chowns every directory it creates at or below the
+# target root to the record's uid:gid, leaving existing directories and
+# ancestors above the target root untouched.
+setup_mock_env
+aged_own_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-02-03_00-00-00"
+aged_own_existing="$OUTSIDE_DIR/aged_own_existing"
+aged_own_missing_parent="$OUTSIDE_DIR/aged_own_missing_parent"
+aged_own_missing="$aged_own_missing_parent/aged_root"
+mkdir -p \
+  "$aged_own_session/0_AgedExisting/kept/new_sub/deep" \
+  "$aged_own_session/0_AgedExisting/blocked/nested" \
+  "$aged_own_session/1_AgedMissing/sub" \
+  "$aged_own_existing/kept"
+printf 'leaf1\n' > "$aged_own_session/0_AgedExisting/kept/new_sub/deep/leaf1.txt"
+printf 'leaf2\n' > "$aged_own_session/0_AgedExisting/blocked/nested/leaf2.txt"
+printf 'blocker\n' > "$aged_own_existing/blocked"
+printf 'leaf3\n' > "$aged_own_session/1_AgedMissing/sub/leaf3.txt"
+printf 'aged|0_AgedExisting|%s|true|33|33\naged|1_AgedMissing|%s|true|33|33\n' \
+  "$aged_own_existing" "$aged_own_missing" > "$aged_own_session/quarantine.meta"
+aged_own_sudo_log="$TEST_ENV_DIR/aged_own_sudo.log"
+: > "$aged_own_sudo_log"
+export MOCK_SUDO_LOG="$aged_own_sudo_log"
+aged_own_ok=true
+run_test_case "Privileged Aged Restore Owns Recreated Directories" 0 "aged_own_restore.log" \
+  --restore 2020-02-03_00-00-00 --backup-conflicts || aged_own_ok=false
+unset MOCK_SUDO_LOG
+if [[ "$aged_own_ok" != true ]] \
+   || ! grep -qx 'leaf1' "$aged_own_existing/kept/new_sub/deep/leaf1.txt" \
+   || ! grep -qx 'leaf2' "$aged_own_existing/blocked/nested/leaf2.txt" \
+   || ! grep -qx 'blocker' "$aged_own_existing/blocked.pre-restore-2020-02-03_00-00-00" \
+   || ! grep -qx 'leaf3' "$aged_own_missing/sub/leaf3.txt" \
+   || [[ -e "$aged_own_session" ]] \
+   || ! grep -qxF -- "chown -h 33:33 -- $aged_own_existing/kept/new_sub" "$aged_own_sudo_log" \
+   || ! grep -qxF -- "chown -h 33:33 -- $aged_own_existing/kept/new_sub/deep" "$aged_own_sudo_log" \
+   || ! grep -qxF -- "chown -h 33:33 -- $aged_own_existing/blocked" "$aged_own_sudo_log" \
+   || ! grep -qxF -- "chown -h 33:33 -- $aged_own_existing/blocked/nested" "$aged_own_sudo_log" \
+   || ! grep -qxF -- "chown -h 33:33 -- $aged_own_missing" "$aged_own_sudo_log" \
+   || ! grep -qxF -- "chown -h 33:33 -- $aged_own_missing/sub" "$aged_own_sudo_log" \
+   || awk -v p="$aged_own_existing" '$0 ~ /^chown / && substr($0, length($0) - length(p)) == " " p { found = 1 } END { exit !found }' "$aged_own_sudo_log" \
+   || awk -v p="$aged_own_existing/kept" '$0 ~ /^chown / && substr($0, length($0) - length(p)) == " " p { found = 1 } END { exit !found }' "$aged_own_sudo_log" \
+   || awk -v p="$aged_own_missing_parent" '$0 ~ /^chown / && substr($0, length($0) - length(p)) == " " p { found = 1 } END { exit !found }' "$aged_own_sudo_log"; then
+  echo -e "${RED}FAIL: privileged aged restore did not chown recreated directories or touched existing directories.${NC}"
+  cat "$TEST_ENV_DIR/aged_own_restore.log" "$aged_own_sudo_log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: privileged aged restore chowns recreated directories to the recorded owner and leaves existing directories untouched.${NC}"
+
 # Restore creates private directories even when sudo resets its command's umask.
 for restore_route in Direct Sudo; do
   setup_mock_env

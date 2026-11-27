@@ -5238,6 +5238,10 @@ restore_quarantine() {
         fi
         aged_root_backup="$RESTORE_BACKUP_PATH"
       fi
+      local aged_root_created=false
+      if ! with_sudo "$use_sudo" test -d "$clean_aged_orig"; then
+        aged_root_created=true
+      fi
       # shellcheck disable=SC2016
       if ! with_sudo "$use_sudo" bash -c 'umask 077; mkdir -p -- "$1"' _ "$clean_aged_orig"; then
         success=false
@@ -5249,6 +5253,9 @@ restore_quarantine() {
           fi
         fi
       else
+        if [[ "$aged_root_created" == true ]]; then
+          with_sudo "$use_sudo" chown -h "$uid:$gid" -- "$clean_aged_orig" 2>/dev/null || true
+        fi
         if ! move_has_room "$src_path" "$use_sudo" "$clean_aged_orig" "$use_sudo" ""; then
           echo "${RED}Error: Not enough free space to restore '$original_path' (needs $(format_bytes "$MOVE_NEED_BYTES"), $(format_bytes "$MOVE_AVAIL_BYTES") free); kept in quarantine.${NC}" >&2
           success=false
@@ -5268,6 +5275,8 @@ restore_quarantine() {
             local dest_file="$clean_aged_orig/$file_rel"
             local dest_parent check_dir="$clean_aged_orig" rel_dir part path_conflict=false
             local leaf_backup="" dir_backup="" dir_backup_target="" dir_backup_rc=0 leaf_backup_rc=0
+            local -a missing_dirs=()
+            local created_dir=""
             # Parameter expansion keeps a trailing line feed that $(dirname) would strip.
             dest_parent="${dest_file%/*}"
             if [[ "$dest_parent" != "$clean_aged_orig" ]]; then
@@ -5279,7 +5288,9 @@ restore_quarantine() {
                   echo "${RED}Error: Restore destination path '$check_dir' is a symlink. Conflict detected, skipping '$dest_file'.${NC}" >&2
                   path_conflict=true
                   break
-                elif with_sudo "$use_sudo" test -e "$check_dir" && ! with_sudo "$use_sudo" test -d "$check_dir"; then
+                elif with_sudo "$use_sudo" test -d "$check_dir"; then
+                  :
+                elif with_sudo "$use_sudo" test -e "$check_dir"; then
                   if [[ "$BACKUP_CONFLICTS" == true ]]; then
                     dir_backup_rc=0
                     _backup_restore_conflict "$use_sudo" "$check_dir" "$session_name" || dir_backup_rc=$?
@@ -5297,11 +5308,14 @@ restore_quarantine() {
                       path_conflict=true
                       break
                     fi
+                    with_sudo "$use_sudo" chown -h "$uid:$gid" -- "$check_dir" 2>/dev/null || true
                   else
                     echo "${RED}Error: Restore destination path '$check_dir' exists and is not a directory. Conflict detected, skipping '$dest_file'.${NC}" >&2
                     path_conflict=true
                     break
                   fi
+                else
+                  missing_dirs+=("$check_dir")
                 fi
                 [[ "$rel_dir" == "$part" ]] && break
                 rel_dir="${rel_dir#*/}"
@@ -5318,6 +5332,11 @@ restore_quarantine() {
               success=false
               _rollback_aged_backups "$use_sudo" "$dest_file" "" "$dir_backup_target" "$dir_backup"
               continue
+            fi
+            if [[ ${#missing_dirs[@]} -gt 0 ]]; then
+              for created_dir in "${missing_dirs[@]}"; do
+                with_sudo "$use_sudo" chown -h "$uid:$gid" -- "$created_dir" 2>/dev/null || true
+              done
             fi
             if path_present "$use_sudo" "$dest_file"; then
               if [[ "$BACKUP_CONFLICTS" != true ]]; then
