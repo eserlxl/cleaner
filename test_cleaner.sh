@@ -9804,6 +9804,23 @@ write_roll_fixture $'- An entry.\n'
 roll_refused "9.9 2026-01-02" "is not X.Y.Z"
 roll_refused "9.9.11 02-01-2026" "is not YYYY-MM-DD"
 roll_refused "9.9.11 2026-02-31" "is not YYYY-MM-DD"
+# A changelog missing the [Unreleased] compare link or heading, or no changelog at all,
+# is refused before anything is written.
+write_roll_fixture $'- An entry.\n'
+sed -i '/^\[Unreleased\]: /d' "$rn_roll"
+roll_refused "9.9.11 2026-01-02" "link found in"
+write_roll_fixture $'- An entry.\n'
+sed -i 's/^## \[Unreleased\]$/## Unreleased/' "$rn_roll"
+roll_refused "9.9.11 2026-01-02" "has no entries to roll"
+write_roll_fixture $'- An entry.\n'
+rn_nofile_ec=0
+CHANGELOG="$TEST_ENV_DIR/no-such-changelog.md" "$rn_sh" roll 9.9.11 2026-01-02 > "$TEST_ENV_DIR/roll_nofile.log" 2>&1 || rn_nofile_ec=$?
+if [[ $rn_nofile_ec -ne 1 ]] || ! grep -qF "changelog not found" "$TEST_ENV_DIR/roll_nofile.log" \
+   || [[ -e "$TEST_ENV_DIR/no-such-changelog.md" ]]; then
+  echo -e "${RED}FAIL: release-notes.sh roll without a changelog was not refused cleanly (ec=$rn_nofile_ec).${NC}"
+  cat "$TEST_ENV_DIR/roll_nofile.log"
+  exit 1
+fi
 # Explicit empty date, missing version, and extra positional args must fail cleanly without touching CHANGELOG.
 cp "$rn_roll" "$TEST_ENV_DIR/roll_snapshot.md"
 rn_empty_date_ec=0
