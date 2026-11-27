@@ -17,6 +17,9 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ### Added
 
+- `--doctor` now probes `timeout(1)` (text and JSON `tools.timeout`) and flags the clean timer env when a positive `LINUX_CLEANER_ACTION_TIMEOUT` lacks `timeout` (`action-timeout requires timeout`) or a positive `LINUX_CLEANER_LOCK_WAIT` lacks `flock` (`lock-wait requires flock`), both fatal at every timer run; `monitor.env` is exempt because its unit runs a dry run.
+- `--purge-sessions SELECTOR --dry-run --json` now carries each session's `problem_record_count` and `healthy` and a top-level `corrupted_count`, matching `--list-sessions --json`.
+- `--report --json` (and a mutating `--json` run) now include `fail_fast_stopped` (`true` when `--fail-fast` stopped the run early, else `null`), beside `budget_stopped`.
 - Added `--env-file FILE`: load `LINUX_CLEANER_*` settings from a systemd-style `KEY=value` file (such as the timer's `~/.config/linux-cleaner/env`) without shell sourcing, so `cleaner --env-file ~/.config/linux-cleaner/env --dry-run` previews what the timer will do; file values override the ambient environment, CLI flags still win, unknown keys warn, and `--init-env` refuses it.
 - Added `--log-format text|json` (`LINUX_CLEANER_LOG_FORMAT`): with `json`, each operation-log entry is one escaped NDJSON object carrying the target name, id slug, path and bytes; `text` stays the byte-identical default.
 - Added `--max-duration SECONDS` (`LINUX_CLEANER_MAX_DURATION`): a cleanup run stops starting new targets once the budget has elapsed, counts the rest as skipped, records `Budget stopped: true` (`--report --json` `budget_stopped`), and still exits `0`; such a run never starts a `--min-interval` cooldown.
