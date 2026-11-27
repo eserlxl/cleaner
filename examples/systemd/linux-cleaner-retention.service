@@ -5,7 +5,9 @@ After=linux-cleaner-clean.service
 
 [Service]
 Type=oneshot
-# Tune older-than:DAYS here (RUNBOOK default 30; aggressive tier: 7).
+# older-than:DAYS (RUNBOOK default 30; aggressive tier: 7): change it with
+# `systemctl --user edit linux-cleaner-retention.service`, since edits to the installed
+# file are lost on reinstall (see the env template for the override lines).
 # This unit reads no env profile; wait for a cleanup still holding the run lock
 # instead of failing and losing the week's purge.
 ExecStart=/usr/bin/env cleaner --purge-sessions older-than:30 --force --lock-wait 3600
