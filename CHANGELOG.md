@@ -75,6 +75,9 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 - Replaced `$(trim ...)` subshell forks with in-process `trim_to` across config validation, target listing, protected path collection, `--only-target`/`--exclude`/process-pattern trimming, quarantine inspection/restore loops, `--doctor` error formatting, and cleanup target loops, cutting subprocess forks on multi-hundred-target runs.
 
 ### Fixed
+- `--restore` now treats an aged record whose payload is a symlink or not a directory as missing (preview `missing`, real restore fails and keeps the record) instead of reporting it restorable and then marking it `aged-restored` while restoring nothing.
+- The session integrity audit (`--list-sessions`, `--doctor`, the purge preview) now flags an `aged-restored` record whose staging entry `--restore` cannot retire (a symlink, a non-directory, or one still holding files).
+- `--min-free-path` refuses a path containing a line feed, as `--doctor` already did for `LINUX_CLEANER_MIN_FREE_PATH`.
 - `cleaner.sh`, `install.sh`, `release-notes.sh` and the test scripts now resolve their own directory with `CDPATH` cleared, so running one by a relative path with `CDPATH` exported no longer captures the directory twice (install failed; a checkout run missed the `cleaner.conf` beside the script).
 - A config row with fields but an empty risk level (`|NPM Cache|/path|...`) now fails validation with its file and line; it was silently skipped like a comment.
 - `--exclude` holding only separators or blanks (`","`, `" , "`) no longer switches targets to file-by-file mode, which left each target directory behind.
