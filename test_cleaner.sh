@@ -15853,13 +15853,15 @@ md_reset() {
 }
 
 md_reset
+# The budget counts from startup, analysis included: leave headroom for a loaded host.
+export MOCK_MD_SLEEP=5
 if ! run_test_case "Max Duration Stops Between Targets" 0 "max_duration_stop.log" \
-       --config "$TEST_ENV_DIR/max_duration.conf" --clean --force --max-duration 1 --trash-keep-days 7 \
+       --config "$TEST_ENV_DIR/max_duration.conf" --clean --force --max-duration 3 --trash-keep-days 7 \
    || [[ ! -f "$md_second/second.txt" || -d "$md_old_sess" ]] \
-   || ! grep -qF -- "--max-duration 1s budget reached" "$TEST_ENV_DIR/max_duration_stop.log" \
-   || ! grep -qxF "Stopped early: --max-duration 1s reached; 1 targets not attempted" "$TEST_ENV_DIR/max_duration_stop.log" \
+   || ! grep -qF -- "--max-duration 3s budget reached" "$TEST_ENV_DIR/max_duration_stop.log" \
+   || ! grep -qxF "Stopped early: --max-duration 3s reached; 1 targets not attempted" "$TEST_ENV_DIR/max_duration_stop.log" \
    || ! grep -qxF "Budget stopped: true" "$TEST_ENV_DIR/max_duration_stop.log" \
-   || ! grep -qxF "Stopped early: --max-duration 1s reached; 1 targets not attempted" "$md_report_file" \
+   || ! grep -qxF "Stopped early: --max-duration 3s reached; 1 targets not attempted" "$md_report_file" \
    || ! grep -qxF "Budget stopped: true" "$md_report_file" \
    || ! run_test_case "Max Duration Report JSON" 0 "max_duration_report.json" --report --json --check-health 60 \
    || ! python3 - "$TEST_ENV_DIR/max_duration_report.json" <<'PY'
@@ -15871,11 +15873,12 @@ assert d["budget_stopped"] is True, d
 assert d["interrupted"] is None and d["retention_failed"] is False, d
 PY
 then
-  echo -e "${RED}FAIL: --max-duration 1 did not stop cleanly between targets, save Budget stopped: true, run inline retention, and pass --report --check-health.${NC}"
+  echo -e "${RED}FAIL: --max-duration 3 did not stop cleanly between targets, save Budget stopped: true, run inline retention, and pass --report --check-health.${NC}"
   cat "$TEST_ENV_DIR/max_duration_stop.log" "$md_report_file" "$TEST_ENV_DIR/max_duration_report.json" 2>/dev/null || true
   exit 1
 fi
-echo -e "${GREEN}PASS: --max-duration 1 stops cleanly between targets, leaves later targets untouched, runs inline retention, and records Budget stopped: true.${NC}"
+unset MOCK_MD_SLEEP
+echo -e "${GREEN}PASS: --max-duration 3 stops cleanly between targets, leaves later targets untouched, runs inline retention, and records Budget stopped: true.${NC}"
 
 md_reset
 if ! LINUX_CLEANER_MAX_DURATION=1 run_test_case "Max Duration Env Stops Between Targets" 0 "max_duration_env.log" \
