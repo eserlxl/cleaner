@@ -3932,6 +3932,15 @@ aged_payload_unusable() {
   [[ "$1" == aged ]] && { [[ -L "$2" ]] || [[ -e "$2" && ! -d "$2" ]]; }
 }
 
+# True when an aged-restored checkpoint's leftover staging entry is one --restore
+# cannot retire: a symlink, a non-directory, or a directory still holding files.
+# An unreadable staging tree (a privileged session) is not judged here.
+aged_staging_unretirable() {
+  local payload
+  [[ -L "$1" ]] || [[ -e "$1" && ! -d "$1" ]] && return 0
+  [[ -d "$1" ]] && payload=$(find "$1" ! -type d -print -quit 2>/dev/null) && [[ -n "$payload" ]]
+}
+
 # Count the recoverability defects of one quarantine session, read-only and
 # without sudo, using the same record rules as --restore: unreadable metadata,
 # missing or record-less metadata while the session still holds payload (unless
@@ -3970,15 +3979,9 @@ quarantine_session_problem_count() {
     fi
     case "$type" in
       aged-restored)
-        # A leftover staging entry that --restore cannot retire (a symlink, a
-        # non-directory, or one still holding files) keeps the session unrestorable.
-        # An unreadable staging tree (a privileged session) is not judged here.
-        src="$session/$rel_path"
-        if [[ -L "$src" ]] || [[ -e "$src" && ! -d "$src" ]]; then
-          count=$((count + 1))
-        elif [[ -d "$src" ]] && payload=$(find "$src" ! -type d -print -quit 2>/dev/null) && [[ -n "$payload" ]]; then
-          count=$((count + 1))
-        fi
+        # A leftover staging entry that --restore cannot retire keeps the session
+        # unrestorable.
+        aged_staging_unretirable "$session/$rel_path" && count=$((count + 1))
         continue
         ;;
       full|aged) ;;
@@ -4983,7 +4986,9 @@ restore_quarantine() {
       local clean_prev_orig
       clean_prev_orig=$(strip_trailing_slashes "$original_path")
       if [[ "$type" == aged-restored ]]; then
+        # The real restore fails a checkpoint whose staging it cannot retire.
         preview_status="already restored"
+        aged_staging_unretirable "$src_path" && preview_status="conflict"
       elif [[ ! -e "$src_path" ]] || aged_payload_unusable "$type" "$src_path"; then
         if [[ "$type" == full ]] && path_present false "$original_path"; then
           # A symlinked destination or ancestor points elsewhere: not this record's restore.

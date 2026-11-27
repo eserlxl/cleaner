@@ -86,7 +86,7 @@ Preview first with `cleaner --restore latest --dry-run`, optionally adding `--on
 `already restored`, `missing`, `unknown type`, or `invalid record` (the last two are
 records the real restore skips as failed), followed by two spaces and its original path.
 An aged record reports `conflict` if any destination file or symlinked parent
-conflicts; other files in that record may still be recoverable in a real restore.
+conflicts (an `aged-restored` checkpoint does too when its staging cannot be retired); other files in that record may still be recoverable in a real restore.
 The preview ends with `Dry-run: nothing restored.` and exits `0` even when records
 conflict or payload is missing. An unmatched selector still exits `1`.
 It does not invoke sudo, move files, write logs or metadata, reset session mtime,

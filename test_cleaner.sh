@@ -11875,6 +11875,21 @@ if [[ "$aged_roll_ok" != true ]] \
 fi
 echo -e "${GREEN}PASS: a failed privileged aged restore rolls originals back without chowning them.${NC}"
 
+# A restore preview agrees with the real restore on an aged-restored checkpoint whose
+# staging still holds a file: the real restore fails it, so the preview is a conflict.
+setup_mock_env
+aged_prev_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-02-06_00-00-00"
+mkdir -p "$aged_prev_session/0_Stuck" "$MOCK_HOME/.cache/aged_prev_dest"
+printf 'left\n' > "$aged_prev_session/0_Stuck/left.txt"
+printf 'aged-restored|0_Stuck|%s/.cache/aged_prev_dest|false|%s|%s\n' "$MOCK_HOME" "$(id -u)" "$(id -g)" > "$aged_prev_session/quarantine.meta"
+aged_prev_json=$(PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --restore 2020-02-06_00-00-00 --dry-run --json </dev/null 2>/dev/null) || true
+if ! python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert [r["status"] for r in d["records"]] == ["conflict"], d' "$aged_prev_json" 2>/dev/null; then
+  echo -e "${RED}FAIL: the restore preview reported an unretirable aged-restored checkpoint as already restored.${NC}"
+  printf '%s\n' "$aged_prev_json"
+  exit 1
+fi
+echo -e "${GREEN}PASS: the restore preview reports an unretirable aged-restored checkpoint as a conflict.${NC}"
+
 # Restore creates private directories even when sudo resets its command's umask.
 for restore_route in Direct Sudo; do
   setup_mock_env
