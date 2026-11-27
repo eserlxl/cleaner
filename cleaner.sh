@@ -4595,17 +4595,30 @@ path_lookup_blocked() {
 # the destination was replaced after quarantine. Sets RESTORE_ANCESTOR_CONFLICT
 # to the offending ancestor path.
 restore_ancestor_conflict() {
-  local use_sudo="$1" cur="$2" parent
+  local use_sudo="$1" cur
   RESTORE_ANCESTOR_CONFLICT=""
-  cur=$(strip_trailing_slashes "$cur")
-  while [[ "$cur" != "/" && -n "$cur" ]]; do
-    parent=$(dirname -- "$cur") || return 1
-    [[ "$parent" != "$cur" ]] || break
-    cur="$parent"
-    if with_sudo "$use_sudo" test -L "$cur"; then
-      RESTORE_ANCESTOR_CONFLICT="$cur"
-      return 0
-    elif with_sudo "$use_sudo" test -e "$cur" && ! with_sudo "$use_sudo" test -d "$cur"; then
+  strip_trailing_slashes_to cur "$2"
+  if [[ "$use_sudo" == true ]]; then
+    # One root process walks the whole chain: privileged restores and quarantine
+    # moves re-check it before every file, and a sudo call per level is slow.
+    # shellcheck disable=SC2016
+    RESTORE_ANCESTOR_CONFLICT=$(with_sudo true bash -c '
+      cur=$1
+      while [[ "$cur" == /?* ]]; do
+        cur=${cur%/*}
+        [[ -n "$cur" ]] || break
+        if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then
+          printf "%s" "$cur"
+          break
+        fi
+      done' _ "$cur") || true
+    [[ -n "$RESTORE_ANCESTOR_CONFLICT" ]]
+    return
+  fi
+  while [[ "$cur" == /?* ]]; do
+    cur=${cur%/*}
+    [[ -n "$cur" ]] || break
+    if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then
       RESTORE_ANCESTOR_CONFLICT="$cur"
       return 0
     fi

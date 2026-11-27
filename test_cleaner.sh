@@ -12030,7 +12030,7 @@ cat > "$TEST_ENV_DIR/rc_full_hook.sh" <<'RC_FULL_HOOK'
 #!/usr/bin/env bash
 if [[ "${1:-}" == "mv" ]]; then
   : > "$RC_FULL_MV_SEEN"
-elif [[ -e "$RC_FULL_MV_SEEN" && ! -e "$RC_FULL_SWAPPED" ]] && [[ "${1:-}" == "test" || "${1:-}" == "chown" ]]; then
+elif [[ -e "$RC_FULL_MV_SEEN" && ! -e "$RC_FULL_SWAPPED" ]] && [[ "${1:-}" == "test" || "${1:-}" == "bash" || "${1:-}" == "chown" ]]; then
   : > "$RC_FULL_SWAPPED"
   mv -T -- "$RC_FULL_ANCESTOR" "${RC_FULL_ANCESTOR}.aside"
   ln -s -- "$RC_FULL_CANARY" "$RC_FULL_ANCESTOR"
