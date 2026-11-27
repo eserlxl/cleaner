@@ -75,6 +75,9 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 - Replaced `$(trim ...)` subshell forks with in-process `trim_to` across config validation, target listing, protected path collection, `--only-target`/`--exclude`/process-pattern trimming, quarantine inspection/restore loops, `--doctor` error formatting, and cleanup target loops, cutting subprocess forks on multi-hundred-target runs.
 
 ### Fixed
+- An aged (file-by-file) quarantine move that fails mid-copy across filesystems no longer leaves a truncated copy in the session for a later restore to put over the intact file.
+- `--restore --backup-conflicts` now removes a partial copy left by a restore move that failed mid-copy (only when the quarantined source still holds every copied entry) and rolls the `.pre-restore-<session>` backup back, so the original content returns and a retry restores cleanly.
+- A privileged aged restore gives the directories it recreates the recorded owner instead of leaving them `root:root` with mode `0700`, which locked a service-owned cache out of its restored files.
 - `--restore` now treats an aged record whose payload is a symlink or not a directory as missing (preview `missing`, real restore fails and keeps the record) instead of reporting it restorable and then marking it `aged-restored` while restoring nothing.
 - The session integrity audit (`--list-sessions`, `--doctor`, the purge preview) now flags an `aged-restored` record whose staging entry `--restore` cannot retire (a symlink, a non-directory, or one still holding files).
 - `--min-free-path` refuses a path containing a line feed, as `--doctor` already did for `LINUX_CLEANER_MIN_FREE_PATH`.
