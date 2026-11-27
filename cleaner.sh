@@ -7549,6 +7549,12 @@ run_doctor() {
     q_has_count=false
     doc_warnings+=("quarantine: symlinked quarantine directory refused ($quarantine_base)")
     [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: quarantine: symlinked quarantine directory refused (%s)\n' "$quarantine_base"
+  elif [[ -e "$quarantine_base" && ! -d "$quarantine_base" ]]; then
+    # Quarantine moves and metrics refuse a non-directory here, so it is not "0 sessions".
+    q_status="unreadable"
+    q_has_count=false
+    doc_warnings+=("quarantine: not a directory ($quarantine_base)")
+    [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: quarantine: not a directory (%s)\n' "$quarantine_base"
   elif [[ -d "$quarantine_base" && ! -L "$quarantine_base" ]] && \
        ! collect_quarantine_sessions q_sessions "$quarantine_base"; then
     q_status="unreadable"

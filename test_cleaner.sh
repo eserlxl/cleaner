@@ -13343,6 +13343,24 @@ if [[ "$icx_ec" -ne 1 || -e "$icx_real/linux-cleaner" ]] || ! grep -q 'is a syml
 fi
 echo -e "${GREEN}PASS: --init-config refuses a symlinked XDG_CONFIG_HOME even with a trailing slash.${NC}"
 
+# A regular file where the quarantine directory belongs breaks quarantine moves and
+# metrics, so --doctor must warn instead of reporting zero sessions.
+echo -e "\n${BOLD}Test Case: Doctor Warns On A Non-Directory Quarantine Path${NC}"
+setup_mock_env
+mkdir -p "$MOCK_HOME/.cache/linux-cleaner"
+rm -rf "$MOCK_HOME/.cache/linux-cleaner/quarantine"
+: > "$MOCK_HOME/.cache/linux-cleaner/quarantine"
+dnq_ec=0
+dnq_json=$(PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --doctor --strict --json </dev/null 2>/dev/null) || dnq_ec=$?
+rm -f "$MOCK_HOME/.cache/linux-cleaner/quarantine"
+if [[ "$dnq_ec" -ne 1 ]] || ! python3 -c 'import json,sys; q=json.loads(sys.argv[1])["quarantine"]; assert q["status"]=="unreadable" and q["session_count"] is None, q' "$dnq_json"; then
+  echo -e "${RED}FAIL: --doctor --strict accepted a regular file as the quarantine directory (ec=$dnq_ec).${NC}"
+  printf '%s\n' "$dnq_json"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --doctor flags a non-directory quarantine path.${NC}"
+
+
 
 
 
