@@ -3453,7 +3453,8 @@ quarantine_session_problem_count() {
         ;;
     esac
     src="$session/$rel_path"
-    if [[ -e "$src" || -L "$src" ]]; then
+    # A dangling symlink is missing payload, as --restore treats it.
+    if [[ -e "$src" ]]; then
       continue
     fi
     if [[ "$type" == full ]] && path_present false "$original_path"; then

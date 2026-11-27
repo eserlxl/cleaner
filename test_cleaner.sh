@@ -23115,6 +23115,25 @@ PY
 fi
 echo -e "${GREEN}PASS: Session health check agrees with --restore on symlink conflicts and skips record-less payloads while another run holds cleaner.lock.${NC}"
 
+# A full record whose payload is a dangling symlink cannot be restored, so the
+# session health check must report it like --restore does: missing, not healthy.
+echo -e "\n${BOLD}Test Case: Quarantine Session Health Dangling Payload${NC}"
+setup_mock_env
+dang_q="$MOCK_HOME/.cache/linux-cleaner/quarantine/20260101-000000-1"
+mkdir -p "$dang_q"
+ln -s /nonexistent "$dang_q/0_dangling"
+printf 'full|0_dangling|%s/dangling_orig|false|||\n' "$MOCK_HOME" > "$dang_q/quarantine.meta"
+dang_json=$(HOME="$MOCK_HOME" "$CLEANER_SH" --list-sessions --json </dev/null 2>/dev/null) || true
+dang_restore_ec=0
+HOME="$MOCK_HOME" "$CLEANER_SH" --restore latest --force </dev/null >/dev/null 2>&1 || dang_restore_ec=$?
+if ! python3 -c 'import json,sys; d=json.loads(sys.argv[1]); s=d["sessions"][0]; assert s["healthy"] is False and s["problem_record_count"]==1 and d["corrupted_count"]==1, d' "$dang_json" \
+   || [[ "$dang_restore_ec" -ne 1 ]]; then
+  echo -e "${RED}FAIL: a dangling-symlink payload was reported healthy or --restore did not fail it (restore ec=$dang_restore_ec).${NC}"
+  printf '%s\n' "$dang_json"
+  exit 1
+fi
+echo -e "${GREEN}PASS: a dangling-symlink payload makes the session unhealthy, matching --restore.${NC}"
+
 # --doctor warns when the enabled clean timer's config quarantines rows via field 8
 # without a retention bound, even when LINUX_CLEANER_TRASH is not enabled.
 echo -e "\n${BOLD}Test Case: Doctor Quarantine Retention Warning For Field-8 Quarantine Config${NC}"
