@@ -72,6 +72,8 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 - Replaced `$(trim ...)` subshell forks with in-process `trim_to` across config validation, target listing, protected path collection, `--only-target`/`--exclude`/process-pattern trimming, quarantine inspection/restore loops, `--doctor` error formatting, and cleanup target loops, cutting subprocess forks on multi-hundred-target runs.
 
 ### Fixed
+- An interactive run on a terminal now prompts for `sudo` (`sudo -v`) when a target needs root and no credentials are cached; the prompt gate looked at a stdin the analysis loop had redirected, so every such target was skipped without asking. A run without a terminal still never prompts.
+- A `CHECK_PROCESSES` name that starts with `-` (a login shell shows as `-bash`) is matched as a process name instead of being parsed as a `pgrep` option.
 - A user-level `action:*` row (`uv_cache_prune`, `pnpm_store_prune`, `hf_cache_prune`, `nix_store_gc`, `flatpak_unused`) whose path is unreadable no longer probes or prompts for `sudo`; it runs as the invoking user, as documented.
 - `--dry-run --exit-code` and `--dry-run --show-matches` no longer refuse an inherited `LINUX_CLEANER_FORCE=1` (set by the shipped env template, and so by `--env-file ~/.config/linux-cleaner/env`): `--dry-run` overrides it, while a CLI `--force` is still refused.
 - `--restore --backup-conflicts` now backs up a colliding file whose name ends in a line feed instead of the unrelated file whose name it collapsed to, which was then left unbacked-up and overwritten.
