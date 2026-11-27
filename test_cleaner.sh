@@ -25326,6 +25326,33 @@ r = run("--doctor", "--strict", "--json", "--config", str(cfg))
 assert r.returncode == 1, r
 dj = json.loads(r.stdout)
 assert dj["quarantine"]["corrupted_count"] == 1, dj["quarantine"]
+
+# (c) A holder on another fd than the cleaner's fd 9 is still found by the full pass.
+holder = subprocess.Popen(
+    ["bash", "-c", "exec 8>\"$1\"; flock 8; exec sleep 30", "_", str(lock_file)],
+    start_new_session=True,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+try:
+    deadline = time.monotonic() + 5.0
+    locked = False
+    while time.monotonic() < deadline:
+        probe = subprocess.run(["flock", "-s", "-n", str(lock_file), "true"], check=False, timeout=5)
+        if probe.returncode != 0:
+            locked = True
+            break
+        time.sleep(0.02)
+    assert locked, "fd 8 flock holder did not acquire cleaner.lock in time"
+    r = run("--list-sessions", "--json")
+    assert r.returncode == 0, r
+    assert json.loads(r.stdout)["corrupted_count"] == 0, r.stdout
+finally:
+    try:
+        os.killpg(holder.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    holder.wait(timeout=10)
 PY
   echo -e "${RED}FAIL: Quarantine Session Health Parity With --restore And Active Lock checks failed.${NC}"
   exit 1

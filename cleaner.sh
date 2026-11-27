@@ -3886,17 +3886,24 @@ cleaner_lock_held_by_other() {
     fi
   done < /proc/locks
   [[ "$gate" == true ]] || return 1
-  for lock_fd in /proc/[0123456789]*/fd/*; do
-    [[ "$lock_fd" -ef "$probe_file" ]] || continue
-    lock_pid=${lock_fd#/proc/}
-    lock_pid=${lock_pid%%/*}
-    [[ "$lock_pid" != "$$" && "$lock_pid" != "${BASHPID:-}" ]] || continue
-    while IFS= read -r lock_line; do
-      if [[ "$lock_line" == lock:*FLOCK* ]]; then
-        CLEANER_LOCK_BUSY_CACHE=true
-        return 0
-      fi
-    done 2>/dev/null < "/proc/$lock_pid/fdinfo/${lock_fd##*/}"
+  # The cleaner holds its lock on fd 9, so try those first: -ef stats every fd it
+  # tests, and a full pass over a busy desktop's fds is slow (and can wait on a
+  # stalled network mount). Other fds are only searched when no fd 9 matched.
+  local fd_glob
+  for fd_glob in 9 '*'; do
+    # shellcheck disable=SC2231  # $fd_glob is meant to expand as a glob
+    for lock_fd in /proc/[0123456789]*/fd/$fd_glob; do
+      [[ "$lock_fd" -ef "$probe_file" ]] || continue
+      lock_pid=${lock_fd#/proc/}
+      lock_pid=${lock_pid%%/*}
+      [[ "$lock_pid" != "$$" && "$lock_pid" != "${BASHPID:-}" ]] || continue
+      while IFS= read -r lock_line; do
+        if [[ "$lock_line" == lock:*FLOCK* ]]; then
+          CLEANER_LOCK_BUSY_CACHE=true
+          return 0
+        fi
+      done 2>/dev/null < "/proc/$lock_pid/fdinfo/${lock_fd##*/}"
+    done
   done
   return 1
 }
