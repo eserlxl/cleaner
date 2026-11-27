@@ -13419,6 +13419,24 @@ if [[ ! -d "$grm/repo/.git/objects" || ! -d "$grm/bare.git/objects" ]] || [[ "$(
 fi
 echo -e "${GREEN}PASS: .git directories, paths inside them and bare repositories are refused.${NC}"
 
+# The symlink refusal looks past trailing "." and "..": "link/." is the link's target
+# and "link/.." that target's parent.
+echo -e "\n${BOLD}Test Case: Symlink Refusal Sees Through Trailing Dot Components${NC}"
+setup_mock_env
+sdc="$MOCK_HOME/sdc"
+mkdir -p "$sdc/victim/sub"
+printf 'keep\n' > "$sdc/victim/sub/f"
+ln -sfn "$sdc/victim/sub" "$sdc/link"
+printf 'safe|S Dot|%s/link/.|d|0||\nsafe|S DotDot|%s/link/..|d|0||\n' "$sdc" "$sdc" > "$TEST_ENV_DIR/sdc.conf"
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/sdc.conf" --force </dev/null >"$TEST_ENV_DIR/sdc.log" 2>&1 || true
+if [[ ! -f "$sdc/victim/sub/f" ]] || [[ "$(grep -c '\[SYMLINK\]' "$TEST_ENV_DIR/sdc.log")" -ne 2 ]]; then
+  echo -e "${RED}FAIL: a target ending in /. or /.. behind a symlink was cleaned.${NC}"
+  cat "$TEST_ENV_DIR/sdc.log"
+  exit 1
+fi
+echo -e "${GREEN}PASS: link/. and link/.. are refused like the symlink itself.${NC}"
+
+
 
 
 

@@ -8041,12 +8041,21 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
     exit 1
   fi
   stripped_path=$(strip_trailing_slashes "$expanded_path")
+  # The symlink refusal must look past trailing "." and ".." components: "link/."
+  # resolves to the link's target and "link/.." to that target's parent, while
+  # [[ -L ]] on the full path follows the link and sees a directory.
+  symlink_probe="$stripped_path"
+  while [[ "$symlink_probe" == ?*/. || "$symlink_probe" == ?*/.. ]]; do
+    symlink_probe=${symlink_probe%/*}
+    while [[ "$symlink_probe" == ?*/ ]]; do symlink_probe=${symlink_probe%/}; done
+  done
+  
   # Resolve to canonical; a failed final symlink stays display-only and refused.
   safety_status=0
   if [[ -n "$ONLY_PATH" ]]; then
     path="$SELECTED_TARGET_PATH"
   elif ! path=$(canonicalize_physical "$stripped_path"); then
-    if [[ -L "$stripped_path" ]]; then
+    if [[ -L "$symlink_probe" ]]; then
       path="$stripped_path"
       safety_status=3
     else
@@ -8063,7 +8072,7 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
 
   # Keep a failed-resolution symlink refused even if the leaf changes afterward.
   if [[ "$safety_status" -eq 0 ]]; then
-    if [[ -L "$stripped_path" ]]; then
+    if [[ -L "$symlink_probe" ]]; then
       safety_status=3
     else
       check_path_safety "$path" || safety_status=$?
