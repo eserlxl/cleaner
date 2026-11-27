@@ -23,7 +23,31 @@ linux-cleaner is a safety-critical, configuration-driven cache cleaner.
 
 - Local misconfiguration
 - Malicious local user (multi-user systems)
+- The invoking user, or malware running as that user, racing their own privileged (`sudo`) run
 - Supply-chain (packaged config)
+
+## Same-user races during a privileged run
+
+The invoking user owns `$HOME`, the quarantine tree and any user-owned parent of a
+target, so between the cleaner's checks and a `sudo` step they (or malware running as
+them) can rename those directories and plant symlinks. Before every privileged step the
+cleaner re-verifies as root and refuses on any mismatch, keeping the data:
+
+- cleanup: the target must still resolve to the canonical path planned at analysis,
+  with no symlink at the path or any ancestor, before `sudo rm`, `sudo find -delete` or
+  a quarantine move;
+- quarantine: the session directory and every staging directory must be real
+  directories with no symlinked ancestor; new staging directories are created one by
+  one without `mkdir -p`, files move with `mv -T` into destinations that must not exist,
+  and ownership is handed back with `chown -hR` only after the same re-check;
+- restore: the quarantined source must stay inside its session with no symlinked
+  component (per file for aged records), `.` and `..` record components are refused,
+  and each `chown` re-checks the destination's ancestors first.
+
+Residual risk: Bash has no `openat`/`O_NOFOLLOW`, so a swap in the short window between
+a re-check and the command it guards is not prevented. Malware running as the user can
+also replace `sudo` itself (through `PATH` or a shell alias); that is outside what the
+cleaner can defend.
 
 ## Controls Index
 
@@ -92,7 +116,7 @@ GNU guard refuses every real cleanup (--clean, --force, --interactive, or LINUX_
 
 | Scenario | Control |
 |----------|---------|
-| Metadata tampering | Structural refusal of records with an empty, `/`-leading, or `..` `rel_path`, a relative or `..` `original_path`, a `use_sudo` other than `true`/`false`, or a non-numeric `uid`/`gid` (kept in quarantine and logged as `failed`, or previewed as `invalid record`); residual risk: metadata is not authenticated or tamper-proof and restore trusts structurally valid paths and ownership in a private `0700` tree owned by the user — protect the quarantine tree from untrusted edits |
+| Metadata tampering | Structural refusal of records with an empty, `/`-leading, `.` or `..` `rel_path`, a relative or `..` `original_path`, a `use_sudo` other than `true`/`false`, or a non-numeric `uid`/`gid` (kept in quarantine and logged as `failed`, or previewed as `invalid record`); residual risk: metadata is not authenticated or tamper-proof and restore trusts structurally valid paths and ownership in a private `0700` tree owned by the user — protect the quarantine tree from untrusted edits |
 | Multi-user disclosure of quarantined files | Each session directory is created atomically with mode `0700` (`mkdir -m 700`), and missing `~/.cache/linux-cleaner/quarantine` parents are created `0700` when created by the tool |
 | Restore conflicts | Restore with Conflict test (collision detection) |
 | Action vs trash confusion | irreversible action:* WARNING |
