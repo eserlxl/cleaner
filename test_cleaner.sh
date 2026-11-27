@@ -6302,6 +6302,20 @@ if [[ "$min_free_env_ec" -eq 0 ]] \
    && [[ -f "$MOCK_HOME/.npm/_cacache/cache1.txt" ]] \
    && grep -qF "Result: skipped at or above --min-free 1G" "$XDG_STATE_HOME/linux-cleaner/last-report.txt"; then
   echo -e "${GREEN}PASS: LINUX_CLEANER_MIN_FREE=1G skips cleanup and keeps files intact.${NC}"
+
+# --min-free-path refuses a line feed, as --doctor does for LINUX_CLEANER_MIN_FREE_PATH.
+echo -e "\n${BOLD}Test Case: Min Free Path Refuses A Line Feed${NC}"
+setup_mock_env
+mfp_dir="$TEST_ENV_DIR/mfp"$'\n'"x"
+mkdir -p "$mfp_dir"
+mfp_ec=0
+HOME="$MOCK_HOME" "$CLEANER_SH" --dry-run --min-free 1G --min-free-path "$mfp_dir" </dev/null >/dev/null 2>&1 || mfp_ec=$?
+rmdir "$mfp_dir"
+if [[ "$mfp_ec" -ne 1 ]]; then
+  echo -e "${RED}FAIL: --min-free-path accepted a path with a line feed (ec=$mfp_ec).${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --min-free-path refuses a path with a line feed.${NC}"
 else
   echo -e "${RED}FAIL: LINUX_CLEANER_MIN_FREE=1G did not skip cleanup (ec=$min_free_env_ec).${NC}"
   cat "$TEST_ENV_DIR/env_min_free.log"

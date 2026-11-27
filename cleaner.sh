@@ -1344,8 +1344,8 @@ if [[ -n "$MIN_FREE_PATH" ]]; then
     echo -e "${RED}Error: --min-free-path requires --min-free.${NC}" >&2
     exit 1
   fi
-  if [[ "$MIN_FREE_PATH" != /* || ! -e "$MIN_FREE_PATH" ]]; then
-    echo -e "${RED}Error: --min-free-path requires an absolute existing path, got '${MIN_FREE_PATH}'.${NC}" >&2
+  if [[ "$MIN_FREE_PATH" != /* || "$MIN_FREE_PATH" == *$'\n'* || ! -e "$MIN_FREE_PATH" ]]; then
+    echo -e "${RED}Error: --min-free-path requires an absolute existing path without line feeds, got '${MIN_FREE_PATH}'.${NC}" >&2
     exit 1
   fi
 fi
