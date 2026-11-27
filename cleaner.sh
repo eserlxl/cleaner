@@ -232,6 +232,66 @@ LOG_MAX_SIZE="${LINUX_CLEANER_LOG_MAX_SIZE:-}"
 LOG_MAX_SIZE_CLI=false
 LOG_MAX_SIZE_BYTES=0
 
+# Single source of truth for every LINUX_CLEANER_* key read by cleaner.sh
+# (used by --doctor when auditing systemd EnvironmentFiles).
+readonly -a CLEANER_KNOWN_ENV_KEYS=(
+  LINUX_CLEANER_CONFIG
+  LINUX_CLEANER_LOG
+  LINUX_CLEANER_LOG_MAX_SIZE
+  LINUX_CLEANER_QUIET
+  LINUX_CLEANER_DEBUG
+  LINUX_CLEANER_NOTIFY
+  LINUX_CLEANER_FAIL_FAST
+  LINUX_CLEANER_SKIP_ACTIONS
+  LINUX_CLEANER_NO_SUDO
+  LINUX_CLEANER_LOCK_WAIT
+  LINUX_CLEANER_SKIP_IF_LOCKED
+  LINUX_CLEANER_JSON
+  LINUX_CLEANER_ONLY_TARGET
+  LINUX_CLEANER_ONLY_TARGET_EXACT
+  LINUX_CLEANER_RETRY_FAILED
+  LINUX_CLEANER_EXCLUDE_TARGET
+  LINUX_CLEANER_EXCLUDE_TARGET_EXACT
+  LINUX_CLEANER_ONLY_PATH
+  LINUX_CLEANER_EXCLUDE_PATH
+  LINUX_CLEANER_MIN_RECLAIM
+  LINUX_CLEANER_MAX_RECLAIM
+  LINUX_CLEANER_MIN_FREE
+  LINUX_CLEANER_MIN_FREE_PATH
+  LINUX_CLEANER_MIN_AGE
+  LINUX_CLEANER_ACTION_TIMEOUT
+  LINUX_CLEANER_TRASH_KEEP_DAYS
+  LINUX_CLEANER_TRASH_MAX_SIZE
+  LINUX_CLEANER_TRASH_KEEP_LATEST
+  LINUX_CLEANER_RISK
+  LINUX_CLEANER_TRASH
+  LINUX_CLEANER_EXCLUDE
+  LINUX_CLEANER_EXCLUDE_FROM
+  LINUX_CLEANER_FORCE
+  LINUX_CLEANER_YES_DANGER
+  LINUX_CLEANER_METRICS_FILE
+  LINUX_CLEANER_PREVIEW_METRICS_FILE
+  LINUX_CLEANER_ALLOW_OUTSIDE_HOME
+)
+
+# Boolean subset of CLEANER_KNOWN_ENV_KEYS (valid values: empty or
+# 0|false|FALSE|no|NO|1|true|TRUE|yes|YES).
+readonly -a CLEANER_BOOLEAN_ENV_KEYS=(
+  LINUX_CLEANER_QUIET
+  LINUX_CLEANER_DEBUG
+  LINUX_CLEANER_NOTIFY
+  LINUX_CLEANER_FAIL_FAST
+  LINUX_CLEANER_SKIP_ACTIONS
+  LINUX_CLEANER_NO_SUDO
+  LINUX_CLEANER_SKIP_IF_LOCKED
+  LINUX_CLEANER_JSON
+  LINUX_CLEANER_RETRY_FAILED
+  LINUX_CLEANER_TRASH
+  LINUX_CLEANER_FORCE
+  LINUX_CLEANER_YES_DANGER
+  LINUX_CLEANER_ALLOW_OUTSIDE_HOME
+)
+
 # Env mirrors for automation (same truthy set as common shell tools).
 if [[ -n "${LINUX_CLEANER_CONFIG:-}" ]]; then
   CONFIG_FILE="$LINUX_CLEANER_CONFIG"
@@ -5797,18 +5857,29 @@ unquote_env_value() {
 }
 
 # Read requested LINUX_CLEANER_* entries from a systemd EnvironmentFile (last wins).
+# When an optional third array name is given, record every unrecognized
+# LINUX_CLEANER_* key (deduplicated, preserving first-seen order).
 read_systemd_env_file() {
-  local _rs_file="$1" _rs_line _rs_key _rs_val
+  local _rs_file="$1" _rs_line _rs_key _rs_val _rs_track_unknown=false
   local -n _rs_out="$2"
+  local -A _rs_seen_unknown=()
+  if [[ $# -ge 3 && -n "$3" ]]; then
+    local -n _rs_unknown="$3"
+    _rs_track_unknown=true
+  fi
   while IFS= read -r _rs_line || [[ -n "$_rs_line" ]]; do
     trim_to _rs_line "$_rs_line"
     [[ "$_rs_line" == *=* ]] || continue
     # systemd strips whitespace around '=', so "KEY = value" assigns KEY too.
     trim_to _rs_key "${_rs_line%%=*}"
-    [[ "$_rs_key" =~ ^LINUX_CLEANER_[ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]+$ ]] || continue
-    [[ -n "${_rs_out[$_rs_key]+set}" ]] || continue
-    unquote_env_value _rs_val "${_rs_line#*=}"
-    _rs_out["$_rs_key"]="$_rs_val"
+    [[ "$_rs_key" =~ ^LINUX_CLEANER_[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*$ ]] || continue
+    if [[ -n "${_rs_out[$_rs_key]+set}" ]]; then
+      unquote_env_value _rs_val "${_rs_line#*=}"
+      _rs_out["$_rs_key"]="$_rs_val"
+    elif [[ "$_rs_track_unknown" == true && -z "${_rs_seen_unknown[$_rs_key]+set}" ]]; then
+      _rs_seen_unknown["$_rs_key"]=1
+      _rs_unknown+=("$_rs_key")
+    fi
   done < "$_rs_file"
 }
 
@@ -6423,9 +6494,10 @@ run_check_config() {
   return "$rc"
 }
 
-# Collect startup-fatal scheduler configuration problems from an associative array
+# Collect startup-fatal and env-audit scheduler problems from an associative array
 # of LINUX_CLEANER_* variables (already trimmed/unquoted by read_systemd_env_file)
-# into _out_problems. Shared by daily_timer_plan and monitor.env in run_doctor.
+# and an optional array of unknown LINUX_CLEANER_* keys into _out_problems.
+# Shared by daily_timer_plan and monitor.env in run_doctor.
 _collect_scheduler_env_problems() {
   local -n _sched_vars="$1"
   local _cfg_base="$2"
@@ -6566,6 +6638,21 @@ _collect_scheduler_env_problems() {
       _out_problems+=("invalid log-max-size")
     fi
   fi
+  if [[ $# -ge 4 && -n "$4" ]]; then
+    local -n _sched_unknown="$4"
+    local _unk_key=""
+    for _unk_key in "${_sched_unknown[@]}"; do
+      _out_problems+=("unknown key $_unk_key")
+    done
+  fi
+  local _bool_key="" _bool_val=""
+  for _bool_key in "${CLEANER_BOOLEAN_ENV_KEYS[@]}"; do
+    _bool_val="${_sched_vars[$_bool_key]:-}"
+    case "$_bool_val" in
+      ""|0|false|FALSE|no|NO|1|true|TRUE|yes|YES) ;;
+      *) _out_problems+=("invalid boolean $_bool_key") ;;
+    esac
+  done
 }
 
 # Read-only environment checklist: explain config resolution, GNU userland,
@@ -6737,62 +6824,20 @@ run_doctor() {
   local ret_warn=false ret_warn_env=false mon_present=false mon_readable=false mon_status="absent" mon_prob=""
   local plan_status="ok" plan_has_env=false plan_env_readable=true env_keep_valid=false env_max_size_valid=false env_keep_latest_valid=false
   local -a plan_problem_list=() mon_problems=()
-  local -A doc_timer_vars=(
-    [LINUX_CLEANER_RISK]=""
-    [LINUX_CLEANER_CONFIG]=""
-    [LINUX_CLEANER_ONLY_PATH]=""
-    [LINUX_CLEANER_EXCLUDE_PATH]=""
-    [LINUX_CLEANER_EXCLUDE_FROM]=""
-    [LINUX_CLEANER_ONLY_TARGET]=""
-    [LINUX_CLEANER_ONLY_TARGET_EXACT]=""
-    [LINUX_CLEANER_RETRY_FAILED]=""
-    [LINUX_CLEANER_EXCLUDE_TARGET]=""
-    [LINUX_CLEANER_EXCLUDE_TARGET_EXACT]=""
-    [LINUX_CLEANER_TRASH]=""
-    [LINUX_CLEANER_TRASH_KEEP_DAYS]=""
-    [LINUX_CLEANER_TRASH_MAX_SIZE]=""
-    [LINUX_CLEANER_TRASH_KEEP_LATEST]=""
-    [LINUX_CLEANER_LOG]=""
-    [LINUX_CLEANER_LOG_MAX_SIZE]=""
-    [LINUX_CLEANER_MIN_RECLAIM]=""
-    [LINUX_CLEANER_MAX_RECLAIM]=""
-    [LINUX_CLEANER_MIN_FREE]=""
-    [LINUX_CLEANER_MIN_FREE_PATH]=""
-    [LINUX_CLEANER_MIN_AGE]=""
-    [LINUX_CLEANER_ACTION_TIMEOUT]=""
-    [LINUX_CLEANER_LOCK_WAIT]=""
-  )
   # Populated and read by name via read_systemd_env_file and _collect_scheduler_env_problems.
   # shellcheck disable=SC2034
-  local -A doc_mon_vars=(
-    [LINUX_CLEANER_RISK]=""
-    [LINUX_CLEANER_CONFIG]=""
-    [LINUX_CLEANER_ONLY_PATH]=""
-    [LINUX_CLEANER_EXCLUDE_PATH]=""
-    [LINUX_CLEANER_EXCLUDE_FROM]=""
-    [LINUX_CLEANER_ONLY_TARGET]=""
-    [LINUX_CLEANER_ONLY_TARGET_EXACT]=""
-    [LINUX_CLEANER_RETRY_FAILED]=""
-    [LINUX_CLEANER_EXCLUDE_TARGET]=""
-    [LINUX_CLEANER_EXCLUDE_TARGET_EXACT]=""
-    [LINUX_CLEANER_TRASH]=""
-    [LINUX_CLEANER_TRASH_KEEP_DAYS]=""
-    [LINUX_CLEANER_TRASH_MAX_SIZE]=""
-    [LINUX_CLEANER_TRASH_KEEP_LATEST]=""
-    [LINUX_CLEANER_LOG]=""
-    [LINUX_CLEANER_LOG_MAX_SIZE]=""
-    [LINUX_CLEANER_MIN_RECLAIM]=""
-    [LINUX_CLEANER_MAX_RECLAIM]=""
-    [LINUX_CLEANER_MIN_FREE]=""
-    [LINUX_CLEANER_MIN_FREE_PATH]=""
-    [LINUX_CLEANER_MIN_AGE]=""
-    [LINUX_CLEANER_ACTION_TIMEOUT]=""
-    [LINUX_CLEANER_LOCK_WAIT]=""
-  )
+  local -a doc_timer_unknown=() doc_mon_unknown=()
+  local -A doc_timer_vars=() doc_mon_vars=()
+  local _doc_env_key=""
+  for _doc_env_key in "${CLEANER_KNOWN_ENV_KEYS[@]}"; do
+    doc_timer_vars["$_doc_env_key"]=""
+    # shellcheck disable=SC2034
+    doc_mon_vars["$_doc_env_key"]=""
+  done
   if [[ "$clean_timer" == enabled && -f "$timer_env" && -r "$timer_env" ]]; then
     timer_env_source="$timer_env"
     plan_has_env=true
-    read_systemd_env_file "$timer_env" doc_timer_vars
+    read_systemd_env_file "$timer_env" doc_timer_vars doc_timer_unknown
     env_risk="${doc_timer_vars[LINUX_CLEANER_RISK]}"
     env_config="${doc_timer_vars[LINUX_CLEANER_CONFIG]}"
     env_trash="${doc_timer_vars[LINUX_CLEANER_TRASH]}"
@@ -6853,7 +6898,7 @@ run_doctor() {
     [[ -n "$env_max_size" ]] && plan_max_size=" max-size=$env_max_size"
     [[ -n "$env_keep_latest" ]] && plan_keep_latest=" keep-latest=$env_keep_latest"
     [[ -n "$env_config" ]] && plan_config=" config=$env_config"
-    _collect_scheduler_env_problems doc_timer_vars "$HOME" plan_problem_list
+    _collect_scheduler_env_problems doc_timer_vars "$HOME" plan_problem_list doc_timer_unknown
     for plan_prob in "${plan_problem_list[@]}"; do
       plan_level=WARN
       plan_problems+="; $plan_prob"
@@ -6868,8 +6913,8 @@ run_doctor() {
     mon_present=true
     mon_readable=true
     mon_status="ok"
-    read_systemd_env_file "$monitor_env" doc_mon_vars
-    _collect_scheduler_env_problems doc_mon_vars "$HOME" mon_problems
+    read_systemd_env_file "$monitor_env" doc_mon_vars doc_mon_unknown
+    _collect_scheduler_env_problems doc_mon_vars "$HOME" mon_problems doc_mon_unknown
     local mon_other_problems=""
     for mon_prob in "${mon_problems[@]}"; do
       case "$mon_prob" in

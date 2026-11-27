@@ -934,7 +934,7 @@ timer's env file sets LINUX_CLEANER_TRASH (or its configuration file quarantines
 field 8) without LINUX_CLEANER_TRASH_KEEP_DAYS, valid LINUX_CLEANER_TRASH_MAX_SIZE, valid LINUX_CLEANER_TRASH_KEEP_LATEST, or
 an enabled retention timer; a WARN when
 .I ~/.config/linux\-cleaner/monitor.env
-is unreadable, combines LINUX_CLEANER_ONLY_PATH with LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, or LINUX_CLEANER_TRASH_KEEP_LATEST, or contains any of the startup\-fatal scheduler settings validated for daily\-timer env files (exporting detected labels in JSON
+is unreadable, combines LINUX_CLEANER_ONLY_PATH with LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, or LINUX_CLEANER_TRASH_KEEP_LATEST, or contains any of the startup\-fatal scheduler settings, unknown LINUX_CLEANER_* keys, or invalid boolean values validated for daily\-timer env files (exporting detected labels in JSON
 .BR monitor_env.problems );
 and the quarantine session count, noting held sessions when present).
 After the timer states, prints
@@ -1016,6 +1016,14 @@ when LINUX_CLEANER_LOCK_WAIT is not an integer from 0 to 2147483647;
 when LINUX_CLEANER_LOG_MAX_SIZE is set without LINUX_CLEANER_LOG; and
 .B "; invalid log-max-size"
 when LINUX_CLEANER_LOG_MAX_SIZE is not a valid size.
+It also appends
+.B "; unknown key <KEY>"
+for any unrecognized LINUX_CLEANER_* assignment (non\-LINUX_CLEANER_* keys are ignored) and
+.B "; invalid boolean <KEY>"
+when any boolean LINUX_CLEANER_* mirror has a non\-empty value outside
+0, false, FALSE, no, NO, 1, true, TRUE, yes, or YES (after trimming surrounding
+whitespace and one matching outer quote pair); metrics file keys are recognized
+without probing paths on disk.
 Relative LINUX_CLEANER_CONFIG and LINUX_CLEANER_EXCLUDE_FROM paths are checked under HOME, where the user service starts.
 Values are trimmed of surrounding whitespace, as systemd does.
 An env file that exists but cannot be read prints

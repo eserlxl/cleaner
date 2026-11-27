@@ -23848,5 +23848,274 @@ PROVISIONAL_INCOMPLETE_PY
 fi
 echo -e "${GREEN}PASS: provisional Result: incomplete report exposes SIGKILLed cleanups to --report --check-health, --report --json, and --doctor.${NC}"
 
+# Audit unknown LINUX_CLEANER_* keys and invalid boolean values in --doctor,
+# and verify the single-source-of-truth allowlist covers every key referenced
+# in cleaner.sh.
+echo -e "\n${BOLD}Test Case: Doctor Audits Unknown LINUX_CLEANER_* Keys And Invalid Booleans${NC}"
+mkdir -p "$TEST_ENV_DIR"
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'DOCTOR_ENV_AUDIT_PY'; then
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+cleaner, test_env = sys.argv[1], sys.argv[2]
+
+# 1. Single-source-of-truth allowlist completeness check against cleaner.sh.
+src = pathlib.Path(cleaner).read_text(encoding="utf-8")
+key_pat = re.compile(r"LINUX_CLEANER_[ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*")
+
+def extract_readonly_array(text, name):
+    m = re.search(rf"^readonly -a {re.escape(name)}=\((.*?)\n\)", text, re.M | re.S)
+    assert m is not None, f"missing readonly array {name}"
+    return [tok for tok in m.group(1).split() if tok]
+
+known_list = extract_readonly_array(src, "CLEANER_KNOWN_ENV_KEYS")
+bool_list = extract_readonly_array(src, "CLEANER_BOOLEAN_ENV_KEYS")
+assert len(known_list) == len(set(known_list)), ("duplicate keys in CLEANER_KNOWN_ENV_KEYS", known_list)
+assert len(bool_list) == len(set(bool_list)), ("duplicate keys in CLEANER_BOOLEAN_ENV_KEYS", bool_list)
+known_set = set(known_list)
+bool_set = set(bool_list)
+assert bool_set.issubset(known_set), ("boolean keys missing from allowlist", bool_set - known_set)
+
+# Strip both allowlist array definitions before scanning cleaner.sh for every
+# referenced LINUX_CLEANER_* identifier.
+src_without_lists = re.sub(
+    r"^readonly -a CLEANER_(?:KNOWN|BOOLEAN)_ENV_KEYS=\(.*?\n\)",
+    "",
+    src,
+    flags=re.M | re.S,
+)
+referenced = {k for k in key_pat.findall(src_without_lists) if k != "LINUX_CLEANER_"}
+missing_from_allowlist = referenced - known_set
+stale_in_allowlist = known_set - referenced
+assert not missing_from_allowlist, f"keys referenced in cleaner.sh but missing from CLEANER_KNOWN_ENV_KEYS: {sorted(missing_from_allowlist)}"
+assert not stale_in_allowlist, f"keys in CLEANER_KNOWN_ENV_KEYS never referenced in cleaner.sh: {sorted(stale_in_allowlist)}"
+
+# Verify every boolean case mirror in cleaner.sh is in CLEANER_BOOLEAN_ENV_KEYS.
+case_bool_keys = set(
+    re.findall(
+        r'^\s*case "\$\{(LINUX_CLEANER_[ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]+):-\}" in\s*$',
+        src_without_lists,
+        flags=re.M,
+    )
+)
+assert bool_set == case_bool_keys, (sorted(bool_set - case_bool_keys), sorted(case_bool_keys - bool_set))
+
+# 2. Functional --doctor audit tests for timer env and monitor.env.
+tmp = pathlib.Path(tempfile.mkdtemp(dir=test_env, prefix="doctor_env_audit_"))
+try:
+    home = tmp / "home"
+    cfg_dir = home / ".config" / "linux-cleaner"
+    bin_dir = tmp / "bin"
+    cache_dir = home / ".cache" / "demo"
+    for d in (cfg_dir, bin_dir, cache_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    conf = tmp / "c.conf"
+    conf.write_text(f"safe|Demo|{cache_dir}|demo cache|0||\n", encoding="utf-8")
+
+    for helper in ("pgrep", "flock", "git"):
+        hb = bin_dir / helper
+        hb.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        hb.chmod(0o755)
+
+    sc_state = tmp / "clean_timer_state"
+    sc_state.write_text("enabled\n", encoding="utf-8")
+    sc = bin_dir / "systemctl"
+    sc.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [[ \"${1:-}\" == \"--user\" && \"${2:-}\" == \"is-enabled\" ]]; then\n"
+        "  case \"${3:-}\" in\n"
+        f"    linux-cleaner-clean.timer) state=$(cat '{sc_state}'); echo \"$state\"; [[ \"$state\" == enabled ]] ;;\n"
+        "    linux-cleaner-retention.timer) echo enabled; exit 0 ;;\n"
+        "    linux-cleaner-monitor.timer) echo disabled; exit 1 ;;\n"
+        "  esac\n"
+        "  exit $?\n"
+        "fi\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    sc.chmod(0o755)
+
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("LINUX_CLEANER_", "XDG_", "JOURNAL_STREAM"))
+    }
+    base_env.update({
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(tmp / "xdg_cfg"),
+        "XDG_STATE_HOME": str(tmp / "xdg_state"),
+        "XDG_CACHE_HOME": str(tmp / "xdg_cache"),
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "NO_COLOR": "1",
+    })
+
+    def run_doc(args, extra_env=None):
+        env = dict(base_env)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            ["bash", cleaner, "-c", str(conf), "--doctor", *args],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+    env_path = cfg_dir / "env"
+    mon_path = cfg_dir / "monitor.env"
+
+    # 2a. Unknown keys and invalid booleans warn in both env and monitor.env,
+    # in text and JSON, and fail --strict. Duplicate unknown keys appear once.
+    bad_content = (
+        "# LINUX_CLEANER_COMMENTED_TYPO=1\n"
+        "; LINUX_CLEANER_SEMICOLON_TYPO=1\n"
+        "OTHER_VAR=on\n"
+        "MY_LINUX_CLEANER_FOO=1\n"
+        "LINUX_CLEANER_TRSH=1\n"
+        "LINUX_CLEANER_TRSH=2\n"
+        "LINUX_CLEANER_trash = 1\n"
+        "LINUX_CLEANER_=1\n"
+        "LINUX_CLEANER_TRASH=on\n"
+        "LINUX_CLEANER_FORCE=True\n"
+        "LINUX_CLEANER_QUIET=2\n"
+        "LINUX_CLEANER_DEBUG=y\n"
+        "LINUX_CLEANER_NO_SUDO=\"False\"\n"
+        "LINUX_CLEANER_ALLOW_OUTSIDE_HOME='yes '\n"
+        "LINUX_CLEANER_NOTIFY=\"1\n"
+    )
+    # Note: 'yes ' trims inside quotes to 'yes' (valid), while "1 (unmatched quote) is invalid.
+    env_path.write_text(bad_content, encoding="utf-8")
+    mon_path.write_text(bad_content, encoding="utf-8")
+
+    expected_probs = [
+        "unknown key LINUX_CLEANER_TRSH",
+        "unknown key LINUX_CLEANER_trash",
+        "unknown key LINUX_CLEANER_",
+        "invalid boolean LINUX_CLEANER_QUIET",
+        "invalid boolean LINUX_CLEANER_DEBUG",
+        "invalid boolean LINUX_CLEANER_NOTIFY",
+        "invalid boolean LINUX_CLEANER_NO_SUDO",
+        "invalid boolean LINUX_CLEANER_TRASH",
+        "invalid boolean LINUX_CLEANER_FORCE",
+    ]
+
+    r_txt = run_doc([])
+    assert r_txt.returncode == 0, (r_txt.returncode, r_txt.stdout, r_txt.stderr)
+    r_strict_txt = run_doc(["--strict"])
+    assert r_strict_txt.returncode == 1, (r_strict_txt.returncode, r_strict_txt.stdout, r_strict_txt.stderr)
+    warn_lines = [ln for ln in r_txt.stdout.splitlines() if ln.startswith("WARN:")]
+    plan_warns = [ln for ln in warn_lines if ln.startswith("WARN: daily timer plan:")]
+    mon_warns = [ln for ln in warn_lines if ln.startswith("WARN: monitor env:")]
+    assert len(plan_warns) == 1 and len(mon_warns) == 1, warn_lines
+    for prob in expected_probs:
+        assert prob in plan_warns[0], (prob, plan_warns[0])
+        assert prob in mon_warns[0], (prob, mon_warns[0])
+    assert "LINUX_CLEANER_ALLOW_OUTSIDE_HOME" not in r_txt.stdout, r_txt.stdout
+    assert "OTHER_VAR" not in r_txt.stdout and "MY_LINUX_CLEANER_FOO" not in r_txt.stdout, r_txt.stdout
+    assert "COMMENTED_TYPO" not in r_txt.stdout and "SEMICOLON_TYPO" not in r_txt.stdout, r_txt.stdout
+
+    r_json = run_doc(["--strict", "--json"])
+    assert r_json.returncode == 1, (r_json.returncode, r_json.stdout, r_json.stderr)
+    dj = json.loads(r_json.stdout)
+    assert dj["ready"] is False and dj["exit_code"] == 1, dj
+    assert dj["daily_timer_plan"]["status"] == "warn", dj["daily_timer_plan"]
+    assert dj["monitor_env"]["status"] == "warn", dj["monitor_env"]
+    assert dj["daily_timer_plan"]["problems"] == expected_probs, dj["daily_timer_plan"]["problems"]
+    assert dj["monitor_env"]["problems"] == expected_probs, dj["monitor_env"]["problems"]
+    assert dj["daily_timer_plan"]["problems"].count("unknown key LINUX_CLEANER_TRSH") == 1
+    assert dj["monitor_env"]["problems"].count("unknown key LINUX_CLEANER_TRSH") == 1
+    for prob in expected_probs:
+        assert any(w.startswith("daily timer plan:") and prob in w for w in dj["warnings"]), (prob, dj["warnings"])
+        assert any(w.startswith("monitor env:") and prob in w for w in dj["warnings"]), (prob, dj["warnings"])
+
+    # 2b. All canonical boolean values (empty, quoted/padded, 0/false/FALSE/no/NO/1/true/TRUE/yes/YES),
+    # last-wins override, non-LINUX_CLEANER_* keys, and nonexistent metrics paths pass --strict cleanly.
+    valid_content = (
+        "NO_COLOR=1\n"
+        "CUSTOM_FLAG=on\n"
+        "LINUX_CLEANER_QUIET=0\n"
+        "LINUX_CLEANER_DEBUG=false\n"
+        "LINUX_CLEANER_NOTIFY=FALSE\n"
+        "LINUX_CLEANER_FAIL_FAST=no\n"
+        "LINUX_CLEANER_SKIP_ACTIONS=NO\n"
+        "LINUX_CLEANER_NO_SUDO=1\n"
+        "LINUX_CLEANER_SKIP_IF_LOCKED=true\n"
+        "LINUX_CLEANER_JSON=TRUE\n"
+        "LINUX_CLEANER_RETRY_FAILED=yes\n"
+        "LINUX_CLEANER_TRASH=on\n"
+        "LINUX_CLEANER_TRASH = \"  YES  \"\n"
+        "LINUX_CLEANER_FORCE=''\n"
+        "LINUX_CLEANER_YES_DANGER=\"   \"\n"
+        "LINUX_CLEANER_ALLOW_OUTSIDE_HOME=\n"
+        "LINUX_CLEANER_EXCLUDE=*.log,*.tmp\n"
+        f"LINUX_CLEANER_METRICS_FILE={tmp}/nonexistent_metrics_dir/cleanup.prom\n"
+        f"LINUX_CLEANER_PREVIEW_METRICS_FILE={tmp}/nonexistent_metrics_dir/preview.prom\n"
+    )
+    env_path.write_text(valid_content, encoding="utf-8")
+    mon_path.write_text(valid_content, encoding="utf-8")
+
+    r_ok = run_doc(["--strict", "--json"])
+    assert r_ok.returncode == 0, (r_ok.returncode, r_ok.stdout, r_ok.stderr)
+    d_ok = json.loads(r_ok.stdout)
+    assert d_ok["ready"] is True and d_ok["exit_code"] == 0, d_ok
+    assert d_ok["daily_timer_plan"]["status"] == "ok" and d_ok["daily_timer_plan"]["problems"] == [], d_ok
+    assert d_ok["monitor_env"]["status"] == "ok" and d_ok["monitor_env"]["problems"] == [], d_ok
+    assert d_ok["warnings"] == [], d_ok["warnings"]
+
+    # 2c. Disabled clean timer does not emit daily_timer_plan warnings for env,
+    # while monitor.env is still audited.
+    sc_state.write_text("disabled\n", encoding="utf-8")
+    env_path.write_text("LINUX_CLEANER_TRSH=1\nLINUX_CLEANER_TRASH=on\n", encoding="utf-8")
+    mon_path.unlink()
+    r_dis_clean = run_doc(["--strict", "--json"])
+    assert r_dis_clean.returncode == 0, (r_dis_clean.returncode, r_dis_clean.stdout, r_dis_clean.stderr)
+    d_dis = json.loads(r_dis_clean.stdout)
+    assert d_dis["daily_timer_plan"] is None and d_dis["warnings"] == [], d_dis
+
+    mon_path.write_text("LINUX_CLEANER_TRSH=1\nLINUX_CLEANER_TRASH=on\n", encoding="utf-8")
+    r_dis_mon = run_doc(["--strict", "--json"])
+    assert r_dis_mon.returncode == 1, (r_dis_mon.returncode, r_dis_mon.stdout, r_dis_mon.stderr)
+    d_dis_mon = json.loads(r_dis_mon.stdout)
+    assert d_dis_mon["daily_timer_plan"] is None, d_dis_mon
+    assert d_dis_mon["monitor_env"]["problems"] == [
+        "unknown key LINUX_CLEANER_TRSH",
+        "invalid boolean LINUX_CLEANER_TRASH",
+    ], d_dis_mon["monitor_env"]
+
+    # 2d. Turkish locale (tr_TR.UTF-8) handles I/i keys and boolean values safely.
+    loc_out = subprocess.run(["locale", "-a"], capture_output=True, text=True, check=False).stdout
+    if re.search(r"^tr_TR\.utf-?8$", loc_out, flags=re.M | re.I):
+        sc_state.write_text("enabled\n", encoding="utf-8")
+        env_path.write_text(
+            "LINUX_CLEANER_INVAL_KEY=1\n"
+            "LINUX_CLEANER_SKIP_IF_LOCKED=on\n"
+            "LINUX_CLEANER_RETRY_FAILED=true\n",
+            encoding="utf-8",
+        )
+        mon_path.unlink()
+        r_tr = run_doc(["--strict", "--json"], extra_env={"LC_ALL": "tr_TR.UTF-8"})
+        assert r_tr.returncode == 1, (r_tr.returncode, r_tr.stdout, r_tr.stderr)
+        d_tr = json.loads(r_tr.stdout)
+        assert d_tr["daily_timer_plan"]["problems"] == [
+            "unknown key LINUX_CLEANER_INVAL_KEY",
+            "invalid boolean LINUX_CLEANER_SKIP_IF_LOCKED",
+        ], d_tr["daily_timer_plan"]
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+DOCTOR_ENV_AUDIT_PY
+  echo -e "${RED}FAIL: Doctor unknown key / invalid boolean audit test failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --doctor audits unknown LINUX_CLEANER_* keys and invalid boolean values in env and monitor.env, and allowlist covers every key in cleaner.sh.${NC}"
+
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0
