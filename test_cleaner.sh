@@ -24513,5 +24513,37 @@ then
 fi
 echo -e "${GREEN}PASS: --min-interval / LINUX_CLEANER_MIN_INTERVAL skips within cooldown, respects failed/expired/0/invalid cases, scaffolds --init-env, and validates in --doctor.${NC}"
 
+# A real run inside the --min-interval cooldown must leave before any disk analysis,
+# so an hourly timer's skip costs no du/find walk over the targets.
+echo -e "\n${BOLD}Test Case: Min Interval Skip Runs No Disk Analysis${NC}"
+setup_mock_env
+mkdir -p "$MOCK_HOME/.cache/minint_du_t"
+printf 'x\n' > "$MOCK_HOME/.cache/minint_du_t/f"
+printf 'safe|MinInt DU|%s/.cache/minint_du_t|min interval du test|0||\n' "$MOCK_HOME" > "$TEST_ENV_DIR/minint_du.conf"
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$TEST_ENV_DIR/minint_du.conf" --clean --force </dev/null >/dev/null 2>&1 || true
+mkdir -p "$MOCK_HOME/.cache/minint_du_t"
+printf 'y\n' > "$MOCK_HOME/.cache/minint_du_t/g"
+cat > "$TEST_ENV_DIR/bin/du" <<'MININT_DU_STUB'
+#!/usr/bin/env bash
+printf 'du called\n' >> "${MININT_DU_LOG:?}"
+exec /usr/bin/du "$@"
+MININT_DU_STUB
+chmod +x "$TEST_ENV_DIR/bin/du"
+: > "$TEST_ENV_DIR/minint_du.log"
+minint_du_ec=0
+minint_du_out=$(MININT_DU_LOG="$TEST_ENV_DIR/minint_du.log" PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$TEST_ENV_DIR/minint_du.conf" --clean --force --min-interval 3600 </dev/null 2>&1) || minint_du_ec=$?
+rm -f "$TEST_ENV_DIR/bin/du"
+if [[ "$minint_du_ec" -ne 0 ]] \
+   || [[ -s "$TEST_ENV_DIR/minint_du.log" ]] \
+   || [[ ! -f "$MOCK_HOME/.cache/minint_du_t/g" ]] \
+   || ! grep -q 'within --min-interval 3600' <<< "$minint_du_out"; then
+  echo -e "${RED}FAIL: a --min-interval skip analysed the disk or did not skip (ec=$minint_du_ec).${NC}"
+  printf '%s\n' "$minint_du_out"
+  exit 1
+fi
+echo -e "${GREEN}PASS: a --min-interval skip exits before any disk analysis.${NC}"
+
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0
