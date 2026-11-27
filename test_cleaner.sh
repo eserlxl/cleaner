@@ -21887,6 +21887,188 @@ if [[ "$priv_ok" != true ]] \
 fi
 echo -e "${GREEN}PASS: privileged full and aged --backup-conflicts back up, refuse symlinks, and roll back through sudo.${NC}"
 
+# A cross-filesystem restore mv under --backup-conflicts that fails mid-copy
+# leaves a partial destination while the quarantined source is still intact.
+# The partial copy must be removed so the pre-restore backup rolls back, the
+# session keeps its record, and a retry restores cleanly.
+echo -e "\n${BOLD}Test Case: Backup Conflicts Restore Rolls Back After Partial Copy${NC}"
+# 1. Full directory target: truncated partial copy is removed, backup rolls back, retry restores cleanly.
+setup_mock_env
+pc_uid=$(id -u)
+pc_gid=$(id -g)
+pc_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-11_00-00-00"
+pc_full="$MOCK_HOME/.cache/bc_partial_full"
+mkdir -p "$pc_sess/0_FullPartial" "$pc_full"
+printf 'quarantined-full-content\n' > "$pc_sess/0_FullPartial/payload.txt"
+printf 'quarantined-other\n' > "$pc_sess/0_FullPartial/other.txt"
+printf 'original-full-content\n' > "$pc_full/live.txt"
+printf 'full|0_FullPartial|%s|false|%s|%s\n' "$pc_full" "$pc_uid" "$pc_gid" > "$pc_sess/quarantine.meta"
+cat > "$TEST_ENV_DIR/bin/mv" <<'PC_FULL_MV'
+#!/usr/bin/env bash
+if [[ $# -eq 2 && "$1" != -* && "$1" == */0_FullPartial ]]; then
+  mkdir -p -- "$2"
+  printf 'quar' > "$2/payload.txt"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+PC_FULL_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+pc_ok=true
+run_test_case "Backup Conflicts Restore Rolls Back After Partial Copy (full)" 1 "bc_partial_full_fail.log" \
+  --restore 2026-03-11_00-00-00 --backup-conflicts || pc_ok=false
+rm -f "$TEST_ENV_DIR/bin/mv"
+if [[ "$pc_ok" != true ]] \
+   || ! grep -qF "Rolled back pre-restore backup" "$TEST_ENV_DIR/bc_partial_full_fail.log" \
+   || ! grep -qx 'original-full-content' "$pc_full/live.txt" \
+   || [[ -e "$pc_full/payload.txt" ]] \
+   || [[ -n "$(find "$MOCK_HOME/.cache" -maxdepth 1 -name 'bc_partial_full.pre-restore-*')" ]] \
+   || ! grep -qx 'quarantined-full-content' "$pc_sess/0_FullPartial/payload.txt" \
+   || ! grep -qx 'quarantined-other' "$pc_sess/0_FullPartial/other.txt" \
+   || ! grep -q '^full|0_FullPartial|' "$pc_sess/quarantine.meta"; then
+  echo -e "${RED}FAIL: full --backup-conflicts restore did not clean up partial copy and roll back.${NC}"
+  cat "$TEST_ENV_DIR/bc_partial_full_fail.log" 2>/dev/null || true
+  exit 1
+fi
+pc_ok=true
+run_test_case "Backup Conflicts Restore Rolls Back After Partial Copy (full retry)" 0 "bc_partial_full_retry.log" \
+  --restore 2026-03-11_00-00-00 --backup-conflicts || pc_ok=false
+if [[ "$pc_ok" != true ]] \
+   || ! grep -qx 'quarantined-full-content' "$pc_full/payload.txt" \
+   || ! grep -qx 'quarantined-other' "$pc_full/other.txt" \
+   || [[ -e "$pc_full/live.txt" ]] \
+   || ! grep -qx 'original-full-content' "${pc_full}.pre-restore-2026-03-11_00-00-00/live.txt" \
+   || [[ -d "$pc_sess" ]]; then
+  echo -e "${RED}FAIL: full --backup-conflicts retry did not restore cleanly after partial-copy rollback.${NC}"
+  cat "$TEST_ENV_DIR/bc_partial_full_retry.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 2. Aged leaf file conflict: truncated destination file is removed, leaf backup rolls back, retry restores cleanly.
+setup_mock_env
+pc_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-11_00-00-01"
+pc_aged="$MOCK_HOME/.cache/bc_partial_aged"
+mkdir -p "$pc_sess/0_AgedPartial" "$pc_aged"
+printf 'quarantined-aged-leaf\n' > "$pc_sess/0_AgedPartial/leaf.txt"
+printf 'original-aged-leaf\n' > "$pc_aged/leaf.txt"
+printf 'aged|0_AgedPartial|%s|false|%s|%s\n' "$pc_aged" "$pc_uid" "$pc_gid" > "$pc_sess/quarantine.meta"
+cat > "$TEST_ENV_DIR/bin/mv" <<'PC_AGED_LEAF_MV'
+#!/usr/bin/env bash
+if [[ $# -eq 2 && "$1" != -* && "$1" == */0_AgedPartial/leaf.txt ]]; then
+  printf 'quar' > "$2"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+PC_AGED_LEAF_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+pc_ok=true
+run_test_case "Backup Conflicts Restore Rolls Back After Partial Copy (aged leaf)" 1 "bc_partial_aged_fail.log" \
+  --restore 2026-03-11_00-00-01 --backup-conflicts || pc_ok=false
+rm -f "$TEST_ENV_DIR/bin/mv"
+if [[ "$pc_ok" != true ]] \
+   || ! grep -qF "Rolled back pre-restore backup" "$TEST_ENV_DIR/bc_partial_aged_fail.log" \
+   || ! grep -qx 'original-aged-leaf' "$pc_aged/leaf.txt" \
+   || [[ -n "$(find "$pc_aged" -maxdepth 1 -name 'leaf.txt.pre-restore-*')" ]] \
+   || ! grep -qx 'quarantined-aged-leaf' "$pc_sess/0_AgedPartial/leaf.txt" \
+   || ! grep -q '^aged|0_AgedPartial|' "$pc_sess/quarantine.meta"; then
+  echo -e "${RED}FAIL: aged leaf --backup-conflicts restore did not clean up partial copy and roll back.${NC}"
+  cat "$TEST_ENV_DIR/bc_partial_aged_fail.log" 2>/dev/null || true
+  exit 1
+fi
+pc_ok=true
+run_test_case "Backup Conflicts Restore Rolls Back After Partial Copy (aged leaf retry)" 0 "bc_partial_aged_retry.log" \
+  --restore 2026-03-11_00-00-01 --backup-conflicts || pc_ok=false
+if [[ "$pc_ok" != true ]] \
+   || ! grep -qx 'quarantined-aged-leaf' "$pc_aged/leaf.txt" \
+   || ! grep -qx 'original-aged-leaf' "$pc_aged/leaf.txt.pre-restore-2026-03-11_00-00-01" \
+   || [[ -d "$pc_sess" ]]; then
+  echo -e "${RED}FAIL: aged leaf --backup-conflicts retry did not restore cleanly after partial-copy rollback.${NC}"
+  cat "$TEST_ENV_DIR/bc_partial_aged_retry.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 3. Privileged aged intermediate-dir conflict: truncated file removed through sudo so dir backup rolls back, retry restores cleanly.
+setup_mock_env
+pc_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-11_00-00-02"
+pc_priv_aged="$OUTSIDE_DIR/bc_partial_priv_aged"
+mkdir -p "$pc_sess/0_AgedPriv/sub" "$pc_priv_aged"
+printf 'quarantined-priv-item\n' > "$pc_sess/0_AgedPriv/sub/item.txt"
+printf 'original-priv-blocker\n' > "$pc_priv_aged/sub"
+printf 'aged|0_AgedPriv|%s|true|%s|%s\n' "$pc_priv_aged" "$pc_uid" "$pc_gid" > "$pc_sess/quarantine.meta"
+cat > "$TEST_ENV_DIR/bin/mv" <<'PC_AGED_PRIV_MV'
+#!/usr/bin/env bash
+if [[ $# -eq 2 && "$1" != -* && "$1" == */0_AgedPriv/sub/item.txt ]]; then
+  printf 'quar' > "$2"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+PC_AGED_PRIV_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+pc_sudo_log="$TEST_ENV_DIR/bc_partial_priv.sudo"
+: > "$pc_sudo_log"
+export MOCK_SUDO_LOG="$pc_sudo_log"
+pc_ok=true
+run_test_case "Backup Conflicts Restore Rolls Back After Partial Copy (privileged aged dir)" 1 "bc_partial_priv_fail.log" \
+  --restore 2026-03-11_00-00-02 --backup-conflicts || pc_ok=false
+unset MOCK_SUDO_LOG
+rm -f "$TEST_ENV_DIR/bin/mv"
+if [[ "$pc_ok" != true ]] \
+   || [[ ! -f "$pc_priv_aged/sub" || -d "$pc_priv_aged/sub" ]] \
+   || ! grep -qx 'original-priv-blocker' "$pc_priv_aged/sub" \
+   || [[ -n "$(find "$pc_priv_aged" -maxdepth 2 -name '*.pre-restore-*')" ]] \
+   || ! grep -qx 'quarantined-priv-item' "$pc_sess/0_AgedPriv/sub/item.txt" \
+   || ! grep -q '^aged|0_AgedPriv|' "$pc_sess/quarantine.meta" \
+   || ! grep -qxF -- "rm -f -- $pc_priv_aged/sub/item.txt" "$pc_sudo_log" \
+   || ! grep -qxF -- "mv -T -- $pc_priv_aged/sub.pre-restore-2026-03-11_00-00-02 $pc_priv_aged/sub" "$pc_sudo_log"; then
+  echo -e "${RED}FAIL: privileged aged --backup-conflicts restore did not clean up partial copy and roll back via sudo.${NC}"
+  cat "$TEST_ENV_DIR/bc_partial_priv_fail.log" "$pc_sudo_log" 2>/dev/null || true
+  exit 1
+fi
+pc_ok=true
+run_test_case "Backup Conflicts Restore Rolls Back After Partial Copy (privileged aged retry)" 0 "bc_partial_priv_retry.log" \
+  --restore 2026-03-11_00-00-02 --backup-conflicts || pc_ok=false
+if [[ "$pc_ok" != true ]] \
+   || ! grep -qx 'quarantined-priv-item' "$pc_priv_aged/sub/item.txt" \
+   || ! grep -qx 'original-priv-blocker' "$pc_priv_aged/sub.pre-restore-2026-03-11_00-00-02" \
+   || [[ -d "$pc_sess" ]]; then
+  echo -e "${RED}FAIL: privileged aged --backup-conflicts retry did not restore cleanly after partial-copy rollback.${NC}"
+  cat "$TEST_ENV_DIR/bc_partial_priv_retry.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 4. Full target whose quarantined source already lost a file keeps the partial destination and backup intact.
+setup_mock_env
+pc_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-11_00-00-03"
+pc_lost="$MOCK_HOME/.cache/bc_partial_lost"
+mkdir -p "$pc_sess/0_FullLost" "$pc_lost"
+printf 'only-copy\n' > "$pc_sess/0_FullLost/only.txt"
+printf 'stays\n' > "$pc_sess/0_FullLost/stays.txt"
+printf 'original-live\n' > "$pc_lost/live.txt"
+printf 'full|0_FullLost|%s|false|%s|%s\n' "$pc_lost" "$pc_uid" "$pc_gid" > "$pc_sess/quarantine.meta"
+cat > "$TEST_ENV_DIR/bin/mv" <<'PC_LOST_MV'
+#!/usr/bin/env bash
+if [[ $# -eq 2 && "$1" != -* && "$1" == */0_FullLost ]]; then
+  cp -a -- "$1" "$2"
+  rm -f -- "$1/only.txt"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+PC_LOST_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+pc_ok=true
+run_test_case "Backup Conflicts Restore Rolls Back After Partial Copy (keeps non-redundant full copy)" 1 "bc_partial_lost_fail.log" \
+  --restore 2026-03-11_00-00-03 --backup-conflicts || pc_ok=false
+rm -f "$TEST_ENV_DIR/bin/mv"
+if [[ "$pc_ok" != true ]] \
+   || ! grep -qF "kept partial restore copy" "$TEST_ENV_DIR/bc_partial_lost_fail.log" \
+   || ! grep -qx 'only-copy' "$pc_lost/only.txt" \
+   || ! grep -qx 'original-live' "${pc_lost}.pre-restore-2026-03-11_00-00-03/live.txt" \
+   || ! grep -q '^full|0_FullLost|' "$pc_sess/quarantine.meta"; then
+  echo -e "${RED}FAIL: full --backup-conflicts restore removed a partial copy holding files already gone from quarantine.${NC}"
+  cat "$TEST_ENV_DIR/bc_partial_lost_fail.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: --backup-conflicts restore removes redundant partial copies, rolls back pre-restore backups, and retries cleanly.${NC}"
+
 # --- U-177: --trash-max-size and LINUX_CLEANER_TRASH_MAX_SIZE inline quarantine size-budget retention ---
 echo -e "\n${BOLD}Test Case: TrashMaxSizeRetention${NC}"
 setup_mock_env

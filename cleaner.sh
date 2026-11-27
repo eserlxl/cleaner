@@ -5176,6 +5176,19 @@ restore_quarantine() {
           with_sudo "$use_sudo" chown -hR "$uid:$gid" "$original_path" 2>/dev/null || true
         else
           success=false
+          # A cross-filesystem mv that fails mid-copy leaves a partial tree at
+          # the destination while the quarantined source is still intact; drop
+          # it only when every copied entry still exists in the source so the
+          # pre-restore backup can roll back and a retry will not hit a conflict.
+          if [[ -n "$clean_full_orig" && "$clean_full_orig" != "/" ]] \
+             && path_present "$use_sudo" "$src_path" \
+             && path_present "$use_sudo" "$clean_full_orig"; then
+            if ! partial_copy_still_in_source "$use_sudo" "$clean_full_orig" "$src_path"; then
+              echo "${YELLOW}Warning: kept partial restore copy '$clean_full_orig': it holds files no longer present in '$src_path'.${NC}" >&2
+            elif ! with_sudo "$use_sudo" rm -rf -- "$clean_full_orig"; then
+              echo "${YELLOW}Warning: could not remove partial restore copy '$clean_full_orig'.${NC}" >&2
+            fi
+          fi
         fi
       fi
       if [[ "$success" == false && -n "$full_backup" ]] && ! path_present "$use_sudo" "$clean_full_orig"; then
@@ -5335,6 +5348,11 @@ restore_quarantine() {
               with_sudo "$use_sudo" chown -h "$uid:$gid" "$dest_file" 2>/dev/null || true
             else
               success=false
+              if path_present "$use_sudo" "$file" && path_present "$use_sudo" "$dest_file"; then
+                if ! with_sudo "$use_sudo" rm -f -- "$dest_file"; then
+                  echo "${YELLOW}Warning: could not remove partial restore copy '$dest_file'.${NC}" >&2
+                fi
+              fi
               _rollback_aged_backups "$use_sudo" "$dest_file" "$leaf_backup" "$dir_backup_target" "$dir_backup"
             fi
           done < <(print0_with_status find "$src_path" -mindepth 1 \( -type f -o -type l \) -print0)
