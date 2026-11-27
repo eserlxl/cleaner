@@ -23134,6 +23134,26 @@ if ! python3 -c 'import json,sys; d=json.loads(sys.argv[1]); s=d["sessions"][0];
 fi
 echo -e "${GREEN}PASS: a dangling-symlink payload makes the session unhealthy, matching --restore.${NC}"
 
+# An aged record's payload is the run's own staging directory; --restore cannot
+# walk it through a symlink, so the health check must not call it healthy.
+echo -e "\n${BOLD}Test Case: Quarantine Session Health Symlinked Aged Payload${NC}"
+setup_mock_env
+agedl_q="$MOCK_HOME/.cache/linux-cleaner/quarantine/20260101-000000-1"
+mkdir -p "$agedl_q" "$MOCK_HOME/agedl_real" "$MOCK_HOME/agedl_orig"
+printf 'x\n' > "$MOCK_HOME/agedl_real/f"
+ln -s "$MOCK_HOME/agedl_real" "$agedl_q/0_aged"
+printf 'aged|0_aged|%s/agedl_orig|false|||\n' "$MOCK_HOME" > "$agedl_q/quarantine.meta"
+agedl_json=$(HOME="$MOCK_HOME" "$CLEANER_SH" --list-sessions --json </dev/null 2>/dev/null) || true
+agedl_restore_ec=0
+HOME="$MOCK_HOME" "$CLEANER_SH" --restore latest --force </dev/null >/dev/null 2>&1 || agedl_restore_ec=$?
+if ! python3 -c 'import json,sys; d=json.loads(sys.argv[1]); s=d["sessions"][0]; assert s["healthy"] is False and s["problem_record_count"]==1, d' "$agedl_json" \
+   || [[ "$agedl_restore_ec" -ne 1 ]]; then
+  echo -e "${RED}FAIL: a symlinked aged payload was reported healthy or --restore did not fail it (restore ec=$agedl_restore_ec).${NC}"
+  printf '%s\n' "$agedl_json"
+  exit 1
+fi
+echo -e "${GREEN}PASS: a symlinked aged payload makes the session unhealthy, matching --restore.${NC}"
+
 # --doctor warns when the enabled clean timer's config quarantines rows via field 8
 # without a retention bound, even when LINUX_CLEANER_TRASH is not enabled.
 echo -e "\n${BOLD}Test Case: Doctor Quarantine Retention Warning For Field-8 Quarantine Config${NC}"
