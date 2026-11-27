@@ -7965,6 +7965,13 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
   select_target_name "$name" || continue
   select_target_path "$raw_path" "$custom_clean_cmd" || continue
   select_target_action "$custom_clean_cmd" || continue
+  # --min-age skips action:* rows at every risk level, so they must leave before the
+  # risk ceiling counts them as hidden, and a selected row above the ceiling still
+  # counts as a --min-age match.
+  if [[ -n "$MIN_AGE_OVERRIDE" ]]; then
+    [[ "$custom_clean_cmd" == action:* ]] && continue
+    age_filter_matched=true
+  fi
 
   # Map risk levels
   target_risk_int=0
@@ -7988,8 +7995,6 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
   # An empty age means the whole directory (effective 0).
   [[ -z "$min_age" ]] && min_age=0
   if [[ -n "$MIN_AGE_OVERRIDE" ]]; then
-    [[ "$custom_clean_cmd" == action:* ]] && continue
-    age_filter_matched=true
     row_age=${min_age#"${min_age%%[!0]*}"}
     row_age=${row_age:-0}
     # shellcheck disable=SC2071

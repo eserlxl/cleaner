@@ -15973,6 +15973,24 @@ then
 fi
 echo -e "${GREEN}PASS: --dry-run --json --min-age 30 reports raised min_age_days, old file bytes only, and skips action:* rows.${NC}"
 
+# --min-age skips action:* rows at every risk level, so a selected ordinary row above
+# the risk ceiling still matches it, and an action row is not counted as hidden.
+echo -e "\n${BOLD}Test Case: Min Age Override Before The Risk Ceiling${NC}"
+setup_mock_env
+mkdir -p "$MOCK_HOME/.cache/mao_med"
+printf 'x\n' > "$MOCK_HOME/.cache/mao_med/f"
+printf 'medium|Mao Medium|%s/.cache/mao_med|medium row|0||\nmedium|Mao Action|%s/.cache/mao_act|action row|0||action:apt_clean\n' "$MOCK_HOME" "$MOCK_HOME" > "$TEST_ENV_DIR/mao.conf"
+mao_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/mao.conf" --dry-run --only-target 'Mao Medium' --min-age 7 </dev/null >/dev/null 2>&1 || mao_ec=$?
+mao_json=$(PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/mao.conf" --dry-run --min-age 7 --json </dev/null 2>/dev/null) || true
+if [[ "$mao_ec" -ne 0 ]] || ! python3 -c 'import json,sys; h=json.loads(sys.argv[1])["hidden_by_risk"]; assert h["medium"]==1 and h["names"]==["Mao Medium"], h' "$mao_json"; then
+  echo -e "${RED}FAIL: --min-age dropped a selected row above the risk ceiling or counted an action row as hidden (ec=$mao_ec).${NC}"
+  printf '%s\n' "$mao_json"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --min-age matches a selected row above the risk ceiling and never counts action rows as hidden.${NC}"
+
+
 echo -e "\n${BOLD}Test Case: Min Age Env Dry Run JSON${NC}"
 min_age_env_ec=0
 LINUX_CLEANER_MIN_AGE=30 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
