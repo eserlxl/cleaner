@@ -21752,9 +21752,9 @@ try:
         log_root = h4 / "root_skip.jsonl"
         r_rs = run_cli(env4, ["--config", str(cfg_root), "--risk", "medium", "--no-sudo", "--clean", "--force", "--log", str(log_root), "--log-format", "json"])
         assert r_rs.returncode == 0, r_rs
-        if log_root.exists():
-            rs_objs = parse_ndjson(log_root)
-            assert any(x["outcome"] == "skipped" and x.get("reason") == "requires-root" and x["id"] == "apt_cache" and x["bytes"] is None for x in rs_objs), rs_objs
+        assert log_root.is_file(), r_rs
+        rs_objs = parse_ndjson(log_root)
+        assert any(x["outcome"] == "skipped" and x.get("reason") == "requires-root" and x["id"] == "apt_cache" and x["bytes"] is None for x in rs_objs), rs_objs
 
     uv_stub.write_text("#!/usr/bin/env bash\nkill -TERM \"$PPID\"\nexit 0\n", encoding="utf-8")
     os.chmod(uv_stub, 0o755)
