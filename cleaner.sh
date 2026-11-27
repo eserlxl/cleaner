@@ -5686,9 +5686,17 @@ git_isolated() {
     -u GIT_COMMON_DIR -u GIT_NAMESPACE git "$@"
 }
 
+# Returns 2 for repository metadata itself: a .git directory or worktree/submodule
+# .git file, anything inside a git directory, or a bare repository. ls-files counts
+# none of those as tracked, so they would otherwise look safe to delete.
 count_git_tracked() {
-  local target_path="$1" git_dir="$1" pathspec=. count=0 inside_work_tree
+  local target_path="$1" git_dir="$1" pathspec=. count=0 inside_work_tree inside_git_dir
+  [[ "${target_path%/}" == .git || "${target_path%/}" == */.git ]] && return 2
   if [[ "$EUID" -ne 0 ]] && command -v git >/dev/null 2>&1; then
+    if inside_git_dir=$(git_isolated -c core.fsmonitor=false -c safe.directory='*' -C "$( [[ -d "$target_path" ]] && printf '%s' "$target_path" || dirname -- "$target_path")" rev-parse --is-inside-git-dir 2>/dev/null) \
+       && [[ "$inside_git_dir" == true ]]; then
+      return 2
+    fi
     if [[ ! -d "$target_path" ]]; then
       git_dir=$(dirname "$target_path")
       pathspec=${target_path##*/}
@@ -8174,6 +8182,10 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
         fi
         if [[ "$root_unavailable" == true ]]; then
           :
+        elif [[ "$git_tracked_status" -eq 2 ]]; then
+          target_status=skipped
+          target_reason="git repository metadata"
+          status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: '$path' is git repository metadata."
         elif [[ "$git_tracked_status" -ne 0 ]]; then
           target_status=skipped
           target_reason="git-tracked check failed"

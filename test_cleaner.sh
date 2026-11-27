@@ -13398,6 +13398,28 @@ if grep -qF "$cxb/w/builds" <<< "$cxb_out" || ! grep -qF "$cxb/proj/build" <<< "
 fi
 echo -e "${GREEN}PASS: filter:cxx_build spares folders of checkouts and still finds a multi-config build tree.${NC}"
 
+# Repository metadata is never a cleanup target: a .git directory or file, a path
+# inside one, or a bare repository.
+echo -e "\n${BOLD}Test Case: Git Repository Metadata Is Refused${NC}"
+setup_mock_env
+grm="$MOCK_HOME/grm"
+mkdir -p "$grm/repo"
+git -C "$grm/repo" init -q
+printf 'a\n' > "$grm/repo/f"
+git -C "$grm/repo" add f
+git -C "$grm/repo" -c user.email=t@t -c user.name=t commit -qm init
+git init -q --bare "$grm/bare.git"
+printf 'safe|G Dir|%s/repo/.git|g|0||\nsafe|G Obj|%s/repo/.git/objects|g|0||\nsafe|G Bare|%s/bare.git|g|0||\n' "$grm" "$grm" "$grm" > "$TEST_ENV_DIR/grm.conf"
+grm_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/grm.conf" --force </dev/null >"$TEST_ENV_DIR/grm.log" 2>&1 || grm_ec=$?
+if [[ ! -d "$grm/repo/.git/objects" || ! -d "$grm/bare.git/objects" ]] || [[ "$(grep -c 'is git repository metadata' "$TEST_ENV_DIR/grm.log")" -ne 3 ]]; then
+  echo -e "${RED}FAIL: git repository metadata was cleaned or not refused (ec=$grm_ec).${NC}"
+  cat "$TEST_ENV_DIR/grm.log"
+  exit 1
+fi
+echo -e "${GREEN}PASS: .git directories, paths inside them and bare repositories are refused.${NC}"
+
+
 
 
 
