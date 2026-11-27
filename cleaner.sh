@@ -6194,7 +6194,7 @@ min_interval_cooldown_age_to() {
   if (( age >= MIN_INTERVAL )); then
     return 1
   fi
-  local line result="" failed="" interrupted="" retention_failed=""
+  local line result="" failed="" interrupted="" retention_failed="" budget_stopped=""
   while IFS= read -r line || [[ -n "$line" ]]; do
     case "$line" in
       "Result: nothing to clean")
@@ -6235,9 +6235,13 @@ min_interval_cooldown_age_to() {
       "Retention failed: true"|"Retention failed: false")
         retention_failed="${line#Retention failed: }"
         ;;
+      "Budget stopped: true")
+        budget_stopped=true
+        ;;
     esac
   done < "$report_file" 2>/dev/null || return 1
-  if [[ "$result" != completed || -z "$failed" || ! "$failed" =~ ^0+$ || -n "$interrupted" || "$retention_failed" == true ]]; then
+  # A run that --max-duration stopped early left targets unattempted: never a cooldown.
+  if [[ "$result" != completed || -z "$failed" || ! "$failed" =~ ^0+$ || -n "$interrupted" || "$retention_failed" == true || "$budget_stopped" == true ]]; then
     return 1
   fi
   printf -v "$_out_var" '%s' "$age"

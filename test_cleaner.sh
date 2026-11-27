@@ -25213,5 +25213,25 @@ if [[ "$minint_du_ec" -ne 0 ]] \
 fi
 echo -e "${GREEN}PASS: a --min-interval skip exits before any disk analysis.${NC}"
 
+# A run that --max-duration stopped early left targets unattempted, so it must not
+# start a --min-interval cooldown that would keep the next run from finishing them.
+echo -e "\n${BOLD}Test Case: Min Interval Ignores Budget-Stopped Run${NC}"
+setup_mock_env
+mkdir -p "$MOCK_HOME/.cache/budget_cool_t" "$XDG_STATE_HOME/linux-cleaner"
+printf 'x\n' > "$MOCK_HOME/.cache/budget_cool_t/f"
+printf 'safe|Budget Cool|%s/.cache/budget_cool_t|budget cooldown test|0||\n' "$MOCK_HOME" > "$TEST_ENV_DIR/budget_cool.conf"
+printf 'Saved: %s\nPlan: mode=clean\n\nResult: cleaned=1 skipped=1 failed=0 elapsed=1s\nStopped early: --max-duration 1s reached; 1 targets not attempted\nBudget stopped: true\n' \
+  "$(date '+%Y-%m-%dT%H:%M:%S')" > "$XDG_STATE_HOME/linux-cleaner/last-report.txt"
+budget_cool_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$TEST_ENV_DIR/budget_cool.conf" --clean --force --min-interval 3600 </dev/null >"$TEST_ENV_DIR/budget_cool.out" 2>&1 || budget_cool_ec=$?
+if [[ "$budget_cool_ec" -ne 0 ]] || [[ -e "$MOCK_HOME/.cache/budget_cool_t/f" ]] \
+   || grep -q 'within --min-interval' "$TEST_ENV_DIR/budget_cool.out"; then
+  echo -e "${RED}FAIL: a budget-stopped report started a --min-interval cooldown (ec=$budget_cool_ec).${NC}"
+  cat "$TEST_ENV_DIR/budget_cool.out"
+  exit 1
+fi
+echo -e "${GREEN}PASS: a budget-stopped run does not start a --min-interval cooldown.${NC}"
+
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0
