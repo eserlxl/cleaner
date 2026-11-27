@@ -21322,7 +21322,51 @@ EOF
     cat "$TEST_ENV_DIR/priv_q_aged.log" "$pq_aged_log" 2>/dev/null || true
     exit 1
   fi
-  echo -e "${GREEN}PASS: privileged full and aged quarantine refuse a swapped staging symlink and leave source and canary intact.${NC}"
+
+  # The session directory itself swapped for a symlink before the privileged move.
+  setup_mock_env
+  pq_canary_sess="$OUTSIDE_DIR/etc_canary_qsess"
+  pq_src_sess="$MOCK_HOME/.cache/priv_q_sess"
+  mkdir -p "$pq_canary_sess" "$pq_src_sess"
+  printf 'root-canary\n' > "$pq_canary_sess/passwd"
+  printf 'keep-source\n' > "$pq_src_sess/payload.txt"
+  chmod 000 "$pq_src_sess"
+  cat > "$TEST_ENV_DIR/priv_q_sess.conf" <<'EOF'
+safe|Priv Quarantine Sess|$HOME/.cache/priv_q_sess|Privileged session dir race|0||
+EOF
+  pq_sess_marker="$TEST_ENV_DIR/q_sess_swapped"
+  pq_sess_log="$TEST_ENV_DIR/q_sess.sudo"
+  : > "$pq_sess_log"
+  cat > "$TEST_ENV_DIR/hook_q_sess.sh" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "du" ]]; then
+  chmod 755 "$pq_src_sess" 2>/dev/null || true
+fi
+if [[ ! -f "$pq_sess_marker" && -d "$MOCK_HOME/.cache/linux-cleaner/quarantine" ]]; then
+  sess=\$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null)
+  if [[ -n "\$sess" ]]; then
+    : > "$pq_sess_marker"
+    mv -T -- "\$sess" "\$sess.aside"
+    ln -s "$pq_canary_sess" "\$sess"
+  fi
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_q_sess.sh"
+  pq_sess_ok=true
+  MOCK_SUDO_LOG="$pq_sess_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_q_sess.sh" \
+    run_test_case "Privileged Quarantine Swapped Session Directory" 1 "priv_q_sess.log" \
+      --config "$TEST_ENV_DIR/priv_q_sess.conf" --clean --trash --force || pq_sess_ok=false
+  chmod 755 "$pq_src_sess" 2>/dev/null || true
+  if [[ "$pq_sess_ok" != true ]] \
+     || [[ ! -f "$pq_sess_marker" ]] \
+     || ! grep -qx 'keep-source' "$pq_src_sess/payload.txt" \
+     || [[ "$(find "$pq_canary_sess" -mindepth 1 | wc -l)" -ne 1 ]] \
+     || grep -qE '^(mv|chown|rm|mkdir) ' "$pq_sess_log"; then
+    echo -e "${RED}FAIL: privileged quarantine moved into a session directory swapped for a symlink.${NC}"
+    cat "$TEST_ENV_DIR/priv_q_sess.log" "$pq_sess_log" 2>/dev/null || true
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: privileged full and aged quarantine refuse a swapped staging symlink or session directory and leave source and canary intact.${NC}"
 fi
 
 if [[ "$EUID" -ne 0 ]]; then
