@@ -3926,7 +3926,18 @@ quarantine_session_problem_count() {
       continue
     fi
     case "$type" in
-      aged-restored) continue ;;
+      aged-restored)
+        # A leftover staging entry that --restore cannot retire (a symlink, a
+        # non-directory, or one still holding files) keeps the session unrestorable.
+        # An unreadable staging tree (a privileged session) is not judged here.
+        src="$session/$rel_path"
+        if [[ -L "$src" ]] || [[ -e "$src" && ! -d "$src" ]]; then
+          count=$((count + 1))
+        elif [[ -d "$src" ]] && payload=$(find "$src" ! -type d -print -quit 2>/dev/null) && [[ -n "$payload" ]]; then
+          count=$((count + 1))
+        fi
+        continue
+        ;;
       full|aged) ;;
       *)
         count=$((count + 1))

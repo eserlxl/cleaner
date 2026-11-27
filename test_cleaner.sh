@@ -24741,6 +24741,25 @@ if ! python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert [r["status"]
 fi
 echo -e "${GREEN}PASS: a symlinked aged payload is missing for --restore and its record is kept.${NC}"
 
+# An aged-restored record whose staging still holds a file cannot be retired, so the
+# session audit must not call it healthy.
+echo -e "\n${BOLD}Test Case: Session Audit Flags Unretirable Aged Staging${NC}"
+setup_mock_env
+aus_q="$MOCK_HOME/.cache/linux-cleaner/quarantine/20260101-000000-1"
+mkdir -p "$aus_q/0_aged/sub"
+printf 'left\n' > "$aus_q/0_aged/sub/f"
+printf 'aged-restored|0_aged|%s/aus_orig|false|%s|%s\n' "$MOCK_HOME" "$(id -u)" "$(id -g)" > "$aus_q/quarantine.meta"
+aus_json=$(HOME="$MOCK_HOME" "$CLEANER_SH" --list-sessions --json </dev/null 2>/dev/null) || true
+rm -f "$aus_q/0_aged/sub/f"
+aus_clean=$(HOME="$MOCK_HOME" "$CLEANER_SH" --list-sessions --json </dev/null 2>/dev/null) || true
+if ! python3 -c 'import json,sys; a=json.loads(sys.argv[1]); b=json.loads(sys.argv[2]); assert a["sessions"][0]["healthy"] is False and b["sessions"][0]["healthy"] is True, (a, b)' "$aus_json" "$aus_clean"; then
+  echo -e "${RED}FAIL: an aged-restored record with unretirable staging was reported healthy (or an empty one unhealthy).${NC}"
+  printf '%s\n%s\n' "$aus_json" "$aus_clean"
+  exit 1
+fi
+echo -e "${GREEN}PASS: the session audit flags aged staging that --restore cannot retire.${NC}"
+
+
 
 # --doctor warns when the enabled clean timer's config quarantines rows via field 8
 # without a retention bound, even when LINUX_CLEANER_TRASH is not enabled.
