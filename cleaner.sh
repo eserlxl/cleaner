@@ -87,6 +87,7 @@ Options:
   --min-interval SECONDS     With cleanup: skip the run when a successful cleanup completed within SECONDS seconds (0 disables; env: LINUX_CLEANER_MIN_INTERVAL).
   --min-age DAYS             With cleanup: raise every ordinary target's age threshold to at least DAYS days; skips action:* rows (env: LINUX_CLEANER_MIN_AGE).
   --action-timeout SECONDS   With cleanup: stop each action:* command after SECONDS seconds and count it failed (0: no limit; env: LINUX_CLEANER_ACTION_TIMEOUT).
+  --max-duration SECONDS     With cleanup: stop starting new targets once SECONDS seconds have elapsed (0: no limit; env: LINUX_CLEANER_MAX_DURATION).
   --trash-keep-days DAYS     With cleanup: purge quarantine sessions older than DAYS days after cleaning.
   --trash-max-size SIZE      With cleanup: purge oldest quarantine sessions beyond SIZE total after cleaning (env: LINUX_CLEANER_TRASH_MAX_SIZE).
   --trash-keep-latest N      With cleanup: purge quarantine sessions beyond the newest N after cleaning (env: LINUX_CLEANER_TRASH_KEEP_LATEST).
@@ -181,6 +182,7 @@ MIN_INTERVAL=""
 MIN_INTERVAL_CLI=false
 MIN_AGE_OVERRIDE=""
 ACTION_TIMEOUT=""
+MAX_DURATION=""
 TRASH_KEEP_DAYS=""
 TRASH_MAX_SIZE=""
 TRASH_KEEP_LATEST=""
@@ -264,6 +266,7 @@ readonly -a CLEANER_KNOWN_ENV_KEYS=(
   LINUX_CLEANER_MIN_INTERVAL
   LINUX_CLEANER_MIN_AGE
   LINUX_CLEANER_ACTION_TIMEOUT
+  LINUX_CLEANER_MAX_DURATION
   LINUX_CLEANER_TRASH_KEEP_DAYS
   LINUX_CLEANER_TRASH_MAX_SIZE
   LINUX_CLEANER_TRASH_KEEP_LATEST
@@ -365,6 +368,9 @@ if [[ -n "${LINUX_CLEANER_MIN_AGE:-}" ]]; then
 fi
 if [[ -n "${LINUX_CLEANER_ACTION_TIMEOUT:-}" ]]; then
   ACTION_TIMEOUT="$LINUX_CLEANER_ACTION_TIMEOUT"
+fi
+if [[ -n "${LINUX_CLEANER_MAX_DURATION:-}" ]]; then
+  MAX_DURATION="$LINUX_CLEANER_MAX_DURATION"
 fi
 if [[ -n "${LINUX_CLEANER_TRASH_KEEP_DAYS:-}" ]]; then
   TRASH_KEEP_DAYS="$LINUX_CLEANER_TRASH_KEEP_DAYS"
@@ -827,6 +833,15 @@ while [[ $# -gt 0 ]]; do
       ACTION_TIMEOUT="$2"
       shift 2
       ;;
+    --max-duration)
+      if [[ -z "${2:-}" ]]; then
+        echo -e "${RED}Error: --max-duration requires a seconds argument.${NC}" >&2
+        exit 1
+      fi
+      require_non_option_value "$1" "$2"
+      MAX_DURATION="$2"
+      shift 2
+      ;;
     --trash-keep-days)
       if [[ -z "${2:-}" ]]; then
         echo -e "${RED}Error: --trash-keep-days requires a day count argument.${NC}" >&2
@@ -1163,6 +1178,15 @@ if [[ -n "$ACTION_TIMEOUT" ]]; then
   ACTION_TIMEOUT=${ACTION_TIMEOUT:-0}
 fi
 
+if [[ -n "$MAX_DURATION" ]]; then
+  if [[ ! "$MAX_DURATION" =~ ^[0123456789]+$ ]]; then
+    echo -e "${RED}Error: --max-duration expects a non-negative integer second count, got '${MAX_DURATION}'.${NC}" >&2
+    exit 1
+  fi
+  MAX_DURATION=${MAX_DURATION#"${MAX_DURATION%%[!0]*}"}
+  MAX_DURATION=${MAX_DURATION:-0}
+fi
+
 if [[ -n "$TRASH_KEEP_DAYS" ]]; then
   if [[ ! "$TRASH_KEEP_DAYS" =~ ^[[:digit:]]+$ ]]; then
     echo -e "${RED}Error: --trash-keep-days expects a non-negative integer day count, got '${TRASH_KEEP_DAYS}'.${NC}" >&2
@@ -1211,9 +1235,9 @@ if [[ -n "$HOLD_TARGET" || -n "$RELEASE_TARGET" ]]; then
   hold_flag=--hold-session hold_other=--release-session
   [[ -n "$HOLD_TARGET" ]] || { hold_flag=--release-session; hold_other=--hold-session; }
   if [[ ( -n "$HOLD_TARGET" && -n "$RELEASE_TARGET" ) || -n "$RESTORE_TARGET" || -n "$PURGE_TARGET" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true \
-        || "$EXCLUDE_FROM_CLI" == true || "$SKIP_ACTIONS_CLI" == true || "$NO_SUDO_CLI" == true || "$RETRY_FAILED" == true || -n "$ONLY_TARGET" || -n "$ONLY_TARGET_EXACT" || -n "$EXCLUDE_TARGET" || -n "$EXCLUDE_TARGET_EXACT" || -n "$ONLY_PATH" || -n "$EXCLUDE_PATH" || -n "$MIN_RECLAIM" || -n "$MAX_RECLAIM" || -n "$MIN_FREE" || -n "$MIN_FREE_PATH" || -n "$MIN_INTERVAL" || -n "$MIN_AGE_OVERRIDE" || -n "$ACTION_TIMEOUT" || -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" || -n "$TRASH_KEEP_LATEST" \
+        || "$EXCLUDE_FROM_CLI" == true || "$SKIP_ACTIONS_CLI" == true || "$NO_SUDO_CLI" == true || "$RETRY_FAILED" == true || -n "$ONLY_TARGET" || -n "$ONLY_TARGET_EXACT" || -n "$EXCLUDE_TARGET" || -n "$EXCLUDE_TARGET_EXACT" || -n "$ONLY_PATH" || -n "$EXCLUDE_PATH" || -n "$MIN_RECLAIM" || -n "$MAX_RECLAIM" || -n "$MIN_FREE" || -n "$MIN_FREE_PATH" || -n "$MIN_INTERVAL" || -n "$MIN_AGE_OVERRIDE" || -n "$ACTION_TIMEOUT" || -n "$MAX_DURATION" || -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" || -n "$TRASH_KEEP_LATEST" \
         || "$NOTIFY_CLI" == true || "$FAIL_FAST_CLI" == true || "$SHOW_MATCHES" == true || "$EXIT_CODE" == true || "$DRY_RUN_EXPLICIT" == true || "$CLEAN_EXPLICIT" == true || "$INTERACTIVE" == true || "$JSON_OUTPUT" == true ]]; then
-    echo -e "${RED}Error: ${hold_flag} cannot be combined with ${hold_other}, --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, --doctor, --exclude-from, --skip-actions, --no-sudo, --only-target, --only-target-exact, --retry-failed, --exclude-target, --exclude-target-exact, --only-path, --exclude-path, --min-reclaim, --max-reclaim, --min-free, --min-free-path, --min-interval, --min-age, --action-timeout, --trash-keep-days, --trash-max-size, --trash-keep-latest, --notify, --fail-fast, --show-matches, --exit-code, --dry-run, --clean, --interactive, or --json.${NC}" >&2
+    echo -e "${RED}Error: ${hold_flag} cannot be combined with ${hold_other}, --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, --doctor, --exclude-from, --skip-actions, --no-sudo, --only-target, --only-target-exact, --retry-failed, --exclude-target, --exclude-target-exact, --only-path, --exclude-path, --min-reclaim, --max-reclaim, --min-free, --min-free-path, --min-interval, --min-age, --action-timeout, --max-duration, --trash-keep-days, --trash-max-size, --trash-keep-latest, --notify, --fail-fast, --show-matches, --exit-code, --dry-run, --clean, --interactive, or --json.${NC}" >&2
     exit 1
   fi
 fi
@@ -1347,6 +1371,11 @@ fi
 
 if [[ -n "$ACTION_TIMEOUT" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
   echo -e "${RED}Error: --action-timeout applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
+  exit 1
+fi
+
+if [[ -n "$MAX_DURATION" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
+  echo -e "${RED}Error: --max-duration applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
   exit 1
 fi
 
@@ -5695,7 +5724,7 @@ show_last_report() {
   fi
   if [[ "$JSON_OUTPUT" == true || -n "$CHECK_HEALTH" ]]; then
     local line saved="" result="" cleaned="null" skipped="null" failed="null" elapsed_seconds="null"
-    local failed_raw="" rest item first=true quarantine_session="" interrupted="" retention_failed=null
+    local failed_raw="" rest item first=true quarantine_session="" interrupted="" budget_stopped=null retention_failed=null
     local quarantined_bytes=null permanent_bytes=null
     local -a failed_targets=() exact_failed_targets=()
     while IFS= read -r line || [[ -n "$line" ]]; do
@@ -5751,6 +5780,9 @@ show_last_report() {
           interrupted="${line#Interrupted: }"
           interrupted="${interrupted%% *}"
           ;;
+        "Budget stopped: true")
+          budget_stopped=true
+          ;;
         "Retention failed: true"|"Retention failed: false")
           retention_failed="${line#Retention failed: }"
           ;;
@@ -5805,8 +5837,8 @@ show_last_report() {
       else
         printf 'null'
       fi
-      printf ',"retention_failed":%s,"quarantined_bytes":%s,"permanent_bytes":%s}\n' \
-        "$retention_failed" "$quarantined_bytes" "$permanent_bytes"
+      printf ',"budget_stopped":%s,"retention_failed":%s,"quarantined_bytes":%s,"permanent_bytes":%s}\n' \
+        "$budget_stopped" "$retention_failed" "$quarantined_bytes" "$permanent_bytes"
     fi
   fi
   if [[ "$JSON_OUTPUT" != true ]]; then
@@ -6663,6 +6695,7 @@ _collect_scheduler_env_problems() {
   local _min_interval="${_sched_vars[LINUX_CLEANER_MIN_INTERVAL]:-}"
   local _min_age="${_sched_vars[LINUX_CLEANER_MIN_AGE]:-}"
   local _action_timeout="${_sched_vars[LINUX_CLEANER_ACTION_TIMEOUT]:-}"
+  local _max_duration="${_sched_vars[LINUX_CLEANER_MAX_DURATION]:-}"
   local _lock_wait="${_sched_vars[LINUX_CLEANER_LOCK_WAIT]:-}"
   local -a _sched_pats=()
 
@@ -6768,6 +6801,9 @@ _collect_scheduler_env_problems() {
   fi
   if [[ -n "$_action_timeout" && ! "$_action_timeout" =~ ^[0123456789]+$ ]]; then
     _out_problems+=("invalid action-timeout")
+  fi
+  if [[ -n "$_max_duration" && ! "$_max_duration" =~ ^[0123456789]+$ ]]; then
+    _out_problems+=("invalid max-duration")
   fi
   if [[ -n "$_lock_wait" ]] && ! is_valid_lock_wait "$_lock_wait"; then
     _out_problems+=("invalid lock-wait")
@@ -7935,6 +7971,8 @@ if [[ "$DRY_RUN" = true ]]; then
     [[ "$NO_SUDO" == true ]] && next_args+=(--no-sudo)
     # An explicit 0 must survive replay over an inherited LINUX_CLEANER_ACTION_TIMEOUT.
     [[ -n "$ACTION_TIMEOUT" ]] && next_args+=(--action-timeout "$ACTION_TIMEOUT")
+    # An explicit 0 must survive replay over an inherited LINUX_CLEANER_MAX_DURATION.
+    [[ -n "$MAX_DURATION" ]] && next_args+=(--max-duration "$MAX_DURATION")
     if [[ ${#next_args[@]} -eq 2 ]]; then
       status_echo "Next: run 'cleaner --clean' to apply this plan, or 'cleaner --clean --trash' to quarantine instead of deleting."
     else
@@ -8085,6 +8123,8 @@ done
 result_failed=0
 result_failed_names=""
 fail_fast_stopped=""
+budget_stopped=false
+budget_not_attempted=0
 
 QUARANTINE_DIR=""
 
@@ -8105,6 +8145,19 @@ for i in "${!parsed_names[@]}"; do
   # Skip targets that don't exist, are unsafe, or had 0 B reclaimable size
   if [[ "$exists" != true || "$safety" -eq 1 ]]; then
     continue
+  fi
+
+  if [[ -n "$MAX_DURATION" && "$MAX_DURATION" != 0 && ${#MAX_DURATION} -le 18 ]] \
+     && (( SECONDS - CLEANER_START_SECONDS >= MAX_DURATION )); then
+    budget_stopped=true
+    budget_not_attempted=$((${#parsed_names[@]} - i))
+    for (( j = i; j < ${#parsed_names[@]}; j++ )); do
+      if [[ "${parsed_exists[$j]}" == true && "${parsed_safety[$j]}" -ne 1 ]]; then
+        result_skipped=$((result_skipped + 1))
+      fi
+    done
+    status_echo "  [${YELLOW}SKIP${NC}] Stopping cleanup: --max-duration ${MAX_DURATION}s budget reached; ${budget_not_attempted} targets not attempted."
+    break
   fi
 
   use_sudo="${parsed_sudos[$i]:-false}"
@@ -8516,6 +8569,9 @@ trap - INT TERM
 RESULT_REPORT_TEXT=$(print_result_report)
 if [[ -n "$fail_fast_stopped" ]]; then
   RESULT_REPORT_TEXT+=$'\n'"Stopped early: --fail-fast after ${fail_fast_stopped}; $((${#parsed_names[@]} - i - 1)) targets not attempted"
+elif [[ "$budget_stopped" == true ]]; then
+  RESULT_REPORT_TEXT+=$'\n'"Stopped early: --max-duration ${MAX_DURATION}s reached; ${budget_not_attempted} targets not attempted"
+  RESULT_REPORT_TEXT+=$'\n'"Budget stopped: true"
 fi
 printf '%s\n' "$RESULT_REPORT_TEXT"
 save_last_cleanup_report

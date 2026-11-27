@@ -89,8 +89,9 @@ a non-default or environment-overridden
 .BR \-\-trash\-max\-size ,
 .BR \-\-trash\-keep\-latest ,
 .BR \-\-fail\-fast ,
+.BR \-\-action\-timeout ,
 or
-.B \-\-action\-timeout
+.B \-\-max\-duration
 (from the command line or their environment variables), the next line
 prints the full apply command with those options, each value quoted with
 .BR "printf %q" ,
@@ -460,8 +461,14 @@ as
 in report order),
 .BR quarantine_session ,
 .BR interrupted ,
+.BR budget_stopped ,
 .BR retention_failed ,
 .BR quarantined_bytes / permanent_bytes ).
+The additive
+.B budget_stopped
+field is true when cleanup stopped early between targets after reaching
+.BR \-\-max\-duration ,
+and null when absent.
 The additive
 .B retention_failed
 field is true when inline retention failed, false when it did not fail
@@ -601,6 +608,7 @@ Cannot be combined with
 .BR \-\-min\-interval ,
 .BR \-\-min\-age ,
 .BR \-\-action\-timeout ,
+.BR \-\-max\-duration ,
 .BR \-\-trash\-keep\-days ,
 .BR \-\-trash\-max\-size ,
 .BR \-\-trash\-keep\-latest ,
@@ -769,6 +777,7 @@ combined with
 .BR \-\-min\-interval ,
 .BR \-\-min\-age ,
 .BR \-\-action\-timeout ,
+.BR \-\-max\-duration ,
 .BR \-\-trash\-keep\-days ,
 .BR \-\-trash\-max\-size ,
 .BR \-\-trash\-keep\-latest ,
@@ -916,6 +925,7 @@ Cannot be combined with
 .BR \-\-min\-free\-path ,
 .BR \-\-min\-age ,
 .BR \-\-action\-timeout ,
+.BR \-\-max\-duration ,
 .BR \-\-log ,
 .BR \-\-log\-max\-size ,
 .BR \-\-fail\-fast ,
@@ -1021,6 +1031,8 @@ when LINUX_CLEANER_MIN_INTERVAL is not an integer from 0 to 9223372036854775807;
 when LINUX_CLEANER_MIN_AGE is not a non-negative integer;
 .B "; invalid action-timeout"
 when LINUX_CLEANER_ACTION_TIMEOUT is not a non-negative integer;
+.B "; invalid max-duration"
+when LINUX_CLEANER_MAX_DURATION is not a non-negative integer;
 .B "; invalid lock-wait"
 when LINUX_CLEANER_LOCK_WAIT is not an integer from 0 to 2147483647;
 .B "; log-max-size without log"
@@ -1101,6 +1113,7 @@ emit a machine-readable JSON summary instead of plain text. Cannot be combined w
 .BR \-\-min\-interval ,
 .BR \-\-min\-age ,
 .BR \-\-action\-timeout ,
+.BR \-\-max\-duration ,
 .BR \-\-trash\-keep\-days ,
 .BR \-\-trash\-max\-size ,
 .BR \-\-trash\-keep\-latest ,
@@ -1756,6 +1769,43 @@ Cannot be combined with
 or
 .BR \-\-doctor .
 .TP
+.B \-\-max\-duration \fISECONDS\fR
+Used with cleanup: enforce a cooperative wall-clock cleanup budget of
+.I SECONDS
+seconds (an ASCII non-negative decimal integer;
+.B 0
+or unset disables). Checked between targets in the mutating cleanup loop without
+interrupting a running target or action: once elapsed time reaches
+.IR SECONDS ,
+stops starting new targets, counts each remaining cleanable target as skipped,
+prints one status line naming the budget, appends
+.B "Stopped early: \-\-max-duration <N>s reached; <M> targets not attempted"
+and
+.B "Budget stopped: true"
+to the printed and saved result report (exposed as additive nullable boolean
+.B budget_stopped
+in
+.BR "\-\-report \-\-json" ),
+still runs inline retention, and exits 0 unless an earlier target or retention
+failed. Previews ignore it and carry it in
+.BR Next: .
+Exits 1 on a malformed
+.IR SECONDS .
+Cannot be combined with
+.BR \-\-restore ,
+.BR \-\-purge\-sessions ,
+.BR \-\-list\-sessions ,
+.BR \-\-hold\-session ,
+.BR \-\-release\-session ,
+.BR \-\-list\-targets ,
+.BR \-\-check\-config ,
+.BR \-\-report ,
+.BR \-\-check\-health ,
+.BR \-\-init\-config ,
+.BR \-\-init\-env ,
+or
+.BR \-\-doctor .
+.TP
 .B \-\-trash\-keep\-days \fIDAYS\fR
 Used with cleanup: purge quarantine sessions older than
 .IR DAYS
@@ -2052,6 +2102,7 @@ Holding a held session is a no-op. Cannot be combined with
 .BR \-\-min\-interval ,
 .BR \-\-min\-age ,
 .BR \-\-action\-timeout ,
+.BR \-\-max\-duration ,
 .BR \-\-trash\-keep\-days ,
 .BR \-\-trash\-max\-size ,
 .BR \-\-trash\-keep\-latest ,
@@ -2099,6 +2150,7 @@ Cannot be combined with
 .BR \-\-min\-interval ,
 .BR \-\-min\-age ,
 .BR \-\-action\-timeout ,
+.BR \-\-max\-duration ,
 .BR \-\-trash\-keep\-days ,
 .BR \-\-trash\-max\-size ,
 .BR \-\-trash\-keep\-latest ,
@@ -2128,7 +2180,7 @@ Value-taking options
 .BR \-\-only\-target ", " \-\-only\-target\-exact ", " \-\-exclude\-target ", " \-\-exclude\-target\-exact ", " \-\-only\-path ,
 .BR \-\-exclude\-path ", " \-\-lock\-wait ", " \-\-min\-reclaim ", " \-\-max\-reclaim ,
 .BR \-\-check\-health ,
-.BR \-\-min\-free ", " \-\-min\-free\-path ", " \-\-min\-interval ", " \-\-min\-age ", " \-\-action\-timeout ,
+.BR \-\-min\-free ", " \-\-min\-free\-path ", " \-\-min\-interval ", " \-\-min\-age ", " \-\-action\-timeout ", " \-\-max\-duration ,
 .BR \-\-trash\-keep\-days ", " \-\-trash\-max\-size ", " \-\-trash\-keep\-latest ", " \-\-log\-max\-size ,
 and
 .BR \-\-purge\-sessions )
@@ -2399,6 +2451,12 @@ CLI flags override this variable.
 .B LINUX_CLEANER_ACTION_TIMEOUT
 When set to a non-empty non-negative integer second count, enables
 .BR \-\-action\-timeout .
+CLI flags override this variable.
+.TP
+.B LINUX_CLEANER_MAX_DURATION
+When set to a non-empty non-negative integer second count, enables
+.BR \-\-max\-duration
+(0 disables the cooperative wall-clock cleanup budget).
 CLI flags override this variable.
 .TP
 .B LINUX_CLEANER_TRASH_KEEP_DAYS

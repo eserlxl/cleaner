@@ -3734,7 +3734,7 @@ vt_expected=$(printf '%s\n' \
   --config --risk --exclude --exclude-from --restore --only --only-exact --only-target \
   --only-target-exact --exclude-target --exclude-target-exact --only-path \
   --exclude-path --lock-wait --check-health --min-reclaim --max-reclaim \
-  --min-free --min-free-path --min-interval --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --log-max-size --purge-sessions \
+  --min-free --min-free-path --min-interval --min-age --action-timeout --max-duration --trash-keep-days --trash-max-size --trash-keep-latest --log-max-size --purge-sessions \
   --hold-session --release-session | sort)
 vt_parser=$(awk '
   function emit(    n, i, p) {
@@ -5938,6 +5938,10 @@ if [[ "$next_carry_ok" == true ]] \
    && grep -qxF "  cleaner --clean --action-timeout 600" "$TEST_ENV_DIR/next_action_timeout.log" \
    && LINUX_CLEANER_ACTION_TIMEOUT=30 XDG_CONFIG_HOME="$TEST_ENV_DIR/next-xdg" run_test_case "Dry Run Next Explicit Zero Timeout" 0 "next_zero_timeout.log" --action-timeout 0 --dry-run \
    && grep -qxF "  cleaner --clean --action-timeout 0" "$TEST_ENV_DIR/next_zero_timeout.log" \
+   && XDG_CONFIG_HOME="$TEST_ENV_DIR/next-xdg" run_test_case "Dry Run Next Max Duration" 0 "next_max_duration.log" --max-duration 600 --dry-run \
+   && grep -qxF "  cleaner --clean --max-duration 600" "$TEST_ENV_DIR/next_max_duration.log" \
+   && LINUX_CLEANER_MAX_DURATION=30 XDG_CONFIG_HOME="$TEST_ENV_DIR/next-xdg" run_test_case "Dry Run Next Explicit Zero Max Duration" 0 "next_zero_max_duration.log" --max-duration 0 --dry-run \
+   && grep -qxF "  cleaner --clean --max-duration 0" "$TEST_ENV_DIR/next_zero_max_duration.log" \
    && LINUX_CLEANER_RISK=medium XDG_CONFIG_HOME="$TEST_ENV_DIR/next-xdg" run_test_case "Dry Run Next Explicit Safe Risk" 0 "next_safe_risk.log" --risk safe --dry-run \
    && grep -qxF "  cleaner --clean --risk safe" "$TEST_ENV_DIR/next_safe_risk.log" \
    && XDG_CONFIG_HOME="$TEST_ENV_DIR/next-xdg" run_test_case "Dry Run Next Min Reclaim" 0 "next_min_reclaim.log" --min-reclaim 1 --dry-run \
@@ -9238,6 +9242,7 @@ with tempfile.TemporaryDirectory(prefix="cleaner-monitor-profile-", dir="/tmp") 
         ("invalid scope", {"LINUX_CLEANER_ONLY_PATH": "relative"}, "literal absolute path"),
         ("invalid min age", {"LINUX_CLEANER_MIN_AGE": "bad"}, "non-negative integer"),
         ("invalid action timeout", {"LINUX_CLEANER_ACTION_TIMEOUT": "bad"}, "non-negative integer"),
+        ("invalid max duration", {"LINUX_CLEANER_MAX_DURATION": "bad"}, "non-negative integer"),
         ("invalid retention", {"LINUX_CLEANER_TRASH_KEEP_DAYS": "bad"}, "non-negative integer"),
         ("scope retention conflict", shared | {"LINUX_CLEANER_TRASH_KEEP_DAYS": "7"}, "--only-path applies only"),
     ]:
@@ -10019,7 +10024,7 @@ fi
 echo -e "\n${BOLD}Test Case: Mode Flag Exclusion Docs Parity${NC}"
 : > "$TEST_ENV_DIR/mx_empty.excl"
 mx_flags=(--restore --purge-sessions --list-sessions --hold-session --release-session --list-targets --check-config --report --check-health
-  --init-config --init-env --doctor --exclude-from --skip-actions --no-sudo --only-target --only-target-exact --retry-failed --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --min-interval --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --show-matches --exit-code)
+  --init-config --init-env --doctor --exclude-from --skip-actions --no-sudo --only-target --only-target-exact --retry-failed --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --min-interval --min-age --action-timeout --max-duration --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --show-matches --exit-code)
 mx_args() {
   case "$1" in
     --config) echo "--config $TEST_ENV_DIR/test_cleaner.conf" ;;
@@ -10040,6 +10045,7 @@ mx_args() {
     --min-interval) echo "--min-interval 3600" ;;
     --min-age) echo "--min-age 30" ;;
     --action-timeout) echo "--action-timeout 60" ;;
+    --max-duration) echo "--max-duration 60" ;;
     --check-health) echo "--check-health 60 --report" ;;
     --trash-keep-days) echo "--trash-keep-days 3" ;;
     --trash-max-size) echo "--trash-max-size 1M" ;;
@@ -10047,7 +10053,7 @@ mx_args() {
     *) echo "$1" ;;
   esac
 }
-mx_subjects=(--exclude-from --skip-actions --no-sudo --only-target --only-target-exact --retry-failed --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --min-interval --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --list-targets
+mx_subjects=(--exclude-from --skip-actions --no-sudo --only-target --only-target-exact --retry-failed --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --min-interval --min-age --action-timeout --max-duration --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --list-targets
   --check-config --init-config --init-env --doctor --report --check-health --restore --purge-sessions --list-sessions --hold-session --release-session --show-matches --exit-code)
 : > "$TEST_ENV_DIR/mx_refused.txt"
 for mx_s in "${mx_subjects[@]}"; do
@@ -10181,6 +10187,7 @@ for check_spec in \
   "Min Free Path With Check Config Rejected|min_free_path_check_config.log|--min-free-path|$MOCK_HOME" \
   "Min Age With Check Config Rejected|min_age_check_config.log|--min-age|7" \
   "Action Timeout With Check Config Rejected|action_timeout_check_config.log|--action-timeout|60" \
+  "Max Duration With Check Config Rejected|max_duration_check_config.log|--max-duration|60" \
   "Trash Keep Days With Check Config Rejected|trash_keep_check_config.log|--trash-keep-days|7" \
   "Trash Max Size With Check Config Rejected|trash_max_size_check_config.log|--trash-max-size|1G" \
   "Trash Keep Latest With Check Config Rejected|trash_keep_latest_check_config.log|--trash-keep-latest|3" \
@@ -14957,6 +14964,7 @@ assert isinstance(d["elapsed_seconds"], int) and d["elapsed_seconds"] >= 0, d
 assert d["failed_targets"] == [], d
 assert isinstance(d["quarantine_session"], str) and "/quarantine/" in d["quarantine_session"], d
 assert d["interrupted"] is None, d
+assert d["budget_stopped"] is None, d
 assert d["retention_failed"] is None, d
 assert (d["quarantined_bytes"], d["permanent_bytes"]) == (1537, 0), d
 PY
@@ -15085,6 +15093,7 @@ assert d == {
     "failed_target_ids": ["alpha_cache", "beta_build"],
     "quarantine_session": None,
     "interrupted": "SIGTERM",
+    "budget_stopped": None,
     "retention_failed": None,
     "quarantined_bytes": None,
     "permanent_bytes": None,
@@ -15812,6 +15821,129 @@ fi
 rm -f "$TEST_ENV_DIR/bin/uv" "$TEST_ENV_DIR/bin/timeout"
 echo -e "${GREEN}PASS: --action-timeout rejects invalid values and read-only modes from the CLI and the environment.${NC}"
 
+# --max-duration / LINUX_CLEANER_MAX_DURATION: cooperative wall-clock cleanup budget checked between targets.
+setup_mock_env
+md_second="$MOCK_HOME/.cache/md_second"
+md_old_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-01-01_00-00-00"
+md_report_file="$XDG_STATE_HOME/linux-cleaner/last-report.txt"
+cat > "$TEST_ENV_DIR/max_duration.conf" <<EOF
+safe|Slow First|\$HOME/.cache/uv|Slow first target|0||action:uv_cache_prune
+safe|Second Cache|$md_second|Second target after budget|0||
+EOF
+cat > "$TEST_ENV_DIR/bin/uv" <<'EOF'
+#!/usr/bin/env bash
+sleep "${MOCK_MD_SLEEP:-2}"
+exit 0
+EOF
+chmod +x "$TEST_ENV_DIR/bin/uv"
+md_reset() {
+  mkdir -p "$MOCK_HOME/.cache/uv" "$md_second" "$md_old_sess/0_Old_Target"
+  printf 'keep-me\n' > "$md_second/second.txt"
+  printf 'old-quarantined\n' > "$md_old_sess/0_Old_Target/old.txt"
+  printf 'full|0_Old_Target|%s/.cache/old_target|false|%s|%s\n' \
+    "$MOCK_HOME" "$(id -u)" "$(id -g)" > "$md_old_sess/quarantine.meta"
+  touch -d "10 days ago" "$md_old_sess"
+}
+
+md_reset
+if ! run_test_case "Max Duration Stops Between Targets" 0 "max_duration_stop.log" \
+       --config "$TEST_ENV_DIR/max_duration.conf" --clean --force --max-duration 1 --trash-keep-days 7 \
+   || [[ ! -f "$md_second/second.txt" || -d "$md_old_sess" ]] \
+   || ! grep -qF -- "--max-duration 1s budget reached" "$TEST_ENV_DIR/max_duration_stop.log" \
+   || ! grep -qxF "Stopped early: --max-duration 1s reached; 1 targets not attempted" "$TEST_ENV_DIR/max_duration_stop.log" \
+   || ! grep -qxF "Budget stopped: true" "$TEST_ENV_DIR/max_duration_stop.log" \
+   || ! grep -qxF "Stopped early: --max-duration 1s reached; 1 targets not attempted" "$md_report_file" \
+   || ! grep -qxF "Budget stopped: true" "$md_report_file" \
+   || ! run_test_case "Max Duration Report JSON" 0 "max_duration_report.json" --report --json --check-health 60 \
+   || ! python3 - "$TEST_ENV_DIR/max_duration_report.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d["result"] == "completed", d
+assert (d["cleaned"], d["skipped"], d["failed"]) == (1, 1, 0), d
+assert d["budget_stopped"] is True, d
+assert d["interrupted"] is None and d["retention_failed"] is False, d
+PY
+then
+  echo -e "${RED}FAIL: --max-duration 1 did not stop cleanly between targets, save Budget stopped: true, run inline retention, and pass --report --check-health.${NC}"
+  cat "$TEST_ENV_DIR/max_duration_stop.log" "$md_report_file" "$TEST_ENV_DIR/max_duration_report.json" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: --max-duration 1 stops cleanly between targets, leaves later targets untouched, runs inline retention, and records Budget stopped: true.${NC}"
+
+md_reset
+if ! LINUX_CLEANER_MAX_DURATION=1 run_test_case "Max Duration Env Stops Between Targets" 0 "max_duration_env.log" \
+       --config "$TEST_ENV_DIR/max_duration.conf" --clean --force \
+   || [[ ! -f "$md_second/second.txt" ]] \
+   || ! grep -qxF "Budget stopped: true" "$md_report_file"; then
+  echo -e "${RED}FAIL: LINUX_CLEANER_MAX_DURATION=1 did not stop cleanly between targets.${NC}"
+  cat "$TEST_ENV_DIR/max_duration_env.log" "$md_report_file" 2>/dev/null || true
+  exit 1
+fi
+
+for md_zero_case in "cli" "env" "override"; do
+  md_reset
+  md_zero_ok=false
+  case "$md_zero_case" in
+    cli)
+      MOCK_MD_SLEEP=0 run_test_case "Max Duration Zero CLI Disables" 0 "max_duration_zero_cli.log" \
+        --config "$TEST_ENV_DIR/max_duration.conf" --clean --force --max-duration 0 && md_zero_ok=true
+      ;;
+    env)
+      LINUX_CLEANER_MAX_DURATION=0 MOCK_MD_SLEEP=0 run_test_case "Max Duration Zero Env Disables" 0 "max_duration_zero_env.log" \
+        --config "$TEST_ENV_DIR/max_duration.conf" --clean --force && md_zero_ok=true
+      ;;
+    override)
+      LINUX_CLEANER_MAX_DURATION=1 run_test_case "Max Duration Zero CLI Overrides Env" 0 "max_duration_zero_override.log" \
+        --config "$TEST_ENV_DIR/max_duration.conf" --clean --force --max-duration 0 && md_zero_ok=true
+      ;;
+  esac
+  if [[ "$md_zero_ok" != true || -e "$md_second/second.txt" ]] \
+     || grep -q '^Budget stopped:' "$md_report_file" \
+     || grep -q '^Stopped early:' "$md_report_file" \
+     || ! run_test_case "Max Duration Zero Report JSON ($md_zero_case)" 0 "max_duration_zero.json" --report --json \
+     || ! python3 - "$TEST_ENV_DIR/max_duration_zero.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert (d["cleaned"], d["skipped"], d["failed"]) == (2, 0, 0), d
+assert d["budget_stopped"] is None, d
+PY
+  then
+    echo -e "${RED}FAIL: --max-duration 0 ($md_zero_case) did not disable the budget.${NC}"
+    cat "$TEST_ENV_DIR/max_duration_zero_${md_zero_case}.log" "$md_report_file" "$TEST_ENV_DIR/max_duration_zero.json" 2>/dev/null || true
+    exit 1
+  fi
+done
+echo -e "${GREEN}PASS: --max-duration 0 and LINUX_CLEANER_MAX_DURATION=0 disable the budget and CLI overrides the environment.${NC}"
+
+md_env_bad_ec=0
+LINUX_CLEANER_MAX_DURATION=-1 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/max_duration.conf" --dry-run \
+  < /dev/null > "$TEST_ENV_DIR/max_duration_env_bad.log" 2>&1 || md_env_bad_ec=$?
+if [[ "$md_env_bad_ec" -ne 1 ]] \
+   || ! grep -q -- "--max-duration expects a non-negative integer" "$TEST_ENV_DIR/max_duration_env_bad.log" \
+   || ! run_test_case "Max Duration Invalid Value" 1 "max_duration_bad.log" \
+       --config "$TEST_ENV_DIR/max_duration.conf" --max-duration 1.5 --dry-run \
+   || ! grep -q -- "--max-duration expects a non-negative integer" "$TEST_ENV_DIR/max_duration_bad.log" \
+   || ! run_test_case "Max Duration Missing Value" 1 "max_duration_noarg.log" \
+       --config "$TEST_ENV_DIR/max_duration.conf" --max-duration \
+   || ! grep -q -- "--max-duration requires a seconds argument" "$TEST_ENV_DIR/max_duration_noarg.log" \
+   || ! run_test_case "Max Duration Option As Value Rejected" 1 "max_duration_optval.log" \
+       --config "$TEST_ENV_DIR/max_duration.conf" --max-duration --dry-run \
+   || ! grep -qF "Error: --max-duration requires a value, got option '--dry-run'." "$TEST_ENV_DIR/max_duration_optval.log" \
+   || ! run_test_case "Max Duration With Report Rejected" 1 "max_duration_report.log" \
+       --max-duration 5 --report \
+   || ! grep -q -- "--max-duration applies only to cleanup" "$TEST_ENV_DIR/max_duration_report.log" \
+   || ! LINUX_CLEANER_MAX_DURATION=5 run_test_case "Max Duration Env With List Sessions Rejected" 1 "max_duration_list.log" \
+       --list-sessions \
+   || ! grep -q -- "--max-duration applies only to cleanup" "$TEST_ENV_DIR/max_duration_list.log"; then
+  echo -e "${RED}FAIL: --max-duration validation or mode exclusion failed (env ec=$md_env_bad_ec).${NC}"
+  cat "$TEST_ENV_DIR/max_duration_env_bad.log" "$TEST_ENV_DIR/max_duration_bad.log" "$TEST_ENV_DIR/max_duration_noarg.log" \
+    "$TEST_ENV_DIR/max_duration_optval.log" "$TEST_ENV_DIR/max_duration_report.log" "$TEST_ENV_DIR/max_duration_list.log" 2>/dev/null || true
+  exit 1
+fi
+rm -f "$TEST_ENV_DIR/bin/uv"
+echo -e "${GREEN}PASS: --max-duration rejects invalid values and read-only modes from the CLI and the environment.${NC}"
+
 # --show-matches previews exactly the eligible paths, without mutating targets.
 setup_mock_env
 sm_dir="$MOCK_HOME/.cache/show matches"
@@ -16092,6 +16224,11 @@ if ! (
   [[ ${#COMPREPLY[@]} -eq 0 ]] || exit 1
 
   COMP_WORDS=(cleaner --action-timeout "")
+  COMP_CWORD=2
+  HOME="$MOCK_HOME" _cleaner
+  [[ ${#COMPREPLY[@]} -eq 0 ]] || exit 1
+
+  COMP_WORDS=(cleaner --max-duration "")
   COMP_CWORD=2
   HOME="$MOCK_HOME" _cleaner
   [[ ${#COMPREPLY[@]} -eq 0 ]] || exit 1
@@ -16394,7 +16531,7 @@ if command -v fish > /dev/null 2>&1; then
   echo -e "${GREEN}PASS: fish completes only immediate quarantine directories and preserves selectors with no quarantine directory.${NC}"
   fish_comp_failed=""
   for fcase in --exclude --only --only-exact --only-target --only-target-exact --exclude-target --exclude-target-exact --lock-wait \
-               --min-reclaim --max-reclaim --min-free --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --log-max-size; do
+               --min-reclaim --max-reclaim --min-free --min-age --action-timeout --max-duration --trash-keep-days --trash-max-size --trash-keep-latest --log-max-size; do
     if [[ -n "$(cd "$TEST_ENV_DIR/comp_work" && XDG_CONFIG_HOME="$TEST_ENV_DIR/fish_cfg" XDG_DATA_HOME="$TEST_ENV_DIR/fish_data" \
                  fish --no-config -c "set -p fish_complete_path $SCRIPT_DIR/completions; complete -C 'cleaner $fcase '" 2>&1)" ]]; then
       fish_comp_failed+=" $fcase"
@@ -17844,7 +17981,7 @@ if locale -a 2>/dev/null | grep -qix 'tr_TR.utf8'; then
   fi
   # Under tr_TR, a bash [0-9] range also matches non-ASCII digits such as U+0661.
   for tr_digit_case in "--lock-wait|--lock-wait must be an integer" "--min-age|--min-age expects" \
-      "--action-timeout|--action-timeout expects" "--trash-keep-days|--trash-keep-days expects" \
+      "--action-timeout|--action-timeout expects" "--max-duration|--max-duration expects" "--trash-keep-days|--trash-keep-days expects" \
       "--trash-keep-latest|--trash-keep-latest expects" \
       "--check-health|--check-health expects"; do
     tr_digit_flag=${tr_digit_case%%|*}
@@ -21282,6 +21419,7 @@ with tempfile.TemporaryDirectory() as td:
         "LINUX_CLEANER_MIN_FREE_PATH=/tmp\n"
         "LINUX_CLEANER_MIN_AGE=0\n"
         "LINUX_CLEANER_ACTION_TIMEOUT=0\n"
+        "LINUX_CLEANER_MAX_DURATION=0\n"
         "LINUX_CLEANER_LOCK_WAIT=0002147483647\n"
         "LINUX_CLEANER_LOG=$HOME/ops.log\n"
         "LINUX_CLEANER_LOG_MAX_SIZE=1M\n",
@@ -21305,6 +21443,7 @@ with tempfile.TemporaryDirectory() as td:
         "LINUX_CLEANER_MIN_FREE_PATH=$HOME/cache\n"
         "LINUX_CLEANER_MIN_AGE=-1\n"
         "LINUX_CLEANER_ACTION_TIMEOUT=30s\n"
+        "LINUX_CLEANER_MAX_DURATION=30s\n"
         "LINUX_CLEANER_LOCK_WAIT=2147483648\n"
         "LINUX_CLEANER_LOG_MAX_SIZE=bad\n",
         encoding="utf-8",
@@ -21316,6 +21455,7 @@ with tempfile.TemporaryDirectory() as td:
         "invalid min-free-path",
         "invalid min-age",
         "invalid action-timeout",
+        "invalid max-duration",
         "invalid lock-wait",
         "log-max-size without log",
         "invalid log-max-size",
@@ -21355,6 +21495,7 @@ with tempfile.TemporaryDirectory() as td:
             b"LINUX_CLEANER_MIN_FREE=\xd9\xa1G\n"
             b"LINUX_CLEANER_MIN_AGE=\xd9\xa1\n"
             b"LINUX_CLEANER_ACTION_TIMEOUT=\xd9\xa1\n"
+            b"LINUX_CLEANER_MAX_DURATION=\xd9\xa1\n"
             b"LINUX_CLEANER_LOCK_WAIT=\xd9\xa1\n"
             b"LINUX_CLEANER_LOG=/tmp/ops.log\n"
             b"LINUX_CLEANER_LOG_MAX_SIZE=\xd9\xa1M\n"
@@ -21367,6 +21508,7 @@ with tempfile.TemporaryDirectory() as td:
             "invalid min-free",
             "invalid min-age",
             "invalid action-timeout",
+            "invalid max-duration",
             "invalid lock-wait",
             "invalid log-max-size",
         }, d_tr
@@ -21817,6 +21959,7 @@ with tempfile.TemporaryDirectory() as td:
         'LINUX_CLEANER_MIN_FREE_PATH=/tmp\n'
         'LINUX_CLEANER_MIN_AGE=7\n'
         'LINUX_CLEANER_ACTION_TIMEOUT=30\n'
+        'LINUX_CLEANER_MAX_DURATION=30\n'
         'LINUX_CLEANER_LOCK_WAIT=005\n'
         'LINUX_CLEANER_LOG=$HOME/mon.log\n'
         'LINUX_CLEANER_LOG_MAX_SIZE=1M\n',
@@ -21840,6 +21983,7 @@ with tempfile.TemporaryDirectory() as td:
         "LINUX_CLEANER_MIN_FREE_PATH=relative/path\n"
         "LINUX_CLEANER_MIN_AGE=nope\n"
         "LINUX_CLEANER_ACTION_TIMEOUT=nope\n"
+        "LINUX_CLEANER_MAX_DURATION=nope\n"
         "LINUX_CLEANER_LOCK_WAIT=9999999999\n"
         "LINUX_CLEANER_LOG_MAX_SIZE=bad\n",
         encoding="utf-8",
@@ -21864,6 +22008,7 @@ with tempfile.TemporaryDirectory() as td:
         "invalid min-free-path",
         "invalid min-age",
         "invalid action-timeout",
+        "invalid max-duration",
         "invalid lock-wait",
         "log-max-size without log",
         "invalid log-max-size",
@@ -21926,6 +22071,7 @@ with tempfile.TemporaryDirectory() as td:
             "LINUX_CLEANER_TRASH_KEEP_DAYS=٧\n"
             "LINUX_CLEANER_MIN_AGE=٥\n"
             "LINUX_CLEANER_ACTION_TIMEOUT=١٠\n"
+            "LINUX_CLEANER_MAX_DURATION=١٠\n"
             "LINUX_CLEANER_LOCK_WAIT=٣\n",
             encoding="utf-8",
         )
@@ -21937,6 +22083,7 @@ with tempfile.TemporaryDirectory() as td:
             "invalid keep-days",
             "invalid min-age",
             "invalid action-timeout",
+            "invalid max-duration",
             "invalid lock-wait",
         }, d_tr
 PY

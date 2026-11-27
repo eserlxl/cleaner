@@ -59,6 +59,7 @@ complete -c cleaner -l min-free-path -r -F -d 'Measure this absolute existing pa
 complete -c cleaner -l min-interval -x -d 'With cleanup: skip when a successful cleanup completed within SECONDS seconds (0 disables; env: LINUX_CLEANER_MIN_INTERVAL)'
 complete -c cleaner -l min-age -x -d "With cleanup: raise every ordinary target's age threshold to at least DAYS days; skips action:* rows (env: LINUX_CLEANER_MIN_AGE)"
 complete -c cleaner -l action-timeout -x -d 'With cleanup: stop each action:* command after SECONDS seconds and count it failed (0: no limit; env: LINUX_CLEANER_ACTION_TIMEOUT)'
+complete -c cleaner -l max-duration -x -d 'With cleanup: stop starting new targets once SECONDS seconds have elapsed (0: no limit; env: LINUX_CLEANER_MAX_DURATION)'
 complete -c cleaner -l trash-keep-days -x -d 'With cleanup: purge quarantine sessions older than DAYS days after cleaning'
 complete -c cleaner -l trash-max-size -x -d 'With cleanup: purge oldest quarantine sessions beyond SIZE total after cleaning (env: LINUX_CLEANER_TRASH_MAX_SIZE)'
 complete -c cleaner -l trash-keep-latest -x -d 'With cleanup: purge quarantine sessions beyond the newest N after cleaning (env: LINUX_CLEANER_TRASH_KEEP_LATEST)'
