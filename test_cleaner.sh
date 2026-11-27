@@ -21550,6 +21550,255 @@ then
 fi
 echo -e "${GREEN}PASS: --backup-conflicts backs up non-symlink conflicts safely, rolls back on restore failure, and still refuses symlinks.${NC}"
 
+echo -e "\n${BOLD}Test Case: Restore Backup Conflicts Privileged${NC}"
+# 1. Privileged full target backup created via sudo (including .1 collision suffix).
+setup_mock_env
+priv_uid=$(id -u)
+priv_gid=$(id -g)
+priv_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-10_00-00-00"
+priv_full="$OUTSIDE_DIR/priv_bc_full"
+mkdir -p "$priv_sess/0_Full" "$priv_full"
+printf 'quarantined-full\n' > "$priv_sess/0_Full/old.txt"
+printf 'live-full\n' > "$priv_full/live.txt"
+printf 'prior-sentinel\n' > "${priv_full}.pre-restore-2026-03-10_00-00-00"
+printf 'full|0_Full|%s|true|%s|%s\n' "$priv_full" "$priv_uid" "$priv_gid" > "$priv_sess/quarantine.meta"
+priv_sudo_log="$TEST_ENV_DIR/priv_bc_full_ok.sudo"
+: > "$priv_sudo_log"
+export MOCK_SUDO_LOG="$priv_sudo_log"
+priv_ok=true
+run_test_case "Restore Backup Conflicts Privileged (full backup)" 0 "priv_bc_full_ok.log" \
+  --restore 2026-03-10_00-00-00 --backup-conflicts || priv_ok=false
+unset MOCK_SUDO_LOG
+if [[ "$priv_ok" != true ]] \
+   || ! grep -qx 'quarantined-full' "$priv_full/old.txt" \
+   || [[ -e "$priv_full/live.txt" ]] \
+   || ! grep -qx 'prior-sentinel' "${priv_full}.pre-restore-2026-03-10_00-00-00" \
+   || [[ ! -d "${priv_full}.pre-restore-2026-03-10_00-00-00.1" ]] \
+   || ! grep -qx 'live-full' "${priv_full}.pre-restore-2026-03-10_00-00-00.1/live.txt" \
+   || [[ -d "$priv_sess" ]] \
+   || ! grep -qxF -- '-n true' "$priv_sudo_log" \
+   || ! grep -qxF -- "test -L $priv_full" "$priv_sudo_log" \
+   || ! grep -qxF -- "test -e ${priv_full}.pre-restore-2026-03-10_00-00-00" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -T -- $priv_full ${priv_full}.pre-restore-2026-03-10_00-00-00.1" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv $priv_sess/0_Full $priv_full" "$priv_sudo_log"; then
+  echo -e "${RED}FAIL: privileged full --backup-conflicts did not back up and restore through sudo.${NC}"
+  cat "$TEST_ENV_DIR/priv_bc_full_ok.log" "$priv_sudo_log" 2>/dev/null || true
+  exit 1
+fi
+
+# 2. Privileged full symlink destination refused through sudo without backing up.
+setup_mock_env
+priv_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-10_00-00-01"
+priv_fsym="$OUTSIDE_DIR/priv_bc_fsym"
+priv_ext="$OUTSIDE_DIR/priv_bc_ext"
+mkdir -p "$priv_sess/0_FullSym" "$priv_ext"
+printf 'quarantined-sym\n' > "$priv_sess/0_FullSym/old.txt"
+printf 'untouched\n' > "$priv_ext/keep.txt"
+ln -s "$priv_ext" "$priv_fsym"
+printf 'full|0_FullSym|%s|true|%s|%s\n' "$priv_fsym" "$priv_uid" "$priv_gid" > "$priv_sess/quarantine.meta"
+priv_sudo_log="$TEST_ENV_DIR/priv_bc_fsym.sudo"
+: > "$priv_sudo_log"
+export MOCK_SUDO_LOG="$priv_sudo_log"
+priv_ok=true
+run_test_case "Restore Backup Conflicts Privileged (full symlink refused)" 1 "priv_bc_fsym.log" \
+  --restore 2026-03-10_00-00-01 --backup-conflicts || priv_ok=false
+unset MOCK_SUDO_LOG
+if [[ "$priv_ok" != true ]] \
+   || ! grep -qF "is a symlink. Conflict detected, skipping." "$TEST_ENV_DIR/priv_bc_fsym.log" \
+   || [[ ! -L "$priv_fsym" ]] \
+   || ! grep -qx 'untouched' "$priv_ext/keep.txt" \
+   || [[ -n "$(find "$OUTSIDE_DIR" -maxdepth 1 -name 'priv_bc_fsym.pre-restore-*')" ]] \
+   || ! grep -qx 'quarantined-sym' "$priv_sess/0_FullSym/old.txt" \
+   || ! grep -q '^full|0_FullSym|' "$priv_sess/quarantine.meta" \
+   || ! grep -qxF -- '-n true' "$priv_sudo_log" \
+   || ! grep -qxF -- "test -L $priv_fsym" "$priv_sudo_log" \
+   || grep -qF -- "mv -T -- $priv_fsym " "$priv_sudo_log"; then
+  echo -e "${RED}FAIL: privileged full --backup-conflicts did not refuse symlink destination through sudo.${NC}"
+  cat "$TEST_ENV_DIR/priv_bc_fsym.log" "$priv_sudo_log" 2>/dev/null || true
+  exit 1
+fi
+
+# 3. Privileged full rollback on failing mv restores the backup through sudo.
+setup_mock_env
+priv_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-10_00-00-02"
+priv_frb="$OUTSIDE_DIR/priv_bc_full_rb"
+mkdir -p "$priv_sess/0_FullRb" "$priv_frb"
+printf 'quarantined-rb\n' > "$priv_sess/0_FullRb/old.txt"
+printf 'must-survive\n' > "$priv_frb/live.txt"
+printf 'full|0_FullRb|%s|true|%s|%s\n' "$priv_frb" "$priv_uid" "$priv_gid" > "$priv_sess/quarantine.meta"
+priv_real_mv=$(command -v mv)
+cat > "$TEST_ENV_DIR/bin/mv" <<PRIV_MV_FULL_WRAP
+#!/usr/bin/env bash
+if [[ "\${1:-}" == *'/quarantine/'* ]]; then
+  exit 1
+fi
+exec "$priv_real_mv" "\$@"
+PRIV_MV_FULL_WRAP
+chmod +x "$TEST_ENV_DIR/bin/mv"
+priv_sudo_log="$TEST_ENV_DIR/priv_bc_full_rb.sudo"
+: > "$priv_sudo_log"
+export MOCK_SUDO_LOG="$priv_sudo_log"
+priv_ok=true
+run_test_case "Restore Backup Conflicts Privileged (full rollback)" 1 "priv_bc_full_rb.log" \
+  --restore 2026-03-10_00-00-02 --backup-conflicts || priv_ok=false
+unset MOCK_SUDO_LOG
+rm -f "$TEST_ENV_DIR/bin/mv"
+if [[ "$priv_ok" != true ]] \
+   || ! grep -qF "Rolled back pre-restore backup" "$TEST_ENV_DIR/priv_bc_full_rb.log" \
+   || ! grep -qx 'must-survive' "$priv_frb/live.txt" \
+   || [[ -e "${priv_frb}.pre-restore-2026-03-10_00-00-02" ]] \
+   || ! grep -qx 'quarantined-rb' "$priv_sess/0_FullRb/old.txt" \
+   || ! grep -q '^full|0_FullRb|' "$priv_sess/quarantine.meta" \
+   || ! grep -qxF -- '-n true' "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -T -- $priv_frb ${priv_frb}.pre-restore-2026-03-10_00-00-02" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv $priv_sess/0_FullRb $priv_frb" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -T -- ${priv_frb}.pre-restore-2026-03-10_00-00-02 $priv_frb" "$priv_sudo_log"; then
+  echo -e "${RED}FAIL: privileged full --backup-conflicts rollback on failing mv did not route through sudo.${NC}"
+  cat "$TEST_ENV_DIR/priv_bc_full_rb.log" "$priv_sudo_log" 2>/dev/null || true
+  exit 1
+fi
+
+# 4. Privileged aged backups created via sudo (root non-dir, intermediate non-dir, and leaf file).
+setup_mock_env
+priv_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-10_00-00-03"
+priv_aroot="$OUTSIDE_DIR/priv_bc_aged_root"
+priv_atree="$OUTSIDE_DIR/priv_bc_aged_tree"
+mkdir -p "$priv_sess/0_AgedRoot" "$priv_sess/1_AgedTree/sub" "$priv_atree"
+printf 'aged-root-q\n' > "$priv_sess/0_AgedRoot/item.txt"
+printf 'aged-sub-q\n' > "$priv_sess/1_AgedTree/sub/item.txt"
+printf 'aged-leaf-q\n' > "$priv_sess/1_AgedTree/leaf.txt"
+printf 'root-blocker\n' > "$priv_aroot"
+printf 'dir-blocker\n' > "$priv_atree/sub"
+printf 'live-leaf\n' > "$priv_atree/leaf.txt"
+printf 'aged|0_AgedRoot|%s|true|%s|%s\naged|1_AgedTree|%s|true|%s|%s\n' \
+  "$priv_aroot" "$priv_uid" "$priv_gid" "$priv_atree" "$priv_uid" "$priv_gid" > "$priv_sess/quarantine.meta"
+priv_sudo_log="$TEST_ENV_DIR/priv_bc_aged_ok.sudo"
+: > "$priv_sudo_log"
+export MOCK_SUDO_LOG="$priv_sudo_log"
+priv_ok=true
+run_test_case "Restore Backup Conflicts Privileged (aged backup)" 0 "priv_bc_aged_ok.log" \
+  --restore 2026-03-10_00-00-03 --backup-conflicts || priv_ok=false
+unset MOCK_SUDO_LOG
+if [[ "$priv_ok" != true ]] \
+   || [[ ! -d "$priv_aroot" ]] \
+   || ! grep -qx 'aged-root-q' "$priv_aroot/item.txt" \
+   || ! grep -qx 'root-blocker' "${priv_aroot}.pre-restore-2026-03-10_00-00-03" \
+   || [[ ! -d "$priv_atree/sub" ]] \
+   || ! grep -qx 'aged-sub-q' "$priv_atree/sub/item.txt" \
+   || ! grep -qx 'dir-blocker' "$priv_atree/sub.pre-restore-2026-03-10_00-00-03" \
+   || ! grep -qx 'aged-leaf-q' "$priv_atree/leaf.txt" \
+   || ! grep -qx 'live-leaf' "$priv_atree/leaf.txt.pre-restore-2026-03-10_00-00-03" \
+   || [[ -d "$priv_sess" ]] \
+   || ! grep -qxF -- '-n true' "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -T -- $priv_aroot ${priv_aroot}.pre-restore-2026-03-10_00-00-03" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -T -- $priv_atree/sub $priv_atree/sub.pre-restore-2026-03-10_00-00-03" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -T -- $priv_atree/leaf.txt $priv_atree/leaf.txt.pre-restore-2026-03-10_00-00-03" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv $priv_sess/0_AgedRoot/item.txt $priv_aroot/item.txt" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv $priv_sess/1_AgedTree/sub/item.txt $priv_atree/sub/item.txt" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv $priv_sess/1_AgedTree/leaf.txt $priv_atree/leaf.txt" "$priv_sudo_log"; then
+  echo -e "${RED}FAIL: privileged aged --backup-conflicts did not back up and restore through sudo.${NC}"
+  cat "$TEST_ENV_DIR/priv_bc_aged_ok.log" "$priv_sudo_log" 2>/dev/null || true
+  exit 1
+fi
+
+# 5. Privileged aged symlink destinations refused via sudo (root, intermediate, and leaf).
+setup_mock_env
+priv_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-10_00-00-04"
+priv_aext="$OUTSIDE_DIR/priv_bc_aged_ext"
+priv_arsym="$OUTSIDE_DIR/priv_bc_aged_rsym"
+priv_aisym="$OUTSIDE_DIR/priv_bc_aged_isym"
+mkdir -p "$priv_sess/0_AgedRootSym" "$priv_sess/1_AgedInnerSym/dir" "$priv_aext" "$priv_aisym"
+printf 'untouched\n' > "$priv_aext/keep.txt"
+printf 'qa-root\n' > "$priv_sess/0_AgedRootSym/a.txt"
+printf 'qa-dir\n' > "$priv_sess/1_AgedInnerSym/dir/a.txt"
+printf 'qa-leaf\n' > "$priv_sess/1_AgedInnerSym/leaf.txt"
+ln -s "$priv_aext" "$priv_arsym"
+ln -s "$priv_aext" "$priv_aisym/dir"
+ln -s "$priv_aext/keep.txt" "$priv_aisym/leaf.txt"
+printf 'aged|0_AgedRootSym|%s|true|%s|%s\naged|1_AgedInnerSym|%s|true|%s|%s\n' \
+  "$priv_arsym" "$priv_uid" "$priv_gid" "$priv_aisym" "$priv_uid" "$priv_gid" > "$priv_sess/quarantine.meta"
+priv_sudo_log="$TEST_ENV_DIR/priv_bc_aged_sym.sudo"
+: > "$priv_sudo_log"
+export MOCK_SUDO_LOG="$priv_sudo_log"
+priv_ok=true
+run_test_case "Restore Backup Conflicts Privileged (aged symlink refused)" 1 "priv_bc_aged_sym.log" \
+  --restore 2026-03-10_00-00-04 --backup-conflicts || priv_ok=false
+unset MOCK_SUDO_LOG
+if [[ "$priv_ok" != true ]] \
+   || [[ ! -L "$priv_arsym" || ! -L "$priv_aisym/dir" || ! -L "$priv_aisym/leaf.txt" ]] \
+   || ! grep -qx 'untouched' "$priv_aext/keep.txt" \
+   || [[ -n "$(find "$OUTSIDE_DIR" -maxdepth 2 -name '*.pre-restore-*')" ]] \
+   || ! grep -qx 'qa-root' "$priv_sess/0_AgedRootSym/a.txt" \
+   || ! grep -qx 'qa-dir' "$priv_sess/1_AgedInnerSym/dir/a.txt" \
+   || ! grep -qx 'qa-leaf' "$priv_sess/1_AgedInnerSym/leaf.txt" \
+   || ! grep -qxF -- '-n true' "$priv_sudo_log" \
+   || ! grep -qxF -- "test -L $priv_arsym" "$priv_sudo_log" \
+   || ! grep -qxF -- "test -L $priv_aisym/dir" "$priv_sudo_log" \
+   || ! grep -qxF -- "test -L $priv_aisym/leaf.txt" "$priv_sudo_log" \
+   || grep -q '^mv -T -- ' "$priv_sudo_log"; then
+  echo -e "${RED}FAIL: privileged aged --backup-conflicts did not refuse symlink destinations through sudo.${NC}"
+  cat "$TEST_ENV_DIR/priv_bc_aged_sym.log" "$priv_sudo_log" 2>/dev/null || true
+  exit 1
+fi
+
+# 6. Privileged aged rollback on failing mv restores root, intermediate dir, and leaf backups via sudo.
+setup_mock_env
+priv_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-10_00-00-05"
+priv_aroot_rb="$OUTSIDE_DIR/priv_bc_aged_root_rb"
+priv_ainner_rb="$OUTSIDE_DIR/priv_bc_aged_inner_rb"
+mkdir -p "$priv_sess/0_AgedRootRb/sub" "$priv_sess/1_AgedInnerRb/sub/deep" "$priv_ainner_rb"
+printf 'aged-root-rb-q\n' > "$priv_sess/0_AgedRootRb/sub/item.txt"
+printf 'aged-dir-rb-q\n' > "$priv_sess/1_AgedInnerRb/sub/deep/item.txt"
+printf 'aged-leaf-rb-q\n' > "$priv_sess/1_AgedInnerRb/leaf.txt"
+printf 'root-rb-orig\n' > "$priv_aroot_rb"
+printf 'dir-rb-orig\n' > "$priv_ainner_rb/sub"
+printf 'leaf-rb-orig\n' > "$priv_ainner_rb/leaf.txt"
+printf 'aged|0_AgedRootRb|%s|true|%s|%s\naged|1_AgedInnerRb|%s|true|%s|%s\n' \
+  "$priv_aroot_rb" "$priv_uid" "$priv_gid" "$priv_ainner_rb" "$priv_uid" "$priv_gid" > "$priv_sess/quarantine.meta"
+priv_real_mv=$(command -v mv)
+cat > "$TEST_ENV_DIR/bin/mv" <<PRIV_MV_AGED_WRAP
+#!/usr/bin/env bash
+if [[ "\${1:-}" == *'/quarantine/'* ]]; then
+  exit 1
+fi
+exec "$priv_real_mv" "\$@"
+PRIV_MV_AGED_WRAP
+chmod +x "$TEST_ENV_DIR/bin/mv"
+priv_sudo_log="$TEST_ENV_DIR/priv_bc_aged_rb.sudo"
+: > "$priv_sudo_log"
+export MOCK_SUDO_LOG="$priv_sudo_log"
+priv_ok=true
+run_test_case "Restore Backup Conflicts Privileged (aged rollback)" 1 "priv_bc_aged_rb.log" \
+  --restore 2026-03-10_00-00-05 --backup-conflicts || priv_ok=false
+unset MOCK_SUDO_LOG
+rm -f "$TEST_ENV_DIR/bin/mv"
+if [[ "$priv_ok" != true ]] \
+   || [[ ! -f "$priv_aroot_rb" || -d "$priv_aroot_rb" ]] \
+   || ! grep -qx 'root-rb-orig' "$priv_aroot_rb" \
+   || [[ ! -f "$priv_ainner_rb/sub" || -d "$priv_ainner_rb/sub" ]] \
+   || ! grep -qx 'dir-rb-orig' "$priv_ainner_rb/sub" \
+   || [[ ! -f "$priv_ainner_rb/leaf.txt" ]] \
+   || ! grep -qx 'leaf-rb-orig' "$priv_ainner_rb/leaf.txt" \
+   || [[ -n "$(find "$OUTSIDE_DIR" -maxdepth 2 -name '*.pre-restore-*')" ]] \
+   || ! grep -qx 'aged-root-rb-q' "$priv_sess/0_AgedRootRb/sub/item.txt" \
+   || ! grep -qx 'aged-dir-rb-q' "$priv_sess/1_AgedInnerRb/sub/deep/item.txt" \
+   || ! grep -qx 'aged-leaf-rb-q' "$priv_sess/1_AgedInnerRb/leaf.txt" \
+   || ! grep -qxF -- '-n true' "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -T -- $priv_aroot_rb ${priv_aroot_rb}.pre-restore-2026-03-10_00-00-05" "$priv_sudo_log" \
+   || ! grep -qxF -- "find $priv_aroot_rb -mindepth 1 -depth -type d -empty -delete" "$priv_sudo_log" \
+   || ! grep -qxF -- "rmdir -- $priv_aroot_rb" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -T -- ${priv_aroot_rb}.pre-restore-2026-03-10_00-00-05 $priv_aroot_rb" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -T -- $priv_ainner_rb/sub $priv_ainner_rb/sub.pre-restore-2026-03-10_00-00-05" "$priv_sudo_log" \
+   || ! grep -qxF -- "find $priv_ainner_rb/sub -depth -type d -empty -delete" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -T -- $priv_ainner_rb/sub.pre-restore-2026-03-10_00-00-05 $priv_ainner_rb/sub" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -T -- $priv_ainner_rb/leaf.txt $priv_ainner_rb/leaf.txt.pre-restore-2026-03-10_00-00-05" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -T -- $priv_ainner_rb/leaf.txt.pre-restore-2026-03-10_00-00-05 $priv_ainner_rb/leaf.txt" "$priv_sudo_log"; then
+  echo -e "${RED}FAIL: privileged aged --backup-conflicts rollback on failing mv did not route through sudo.${NC}"
+  cat "$TEST_ENV_DIR/priv_bc_aged_rb.log" "$priv_sudo_log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: privileged full and aged --backup-conflicts back up, refuse symlinks, and roll back through sudo.${NC}"
+
 # --- U-177: --trash-max-size and LINUX_CLEANER_TRASH_MAX_SIZE inline quarantine size-budget retention ---
 echo -e "\n${BOLD}Test Case: TrashMaxSizeRetention${NC}"
 setup_mock_env
