@@ -18100,6 +18100,7 @@ if [[ "$doc_all_ec" -ne 0 ]] \
    || ! grep -q "^OK: git: $TEST_ENV_DIR/bin/git$" "$TEST_ENV_DIR/doctor_all.log" \
    || ! grep -q "^OK: sudo -n:" "$TEST_ENV_DIR/doctor_all.log" \
    || ! grep -q "^OK: notify-send: $TEST_ENV_DIR/bin/notify-send$" "$TEST_ENV_DIR/doctor_all.log" \
+   || ! grep -q "^OK: timeout: " "$TEST_ENV_DIR/doctor_all.log" \
    || ! grep -q "^INFO: timers (systemctl --user is-enabled): clean=enabled retention=disabled monitor=enabled$" "$TEST_ENV_DIR/doctor_all.log" \
    || ! grep -qF "INFO: quarantine: 2 session(s) ($MOCK_HOME/.cache/linux-cleaner/quarantine)" "$TEST_ENV_DIR/doctor_all.log" \
    || [[ -e "$MOCK_HOME/.cache/linux-cleaner/cleaner.lock" ]]; then
@@ -18676,7 +18677,7 @@ for mode_args, extra in (
         "error": None,
     }, d["config"]
     assert d["gnu_userland"]["ok"] is True, d["gnu_userland"]
-    for tool in ("pgrep", "flock", "git", "notify_send"):
+    for tool in ("pgrep", "flock", "git", "notify_send", "timeout"):
         assert d["tools"][tool]["available"] is True and d["tools"][tool]["path"], (tool, d["tools"][tool])
     assert d["sudo_non_interactive"]["available"] is True, d["sudo_non_interactive"]
     assert d["timers"] == {"clean": "disabled", "retention": "disabled", "monitor": "enabled"}, d["timers"]
@@ -22337,6 +22338,201 @@ with tempfile.TemporaryDirectory() as td:
         assert r_cli.returncode == exp_rc, (lw, r_cli)
 PY
 echo -e "${GREEN}PASS: --doctor validates startup-fatal scheduler env settings in daily timer plan.${NC}"
+
+# Positive LINUX_CLEANER_ACTION_TIMEOUT requires timeout(1) and positive
+# LINUX_CLEANER_LOCK_WAIT requires flock; --doctor probes timeout alongside the
+# other tools and flags missing tools for both clean-timer env and monitor.env.
+echo -e "\n${BOLD}Test Case: Doctor Flags Scheduler Env Action-Timeout Or Lock-Wait Missing Tool${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" "$MOCK_HOME" <<'PY'; then
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+cleaner, test_env, mock_home = sys.argv[1:]
+root = Path(test_env) / "doctor_tool_deps"
+home = Path(mock_home)
+base_bin = root / "base_bin"
+timeout_bin = root / "timeout_bin"
+flock_bin = root / "flock_bin"
+env_dir = home / ".config/linux-cleaner"
+work_dir = root / "work"
+for p in (base_bin, timeout_bin, flock_bin, env_dir, work_dir):
+    p.mkdir(parents=True, exist_ok=True)
+
+cfg = root / "doc.conf"
+cfg.write_text(f"safe|Target|{work_dir}|desc|0||\n", encoding="utf-8")
+
+for util in (
+    "bash", "env", "du", "stat", "find", "realpath", "mktemp", "rm", "id",
+    "dirname", "basename", "tr", "sed", "awk", "cut", "sort", "tail",
+    "cat", "date", "chmod", "mkdir", "mv", "cp", "rmdir",
+):
+    real = shutil.which(util)
+    if real:
+        (base_bin / util).symlink_to(real)
+
+for stub_name in ("pgrep", "git"):
+    stub = base_bin / stub_name
+    stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    stub.chmod(0o755)
+
+sc = base_bin / "systemctl"
+sc.write_text(
+    "#!/usr/bin/env bash\n"
+    'if [[ "${1:-}" == --user && "${2:-}" == is-enabled && "${3:-}" == linux-cleaner-clean.timer ]]; then\n'
+    "  echo enabled; exit 0\n"
+    "fi\n"
+    "echo disabled; exit 1\n",
+    encoding="utf-8",
+)
+sc.chmod(0o755)
+
+real_timeout = shutil.which("timeout")
+if real_timeout:
+    (timeout_bin / "timeout").symlink_to(real_timeout)
+else:
+    t_stub = timeout_bin / "timeout"
+    t_stub.write_text('#!/usr/bin/env bash\nshift\nexec "$@"\n', encoding="utf-8")
+    t_stub.chmod(0o755)
+
+real_flock = shutil.which("flock")
+if real_flock:
+    (flock_bin / "flock").symlink_to(real_flock)
+else:
+    f_stub = flock_bin / "flock"
+    f_stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    f_stub.chmod(0o755)
+
+env_path = env_dir / "env"
+mon_path = env_dir / "monitor.env"
+
+def run_doc(*extra, with_timeout=True, with_flock=True):
+    path_parts = [str(base_bin)]
+    if with_timeout:
+        path_parts.insert(0, str(timeout_bin))
+    if with_flock:
+        path_parts.insert(0, str(flock_bin))
+    env = {
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_STATE_HOME": str(home / ".local/state"),
+        "PATH": ":".join(path_parts),
+        "NO_COLOR": "1",
+    }
+    return subprocess.run(
+        [str(base_bin / "bash"), cleaner, "--config", str(cfg), "--doctor", *extra],
+        env=env, capture_output=True, text=True, check=False,
+    )
+
+# 1. Both timeout and flock present: positive values pass --doctor --strict cleanly.
+env_path.write_text(
+    "LINUX_CLEANER_ACTION_TIMEOUT=1800\n"
+    "LINUX_CLEANER_LOCK_WAIT=005\n",
+    encoding="utf-8",
+)
+r_both_txt = run_doc("--strict")
+assert r_both_txt.returncode == 0, r_both_txt
+assert f"OK: timeout: {timeout_bin / 'timeout'}" in r_both_txt.stdout, r_both_txt.stdout
+assert f"OK: flock: {flock_bin / 'flock'}" in r_both_txt.stdout, r_both_txt.stdout
+assert "action-timeout requires timeout" not in r_both_txt.stdout, r_both_txt.stdout
+assert "lock-wait requires flock" not in r_both_txt.stdout, r_both_txt.stdout
+
+r_both_json = run_doc("--strict", "--json")
+assert r_both_json.returncode == 0, r_both_json
+d_both = json.loads(r_both_json.stdout)
+assert d_both["ready"] is True and d_both["exit_code"] == 0, d_both
+assert d_both["tools"]["timeout"] == {"available": True, "path": str(timeout_bin / "timeout")}, d_both["tools"]
+assert d_both["tools"]["flock"] == {"available": True, "path": str(flock_bin / "flock")}, d_both["tools"]
+assert d_both["daily_timer_plan"]["status"] == "ok" and d_both["daily_timer_plan"]["problems"] == [], d_both
+assert d_both["warnings"] == [], d_both
+
+# 2. timeout hidden + zero action-timeout: INFO note only, --doctor --strict stays ready.
+env_path.write_text("LINUX_CLEANER_ACTION_TIMEOUT=000\n", encoding="utf-8")
+r_zero_t_txt = run_doc("--strict", with_timeout=False, with_flock=True)
+assert r_zero_t_txt.returncode == 0, r_zero_t_txt
+assert "INFO: timeout: not found (--action-timeout unavailable)" in r_zero_t_txt.stdout, r_zero_t_txt.stdout
+r_zero_t_json = run_doc("--strict", "--json", with_timeout=False, with_flock=True)
+assert r_zero_t_json.returncode == 0, r_zero_t_json
+d_zero_t = json.loads(r_zero_t_json.stdout)
+assert d_zero_t["ready"] is True and d_zero_t["tools"]["timeout"] == {"available": False, "path": None}, d_zero_t
+assert d_zero_t["daily_timer_plan"]["problems"] == [] and d_zero_t["warnings"] == [], d_zero_t
+
+# 3. timeout hidden + positive action-timeout in timer env: --doctor --strict exits 1 naming the problem.
+for val in ("1800", "0030"):
+    env_path.write_text(f"LINUX_CLEANER_ACTION_TIMEOUT={val}\n", encoding="utf-8")
+    r_nt_txt = run_doc("--strict", with_timeout=False, with_flock=True)
+    assert r_nt_txt.returncode == 1, (val, r_nt_txt)
+    assert "INFO: timeout: not found (--action-timeout unavailable)" in r_nt_txt.stdout, r_nt_txt.stdout
+    assert "; action-timeout requires timeout" in r_nt_txt.stdout, r_nt_txt.stdout
+    r_nt_json = run_doc("--strict", "--json", with_timeout=False, with_flock=True)
+    assert r_nt_json.returncode == 1, (val, r_nt_json)
+    d_nt = json.loads(r_nt_json.stdout)
+    assert d_nt["ready"] is False and d_nt["exit_code"] == 1, d_nt
+    assert d_nt["tools"]["timeout"] == {"available": False, "path": None}, d_nt["tools"]
+    assert d_nt["daily_timer_plan"]["status"] == "warn", d_nt["daily_timer_plan"]
+    assert d_nt["daily_timer_plan"]["problems"] == ["action-timeout requires timeout"], d_nt["daily_timer_plan"]
+    assert any("action-timeout requires timeout" in w for w in d_nt["warnings"]), d_nt["warnings"]
+
+# 4. timeout hidden + invalid action-timeout reports only invalid action-timeout.
+env_path.write_text("LINUX_CLEANER_ACTION_TIMEOUT=30s\n", encoding="utf-8")
+d_bad_t = json.loads(run_doc("--json", with_timeout=False, with_flock=True).stdout)
+assert d_bad_t["daily_timer_plan"]["problems"] == ["invalid action-timeout"], d_bad_t
+
+# 5. timeout hidden + positive action-timeout in monitor.env: --doctor --strict exits 1 naming the problem.
+env_path.unlink()
+mon_path.write_text("LINUX_CLEANER_ACTION_TIMEOUT=1800\n", encoding="utf-8")
+r_mon_t_txt = run_doc("--strict", with_timeout=False, with_flock=True)
+assert r_mon_t_txt.returncode == 1, r_mon_t_txt
+assert "WARN: monitor env:" in r_mon_t_txt.stdout and "action-timeout requires timeout" in r_mon_t_txt.stdout, r_mon_t_txt.stdout
+d_mon_t = json.loads(run_doc("--strict", "--json", with_timeout=False, with_flock=True).stdout)
+assert d_mon_t["ready"] is False and d_mon_t["monitor_env"]["status"] == "warn", d_mon_t
+assert d_mon_t["monitor_env"]["problems"] == ["action-timeout requires timeout"], d_mon_t
+mon_path.unlink()
+
+# 6. flock hidden + zero lock-wait does not add lock-wait requires flock.
+env_path.write_text("LINUX_CLEANER_LOCK_WAIT=000\n", encoding="utf-8")
+d_zero_f = json.loads(run_doc("--json", with_timeout=True, with_flock=False).stdout)
+assert d_zero_f["tools"]["flock"] == {"available": False, "path": None}, d_zero_f["tools"]
+assert d_zero_f["daily_timer_plan"]["status"] == "ok" and d_zero_f["daily_timer_plan"]["problems"] == [], d_zero_f
+
+# 7. flock hidden + positive lock-wait in timer env: --doctor --strict exits 1 naming the problem.
+for val in ("5", "005"):
+    env_path.write_text(f"LINUX_CLEANER_LOCK_WAIT={val}\n", encoding="utf-8")
+    r_nf_txt = run_doc("--strict", with_timeout=True, with_flock=False)
+    assert r_nf_txt.returncode == 1, (val, r_nf_txt)
+    assert "; lock-wait requires flock" in r_nf_txt.stdout, r_nf_txt.stdout
+    r_nf_json = run_doc("--strict", "--json", with_timeout=True, with_flock=False)
+    assert r_nf_json.returncode == 1, (val, r_nf_json)
+    d_nf = json.loads(r_nf_json.stdout)
+    assert d_nf["ready"] is False and d_nf["exit_code"] == 1, d_nf
+    assert d_nf["tools"]["flock"] == {"available": False, "path": None}, d_nf["tools"]
+    assert d_nf["daily_timer_plan"]["status"] == "warn", d_nf["daily_timer_plan"]
+    assert d_nf["daily_timer_plan"]["problems"] == ["lock-wait requires flock"], d_nf["daily_timer_plan"]
+    assert any("lock-wait requires flock" in w for w in d_nf["warnings"]), d_nf["warnings"]
+
+# 8. flock hidden + invalid lock-wait reports only invalid lock-wait.
+env_path.write_text("LINUX_CLEANER_LOCK_WAIT=2147483648\n", encoding="utf-8")
+d_bad_f = json.loads(run_doc("--json", with_timeout=True, with_flock=False).stdout)
+assert d_bad_f["daily_timer_plan"]["problems"] == ["invalid lock-wait"], d_bad_f
+
+# 9. flock hidden + positive lock-wait in monitor.env: --doctor --strict exits 1 naming the problem.
+env_path.unlink()
+mon_path.write_text("LINUX_CLEANER_LOCK_WAIT=5\n", encoding="utf-8")
+r_mon_f_txt = run_doc("--strict", with_timeout=True, with_flock=False)
+assert r_mon_f_txt.returncode == 1, r_mon_f_txt
+assert "WARN: monitor env:" in r_mon_f_txt.stdout and "lock-wait requires flock" in r_mon_f_txt.stdout, r_mon_f_txt.stdout
+d_mon_f = json.loads(run_doc("--strict", "--json", with_timeout=True, with_flock=False).stdout)
+assert d_mon_f["ready"] is False and d_mon_f["monitor_env"]["status"] == "warn", d_mon_f
+assert d_mon_f["monitor_env"]["problems"] == ["lock-wait requires flock"], d_mon_f
+PY
+  echo -e "${RED}FAIL: --doctor did not probe timeout(1) or flag missing timeout/flock for scheduler env settings.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --doctor probes timeout(1) and flags scheduler env positive action-timeout/lock-wait lacking timeout/flock.${NC}"
 
 # U-183: --strict fails with exit 1 (and JSON ready: false, exit_code: 1) whenever --doctor emits any warning.
 echo -e "\n${BOLD}Test Case: Doctor Strict Mode${NC}"

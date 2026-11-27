@@ -1027,6 +1027,7 @@ checkout, or explicit;
 non-interactive
 .BR "sudo \-n" ;
 .BR notify\-send ;
+.BR timeout ;
 .B "systemctl \-\-user is\-enabled"
 for the clean, retention, and monitor timers; the last cleanup outcome; a WARN when the enabled clean
 timer's env file sets LINUX_CLEANER_TRASH (or its configuration file quarantines rows via
@@ -1112,10 +1113,14 @@ when LINUX_CLEANER_MIN_INTERVAL is not an integer from 0 to 9223372036854775807;
 when LINUX_CLEANER_MIN_AGE is not a non-negative integer;
 .B "; invalid action-timeout"
 when LINUX_CLEANER_ACTION_TIMEOUT is not a non-negative integer;
+.B "; action-timeout requires timeout"
+when LINUX_CLEANER_ACTION_TIMEOUT is a positive integer and timeout(1) is not found on PATH;
 .B "; invalid max-duration"
 when LINUX_CLEANER_MAX_DURATION is not a non-negative integer;
 .B "; invalid lock-wait"
 when LINUX_CLEANER_LOCK_WAIT is not an integer from 0 to 2147483647;
+.B "; lock-wait requires flock"
+when LINUX_CLEANER_LOCK_WAIT is a positive integer and flock(1) is not found on PATH;
 .B "; log-max-size without log"
 when LINUX_CLEANER_LOG_MAX_SIZE is set without LINUX_CLEANER_LOG;
 .B "; invalid log-max-size"

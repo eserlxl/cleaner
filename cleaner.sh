@@ -6958,13 +6958,16 @@ run_check_config() {
 }
 
 # Collect startup-fatal and env-audit scheduler problems from an associative array
-# of LINUX_CLEANER_* variables (already trimmed/unquoted by read_systemd_env_file)
-# and an optional array of unknown LINUX_CLEANER_* keys into _out_problems.
+# of LINUX_CLEANER_* variables (already trimmed/unquoted by read_systemd_env_file),
+# an optional array of unknown LINUX_CLEANER_* keys, and the probed timeout/flock
+# availability booleans into _out_problems.
 # Shared by daily_timer_plan and monitor.env in run_doctor.
 _collect_scheduler_env_problems() {
   local -n _sched_vars="$1"
   local _cfg_base="$2"
   local -n _out_problems="$3"
+  local _timeout_avail="${5:-true}"
+  local _flock_avail="${6:-true}"
 
   local _risk="${_sched_vars[LINUX_CLEANER_RISK]:-}"
   local _cfg="${_sched_vars[LINUX_CLEANER_CONFIG]:-}"
@@ -7093,14 +7096,22 @@ _collect_scheduler_env_problems() {
   if [[ -n "$_min_age" && ! "$_min_age" =~ ^[0123456789]+$ ]]; then
     _out_problems+=("invalid min-age")
   fi
-  if [[ -n "$_action_timeout" && ! "$_action_timeout" =~ ^[0123456789]+$ ]]; then
-    _out_problems+=("invalid action-timeout")
+  if [[ -n "$_action_timeout" ]]; then
+    if [[ ! "$_action_timeout" =~ ^[0123456789]+$ ]]; then
+      _out_problems+=("invalid action-timeout")
+    elif [[ "$_timeout_avail" != true && -n "${_action_timeout#"${_action_timeout%%[!0]*}"}" ]]; then
+      _out_problems+=("action-timeout requires timeout")
+    fi
   fi
   if [[ -n "$_max_duration" && ! "$_max_duration" =~ ^[0123456789]+$ ]]; then
     _out_problems+=("invalid max-duration")
   fi
-  if [[ -n "$_lock_wait" ]] && ! is_valid_lock_wait "$_lock_wait"; then
-    _out_problems+=("invalid lock-wait")
+  if [[ -n "$_lock_wait" ]]; then
+    if ! is_valid_lock_wait "$_lock_wait"; then
+      _out_problems+=("invalid lock-wait")
+    elif [[ "$_flock_avail" != true && -n "${_lock_wait#"${_lock_wait%%[!0]*}"}" ]]; then
+      _out_problems+=("lock-wait requires flock")
+    fi
   fi
   if [[ -n "$_log_max_size" ]]; then
     if [[ -z "$_log" ]]; then
@@ -7147,6 +7158,7 @@ run_doctor() {
   local gnu_ok=true gnu_detail="GNU userland available (du -sb, stat -c, find -print0/-quit, realpath)"
   local pgrep_avail=false pgrep_path="" flock_avail=false flock_path=""
   local git_avail=false git_path="" notify_avail=false notify_path=""
+  local timeout_avail=false timeout_path=""
   local sudo_avail=false
 
   set_default_config_candidates || return 1
@@ -7243,6 +7255,14 @@ run_doctor() {
     [[ "$JSON_OUTPUT" == true ]] || printf 'OK: notify-send: %s\n' "$bin_path"
   else
     [[ "$JSON_OUTPUT" == true ]] || printf 'INFO: notify-send: not found (--notify unavailable)\n'
+  fi
+
+  if bin_path=$(command -v timeout 2>/dev/null); then
+    timeout_avail=true
+    timeout_path="$bin_path"
+    [[ "$JSON_OUTPUT" == true ]] || printf 'OK: timeout: %s\n' "$bin_path"
+  else
+    [[ "$JSON_OUTPUT" == true ]] || printf 'INFO: timeout: not found (--action-timeout unavailable)\n'
   fi
 
   local clean_timer="unavailable" retention_timer="unavailable" monitor_timer="unavailable" t_unit t_state
@@ -7379,7 +7399,7 @@ run_doctor() {
     [[ -n "$env_max_size" ]] && plan_max_size=" max-size=$env_max_size"
     [[ -n "$env_keep_latest" ]] && plan_keep_latest=" keep-latest=$env_keep_latest"
     [[ -n "$env_config" ]] && plan_config=" config=$env_config"
-    _collect_scheduler_env_problems doc_timer_vars "$HOME" plan_problem_list doc_timer_unknown
+    _collect_scheduler_env_problems doc_timer_vars "$HOME" plan_problem_list doc_timer_unknown "$timeout_avail" "$flock_avail"
     for plan_prob in "${plan_problem_list[@]}"; do
       plan_level=WARN
       plan_problems+="; $plan_prob"
@@ -7395,7 +7415,7 @@ run_doctor() {
     mon_readable=true
     mon_status="ok"
     read_systemd_env_file "$monitor_env" doc_mon_vars doc_mon_unknown
-    _collect_scheduler_env_problems doc_mon_vars "$HOME" mon_problems doc_mon_unknown
+    _collect_scheduler_env_problems doc_mon_vars "$HOME" mon_problems doc_mon_unknown "$timeout_avail" "$flock_avail"
     local mon_other_problems=""
     for mon_prob in "${mon_problems[@]}"; do
       case "$mon_prob" in
@@ -7485,11 +7505,12 @@ run_doctor() {
       "$(_json_str_or_null "$cfg_has_err" "$cfg_err")"
     printf '"gnu_userland":{"ok":%s,"detail":"%s"},' \
       "$gnu_ok" "$(json_escape "$gnu_detail")"
-    printf '"tools":{"pgrep":{"available":%s,"path":%s},"flock":{"available":%s,"path":%s},"git":{"available":%s,"path":%s},"notify_send":{"available":%s,"path":%s}},' \
+    printf '"tools":{"pgrep":{"available":%s,"path":%s},"flock":{"available":%s,"path":%s},"git":{"available":%s,"path":%s},"notify_send":{"available":%s,"path":%s},"timeout":{"available":%s,"path":%s}},' \
       "$pgrep_avail" "$(_json_str_or_null "$pgrep_avail" "$pgrep_path")" \
       "$flock_avail" "$(_json_str_or_null "$flock_avail" "$flock_path")" \
       "$git_avail" "$(_json_str_or_null "$git_avail" "$git_path")" \
-      "$notify_avail" "$(_json_str_or_null "$notify_avail" "$notify_path")"
+      "$notify_avail" "$(_json_str_or_null "$notify_avail" "$notify_path")" \
+      "$timeout_avail" "$(_json_str_or_null "$timeout_avail" "$timeout_path")"
     printf '"sudo_non_interactive":{"available":%s},' "$sudo_avail"
     printf '"timers":{"clean":"%s","retention":"%s","monitor":"%s"},' \
       "$(json_escape "$clean_timer")" "$(json_escape "$retention_timer")" "$(json_escape "$monitor_timer")"
