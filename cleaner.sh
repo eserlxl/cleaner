@@ -8195,7 +8195,11 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
 
         git_tracked_count=0
         git_tracked_status=0
-        if [[ "$root_unavailable" != true && -e "$path" && -r "$path" && ( ! -d "$path" || -x "$path" ) ]]; then
+        # The .git name refusal needs no read access: an unreadable .git must not
+        # bypass it and be removed through sudo.
+        if [[ "$root_unavailable" != true && "/${path%/}/" == */.git/* ]] && path_present "$use_sudo" "$path"; then
+          git_tracked_status=2
+        elif [[ "$root_unavailable" != true && -e "$path" && -r "$path" && ( ! -d "$path" || -x "$path" ) ]]; then
           git_tracked_count=$(count_git_tracked "$path") || git_tracked_status=$?
         fi
         if [[ "$root_unavailable" == true ]]; then

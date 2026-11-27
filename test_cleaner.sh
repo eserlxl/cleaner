@@ -13434,6 +13434,18 @@ if [[ ! -d "$grm/repo/.git/objects" ]] || ! grep -q 'is git repository metadata'
   cat "$TEST_ENV_DIR/grm_nogit.log"
   exit 1
 fi
+# Nor may an unreadable .git skip the name check and fall to the sudo path.
+mkdir -p "$grm/locked/.git/objects"
+chmod 000 "$grm/locked/.git"
+printf 'safe|G Locked|%s/locked/.git|g|0||\n' "$grm" > "$TEST_ENV_DIR/grm_locked.conf"
+grm_locked_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/grm_locked.conf" --dry-run --no-sudo --exit-code </dev/null >"$TEST_ENV_DIR/grm_locked.log" 2>&1 || grm_locked_ec=$?
+chmod 755 "$grm/locked/.git"
+if [[ "$grm_locked_ec" -ne 0 ]] || ! grep -q 'is git repository metadata' "$TEST_ENV_DIR/grm_locked.log"; then
+  echo -e "${RED}FAIL: an unreadable .git was not refused as git repository metadata (ec=$grm_locked_ec).${NC}"
+  cat "$TEST_ENV_DIR/grm_locked.log"
+  exit 1
+fi
 echo -e "${GREEN}PASS: .git directories, paths inside them and bare repositories are refused, with or without git.${NC}"
 
 # The symlink refusal looks past trailing "." and "..": "link/." is the link's target
