@@ -13327,6 +13327,23 @@ if [[ "$ee_ec" -ne 0 || -e "$MOCK_HOME/.cache/empty_ex" ]]; then
 fi
 echo -e "${GREEN}PASS: an --exclude list of only separators cleans the target like no --exclude.${NC}"
 
+# A trailing slash on XDG_CONFIG_HOME must not let --init-config follow a symlinked
+# parent that the same path without the slash is refused for.
+echo -e "\n${BOLD}Test Case: Init Config Refuses A Symlinked XDG Parent With Trailing Slash${NC}"
+setup_mock_env
+icx_real="$TEST_ENV_DIR/icx_real"
+mkdir -p "$icx_real"
+ln -sfn "$icx_real" "$TEST_ENV_DIR/icx_link"
+icx_ec=0
+HOME="$MOCK_HOME" XDG_CONFIG_HOME="$TEST_ENV_DIR/icx_link/" "$CLEANER_SH" --init-config -c "$SCRIPT_DIR/cleaner.conf" </dev/null >"$TEST_ENV_DIR/icx.log" 2>&1 || icx_ec=$?
+if [[ "$icx_ec" -ne 1 || -e "$icx_real/linux-cleaner" ]] || ! grep -q 'is a symlink' "$TEST_ENV_DIR/icx.log"; then
+  echo -e "${RED}FAIL: --init-config followed a symlinked XDG_CONFIG_HOME given with a trailing slash (ec=$icx_ec).${NC}"
+  cat "$TEST_ENV_DIR/icx.log"; ls -la "$icx_real"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --init-config refuses a symlinked XDG_CONFIG_HOME even with a trailing slash.${NC}"
+
+
 
 
 # 2. Missing binary skips its row cleanly (no failure, exits 0, no sudo calls).

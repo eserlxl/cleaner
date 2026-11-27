@@ -1847,6 +1847,8 @@ init_user_config() {
   local xdg_parent dest_dir dest src="" candidate tmp inc_src="" inc_trimmed="" inc_exp=""
   xdg_parent=$(_xdg_dir XDG_CONFIG_HOME "$HOME/.config" && printf '.') || return 1
   xdg_parent=${xdg_parent%.}
+  # A trailing slash would make the symlink checks on this parent follow the link.
+  while [[ "$xdg_parent" == ?*/ ]]; do xdg_parent=${xdg_parent%/}; done
   dest_dir="$xdg_parent/linux-cleaner"
   dest="$dest_dir/cleaner.conf"
 
@@ -4033,7 +4035,7 @@ quarantine_size_bytes() {
   local output size
   if output=$(du -sb -- "$1" 2>/dev/null); then
     size=${output%%[[:space:]]*}
-    if [[ "$size" =~ ^(0|[123456789][[:digit:]]*)$ ]]; then
+    if [[ "$size" =~ ^([[:digit:]]+)$ ]]; then
       printf '%s\n' "$size"
       return 0
     fi
@@ -6198,7 +6200,7 @@ show_last_report() {
         "Accounted bytes:"*)
           quarantined_bytes=null
           permanent_bytes=null
-          if [[ "$line" =~ ^Accounted\ bytes:\ quarantined=(0|[123456789][[:digit:]]*)\ permanent=(0|[123456789][[:digit:]]*)$ ]]; then
+          if [[ "$line" =~ ^Accounted\ bytes:\ quarantined=([[:digit:]]+)\ permanent=([[:digit:]]+)$ ]]; then
             quarantined_bytes="${BASH_REMATCH[1]}"
             permanent_bytes="${BASH_REMATCH[2]}"
           fi
@@ -6524,7 +6526,7 @@ write_cleanup_metrics() {
         fi
         ;;
       "Accounted bytes:"*)
-        if [[ "$line" =~ ^Accounted\ bytes:\ quarantined=(0|[123456789][[:digit:]]*)\ permanent=(0|[123456789][[:digit:]]*)$ ]]; then
+        if [[ "$line" =~ ^Accounted\ bytes:\ quarantined=([[:digit:]]+)\ permanent=([[:digit:]]+)$ ]]; then
           quarantined_bytes="${BASH_REMATCH[1]}"
           permanent_bytes="${BASH_REMATCH[2]}"
         fi
