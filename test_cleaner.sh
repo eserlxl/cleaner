@@ -64,6 +64,10 @@ setup_mock_env() {
 # -x matches the whole process name as a regular expression, like the real pgrep.
 # The mocked binary is "mock_running_proc", but the kernel stores only its first 15
 # characters, and real pgrep refuses a plain -x pattern longer than that.
+# "-x -- NAME" is the same as "-x NAME": drop the end-of-options marker.
+if [[ "$1" == "-x" && "${2:-}" == "--" ]]; then
+  set -- "$1" "${@:3}"
+fi
 if [[ "$1" == "-x" && ${#2} -gt 15 && "$2" =~ ^[[:alnum:]._-]+$ ]]; then
   echo "pgrep: pattern that searches for process name longer than 15 characters will result in zero matches" >&2
   exit 1
@@ -8825,7 +8829,7 @@ with tempfile.TemporaryDirectory(prefix="cleaner-only-path-", dir="/tmp") as dir
         (bindir / command).write_text(forbidden)
     for command in ("du", "pgrep", "df", "sudo", "rm", "mv", "flock"):
         (invbin / command).write_text(forbidden)
-    (bindir / "pgrep").write_text('#!/bin/sh\n[ "$2" = scope_blocked ]\n')
+    (bindir / "pgrep").write_text('#!/bin/sh\n[ "$2" = scope_blocked ] || [ "$3" = scope_blocked ]\n')
     realpath = shutil.which("realpath")
     (bindir / "realpath").write_text('#!/bin/bash\nif [[ "$1" == -e && "${!#}" == "${SCOPE_FAIL_RESOLVE:-}" ]]; then exit 23; fi\nexec "' + realpath + '" "$@"\n')
     for path in list(bindir.iterdir()) + list(invbin.iterdir()):
@@ -10713,6 +10717,7 @@ fi
 cp "$TEST_ENV_DIR/bin/pgrep" "$TEST_ENV_DIR/pgrep.default"
 cat > "$TEST_ENV_DIR/bin/pgrep" <<'PGREP_TOKEN'
 #!/usr/bin/env bash
+[[ "${1:-}" == "-x" && "${2:-}" == "--" ]] && set -- "$1" "${@:3}"
 # Record the pattern this stub actually searched for.
 record_pattern() {
   printf '%s\n' "$1" >> "$TEST_ENV_DIR/pgrep_patterns"
@@ -13079,6 +13084,7 @@ setup_mock_env
 mkdir -p "$MOCK_HOME/.cache/uv" "$MOCK_HOME/.local/share/pnpm/store" "$MOCK_HOME/.cache/huggingface/hub"
 cat > "$TEST_ENV_DIR/bin/pgrep" <<'PGREP_UV'
 #!/usr/bin/env bash
+[[ "${1:-}" == "-x" && "${2:-}" == "--" ]] && set -- "$1" "${@:3}"
 if [[ "$1" == "-x" && "$2" == "uv" ]]; then
   exit 0
 fi
@@ -13202,6 +13208,7 @@ printf '%s\n' "$shipped_nix_row" > "$TEST_ENV_DIR/shipped_nix_daemon.conf"
 
 cat > "$TEST_ENV_DIR/bin/pgrep" <<'PGREP_DAEMON'
 #!/usr/bin/env bash
+[[ "${1:-}" == "-x" && "${2:-}" == "--" ]] && set -- "$1" "${@:3}"
 if [[ "$1" == "-x" && "$2" == "nix-daemon" ]]; then
   exit 0
 fi
@@ -13237,6 +13244,7 @@ echo -e "${GREEN}PASS: uncommented Nix row runs while nix-daemon is active.${NC}
 for active_proc in nix-store nix-build; do
   cat > "$TEST_ENV_DIR/bin/pgrep" <<PGREP_BLOCK
 #!/usr/bin/env bash
+[[ "\${1:-}" == "-x" && "\${2:-}" == "--" ]] && set -- "\$1" "\${@:3}"
 if [[ "\$1" == "-x" && "\$2" == "$active_proc" ]]; then
   exit 0
 fi
@@ -13510,6 +13518,7 @@ fi
 # Active flatpak process blocks execution cleanly.
 cat > "$TEST_ENV_DIR/bin/pgrep" <<'PGREP_FLATPAK'
 #!/usr/bin/env bash
+[[ "${1:-}" == "-x" && "${2:-}" == "--" ]] && set -- "$1" "${@:3}"
 if [[ "${1:-}" == "-x" && "${2:-}" == "flatpak" ]]; then
   exit 0
 fi
