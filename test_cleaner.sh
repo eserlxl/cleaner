@@ -13436,6 +13436,22 @@ if [[ ! -f "$sdc/victim/sub/f" ]] || [[ "$(grep -c '\[SYMLINK\]' "$TEST_ENV_DIR/
 fi
 echo -e "${GREEN}PASS: link/. and link/.. are refused like the symlink itself.${NC}"
 
+# The operation log is created and written through its resolved path, so a ".."
+# in the literal path cannot create a directory outside HOME.
+echo -e "\n${BOLD}Test Case: Log Path Creates Nothing Outside HOME${NC}"
+setup_mock_env
+mkdir -p "$MOCK_HOME/.cache/logp_t"
+printf 'x\n' > "$MOCK_HOME/.cache/logp_t/f"
+printf 'safe|LogP|%s/.cache/logp_t|log path|0||\n' "$MOCK_HOME" > "$TEST_ENV_DIR/logp.conf"
+logp_out="$TEST_ENV_DIR/logp_outside"
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/logp.conf" --force \
+  --log "$logp_out/../mock_home/logp.log" </dev/null >/dev/null 2>&1 || true
+if [[ -e "$logp_out" || ! -s "$MOCK_HOME/logp.log" ]]; then
+  echo -e "${RED}FAIL: --log created a directory outside HOME or wrote no log.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --log creates nothing outside HOME and still writes the resolved log.${NC}"
+
 
 
 

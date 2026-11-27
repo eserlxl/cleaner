@@ -3351,11 +3351,11 @@ log_operation() {
   local message="$1"
   local target="${LOG_FILE:-}"
   [[ -z "$target" ]] && target="$HOME/.cache/linux-cleaner/operations.log"
-  local literal_dir resolved_target resolved_home
+  local resolved_target resolved_home
   # Canonicalize the FULL target (not just its parent) so a symlinked leaf that
   # resolves outside $HOME is refused, not silently followed by the append.
   # HOME is canonicalized too: a symlinked HOME must not disable a log inside it.
-  if ! resolved_target=$(canonicalize_physical "$target") || ! literal_dir=$(dirname -- "$target") \
+  if ! resolved_target=$(canonicalize_physical "$target") \
      || ! resolved_home=$(canonicalize_physical "$HOME"); then
     echo "Warning: could not resolve log path; logging disabled." >&2
     LOG_ENABLED=false
@@ -3387,7 +3387,9 @@ log_operation() {
       fi
     fi
   fi
-  if ! { mkdir -p "$literal_dir" && printf '%s\n' "$message" >> "$target"; } 2>/dev/null; then
+  # Create and append through the resolved path: the literal one may climb out of
+  # HOME through ".." components that only canonicalization removed.
+  if ! { mkdir -p -- "${resolved_target%/*}" && printf '%s\n' "$message" >> "$resolved_target"; } 2>/dev/null; then
     echo -e "  [${YELLOW:-}LOG${NC:-}] Warning: could not write to log '$target'." >&2
   fi
 }
