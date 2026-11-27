@@ -60,7 +60,7 @@ Options:
   --check-config             Validate the configuration file (supports --json) and exit (no disk analysis).
   --init-config              Copy the active config to your user config path (never overwrites).
   --overlay                  With --init-config: write a minimal include| overlay layered over the active config.
-  --init-env                 Copy the shipped systemd timer env template to ~/.config/linux-cleaner/env (add --trash for 30d quarantine, --risk, --min-free, --no-sudo, --notify, --skip-actions, --trash-keep-days, --trash-max-size, --trash-keep-latest to set those keys; never overwrites).
+  --init-env                 Copy the shipped systemd timer env template to ~/.config/linux-cleaner/env (add --trash for 30d quarantine, --risk, --min-free, --min-interval, --no-sudo, --notify, --skip-actions, --trash-keep-days, --trash-max-size, --trash-keep-latest to set those keys; never overwrites).
   --doctor                   Check the runtime environment a cleanup depends on (read-only; supports --json) and exit.
   --strict                   With --doctor: exit 1 if any diagnostic warning is present.
   --restore SESSION          Restore files from quarantine session (latest or timestamp); --dry-run previews.
@@ -84,6 +84,7 @@ Options:
   --max-reclaim SIZE         With cleanup: skip the run when the planned reclaim exceeds SIZE (e.g. 5G, 20G; env: LINUX_CLEANER_MAX_RECLAIM).
   --min-free SIZE            With cleanup: skip the run when the selected filesystem (default: HOME) has at least SIZE free (e.g. 10G).
   --min-free-path PATH       Measure PATH's filesystem for --min-free; requires an absolute existing path and --min-free.
+  --min-interval SECONDS     With cleanup: skip the run when a successful cleanup completed within SECONDS seconds (0 disables; env: LINUX_CLEANER_MIN_INTERVAL).
   --min-age DAYS             With cleanup: raise every ordinary target's age threshold to at least DAYS days; skips action:* rows (env: LINUX_CLEANER_MIN_AGE).
   --action-timeout SECONDS   With cleanup: stop each action:* command after SECONDS seconds and count it failed (0: no limit; env: LINUX_CLEANER_ACTION_TIMEOUT).
   --trash-keep-days DAYS     With cleanup: purge quarantine sessions older than DAYS days after cleaning.
@@ -176,6 +177,8 @@ MIN_FREE_BYTES=0
 MIN_FREE_PATH=""
 MIN_FREE_CLI=false
 MIN_FREE_PATH_CLI=false
+MIN_INTERVAL=""
+MIN_INTERVAL_CLI=false
 MIN_AGE_OVERRIDE=""
 ACTION_TIMEOUT=""
 TRASH_KEEP_DAYS=""
@@ -258,6 +261,7 @@ readonly -a CLEANER_KNOWN_ENV_KEYS=(
   LINUX_CLEANER_MAX_RECLAIM
   LINUX_CLEANER_MIN_FREE
   LINUX_CLEANER_MIN_FREE_PATH
+  LINUX_CLEANER_MIN_INTERVAL
   LINUX_CLEANER_MIN_AGE
   LINUX_CLEANER_ACTION_TIMEOUT
   LINUX_CLEANER_TRASH_KEEP_DAYS
@@ -352,6 +356,9 @@ if [[ -n "${LINUX_CLEANER_MIN_FREE:-}" ]]; then
 fi
 if [[ -n "${LINUX_CLEANER_MIN_FREE_PATH:-}" ]]; then
   MIN_FREE_PATH="$LINUX_CLEANER_MIN_FREE_PATH"
+fi
+if [[ -n "${LINUX_CLEANER_MIN_INTERVAL:-}" ]]; then
+  MIN_INTERVAL="$LINUX_CLEANER_MIN_INTERVAL"
 fi
 if [[ -n "${LINUX_CLEANER_MIN_AGE:-}" ]]; then
   MIN_AGE_OVERRIDE="$LINUX_CLEANER_MIN_AGE"
@@ -792,6 +799,16 @@ while [[ $# -gt 0 ]]; do
       MIN_FREE_PATH_CLI=true
       shift 2
       ;;
+    --min-interval)
+      if [[ -z "${2:-}" ]]; then
+        echo -e "${RED}Error: --min-interval requires a seconds argument.${NC}" >&2
+        exit 1
+      fi
+      require_non_option_value "$1" "$2"
+      MIN_INTERVAL="$2"
+      MIN_INTERVAL_CLI=true
+      shift 2
+      ;;
     --min-age)
       if [[ -z "${2:-}" ]]; then
         echo -e "${RED}Error: --min-age requires a day count argument.${NC}" >&2
@@ -939,7 +956,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 # --init-env scaffolds only what its own flags ask for: an inherited LINUX_CLEANER_RISK,
-# _MIN_FREE, _MIN_FREE_PATH, _NO_SUDO, _NOTIFY, _SKIP_ACTIONS or _TRASH_* mirror neither
+# _MIN_FREE, _MIN_FREE_PATH, _MIN_INTERVAL, _NO_SUDO, _NOTIFY, _SKIP_ACTIONS or _TRASH_* mirror neither
 # changes the written file nor fails the scaffold (other cleanup-only mirrors keep the
 # documented mode mutex). (An inherited
 # LINUX_CLEANER_RISK or LINUX_CLEANER_SKIP_ACTIONS needs no reset: init_timer_env reads
@@ -947,6 +964,7 @@ done
 if [[ "$INIT_ENV" == true ]]; then
   [[ "$MIN_FREE_CLI" == true ]] || MIN_FREE=""
   [[ "$MIN_FREE_PATH_CLI" == true ]] || MIN_FREE_PATH=""
+  [[ "$MIN_INTERVAL_CLI" == true ]] || MIN_INTERVAL=""
   [[ "$TRASH_KEEP_DAYS_CLI" == true ]] || TRASH_KEEP_DAYS=""
   [[ "$TRASH_MAX_SIZE_CLI" == true ]] || TRASH_MAX_SIZE=""
   [[ "$TRASH_KEEP_LATEST_CLI" == true ]] || TRASH_KEEP_LATEST=""
@@ -988,6 +1006,19 @@ is_valid_lock_wait() {
   val=${val:-0}
   # Decimal text fits in signed 64-bit once length <= 10.
   [[ ${#val} -le 10 ]] && (( 10#$val <= 2147483647 ))
+}
+
+is_valid_min_interval() {
+  local val="$1"
+  [[ "$val" =~ ^[0123456789]+$ ]] || return 1
+  val=${val#"${val%%[!0]*}"}
+  val=${val:-0}
+  # Compare decimal text before arithmetic to refuse 64-bit overflow.
+  # shellcheck disable=SC2071
+  if [[ ${#val} -gt 19 || ( ${#val} -eq 19 && "$val" > 9223372036854775807 ) ]]; then
+    return 1
+  fi
+  return 0
 }
 
 # Validate only the effective value, so CLI can replace malformed inherited input.
@@ -1105,6 +1136,15 @@ if [[ -n "$MIN_FREE_PATH" ]]; then
   fi
 fi
 
+if [[ -n "$MIN_INTERVAL" ]]; then
+  if ! is_valid_min_interval "$MIN_INTERVAL"; then
+    echo -e "${RED}Error: --min-interval expects an integer from 0 to 9223372036854775807 seconds, got '${MIN_INTERVAL}'.${NC}" >&2
+    exit 1
+  fi
+  MIN_INTERVAL=${MIN_INTERVAL#"${MIN_INTERVAL%%[!0]*}"}
+  MIN_INTERVAL=${MIN_INTERVAL:-0}
+fi
+
 if [[ -n "$MIN_AGE_OVERRIDE" ]]; then
   if [[ ! "$MIN_AGE_OVERRIDE" =~ ^[[:digit:]]+$ ]]; then
     echo -e "${RED}Error: --min-age expects a non-negative integer day count, got '${MIN_AGE_OVERRIDE}'.${NC}" >&2
@@ -1171,9 +1211,9 @@ if [[ -n "$HOLD_TARGET" || -n "$RELEASE_TARGET" ]]; then
   hold_flag=--hold-session hold_other=--release-session
   [[ -n "$HOLD_TARGET" ]] || { hold_flag=--release-session; hold_other=--hold-session; }
   if [[ ( -n "$HOLD_TARGET" && -n "$RELEASE_TARGET" ) || -n "$RESTORE_TARGET" || -n "$PURGE_TARGET" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true \
-        || "$EXCLUDE_FROM_CLI" == true || "$SKIP_ACTIONS_CLI" == true || "$NO_SUDO_CLI" == true || "$RETRY_FAILED" == true || -n "$ONLY_TARGET" || -n "$ONLY_TARGET_EXACT" || -n "$EXCLUDE_TARGET" || -n "$EXCLUDE_TARGET_EXACT" || -n "$ONLY_PATH" || -n "$EXCLUDE_PATH" || -n "$MIN_RECLAIM" || -n "$MAX_RECLAIM" || -n "$MIN_FREE" || -n "$MIN_FREE_PATH" || -n "$MIN_AGE_OVERRIDE" || -n "$ACTION_TIMEOUT" || -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" || -n "$TRASH_KEEP_LATEST" \
+        || "$EXCLUDE_FROM_CLI" == true || "$SKIP_ACTIONS_CLI" == true || "$NO_SUDO_CLI" == true || "$RETRY_FAILED" == true || -n "$ONLY_TARGET" || -n "$ONLY_TARGET_EXACT" || -n "$EXCLUDE_TARGET" || -n "$EXCLUDE_TARGET_EXACT" || -n "$ONLY_PATH" || -n "$EXCLUDE_PATH" || -n "$MIN_RECLAIM" || -n "$MAX_RECLAIM" || -n "$MIN_FREE" || -n "$MIN_FREE_PATH" || -n "$MIN_INTERVAL" || -n "$MIN_AGE_OVERRIDE" || -n "$ACTION_TIMEOUT" || -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" || -n "$TRASH_KEEP_LATEST" \
         || "$NOTIFY_CLI" == true || "$FAIL_FAST_CLI" == true || "$SHOW_MATCHES" == true || "$EXIT_CODE" == true || "$DRY_RUN_EXPLICIT" == true || "$CLEAN_EXPLICIT" == true || "$INTERACTIVE" == true || "$JSON_OUTPUT" == true ]]; then
-    echo -e "${RED}Error: ${hold_flag} cannot be combined with ${hold_other}, --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, --doctor, --exclude-from, --skip-actions, --no-sudo, --only-target, --only-target-exact, --retry-failed, --exclude-target, --exclude-target-exact, --only-path, --exclude-path, --min-reclaim, --max-reclaim, --min-free, --min-free-path, --min-age, --action-timeout, --trash-keep-days, --trash-max-size, --trash-keep-latest, --notify, --fail-fast, --show-matches, --exit-code, --dry-run, --clean, --interactive, or --json.${NC}" >&2
+    echo -e "${RED}Error: ${hold_flag} cannot be combined with ${hold_other}, --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, --doctor, --exclude-from, --skip-actions, --no-sudo, --only-target, --only-target-exact, --retry-failed, --exclude-target, --exclude-target-exact, --only-path, --exclude-path, --min-reclaim, --max-reclaim, --min-free, --min-free-path, --min-interval, --min-age, --action-timeout, --trash-keep-days, --trash-max-size, --trash-keep-latest, --notify, --fail-fast, --show-matches, --exit-code, --dry-run, --clean, --interactive, or --json.${NC}" >&2
     exit 1
   fi
 fi
@@ -1292,6 +1332,11 @@ if [[ -n "$MIN_FREE_PATH" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}
 fi
 if [[ -n "$MIN_FREE" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$DOCTOR" == true ) ]]; then
   echo -e "${RED}Error: --min-free applies only to cleanup runs or --init-env (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, or --doctor).${NC}" >&2
+  exit 1
+fi
+
+if [[ -n "$MIN_INTERVAL" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$DOCTOR" == true ) ]]; then
+  echo -e "${RED}Error: --min-interval applies only to cleanup runs or --init-env (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, or --doctor).${NC}" >&2
   exit 1
 fi
 
@@ -1660,7 +1705,7 @@ fi
 # Copy the shipped systemd timer environment template to ~/.config/linux-cleaner/env without overwriting.
 init_timer_env() {
   local dest_parent dest_dir dest src="" candidate tmp
-  # KEY=value settings requested by --risk, --min-free, --no-sudo, --notify, --skip-actions,
+  # KEY=value settings requested by --risk, --min-free, --min-interval, --no-sudo, --notify, --skip-actions,
   # --trash-keep-days, --trash-max-size, and --trash-keep-latest, validated before anything
   # is created; values are plain tokens (no blanks or quotes) by construction.
   local -a set_keys=() set_vals=()
@@ -1685,6 +1730,14 @@ init_timer_env() {
     fi
     set_keys+=(LINUX_CLEANER_MIN_FREE)
     set_vals+=("$MIN_FREE")
+  fi
+  if [[ "$MIN_INTERVAL_CLI" == true ]]; then
+    if ! is_valid_min_interval "$MIN_INTERVAL"; then
+      echo -e "${RED}Error: --min-interval expects an integer from 0 to 9223372036854775807 seconds, got '${MIN_INTERVAL}'.${NC}" >&2
+      return 1
+    fi
+    set_keys+=(LINUX_CLEANER_MIN_INTERVAL)
+    set_vals+=("$MIN_INTERVAL")
   fi
   if [[ "$NO_SUDO_CLI" == true ]]; then
     set_keys+=(LINUX_CLEANER_NO_SUDO)
@@ -5790,6 +5843,83 @@ show_last_report() {
   return 0
 }
 
+# Check whether a successful completed cleanup finished within MIN_INTERVAL seconds.
+# Refuses symlinked state directory or report file, and requires 0 <= now - mtime < MIN_INTERVAL
+# plus Result: cleaned=... failed=0 without Interrupted: or Retention failed: true.
+# Writes elapsed age in seconds into $1 and returns 0 when within cooldown; returns 1 otherwise.
+min_interval_cooldown_age_to() {
+  local _out_var="$1"
+  [[ -n "$MIN_INTERVAL" && "$MIN_INTERVAL" != 0 ]] || return 1
+  local state_dir report_file mtime now age
+  state_dir=$(_xdg_dir XDG_STATE_HOME "$HOME/.local/state" && printf '.') || return 1
+  state_dir="${state_dir%.}/linux-cleaner"
+  report_file="${state_dir}/last-report.txt"
+  if [[ -L "$state_dir" || -L "$report_file" || ! -f "$report_file" || ! -r "$report_file" ]]; then
+    return 1
+  fi
+  mtime=$(stat -c '%Y' -- "$report_file" 2>/dev/null) || return 1
+  now=$(date +%s 2>/dev/null) || return 1
+  if [[ ! "$mtime" =~ ^[0123456789]+$ || ! "$now" =~ ^[0123456789]+$ ]]; then
+    return 1
+  fi
+  # A future mtime (clock skew) does not suppress cleanup.
+  if (( 10#$mtime > 10#$now )); then
+    return 1
+  fi
+  age=$(( 10#$now - 10#$mtime ))
+  if (( age >= MIN_INTERVAL )); then
+    return 1
+  fi
+  local line result="" failed="" interrupted="" retention_failed=""
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    case "$line" in
+      "Result: nothing to clean")
+        result="nothing_to_clean"
+        failed=""
+        ;;
+      "Result: skipped below --min-reclaim"*)
+        result="skipped_below_min_reclaim"
+        failed=""
+        ;;
+      "Result: skipped above --max-reclaim"*)
+        result="skipped_above_max_reclaim"
+        failed=""
+        ;;
+      "Result: skipped at or above --min-free"*)
+        result="skipped_at_or_above_min_free"
+        failed=""
+        ;;
+      "Result: incomplete"*)
+        result="incomplete"
+        failed=""
+        ;;
+      "Result: cleaned="*)
+        result="completed"
+        failed=""
+        if [[ "$line" =~ ^Result:\ cleaned=([0123456789]+)\ skipped=([0123456789]+)\ failed=([0123456789]+)\ elapsed=([0123456789]+)s$ ]]; then
+          failed="${BASH_REMATCH[3]}"
+        fi
+        ;;
+      "Result: "*)
+        result="other"
+        failed=""
+        ;;
+      Interrupted:*)
+        interrupted="${line#Interrupted:}"
+        [[ -n "$interrupted" ]] || interrupted="unknown"
+        ;;
+      "Retention failed: true"|"Retention failed: false")
+        retention_failed="${line#Retention failed: }"
+        ;;
+    esac
+  done < "$report_file" 2>/dev/null || return 1
+  if [[ "$result" != completed || -z "$failed" || ! "$failed" =~ ^0+$ || -n "$interrupted" || "$retention_failed" == true ]]; then
+    return 1
+  fi
+  printf -v "$_out_var" '%s' "$age"
+  return 0
+}
+
 # Send an opt-in desktop notification summarizing the cleanup result.
 # Never fails or blocks: output and exit status are discarded, and a hanging
 # notifier is bounded to 5 seconds when timeout(1) is available.
@@ -6530,6 +6660,7 @@ _collect_scheduler_env_problems() {
   local _max_reclaim="${_sched_vars[LINUX_CLEANER_MAX_RECLAIM]:-}"
   local _min_free="${_sched_vars[LINUX_CLEANER_MIN_FREE]:-}"
   local _min_free_path="${_sched_vars[LINUX_CLEANER_MIN_FREE_PATH]:-}"
+  local _min_interval="${_sched_vars[LINUX_CLEANER_MIN_INTERVAL]:-}"
   local _min_age="${_sched_vars[LINUX_CLEANER_MIN_AGE]:-}"
   local _action_timeout="${_sched_vars[LINUX_CLEANER_ACTION_TIMEOUT]:-}"
   local _lock_wait="${_sched_vars[LINUX_CLEANER_LOCK_WAIT]:-}"
@@ -6628,6 +6759,9 @@ _collect_scheduler_env_problems() {
     if [[ "$_min_free_path" != /* || "$_min_free_path" == *$'\n'* || ! -e "$_min_free_path" ]]; then
       _out_problems+=("invalid min-free-path")
     fi
+  fi
+  if [[ -n "$_min_interval" ]] && ! is_valid_min_interval "$_min_interval"; then
+    _out_problems+=("invalid min-interval")
   fi
   if [[ -n "$_min_age" && ! "$_min_age" =~ ^[0123456789]+$ ]]; then
     _out_problems+=("invalid min-age")
@@ -7244,6 +7378,14 @@ if [[ "$RETRY_FAILED" == true && "$DRY_RUN" != true ]]; then
   load_retry_failed_targets || exit 1
 fi
 
+# A mutating run inside the --min-interval cooldown leaves before any disk analysis:
+# it reads the saved report under the lock and touches no target, report or metrics.
+min_interval_age=0
+if [[ "$DRY_RUN" != true ]] && min_interval_cooldown_age_to min_interval_age; then
+  echo "Last successful cleanup completed ${min_interval_age}s ago (within --min-interval ${MIN_INTERVAL}); nothing was cleaned."
+  exit 0
+fi
+
 # Arm failure-metrics export only after pre-lock validation, non-cleanup dispatch,
 # and mutation lock acquisition succeed on the cleanup path.
 if [[ "$DRY_RUN" == false ]]; then
@@ -7721,8 +7863,16 @@ if [[ "$MIN_FREE_BYTES" -gt 0 ]]; then
   fi
 fi
 
+min_interval_active=false
+min_interval_age=0
+if min_interval_cooldown_age_to min_interval_age; then
+  min_interval_active=true
+fi
+
 preview_would_skip=null
-if [[ -n "$MIN_RECLAIM" && "$total_reclaimable_bytes" -lt "$MIN_RECLAIM_BYTES" ]]; then
+if [[ "$min_interval_active" == true ]]; then
+  preview_would_skip='"skipped_within_min_interval"'
+elif [[ -n "$MIN_RECLAIM" && "$total_reclaimable_bytes" -lt "$MIN_RECLAIM_BYTES" ]]; then
   preview_would_skip='"skipped_below_min_reclaim"'
 elif [[ -n "$MAX_RECLAIM" && "$total_reclaimable_bytes" -gt "$MAX_RECLAIM_BYTES" ]]; then
   preview_would_skip='"skipped_above_max_reclaim"'
@@ -7747,7 +7897,9 @@ fi
 # If dry-run is specified, we stop here
 if [[ "$DRY_RUN" = true ]]; then
   status_echo "${YELLOW}Dry-run mode active. No files were modified.${NC}"
-  if [[ -n "$MIN_RECLAIM" && "$total_reclaimable_bytes" -lt "$MIN_RECLAIM_BYTES" ]]; then
+  if [[ "$min_interval_active" == true ]]; then
+    status_echo "Last successful cleanup completed ${min_interval_age}s ago (within --min-interval ${MIN_INTERVAL}): a cleanup run would skip."
+  elif [[ -n "$MIN_RECLAIM" && "$total_reclaimable_bytes" -lt "$MIN_RECLAIM_BYTES" ]]; then
     status_echo "Below --min-reclaim ${MIN_RECLAIM}: a cleanup run would skip."
   elif [[ -n "$MAX_RECLAIM" && "$total_reclaimable_bytes" -gt "$MAX_RECLAIM_BYTES" ]]; then
     status_echo "Above --max-reclaim ${MAX_RECLAIM}: a cleanup run would skip."
@@ -7773,6 +7925,7 @@ if [[ "$DRY_RUN" = true ]]; then
     [[ -n "$MAX_RECLAIM" ]] && next_args+=(--max-reclaim "$MAX_RECLAIM")
     [[ -n "$MIN_FREE" ]] && next_args+=(--min-free "$MIN_FREE")
     [[ -n "$MIN_FREE_PATH" ]] && next_args+=(--min-free-path "$MIN_FREE_PATH")
+    [[ -n "$MIN_INTERVAL" ]] && next_args+=(--min-interval "$MIN_INTERVAL")
     [[ -n "$MIN_AGE_OVERRIDE" ]] && next_args+=(--min-age "$MIN_AGE_OVERRIDE")
     [[ -n "$TRASH_KEEP_DAYS" ]] && next_args+=(--trash-keep-days "$TRASH_KEEP_DAYS")
     [[ -n "$TRASH_MAX_SIZE" ]] && next_args+=(--trash-max-size "$TRASH_MAX_SIZE")

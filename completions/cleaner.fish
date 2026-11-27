@@ -56,6 +56,7 @@ complete -c cleaner -l min-reclaim -x -d 'With cleanup: skip the run when the pl
 complete -c cleaner -l max-reclaim -x -d 'With cleanup: skip the run when the planned reclaim exceeds SIZE (e.g. 5G, 20G; env: LINUX_CLEANER_MAX_RECLAIM)'
 complete -c cleaner -l min-free -x -d 'With cleanup: skip when the selected filesystem (default HOME) has at least SIZE free (e.g. 10G)'
 complete -c cleaner -l min-free-path -r -F -d 'Measure this absolute existing path for --min-free (env: LINUX_CLEANER_MIN_FREE_PATH)'
+complete -c cleaner -l min-interval -x -d 'With cleanup: skip when a successful cleanup completed within SECONDS seconds (0 disables; env: LINUX_CLEANER_MIN_INTERVAL)'
 complete -c cleaner -l min-age -x -d "With cleanup: raise every ordinary target's age threshold to at least DAYS days; skips action:* rows (env: LINUX_CLEANER_MIN_AGE)"
 complete -c cleaner -l action-timeout -x -d 'With cleanup: stop each action:* command after SECONDS seconds and count it failed (0: no limit; env: LINUX_CLEANER_ACTION_TIMEOUT)'
 complete -c cleaner -l trash-keep-days -x -d 'With cleanup: purge quarantine sessions older than DAYS days after cleaning'

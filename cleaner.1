@@ -83,6 +83,7 @@ a non-default or environment-overridden
 .BR \-\-max\-reclaim ,
 .BR \-\-min\-free ,
 .BR \-\-min\-free\-path ,
+.BR \-\-min\-interval ,
 .BR \-\-min\-age ,
 .BR \-\-trash\-keep\-days ,
 .BR \-\-trash\-max\-size ,
@@ -278,7 +279,9 @@ or
 .B \-\-exit\-code
 In a text or JSON cleanup dry run, exit 2 when cleanup would run (JSON
 .B would_skip
-is null), or 0 when below
+is null), or 0 when within
+.BR \-\-min\-interval ,
+below
 .BR \-\-min\-reclaim ,
 above
 .BR \-\-max\-reclaim ,
@@ -383,7 +386,8 @@ and
 The top-level
 .B would_skip
 names the gate a cleanup run would stop at
-.RB ( skipped_below_min_reclaim ,
+.RB ( skipped_within_min_interval ,
+.BR skipped_below_min_reclaim ,
 .BR skipped_above_max_reclaim ,
 .BR skipped_at_or_above_min_free ,
 or
@@ -594,6 +598,7 @@ Cannot be combined with
 .BR \-\-max\-reclaim ,
 .BR \-\-min\-free ,
 .BR \-\-min\-free\-path ,
+.BR \-\-min\-interval ,
 .BR \-\-min\-age ,
 .BR \-\-action\-timeout ,
 .BR \-\-trash\-keep\-days ,
@@ -761,6 +766,7 @@ combined with
 .BR \-\-max\-reclaim ,
 .BR \-\-min\-free ,
 .BR \-\-min\-free\-path ,
+.BR \-\-min\-interval ,
 .BR \-\-min\-age ,
 .BR \-\-action\-timeout ,
 .BR \-\-trash\-keep\-days ,
@@ -822,6 +828,7 @@ ignores caller
 With
 .BR \-r / \-\-risk " " \fILEVEL\fR ,
 .BI \-\-min\-free " " SIZE ,
+.BI \-\-min\-interval " " SECONDS ,
 .BR \-\-no\-sudo ,
 and
 .BR \-\-notify ,
@@ -829,6 +836,7 @@ also sets
 .BI LINUX_CLEANER_RISK= LEVEL
 (normalized to safe, medium, or danger),
 .BI LINUX_CLEANER_MIN_FREE= SIZE ,
+.BI LINUX_CLEANER_MIN_INTERVAL= SECONDS ,
 .BR LINUX_CLEANER_NO_SUDO=1 ,
 and
 .B LINUX_CLEANER_NOTIFY=1
@@ -867,6 +875,7 @@ written (caller
 .BR LINUX_CLEANER_RISK ,
 .BR LINUX_CLEANER_MIN_FREE ,
 .BR LINUX_CLEANER_MIN_FREE_PATH ,
+.BR LINUX_CLEANER_MIN_INTERVAL ,
 .BR LINUX_CLEANER_NO_SUDO ,
 .BR LINUX_CLEANER_NOTIFY ,
 .BR LINUX_CLEANER_SKIP_ACTIONS ,
@@ -1006,6 +1015,8 @@ when LINUX_CLEANER_MIN_FREE is not a valid size;
 when LINUX_CLEANER_MIN_FREE_PATH is set without LINUX_CLEANER_MIN_FREE;
 .B "; invalid min-free-path"
 when LINUX_CLEANER_MIN_FREE_PATH is not an existing literal absolute path without line feeds;
+.B "; invalid min-interval"
+when LINUX_CLEANER_MIN_INTERVAL is not an integer from 0 to 9223372036854775807;
 .B "; invalid min-age"
 when LINUX_CLEANER_MIN_AGE is not a non-negative integer;
 .B "; invalid action-timeout"
@@ -1087,6 +1098,7 @@ emit a machine-readable JSON summary instead of plain text. Cannot be combined w
 .BR \-\-max\-reclaim ,
 .BR \-\-min\-free ,
 .BR \-\-min\-free\-path ,
+.BR \-\-min\-interval ,
 .BR \-\-min\-age ,
 .BR \-\-action\-timeout ,
 .BR \-\-trash\-keep\-days ,
@@ -1622,6 +1634,64 @@ Cannot be combined with
 or
 .BR \-\-doctor .
 .TP
+.B \-\-min\-interval \fISECONDS\fR
+Used with cleanup: skip the run when
+.I ${XDG_STATE_HOME:\-$HOME/.local/state}/linux\-cleaner/last\-report.txt
+records a completed successful cleanup
+.RB ( "Result: cleaned=... failed=0"
+without
+.B Interrupted:
+or
+.BR "Retention failed: true" )
+whose modification time satisfies
+.B "0 <= now - mtime < SECONDS"
+.RI ( SECONDS
+is a literal ASCII decimal integer from 0 to 9223372036854775807; leading zeros
+are normalized; 0 disables the gate). Refuses symlinked state directories or
+report files, ignores future modification times, and never suppresses cleanup
+after failed, interrupted, provisional incomplete, or prior skip-gate reports.
+Checked before
+.BR \-\-min\-reclaim ,
+.BR \-\-max\-reclaim ,
+.BR \-\-min\-free ,
+and nothing-to-clean. In dry-run mode, prints a skip note (JSON
+.B would_skip
+is
+.BR skipped_within_min_interval ,
+.B \-\-exit\-code
+exits 0, and
+.B LINUX_CLEANER_PREVIEW_METRICS_FILE
+writes
+.BR "linux_cleaner_preview_would_skip 1" );
+when cleanup would run,
+.B Next:
+replays
+.BR \-\-min\-interval .
+In a mutating cleanup run, prints one status line on stdout and exits 0 without
+modifying targets,
+.IR last\-report.txt
+(so its modification time keeps aging naturally), the provisional report, or
+cleanup metrics. Exits 1 on a malformed
+.IR SECONDS .
+With
+.BR \-\-init\-env ,
+writes
+.BI LINUX_CLEANER_MIN_INTERVAL= SECONDS
+into the created timer env file instead.
+Cannot be combined with
+.BR \-\-restore ,
+.BR \-\-purge\-sessions ,
+.BR \-\-list\-sessions ,
+.BR \-\-hold\-session ,
+.BR \-\-release\-session ,
+.BR \-\-list\-targets ,
+.BR \-\-check\-config ,
+.BR \-\-report ,
+.BR \-\-check\-health ,
+.BR \-\-init\-config ,
+or
+.BR \-\-doctor .
+.TP
 .B \-\-min\-age \fIDAYS\fR
 Used with cleanup: raise every ordinary target's
 .B MIN_AGE_DAYS
@@ -1979,6 +2049,7 @@ Holding a held session is a no-op. Cannot be combined with
 .BR \-\-max\-reclaim ,
 .BR \-\-min\-free ,
 .BR \-\-min\-free\-path ,
+.BR \-\-min\-interval ,
 .BR \-\-min\-age ,
 .BR \-\-action\-timeout ,
 .BR \-\-trash\-keep\-days ,
@@ -2025,6 +2096,7 @@ Cannot be combined with
 .BR \-\-max\-reclaim ,
 .BR \-\-min\-free ,
 .BR \-\-min\-free\-path ,
+.BR \-\-min\-interval ,
 .BR \-\-min\-age ,
 .BR \-\-action\-timeout ,
 .BR \-\-trash\-keep\-days ,
@@ -2056,7 +2128,7 @@ Value-taking options
 .BR \-\-only\-target ", " \-\-only\-target\-exact ", " \-\-exclude\-target ", " \-\-exclude\-target\-exact ", " \-\-only\-path ,
 .BR \-\-exclude\-path ", " \-\-lock\-wait ", " \-\-min\-reclaim ", " \-\-max\-reclaim ,
 .BR \-\-check\-health ,
-.BR \-\-min\-free ", " \-\-min\-free\-path ", " \-\-min\-age ", " \-\-action\-timeout ,
+.BR \-\-min\-free ", " \-\-min\-free\-path ", " \-\-min\-interval ", " \-\-min\-age ", " \-\-action\-timeout ,
 .BR \-\-trash\-keep\-days ", " \-\-trash\-max\-size ", " \-\-trash\-keep\-latest ", " \-\-log\-max\-size ,
 and
 .BR \-\-purge\-sessions )
@@ -2304,6 +2376,21 @@ CLI
 .B \-\-min\-free\-path
 overrides this variable.
 .TP
+.B LINUX_CLEANER_MIN_INTERVAL
+When set to a literal ASCII decimal integer from 0 to 9223372036854775807
+(0 disables), enables
+.BR \-\-min\-interval .
+Skips cleanup when
+.I last\-report.txt
+records a completed successful run less than
+.I SECONDS
+old without modifying targets,
+.IR last\-report.txt ,
+or cleanup metrics.
+CLI
+.B \-\-min\-interval
+overrides this variable.
+.TP
 .B LINUX_CLEANER_MIN_AGE
 When set to a non-empty non-negative integer day count, enables
 .BR \-\-min\-age .
@@ -2415,7 +2502,7 @@ atomically writes a Prometheus textfile with HELP and TYPE lines for three gauge
 .BR linux_cleaner_preview_reclaimable_bytes
 (the planned reclaimable total), and
 .BR linux_cleaner_preview_would_skip
-(1 for a minimum-reclaim, maximum-reclaim, or minimum-free skip or nothing to clean, otherwise 0).
+(1 for a minimum-interval, minimum-reclaim, maximum-reclaim, or minimum-free skip or nothing to clean, otherwise 0).
 Requires a literal absolute file path without line feeds and an existing writable
 directory. Symlinked targets or parent directories are refused. Invalid paths,
 write errors, or a path equal to
@@ -2824,8 +2911,8 @@ returns 0 only for a recent successful saved report (including skips), otherwise
 .PP
 With
 .BR \-\-exit\-code ,
-a cleanup dry run returns 2 when cleanup would run, or 0 when a minimum-reclaim,
-maximum-reclaim, or minimum-free gate would skip it or there is nothing to clean. Errors still
+a cleanup dry run returns 2 when cleanup would run, or 0 when a minimum-interval,
+minimum-reclaim, maximum-reclaim, or minimum-free gate would skip it or there is nothing to clean. Errors still
 return 1. Without this modifier, successful previews return 0.
 .PP
 Returns 0 on success, 130

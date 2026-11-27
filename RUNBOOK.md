@@ -60,6 +60,8 @@ To clean only under disk pressure, schedule an hourly run with `--min-free SIZE`
 
 For build caches on another filesystem, add `--min-free-path /absolute/build-cache` (or `LINUX_CLEANER_MIN_FREE_PATH`). It accepts an absolute existing file or directory, requires `--min-free` or its environment mirror, and only selects the pressure probe; target selection stays unchanged. Relative or missing paths exit `1`; a failed free-space probe warns and cleanup proceeds. Both options refuse read-only and session modes (including `--hold-session`/`--release-session`) and are repeated in a dry-run `Next:` command when cleanup would run.
 
+To keep repeated cron, `Persistent=true` timer, package-hook, or hourly `--min-free` invocations idempotent without suppressing retries after failures, add `--min-interval SECONDS` (or `LINUX_CLEANER_MIN_INTERVAL=86400`; `0` disables). When `last-report.txt` records a completed successful cleanup (`failed=0`, not interrupted, no retention failure) less than `SECONDS` old, cleanup skips with exit `0` while leaving targets, `last-report.txt`, and cleanup metrics untouched; failed, interrupted, incomplete, or prior skip-gate reports do not suppress the next run.
+
 ## Cron: retention purge
 
 ```cron
@@ -92,7 +94,7 @@ Outside-HOME package-cache targets (e.g. `/var/cache/pacman/pkg`) are allowed. T
 
 ## systemd user timers
 
-`make install` places the units on the systemd user path (`$PREFIX/lib/systemd/user`) and does not enable them. A checkout that is not installed can instead copy units from `examples/systemd/` to `~/.config/systemd/user/`. Run `cleaner --init-env` (or `cleaner --init-env --trash` to enable `LINUX_CLEANER_TRASH=1` and `LINUX_CLEANER_TRASH_KEEP_DAYS=30` directly, plus `--risk LEVEL`, `--min-free SIZE`, `--no-sudo`, `--notify`, `--skip-actions`, `--trash-keep-days DAYS`, `--trash-max-size SIZE`, and `--trash-keep-latest N` to set `LINUX_CLEANER_RISK`, `LINUX_CLEANER_MIN_FREE`, `LINUX_CLEANER_NO_SUDO=1`, `LINUX_CLEANER_NOTIFY=1`, `LINUX_CLEANER_SKIP_ACTIONS=1`, `LINUX_CLEANER_TRASH_KEEP_DAYS` (replacing the 30-day default), `LINUX_CLEANER_TRASH_MAX_SIZE`, and `LINUX_CLEANER_TRASH_KEEP_LATEST` in the same atomic write, or manually copy `/usr/local/share/linux-cleaner/linux-cleaner.env.example`, Arch/package `PREFIX=/usr`: `/usr/share/linux-cleaner/linux-cleaner.env.example`, or checkout: `examples/linux-cleaner.env.example` to `~/.config/linux-cleaner/env`) for the cleanup service's safe-tier defaults and overrides. By default, only `linux-cleaner-clean.service` loads this file. The monitor has an independent optional profile described below, and retention uses its own unit settings; cleanup settings do not affect either unless you explicitly share the monitor profile. Use literal absolute paths in the environment file: systemd does not expand `$HOME` there.
+`make install` places the units on the systemd user path (`$PREFIX/lib/systemd/user`) and does not enable them. A checkout that is not installed can instead copy units from `examples/systemd/` to `~/.config/systemd/user/`. Run `cleaner --init-env` (or `cleaner --init-env --trash` to enable `LINUX_CLEANER_TRASH=1` and `LINUX_CLEANER_TRASH_KEEP_DAYS=30` directly, plus `--risk LEVEL`, `--min-free SIZE`, `--min-interval SECONDS`, `--no-sudo`, `--notify`, `--skip-actions`, `--trash-keep-days DAYS`, `--trash-max-size SIZE`, and `--trash-keep-latest N` to set `LINUX_CLEANER_RISK`, `LINUX_CLEANER_MIN_FREE`, `LINUX_CLEANER_MIN_INTERVAL`, `LINUX_CLEANER_NO_SUDO=1`, `LINUX_CLEANER_NOTIFY=1`, `LINUX_CLEANER_SKIP_ACTIONS=1`, `LINUX_CLEANER_TRASH_KEEP_DAYS` (replacing the 30-day default), `LINUX_CLEANER_TRASH_MAX_SIZE`, and `LINUX_CLEANER_TRASH_KEEP_LATEST` in the same atomic write, or manually copy `/usr/local/share/linux-cleaner/linux-cleaner.env.example`, Arch/package `PREFIX=/usr`: `/usr/share/linux-cleaner/linux-cleaner.env.example`, or checkout: `examples/linux-cleaner.env.example` to `~/.config/linux-cleaner/env`) for the cleanup service's safe-tier defaults and overrides. By default, only `linux-cleaner-clean.service` loads this file. The monitor has an independent optional profile described below, and retention uses its own unit settings; cleanup settings do not affect either unless you explicitly share the monitor profile. Use literal absolute paths in the environment file: systemd does not expand `$HOME` there.
 
 To select one existing project, set `LINUX_CLEANER_ONLY_PATH="/absolute/project path"`
 in `~/.config/linux-cleaner/env`, optionally with a NAME filter such as
@@ -132,7 +134,7 @@ when no separate monitor profile exists, run
 `ln -s env ~/.config/linux-cleaner/monitor.env`. The monitor always runs
 `cleaner --quiet --dry-run --json`: inherited `LINUX_CLEANER_FORCE=1` and
 `LINUX_CLEANER_JSON=0` cannot enable cleanup or disable JSON. Trash, logging,
-minimum-reclaim, minimum-free and retention settings remain preview-only; no retention runs.
+minimum-interval, minimum-reclaim, minimum-free and retention settings remain preview-only; no retention runs.
 Existing invalid settings still error, including path scope combined with
 `LINUX_CLEANER_TRASH_KEEP_DAYS`, `LINUX_CLEANER_TRASH_MAX_SIZE`, or `LINUX_CLEANER_TRASH_KEEP_LATEST`. The retention service never reads either profile.
 
@@ -178,6 +180,8 @@ To keep caches until space runs short, let the cleanup timer run hourly and skip
 
 ```ini
 LINUX_CLEANER_MIN_FREE=10G
+# Optional cooldown so repeated hourly pressure checks skip for 24h after a successful cleanup:
+# LINUX_CLEANER_MIN_INTERVAL=86400
 ```
 
 For a separate build-cache filesystem, also set `LINUX_CLEANER_MIN_FREE_PATH=/absolute/build-cache` to an existing path on that filesystem. CLI `--min-free-path` overrides this value; unset or empty keeps `HOME` as the default.

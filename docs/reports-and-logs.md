@@ -54,9 +54,11 @@ requires `--report` and has no environment mirror. Without it, `--report` contin
 to exit `0` for readable saved outcomes regardless of age or success.
 
 The probe observes the last saved cleanup, including manual runs. A failure before
-a report is saved—or a run skipped on lock contention with `--skip-if-locked` /
-`LINUX_CLEANER_SKIP_IF_LOCKED`, which exits `0` without writing a provisional or final
-report—leaves the previous report in place, so `--check-health` ages out once contention
+a report is saved—a run skipped on lock contention with `--skip-if-locked` /
+`LINUX_CLEANER_SKIP_IF_LOCKED`, or a run skipped within the `--min-interval` /
+`LINUX_CLEANER_MIN_INTERVAL` cooldown window, both of which exit `0` without writing
+a provisional or final report—leaves the previous report in place, so `--check-health`
+keeps aging the previous report naturally and still fails once contention or silence
 persists past `SECONDS`; this is not proof of which job produced it. The `Saved:` text
 and the doctor's timer-specific two-day warning do not determine probe health.
 
@@ -106,7 +108,7 @@ The file contains HELP/TYPE lines and three gauges:
 
 - `linux_cleaner_preview_timestamp_seconds`: Unix timestamp of the preview.
 - `linux_cleaner_preview_reclaimable_bytes`: the planned total, matching JSON `total_reclaimable_bytes`, even when a threshold would skip cleanup.
-- `linux_cleaner_preview_would_skip`: `1` when `--min-reclaim`, `--max-reclaim`, `--min-free`, or nothing to clean would skip cleanup; `0` otherwise, matching whether JSON `would_skip` is non-null.
+- `linux_cleaner_preview_would_skip`: `1` when `--min-interval`, `--min-reclaim`, `--max-reclaim`, `--min-free`, or nothing to clean would skip cleanup; `0` otherwise, matching whether JSON `would_skip` is non-null.
 
 The path must be literal and absolute without line feeds, with an existing writable directory. The same path checks and atomic replacement as cleanup metrics apply; symlinked targets or parent directories are refused. Invalid paths and write errors warn on stderr without failing the dry run. A path equal to `LINUX_CLEANER_METRICS_FILE` warns and skips preview export, preserving cleanup metrics. Unset/empty writes nothing. Mutating cleanup, restore, purge, hold-session, release-session, list, report, check-config, init-config, init-env, and doctor modes ignore the variable. Dry runs still leave cleanup reports and cleanup metrics untouched.
 

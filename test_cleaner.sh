@@ -3734,7 +3734,7 @@ vt_expected=$(printf '%s\n' \
   --config --risk --exclude --exclude-from --restore --only --only-exact --only-target \
   --only-target-exact --exclude-target --exclude-target-exact --only-path \
   --exclude-path --lock-wait --check-health --min-reclaim --max-reclaim \
-  --min-free --min-free-path --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --log-max-size --purge-sessions \
+  --min-free --min-free-path --min-interval --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --log-max-size --purge-sessions \
   --hold-session --release-session | sort)
 vt_parser=$(awk '
   function emit(    n, i, p) {
@@ -10019,7 +10019,7 @@ fi
 echo -e "\n${BOLD}Test Case: Mode Flag Exclusion Docs Parity${NC}"
 : > "$TEST_ENV_DIR/mx_empty.excl"
 mx_flags=(--restore --purge-sessions --list-sessions --hold-session --release-session --list-targets --check-config --report --check-health
-  --init-config --init-env --doctor --exclude-from --skip-actions --no-sudo --only-target --only-target-exact --retry-failed --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --show-matches --exit-code)
+  --init-config --init-env --doctor --exclude-from --skip-actions --no-sudo --only-target --only-target-exact --retry-failed --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --min-interval --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --show-matches --exit-code)
 mx_args() {
   case "$1" in
     --config) echo "--config $TEST_ENV_DIR/test_cleaner.conf" ;;
@@ -10037,6 +10037,7 @@ mx_args() {
     --max-reclaim) echo "--max-reclaim 10G" ;;
     --min-free) echo "--min-free 1G" ;;
     --min-free-path) echo "--min-free-path $MOCK_HOME --min-free 1G" ;;
+    --min-interval) echo "--min-interval 3600" ;;
     --min-age) echo "--min-age 30" ;;
     --action-timeout) echo "--action-timeout 60" ;;
     --check-health) echo "--check-health 60 --report" ;;
@@ -10046,7 +10047,7 @@ mx_args() {
     *) echo "$1" ;;
   esac
 }
-mx_subjects=(--exclude-from --skip-actions --no-sudo --only-target --only-target-exact --retry-failed --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --list-targets
+mx_subjects=(--exclude-from --skip-actions --no-sudo --only-target --only-target-exact --retry-failed --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --min-interval --min-age --action-timeout --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --list-targets
   --check-config --init-config --init-env --doctor --report --check-health --restore --purge-sessions --list-sessions --hold-session --release-session --show-matches --exit-code)
 : > "$TEST_ENV_DIR/mx_refused.txt"
 for mx_s in "${mx_subjects[@]}"; do
@@ -24244,6 +24245,273 @@ CORRUPTED_METRICS_PY
   exit 1
 fi
 echo -e "${GREEN}PASS: LINUX_CLEANER_METRICS_FILE exports linux_cleaner_quarantine_corrupted_sessions accurately.${NC}"
+
+echo -e "\n${BOLD}Test Case: Min Interval Cooldown Skip Gate (--min-interval / LINUX_CLEANER_MIN_INTERVAL)${NC}"
+setup_mock_env
+if ! CLEANER_SH="$CLEANER_SH" TEST_ENV_DIR="$TEST_ENV_DIR" python3 - <<'MIN_INTERVAL_PY'
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import time
+
+cleaner = os.environ["CLEANER_SH"]
+base_dir = os.environ["TEST_ENV_DIR"]
+tmp = pathlib.Path(tempfile.mkdtemp(prefix="min_interval_", dir=base_dir))
+try:
+    home = tmp / "home"
+    state_home = tmp / "state"
+    cfg_home = tmp / "config"
+    cache_home = tmp / "cache"
+    metrics_dir = tmp / "metrics"
+    for d in (home, state_home, cfg_home, cache_home, metrics_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    target_dir = home / ".cache" / "demo"
+    cfg = tmp / "cleaner.conf"
+    cfg.write_text("safe|Demo|$HOME/.cache/demo|demo cache|0||\n", encoding="utf-8")
+
+    report_file = state_home / "linux-cleaner" / "last-report.txt"
+    metrics_file = metrics_dir / "cleanup.prom"
+    preview_metrics_file = metrics_dir / "preview.prom"
+
+    def run_cli(args, extra_env=None, home_override=None, state_override=None):
+        env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith("LINUX_CLEANER_")
+        }
+        env["HOME"] = str(home_override or home)
+        env["XDG_STATE_HOME"] = str(state_override or state_home)
+        env["XDG_CONFIG_HOME"] = str(cfg_home)
+        env["XDG_CACHE_HOME"] = str(cache_home)
+        env["NO_COLOR"] = "1"
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            ["bash", cleaner] + args,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+
+    def seed_target(name="a"):
+        target_dir.mkdir(parents=True, exist_ok=True)
+        f = target_dir / name
+        f.write_text("payload\n", encoding="utf-8")
+        return f
+
+    # 1. No prior report: --min-interval does not skip; cleanup succeeds and saves last-report.txt.
+    f1 = seed_target("a")
+    r_clean = run_cli(
+        ["-c", str(cfg), "--clean", "--force", "--min-interval", "3600"],
+        extra_env={"LINUX_CLEANER_METRICS_FILE": str(metrics_file)},
+    )
+    assert r_clean.returncode == 0, r_clean
+    assert not f1.exists(), "initial cleanup should delete target"
+    assert report_file.is_file()
+    saved_report = report_file.read_text(encoding="utf-8")
+    assert "Result: cleaned=1 skipped=0 failed=0 " in saved_report, saved_report
+    saved_mtime_ns = report_file.stat().st_mtime_ns
+    saved_metrics = metrics_file.read_text(encoding="utf-8")
+
+    # 2. Within interval: dry-run JSON, --exit-code, preview metrics, text preview, and mutating clean all skip.
+    f2 = seed_target("b")
+    r_dj = run_cli(
+        ["-c", str(cfg), "--dry-run", "--min-interval", "3600", "--json", "--exit-code"],
+        extra_env={"LINUX_CLEANER_PREVIEW_METRICS_FILE": str(preview_metrics_file)},
+    )
+    assert r_dj.returncode == 0, r_dj
+    dj = json.loads(r_dj.stdout)
+    assert dj["would_skip"] == "skipped_within_min_interval", dj
+    assert dj["total_reclaimable_bytes"] > 0, dj
+    assert "linux_cleaner_preview_would_skip 1\n" in preview_metrics_file.read_text(encoding="utf-8")
+
+    # Env mirror triggers the same skip.
+    r_env_dj = run_cli(
+        ["-c", str(cfg), "--dry-run", "--json"],
+        extra_env={"LINUX_CLEANER_MIN_INTERVAL": "003600"},
+    )
+    assert r_env_dj.returncode == 0, r_env_dj
+    assert json.loads(r_env_dj.stdout)["would_skip"] == "skipped_within_min_interval"
+
+    # Text dry-run prints the cooldown note and omits Next:.
+    r_dt = run_cli(["-c", str(cfg), "--dry-run", "--min-interval", "3600"])
+    assert r_dt.returncode == 0, r_dt
+    assert "within --min-interval 3600): a cleanup run would skip." in r_dt.stdout, r_dt.stdout
+    assert "Next:" not in r_dt.stdout, r_dt.stdout
+
+    # Mutating cleanup skips with exit 0, one status line on stdout, and leaves target, report mtime, and metrics untouched.
+    r_skip = run_cli(
+        ["-c", str(cfg), "--clean", "--force", "--quiet", "--min-interval", "3600"],
+        extra_env={"LINUX_CLEANER_METRICS_FILE": str(metrics_file)},
+    )
+    assert r_skip.returncode == 0, r_skip
+    out_lines = [ln for ln in r_skip.stdout.splitlines() if ln.strip()]
+    assert len(out_lines) == 1 and "within --min-interval 3600); nothing was cleaned." in out_lines[0], r_skip.stdout
+    assert f2.exists(), "skipped cleanup must leave target untouched"
+    assert report_file.read_text(encoding="utf-8") == saved_report
+    assert report_file.stat().st_mtime_ns == saved_mtime_ns
+    assert metrics_file.read_text(encoding="utf-8") == saved_metrics
+
+    # Mutating cleanup with --json prints nothing on stdout when skipped (no new report saved).
+    r_skip_json = run_cli(["-c", str(cfg), "--clean", "--force", "--min-interval", "3600", "--json"])
+    assert r_skip_json.returncode == 0, r_skip_json
+    assert r_skip_json.stdout == "", r_skip_json.stdout
+    assert f2.exists()
+    assert report_file.stat().st_mtime_ns == saved_mtime_ns
+
+    # 3. Interval of 0 disables the gate (and overrides inherited LINUX_CLEANER_MIN_INTERVAL).
+    r_zero_dj = run_cli(
+        ["-c", str(cfg), "--dry-run", "--min-interval", "0", "--json", "--exit-code"],
+        extra_env={
+            "LINUX_CLEANER_MIN_INTERVAL": "3600",
+            "LINUX_CLEANER_PREVIEW_METRICS_FILE": str(preview_metrics_file),
+        },
+    )
+    assert r_zero_dj.returncode == 2, r_zero_dj
+    assert json.loads(r_zero_dj.stdout)["would_skip"] is None
+    assert "linux_cleaner_preview_would_skip 0\n" in preview_metrics_file.read_text(encoding="utf-8")
+
+    r_zero_txt = run_cli(["-c", str(cfg), "--dry-run", "--min-interval", "0"], extra_env={"LINUX_CLEANER_MIN_INTERVAL": "3600"})
+    assert r_zero_txt.returncode == 0, r_zero_txt
+    assert "--min-interval 0" in r_zero_txt.stdout, r_zero_txt.stdout
+
+    r_zero_clean = run_cli(["-c", str(cfg), "--clean", "--force", "--min-interval", "0"], extra_env={"LINUX_CLEANER_MIN_INTERVAL": "3600"})
+    assert r_zero_clean.returncode == 0, r_zero_clean
+    assert not f2.exists(), "--min-interval 0 must allow cleanup to run"
+
+    # 4. Expired interval (age == MIN_INTERVAL) proceeds and Next: replays --min-interval.
+    f3 = seed_target("c")
+    past = int(time.time()) - 3600
+    os.utime(report_file, (past, past))
+    r_exp = run_cli(["-c", str(cfg), "--dry-run", "--min-interval", "3600", "--exit-code"])
+    assert r_exp.returncode == 2, r_exp
+    assert "--min-interval 3600" in r_exp.stdout, r_exp.stdout
+
+    # 5. Future mtime does not suppress cleanup.
+    future = int(time.time()) + 600
+    os.utime(report_file, (future, future))
+    r_fut = run_cli(["-c", str(cfg), "--dry-run", "--min-interval", "3600", "--json"])
+    assert r_fut.returncode == 0, r_fut
+    assert json.loads(r_fut.stdout)["would_skip"] is None
+
+    # 6. Failed, interrupted, retention-failed, incomplete, and prior skip-gate reports do not suppress cleanup.
+    non_suppressing_reports = [
+        "Saved: 2026-01-01T00:00:00\nPlan: mode=clean\n\nResult: cleaned=0 skipped=0 failed=1 elapsed=0s\n",
+        "Saved: 2026-01-01T00:00:00\nPlan: mode=clean\n\nResult: cleaned=1 skipped=0 failed=0 elapsed=0s\nInterrupted: SIGTERM before all targets finished\n",
+        "Saved: 2026-01-01T00:00:00\nPlan: mode=clean\n\nResult: cleaned=1 skipped=0 failed=0 elapsed=0s\nRetention failed: true\n",
+        "Saved: 2026-01-01T00:00:00\nPlan: mode=clean\n\nResult: incomplete (started 2026-01-01T00:00:00)\n",
+        "Saved: 2026-01-01T00:00:00\nPlan: mode=clean\n\nResult: skipped below --min-reclaim 1G\n",
+        "Saved: 2026-01-01T00:00:00\nPlan: mode=clean\n\nResult: skipped above --max-reclaim 1G\n",
+        "Saved: 2026-01-01T00:00:00\nPlan: mode=clean\n\nResult: skipped at or above --min-free 1G\n",
+        "Saved: 2026-01-01T00:00:00\nPlan: mode=clean\n\nResult: nothing to clean\n",
+    ]
+    for body in non_suppressing_reports:
+        report_file.write_text(body, encoding="utf-8")
+        r_ns = run_cli(["-c", str(cfg), "--dry-run", "--min-interval", "3600", "--json"])
+        assert r_ns.returncode == 0, (body, r_ns)
+        assert json.loads(r_ns.stdout)["would_skip"] is None, (body, r_ns.stdout)
+
+    # Confirm a failed last report also allows mutating cleanup to proceed immediately.
+    report_file.write_text(non_suppressing_reports[0], encoding="utf-8")
+    r_retry = run_cli(["-c", str(cfg), "--clean", "--force", "--min-interval", "3600"])
+    assert r_retry.returncode == 0, r_retry
+    assert not f3.exists(), "failed last report must not suppress cleanup"
+
+    # 7. Symlinked report file or state directory does not suppress cleanup.
+    f4 = seed_target("d")
+    sym_state = tmp / "sym_state"
+    (sym_state / "linux-cleaner").mkdir(parents=True, exist_ok=True)
+    real_ok = tmp / "real_ok.txt"
+    real_ok.write_text(saved_report, encoding="utf-8")
+    (sym_state / "linux-cleaner" / "last-report.txt").symlink_to(real_ok)
+    r_sym = run_cli(["-c", str(cfg), "--dry-run", "--min-interval", "3600", "--json"], state_override=sym_state)
+    assert r_sym.returncode == 0, r_sym
+    assert json.loads(r_sym.stdout)["would_skip"] is None, r_sym.stdout
+    assert f4.exists()
+
+    # 8. Invalid values exit 1 (CLI and env).
+    for bad in ("-1", "abc", "60s", "9223372036854775808", "99999999999999999999", "\u0661"):
+        r_bad_cli = run_cli(["-c", str(cfg), "--dry-run", "--min-interval", bad])
+        assert r_bad_cli.returncode == 1, (bad, r_bad_cli)
+        r_bad_env = run_cli(["-c", str(cfg), "--dry-run"], extra_env={"LINUX_CLEANER_MIN_INTERVAL": bad})
+        assert r_bad_env.returncode == 1, (bad, r_bad_env)
+    for bad_args in (
+        ["-c", str(cfg), "--force", "--min-interval"],
+        ["-c", str(cfg), "--force", "--min-interval", "--dry-run"],
+        ["-c", str(cfg), "--force", "--min-interval", "-d"],
+    ):
+        r_bad_opt = run_cli(bad_args)
+        assert r_bad_opt.returncode == 1, (bad_args, r_bad_opt)
+        assert f4.exists()
+
+    # 9. --init-env --min-interval scaffolds LINUX_CLEANER_MIN_INTERVAL and ignores ambient env.
+    ie_home = tmp / "ie_home"
+    ie_home.mkdir()
+    r_ie = run_cli(["--init-env", "--min-interval", "86400"], home_override=ie_home)
+    assert r_ie.returncode == 0, r_ie
+    ie_env = (ie_home / ".config" / "linux-cleaner" / "env").read_text(encoding="utf-8")
+    assert "\nLINUX_CLEANER_MIN_INTERVAL=86400\n" in ie_env, ie_env
+
+    ie_amb = tmp / "ie_amb"
+    ie_amb.mkdir()
+    r_ie_amb = run_cli(["--init-env"], extra_env={"LINUX_CLEANER_MIN_INTERVAL": "bad"}, home_override=ie_amb)
+    assert r_ie_amb.returncode == 0, r_ie_amb
+    assert "\nLINUX_CLEANER_MIN_INTERVAL=" not in (ie_amb / ".config" / "linux-cleaner" / "env").read_text(encoding="utf-8")
+
+    ie_bad = tmp / "ie_bad"
+    ie_bad.mkdir()
+    r_ie_bad = run_cli(["--init-env", "--min-interval", "bad"], home_override=ie_bad)
+    assert r_ie_bad.returncode == 1, r_ie_bad
+    assert not (ie_bad / ".config" / "linux-cleaner" / "env").exists()
+
+    # 10. --doctor validates LINUX_CLEANER_MIN_INTERVAL in both timer env and monitor.env.
+    doc_home = tmp / "doc_home"
+    doc_bin = tmp / "doc_bin"
+    (doc_home / ".config" / "linux-cleaner").mkdir(parents=True)
+    doc_bin.mkdir()
+    systemctl_stub = doc_bin / "systemctl"
+    systemctl_stub.write_text("#!/usr/bin/env bash\necho enabled\n", encoding="utf-8")
+    systemctl_stub.chmod(0o755)
+    doc_env_file = doc_home / ".config" / "linux-cleaner" / "env"
+    doc_mon_file = doc_home / ".config" / "linux-cleaner" / "monitor.env"
+
+    doc_env_file.write_text("LINUX_CLEANER_MIN_INTERVAL=86400\n", encoding="utf-8")
+    doc_mon_file.write_text("LINUX_CLEANER_MIN_INTERVAL=0\n", encoding="utf-8")
+    r_doc_ok = run_cli(
+        ["-c", str(cfg), "--doctor", "--json"],
+        extra_env={"PATH": f"{doc_bin}:{os.environ.get('PATH', '')}"},
+        home_override=doc_home,
+    )
+    assert r_doc_ok.returncode == 0, r_doc_ok
+    dj_ok = json.loads(r_doc_ok.stdout)
+    assert "invalid min-interval" not in dj_ok["daily_timer_plan"]["problems"], dj_ok
+    assert "invalid min-interval" not in dj_ok["monitor_env"]["problems"], dj_ok
+
+    doc_env_file.write_text("LINUX_CLEANER_MIN_INTERVAL=bad\n", encoding="utf-8")
+    doc_mon_file.write_text("LINUX_CLEANER_MIN_INTERVAL=9223372036854775808\n", encoding="utf-8")
+    r_doc_bad = run_cli(
+        ["-c", str(cfg), "--doctor", "--json"],
+        extra_env={"PATH": f"{doc_bin}:{os.environ.get('PATH', '')}"},
+        home_override=doc_home,
+    )
+    assert r_doc_bad.returncode == 0, r_doc_bad
+    dj_bad = json.loads(r_doc_bad.stdout)
+    assert "invalid min-interval" in dj_bad["daily_timer_plan"]["problems"], dj_bad
+    assert "invalid min-interval" in dj_bad["monitor_env"]["problems"], dj_bad
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+MIN_INTERVAL_PY
+then
+  echo -e "${RED}FAIL: Min Interval Cooldown Skip Gate test failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --min-interval / LINUX_CLEANER_MIN_INTERVAL skips within cooldown, respects failed/expired/0/invalid cases, scaffolds --init-env, and validates in --doctor.${NC}"
 
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0
