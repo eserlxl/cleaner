@@ -12489,6 +12489,30 @@ else
   exit 1
 fi
 
+# A directory at the report path must fail the save with a warning; mv without -T
+# moved each temp report into it and the run claimed a saved report.
+mkdir -p "$MOCK_HOME/last_report_target"
+printf 'bytes\n' > "$MOCK_HOME/last_report_target/cache.txt"
+rm -rf "$XDG_STATE_HOME"
+mkdir -p "$XDG_STATE_HOME/linux-cleaner/last-report.txt"
+if run_test_case "Last Report Path Is A Directory" 0 "last_report_dir.log" \
+     --config "$TEST_ENV_DIR/last_report.conf" --clean --force; then
+  if grep -q 'could not save the cleanup report' "$TEST_ENV_DIR/last_report_dir.log" \
+     && [[ -z "$(find "$XDG_STATE_HOME/linux-cleaner" -mindepth 1 ! -path "$XDG_STATE_HOME/linux-cleaner/last-report.txt" -print)" ]] \
+     && [[ ! -e "$MOCK_HOME/last_report_target/cache.txt" ]]; then
+    echo -e "${GREEN}PASS: a directory at the report path fails the save and leaves no temp report.${NC}"
+  else
+    echo -e "${RED}FAIL: a directory at the report path swallowed a temp report or the run did not finish.${NC}"
+    cat "$TEST_ENV_DIR/last_report_dir.log"
+    find "$XDG_STATE_HOME" -print
+    exit 1
+  fi
+else
+  exit 1
+fi
+rm -rf "$XDG_STATE_HOME"
+mkdir -p "$XDG_STATE_HOME"
+
 if run_test_case "Report With List Sessions Rejected" 1 "last_report_mutex.log" \
      --report --list-sessions; then
   if grep -q 'report cannot be combined' "$TEST_ENV_DIR/last_report_mutex.log"; then

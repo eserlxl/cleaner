@@ -4729,7 +4729,7 @@ write_quarantine_metadata() {
   shift
   tmp=$(mktemp "$(dirname "$(dirname "$meta")")/.restore-meta.XXXXXX") || return 1
   if { if [[ $# -gt 0 ]]; then printf '%s\n' "$@"; fi; } > "$tmp" \
-     && mv -f -- "$tmp" "$meta"; then
+     && mv -fT -- "$tmp" "$meta"; then
     return 0
   fi
   rm -f -- "$tmp"
@@ -6530,7 +6530,7 @@ write_metrics_textfile() {
     echo "Warning: refusing to write $kind metrics; '$metrics_file' is a symlink or directory." >&2
     return 1
   fi
-  if ! mv -f -- "$tmp" "$metrics_file"; then
+  if ! mv -fT -- "$tmp" "$metrics_file"; then
     rm -f -- "$tmp" || true
     echo "Warning: could not save $kind metrics to '$metrics_file'." >&2
     return 1
@@ -6730,7 +6730,8 @@ write_last_report_file() {
     echo "Warning: could not write the cleanup report." >&2
     return 0
   fi
-  if ! mv -f -- "$tmp" "$report_file"; then
+  # -T: a directory at the report path must fail the save, not swallow the file.
+  if ! mv -fT -- "$tmp" "$report_file"; then
     rm -f -- "$tmp" || true
     echo "Warning: could not save the cleanup report." >&2
     return 0
