@@ -22982,6 +22982,30 @@ PY
 fi
 echo -e "${GREEN}PASS: --restore --backup-conflicts rolls back intermediate dir_backup when nested mkdir -p fails partway.${NC}"
 
+# --backup-conflicts must back up the colliding file itself, even when its name ends
+# in a line feed, and never touch the unrelated file that name would collapse to.
+echo -e "\n${BOLD}Test Case: Restore Backup Conflicts Keeps Trailing Newline Names${NC}"
+setup_mock_env
+nlb_orig="$MOCK_HOME/nlb_orig"
+nlb_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/20260101-000000-1"
+nlb_name=$'keep\n'
+mkdir -p "$nlb_orig" "$nlb_sess/0_aged"
+printf 'unrelated\n' > "$nlb_orig/keep"
+printf 'old\n' > "$nlb_orig/$nlb_name"
+printf 'new\n' > "$nlb_sess/0_aged/$nlb_name"
+printf 'aged|0_aged|%s|false|%s|%s\n' "$nlb_orig" "$(id -u)" "$(id -g)" > "$nlb_sess/quarantine.meta"
+nlb_ec=0
+HOME="$MOCK_HOME" "$CLEANER_SH" --restore latest --force --backup-conflicts </dev/null >"$TEST_ENV_DIR/nlb.log" 2>&1 || nlb_ec=$?
+nlb_backups=$(find "$nlb_orig" -maxdepth 1 -name 'keep*pre-restore*' -print0 | tr -cd '\0' | wc -c)
+if [[ "$nlb_ec" -ne 0 ]] || [[ "$(cat "$nlb_orig/keep")" != unrelated ]] \
+   || [[ "$(cat "$nlb_orig/$nlb_name")" != new ]] || [[ "$nlb_backups" -ne 1 ]] \
+   || [[ "$(cat "$nlb_orig/$nlb_name.pre-restore-20260101-000000-1" 2>/dev/null)" != old ]]; then
+  echo -e "${RED}FAIL: --backup-conflicts mishandled a file name ending in a line feed (ec=$nlb_ec backups=$nlb_backups).${NC}"
+  cat "$TEST_ENV_DIR/nlb.log"; ls -la "$nlb_orig"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --backup-conflicts backs up a colliding name ending in a line feed and leaves the unrelated file alone.${NC}"
+
 # U-192: Relative wildcard PATH_EXPRESSION rows warn, stay unexpanded, and never traverse $PWD.
 echo -e "\n${BOLD}Test Case: Relative Wildcard Refusal${NC}"
 setup_mock_env

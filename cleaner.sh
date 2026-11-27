@@ -3153,6 +3153,20 @@ strip_trailing_slashes() {
   printf '%s\n' "$p"
 }
 
+# strip_trailing_slashes into the variable named by $1, in-process: a command
+# substitution would also drop a trailing line feed from a file name.
+strip_trailing_slashes_to() {
+  local _sts_p="$2"
+  if [[ "$_sts_p" =~ ^/+$ ]]; then
+    _sts_p="/"
+  else
+    while [[ "$_sts_p" == */ ]]; do
+      _sts_p="${_sts_p%/}"
+    done
+  fi
+  printf -v "$1" '%s' "$_sts_p"
+}
+
 # Canonicalize paths physically (resolves nonexistent paths physically by resolving the closest existing parent directory)
 canonicalize_physical() {
   local target="$1"
@@ -4743,7 +4757,7 @@ _backup_restore_conflict() {
   local use_sudo="$1" dest="$2" session_name="$3"
   local clean_dest base cand suffix=0
   RESTORE_BACKUP_PATH=""
-  clean_dest=$(strip_trailing_slashes "$dest")
+  strip_trailing_slashes_to clean_dest "$dest"
   if [[ -z "$clean_dest" || "$clean_dest" == "/" ]]; then
     echo "${RED}Error: Refusing to back up unsafe restore destination '$dest'.${NC}" >&2
     return 1
