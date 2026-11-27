@@ -72,6 +72,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 - Replaced `$(trim ...)` subshell forks with in-process `trim_to` across config validation, target listing, protected path collection, `--only-target`/`--exclude`/process-pattern trimming, quarantine inspection/restore loops, `--doctor` error formatting, and cleanup target loops, cutting subprocess forks on multi-hundred-target runs.
 
 ### Fixed
+- A user-level `action:*` row (`uv_cache_prune`, `pnpm_store_prune`, `hf_cache_prune`, `nix_store_gc`, `flatpak_unused`) whose path is unreadable no longer probes or prompts for `sudo`; it runs as the invoking user, as documented.
 - `--dry-run --exit-code` and `--dry-run --show-matches` no longer refuse an inherited `LINUX_CLEANER_FORCE=1` (set by the shipped env template, and so by `--env-file ~/.config/linux-cleaner/env`): `--dry-run` overrides it, while a CLI `--force` is still refused.
 - `--restore --backup-conflicts` now backs up a colliding file whose name ends in a line feed instead of the unrelated file whose name it collapsed to, which was then left unbacked-up and overwritten.
 
