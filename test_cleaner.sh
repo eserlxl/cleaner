@@ -21658,8 +21658,10 @@ try:
     lines0 = mf.read_text(encoding="utf-8").splitlines()
     assert "# TYPE linux_cleaner_quarantine_sessions gauge" in lines0, lines0
     assert "# TYPE linux_cleaner_quarantine_held_sessions gauge" in lines0, lines0
+    assert "# TYPE linux_cleaner_quarantine_corrupted_sessions gauge" in lines0, lines0
     assert "linux_cleaner_quarantine_sessions 0" in lines0, lines0
     assert "linux_cleaner_quarantine_held_sessions 0" in lines0, lines0
+    assert "linux_cleaner_quarantine_corrupted_sessions 0" in lines0, lines0
 
     # 2. Quarantine S1, hold it, add expired unheld S0 + active S2 with retention, check counts.
     s1 = root / "home" / "s1"
@@ -21669,8 +21671,10 @@ try:
     c1.write_text(f"safe|S1|{s1}|S1|0||\n", encoding="utf-8")
     r1 = run_cmd("--config", str(c1), "--clean", "--trash", "--force")
     assert r1.returncode == 0, r1
-    assert "linux_cleaner_quarantine_sessions 1" in mf.read_text(encoding="utf-8").splitlines()
-    assert "linux_cleaner_quarantine_held_sessions 0" in mf.read_text(encoding="utf-8").splitlines()
+    lines1 = mf.read_text(encoding="utf-8").splitlines()
+    assert "linux_cleaner_quarantine_sessions 1" in lines1, lines1
+    assert "linux_cleaner_quarantine_held_sessions 0" in lines1, lines1
+    assert "linux_cleaner_quarantine_corrupted_sessions 0" in lines1, lines1
 
     rh = run_cmd("--hold-session", "latest", metrics=False)
     assert rh.returncode == 0, rh
@@ -21696,6 +21700,7 @@ try:
     lines2 = mf.read_text(encoding="utf-8").splitlines()
     assert "linux_cleaner_quarantine_sessions 2" in lines2, lines2
     assert "linux_cleaner_quarantine_held_sessions 1" in lines2, lines2
+    assert "linux_cleaner_quarantine_corrupted_sessions 0" in lines2, lines2
 
     # 3. Release held session -> held_sessions drops to 0 cleanly.
     rr = run_cmd("--release-session", sess_dirs[0].name, metrics=False)
@@ -21705,6 +21710,7 @@ try:
     lines3 = mf.read_text(encoding="utf-8").splitlines()
     assert "linux_cleaner_quarantine_sessions 2" in lines3, lines3
     assert "linux_cleaner_quarantine_held_sessions 0" in lines3, lines3
+    assert "linux_cleaner_quarantine_corrupted_sessions 0" in lines3, lines3
 
     # 4. Unsearchable quarantine directory omits session gauges cleanly without failing cleanup.
     if os.geteuid() != 0:
@@ -21713,13 +21719,15 @@ try:
             r_unr = run_cmd("--config", str(c_perm), "--clean", "--force")
             assert r_unr.returncode == 0, r_unr
             assert "omitting linux_cleaner_quarantine_sessions" in r_unr.stderr, r_unr.stderr
+            assert "linux_cleaner_quarantine_corrupted_sessions" in r_unr.stderr, r_unr.stderr
             text_unr = mf.read_text(encoding="utf-8")
             assert "linux_cleaner_quarantine_sessions" not in text_unr, text_unr
             assert "linux_cleaner_quarantine_held_sessions" not in text_unr, text_unr
+            assert "linux_cleaner_quarantine_corrupted_sessions" not in text_unr, text_unr
         finally:
             os.chmod(q_base, stat.S_IRWXU)
 
-    # 5. Symlinked quarantine base omits bytes, sessions, and held_sessions without failing cleanup.
+    # 5. Symlinked quarantine base omits bytes, sessions, held_sessions, and corrupted_sessions without failing cleanup.
     shutil.rmtree(q_base)
     sym_target = root / "ext_q"
     sym_target.mkdir()
@@ -21730,6 +21738,7 @@ try:
     assert "linux_cleaner_quarantine_bytes" not in text_sym, text_sym
     assert "linux_cleaner_quarantine_sessions" not in text_sym, text_sym
     assert "linux_cleaner_quarantine_held_sessions" not in text_sym, text_sym
+    assert "linux_cleaner_quarantine_corrupted_sessions" not in text_sym, text_sym
 finally:
     if q_base.exists() and not q_base.is_symlink():
         os.chmod(q_base, stat.S_IRWXU)
@@ -24116,6 +24125,125 @@ DOCTOR_ENV_AUDIT_PY
   exit 1
 fi
 echo -e "${GREEN}PASS: --doctor audits unknown LINUX_CLEANER_* keys and invalid boolean values in env and monitor.env, and allowlist covers every key in cleaner.sh.${NC}"
+
+echo -e "\n${BOLD}Test Case: Quarantine Corrupted Sessions Prometheus Gauge${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'CORRUPTED_METRICS_PY'; then
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+cleaner = sys.argv[1]
+root = Path(sys.argv[2]) / "corrupted_q_metrics"
+shutil.rmtree(root, ignore_errors=True)
+home_dir = root / "home"
+state_dir = root / "state"
+q_base = home_dir / ".cache" / "linux-cleaner" / "quarantine"
+mf = root / "metrics.prom"
+home_dir.mkdir(parents=True)
+state_dir.mkdir(parents=True)
+
+base_env = {
+    "HOME": str(home_dir),
+    "XDG_STATE_HOME": str(state_dir),
+    "PATH": os.environ["PATH"],
+    "NO_COLOR": "1",
+}
+
+def run_cmd(*args, metrics=True):
+    env = dict(base_env)
+    if metrics:
+        env["LINUX_CLEANER_METRICS_FILE"] = str(mf)
+    return subprocess.run([cleaner, *args], env=env, capture_output=True, text=True, check=False)
+
+try:
+    # 1. Absent quarantine directory -> 0 corrupted sessions with HELP/TYPE lines.
+    demo_dir = home_dir / ".cache" / "demo_absent"
+    demo_dir.mkdir(parents=True)
+    (demo_dir / "a").write_text("x\n", encoding="utf-8")
+    conf = root / "demo.conf"
+    conf.write_text(f"safe|Demo|{demo_dir}|Demo cache|0||\n", encoding="utf-8")
+    r0 = run_cmd("-c", str(conf), "--clean", "--force")
+    assert r0.returncode == 0, r0
+    lines0 = mf.read_text(encoding="utf-8").splitlines()
+    assert "# HELP linux_cleaner_quarantine_corrupted_sessions Current number of corrupted quarantine sessions." in lines0, lines0
+    assert "# TYPE linux_cleaner_quarantine_corrupted_sessions gauge" in lines0, lines0
+    assert "linux_cleaner_quarantine_corrupted_sessions 0" in lines0, lines0
+
+    # 2. Healthy quarantined session -> 0 corrupted sessions, matching --list-sessions --json.
+    demo_dir.mkdir(parents=True, exist_ok=True)
+    (demo_dir / "b").write_text("y\n", encoding="utf-8")
+    r1 = run_cmd("-c", str(conf), "--clean", "--trash", "--force")
+    assert r1.returncode == 0, r1
+    ls1 = run_cmd("--list-sessions", "--json", metrics=False)
+    assert ls1.returncode == 0, ls1
+    assert json.loads(ls1.stdout)["corrupted_count"] == 0, ls1.stdout
+    lines1 = mf.read_text(encoding="utf-8").splitlines()
+    assert "linux_cleaner_quarantine_sessions 1" in lines1, lines1
+    assert "linux_cleaner_quarantine_corrupted_sessions 0" in lines1, lines1
+
+    # 3. Record-less session holding payload -> 1 corrupted session even on a succeeding cleanup.
+    orphan_sess = q_base / "20260101-000000-1"
+    orphan_sess.mkdir(parents=True)
+    (orphan_sess / "0_orphan").write_text("orphan", encoding="utf-8")
+    r2 = run_cmd("-c", str(conf), "--clean", "--force")
+    assert r2.returncode == 0, r2
+    ls2 = run_cmd("--list-sessions", "--json", metrics=False)
+    assert ls2.returncode == 0, ls2
+    assert json.loads(ls2.stdout)["corrupted_count"] == 1, ls2.stdout
+    lines2 = mf.read_text(encoding="utf-8").splitlines()
+    assert "linux_cleaner_last_run_success 1" in lines2, lines2
+    assert "linux_cleaner_quarantine_sessions 2" in lines2, lines2
+    assert "linux_cleaner_quarantine_corrupted_sessions 1" in lines2, lines2
+
+    # 4. Inline retention purges the aged corrupted session -> gauge drops back to 0.
+    old_ts = time.time() - 10 * 86400
+    os.utime(orphan_sess, (old_ts, old_ts))
+    r3 = run_cmd("-c", str(conf), "--clean", "--force", "--trash-keep-days", "7")
+    assert r3.returncode == 0, r3
+    assert not orphan_sess.exists(), "expired corrupted session should be purged by inline retention"
+    ls3 = run_cmd("--list-sessions", "--json", metrics=False)
+    assert ls3.returncode == 0, ls3
+    assert json.loads(ls3.stdout)["corrupted_count"] == 0, ls3.stdout
+    lines3 = mf.read_text(encoding="utf-8").splitlines()
+    assert "linux_cleaner_quarantine_sessions 1" in lines3, lines3
+    assert "linux_cleaner_quarantine_corrupted_sessions 0" in lines3, lines3
+
+    # 5. Unreadable quarantine base omits the gauge with a warning without failing cleanup.
+    if os.geteuid() != 0:
+        os.chmod(q_base, 0o000)
+        try:
+            r_unr = run_cmd("-c", str(conf), "--clean", "--force")
+            assert r_unr.returncode == 0, r_unr
+            assert "omitting linux_cleaner_quarantine_sessions" in r_unr.stderr, r_unr.stderr
+            assert "linux_cleaner_quarantine_corrupted_sessions" in r_unr.stderr, r_unr.stderr
+            assert "linux_cleaner_quarantine_corrupted_sessions" not in mf.read_text(encoding="utf-8")
+        finally:
+            os.chmod(q_base, stat.S_IRWXU)
+
+    # 6. Symlinked quarantine base omits the gauge with a warning without failing cleanup.
+    shutil.rmtree(q_base)
+    sym_target = root / "ext_quarantine"
+    sym_target.mkdir()
+    q_base.symlink_to(sym_target)
+    r_sym = run_cmd("-c", str(conf), "--clean", "--force")
+    assert r_sym.returncode == 0, r_sym
+    assert "omitting linux_cleaner_quarantine_bytes" in r_sym.stderr, r_sym.stderr
+    assert "linux_cleaner_quarantine_corrupted_sessions" not in mf.read_text(encoding="utf-8")
+finally:
+    if q_base.exists() and not q_base.is_symlink():
+        os.chmod(q_base, stat.S_IRWXU)
+    shutil.rmtree(root, ignore_errors=True)
+CORRUPTED_METRICS_PY
+  echo -e "${RED}FAIL: Quarantine Corrupted Sessions Prometheus Gauge test failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: LINUX_CLEANER_METRICS_FILE exports linux_cleaner_quarantine_corrupted_sessions accurately.${NC}"
 
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0
