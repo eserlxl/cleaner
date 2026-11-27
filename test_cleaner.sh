@@ -15990,6 +15990,20 @@ if [[ "$mao_ec" -ne 0 ]] || ! python3 -c 'import json,sys; h=json.loads(sys.argv
 fi
 echo -e "${GREEN}PASS: --min-age matches a selected row above the risk ceiling and never counts action rows as hidden.${NC}"
 
+# --quiet hides per-target status lines in a cleanup run, the "Cleaning ..." line included.
+echo -e "\n${BOLD}Test Case: Quiet Cleanup Hides The Cleaning Line${NC}"
+setup_mock_env
+mkdir -p "$MOCK_HOME/.cache/quiet_clean_t"
+printf 'x\n' > "$MOCK_HOME/.cache/quiet_clean_t/f"
+printf 'safe|Quiet Clean|%s/.cache/quiet_clean_t|quiet clean|0||\n' "$MOCK_HOME" > "$TEST_ENV_DIR/quiet_clean.conf"
+qc_out=$(PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/quiet_clean.conf" --clean --force --quiet </dev/null 2>&1) || true
+if grep -q 'Cleaning Quiet Clean' <<< "$qc_out" || [[ -e "$MOCK_HOME/.cache/quiet_clean_t" ]]; then
+  echo -e "${RED}FAIL: --quiet printed the per-target Cleaning line or did not clean.${NC}"
+  printf '%s\n' "$qc_out"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --quiet hides the per-target Cleaning line.${NC}"
+
 
 echo -e "\n${BOLD}Test Case: Min Age Env Dry Run JSON${NC}"
 min_age_env_ec=0

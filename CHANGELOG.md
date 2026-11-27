@@ -75,6 +75,8 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 - Replaced `$(trim ...)` subshell forks with in-process `trim_to` across config validation, target listing, protected path collection, `--only-target`/`--exclude`/process-pattern trimming, quarantine inspection/restore loops, `--doctor` error formatting, and cleanup target loops, cutting subprocess forks on multi-hundred-target runs.
 
 ### Fixed
+- `--min-age` now skips `action:*` rows before the risk ceiling: a selected ordinary row above `--risk` no longer makes the run fail with "No eligible config target remains", and an action row is no longer counted in `hidden_by_risk`.
+- `--quiet` now also hides the per-target `Cleaning <target> at <path>...` line of a cleanup run.
 - An aged (file-by-file) quarantine move that fails mid-copy across filesystems no longer leaves a truncated copy in the session for a later restore to put over the intact file.
 - `--restore --backup-conflicts` now removes a partial copy left by a restore move that failed mid-copy (only when the quarantined source still holds every copied entry) and rolls the `.pre-restore-<session>` backup back, so the original content returns and a retry restores cleanly.
 - A privileged aged restore gives the directories it recreates the recorded owner instead of leaving them `root:root` with mode `0700`, which locked a service-owned cache out of its restored files; the ownership is handed over only after every file is in place, deepest first and without following links, so the owner cannot swap a directory for a symlink while root still writes through it.

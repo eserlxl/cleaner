@@ -4689,7 +4689,7 @@ delete_path_full() {
   local via=""
   [[ "$use_sudo" = true ]] && via=" with sudo"
 
-  printf "  Cleaning %s%s%s at '%s'%s...\n" "$YELLOW" "$label" "$NC" "$target" "$via"
+  status_echo "  Cleaning ${YELLOW}${label}${NC} at '${target}'${via}..."
   if with_sudo "$use_sudo" rm -rf "$target"; then
     total_deleted_bytes=$((total_deleted_bytes + bytes))
     return 0
