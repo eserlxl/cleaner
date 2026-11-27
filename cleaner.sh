@@ -3263,9 +3263,7 @@ build_exclude_find_args() {
   local patterns="${1-${EXCLUDE_PATTERNS:-}}"
   EXCLUDE_FIND_ARGS=()
   TARGET_EXCLUDE_ACTIVE=false
-  if [[ -n "$patterns" || ${#EXCLUDE_FROM_PATTERNS[@]} -gt 0 ]]; then
-    TARGET_EXCLUDE_ACTIVE=true
-  else
+  if [[ -z "$patterns" && ${#EXCLUDE_FROM_PATTERNS[@]} -eq 0 ]]; then
     return 0
   fi
 
@@ -3316,7 +3314,9 @@ build_exclude_find_args() {
     fi
   done
   
+  # Only real patterns switch targets to file-by-file mode: "," or "  " excludes nothing.
   if [[ ${#clauses[@]} -gt 0 ]]; then
+    TARGET_EXCLUDE_ACTIVE=true
     EXCLUDE_FIND_ARGS+=("!" "(" "${clauses[@]}" ")")
   fi
 }

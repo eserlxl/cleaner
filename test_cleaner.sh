@@ -13045,6 +13045,23 @@ if [[ "$er_ec" -ne 1 ]] || ! grep -q "empty_risk.conf:2: Error: Unknown risk lev
 fi
 echo -e "${GREEN}PASS: a config row with an empty risk level fails validation with its line.${NC}"
 
+# --exclude made only of separators or blanks excludes nothing, so it must not switch
+# a target to file-by-file mode (which leaves the target directory behind).
+echo -e "\n${BOLD}Test Case: Empty Exclude Pattern List Excludes Nothing${NC}"
+setup_mock_env
+mkdir -p "$MOCK_HOME/.cache/empty_ex/sub"
+printf 'x\n' > "$MOCK_HOME/.cache/empty_ex/sub/f"
+printf 'safe|Empty Ex|%s/.cache/empty_ex|empty exclude|0||\n' "$MOCK_HOME" > "$TEST_ENV_DIR/empty_ex.conf"
+ee_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/empty_ex.conf" --force --exclude ', ,' \
+  </dev/null >"$TEST_ENV_DIR/empty_ex.log" 2>&1 || ee_ec=$?
+if [[ "$ee_ec" -ne 0 || -e "$MOCK_HOME/.cache/empty_ex" ]]; then
+  echo -e "${RED}FAIL: an empty --exclude list changed how the target was cleaned (ec=$ee_ec).${NC}"
+  cat "$TEST_ENV_DIR/empty_ex.log"
+  exit 1
+fi
+echo -e "${GREEN}PASS: an --exclude list of only separators cleans the target like no --exclude.${NC}"
+
 
 
 # 2. Missing binary skips its row cleanly (no failure, exits 0, no sudo calls).
