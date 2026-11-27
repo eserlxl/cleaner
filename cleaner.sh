@@ -2662,10 +2662,9 @@ is_cxx_build_dir() {
   local dir="$1" marker
   [[ -d "$dir" ]] || return 1
   [[ ! -e "$dir/CMakeLists.txt" && ! -e "$dir/meson.build" ]] || return 1
-  # A build tree never holds a repository: a .git one level down means this is a
-  # directory of projects (a "builds" folder of checkouts), not build output. The
-  # directory's own .git is left to the git-tracked check, which names its reason.
-  [[ -z $(find "$dir" -mindepth 2 -maxdepth 2 -name .git -print -quit 2>/dev/null) ]] || return 1
+  # A build tree never holds a repository: a .git within two levels means this is a
+  # directory of projects (a "builds" folder of checkouts), not build output.
+  [[ -z $(find "$dir" -mindepth 1 -maxdepth 2 -name .git -print -quit 2>/dev/null) ]] || return 1
   # A marker one level down counts only when its directory is not itself a source
   # tree: a project checkout keeps compile_commands.json beside its CMakeLists.txt.
   while IFS= read -r -d '' marker; do

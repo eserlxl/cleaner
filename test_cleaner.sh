@@ -13378,7 +13378,7 @@ fi
 echo -e "${GREEN}PASS: --report --json stays valid and --check-health fails on leading-zero counters.${NC}"
 
 # filter:cxx_build must never take a folder of project checkouts for build output:
-# a marker beside a CMakeLists.txt, or a .git in a subdirectory, means source.
+# a marker beside a CMakeLists.txt, or any .git within two levels, means source.
 echo -e "\n${BOLD}Test Case: Cxx Build Filter Spares Folders Of Checkouts${NC}"
 setup_mock_env
 cxb="$MOCK_HOME/cxb"
