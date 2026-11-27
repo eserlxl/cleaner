@@ -13010,6 +13010,22 @@ else
   echo -e "${GREEN}PASS (skipped): script(1) is not installed; cannot give the run a terminal.${NC}"
 fi
 
+# A CHECK_PROCESSES name that starts with '-' (a login shell is '-bash') is a process
+# name, never a pgrep option.
+echo -e "\n${BOLD}Test Case: Process Check Name Starting With Dash${NC}"
+setup_mock_env
+mkdir -p "$MOCK_HOME/.cache/dash_proc_t"
+printf 'x\n' > "$MOCK_HOME/.cache/dash_proc_t/f"
+printf 'safe|Dash Proc|%s/.cache/dash_proc_t|dash process name|0|-V|\n' "$MOCK_HOME" > "$TEST_ENV_DIR/dash_proc.conf"
+# The real pgrep, not the harness stub: the bug is in how pgrep parses its argv.
+dash_proc_out=$(HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/dash_proc.conf" --dry-run </dev/null 2>&1) || true
+if grep -q 'BLOCKED\|process check failed' <<< "$dash_proc_out"; then
+  echo -e "${RED}FAIL: CHECK_PROCESSES '-V' was parsed as a pgrep option.${NC}"
+  printf '%s\n' "$dash_proc_out"
+  exit 1
+fi
+echo -e "${GREEN}PASS: a process name starting with '-' is checked literally.${NC}"
+
 
 # 2. Missing binary skips its row cleanly (no failure, exits 0, no sudo calls).
 setup_mock_env

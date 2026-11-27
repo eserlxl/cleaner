@@ -6719,7 +6719,7 @@ is_process_running() {
       # tokens are the user's own and pass unchanged.
       local comm="$proc"
       [[ ${#comm} -gt 15 && "$comm" =~ ^[[:alnum:]._-]+$ ]] && comm="${comm:0:15}"
-      pid=$(pgrep -x "$comm" 2>/dev/null) || query_status=$?
+      pid=$(pgrep -x -- "$comm" 2>/dev/null) || query_status=$?
     fi
     case "$query_status" in
       0) printf '%s\n' "$proc" "${pid%%$'\n'*}"; return 0 ;;
