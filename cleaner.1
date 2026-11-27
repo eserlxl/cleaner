@@ -1140,7 +1140,9 @@ when LINUX_CLEANER_MAX_DURATION is not a non-negative integer;
 .B "; invalid lock-wait"
 when LINUX_CLEANER_LOCK_WAIT is not an integer from 0 to 2147483647;
 .B "; lock-wait requires flock"
-when LINUX_CLEANER_LOCK_WAIT is a positive integer and flock(1) is not found on PATH;
+when LINUX_CLEANER_LOCK_WAIT is a positive integer and flock(1) is not found on PATH
+(this and the timeout check apply to the clean timer env only: the monitor unit runs
+a dry run, which needs neither tool);
 .B "; log-max-size without log"
 when LINUX_CLEANER_LOG_MAX_SIZE is set without LINUX_CLEANER_LOG;
 .B "; invalid log-max-size"

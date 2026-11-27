@@ -7426,7 +7426,8 @@ run_doctor() {
     mon_readable=true
     mon_status="ok"
     read_systemd_env_file "$monitor_env" doc_mon_vars doc_mon_unknown
-    _collect_scheduler_env_problems doc_mon_vars "$HOME" mon_problems doc_mon_unknown "$timeout_avail" "$flock_avail"
+    # The monitor unit runs a dry run, which needs neither timeout(1) nor flock.
+    _collect_scheduler_env_problems doc_mon_vars "$HOME" mon_problems doc_mon_unknown true true
     local mon_other_problems=""
     for mon_prob in "${mon_problems[@]}"; do
       case "$mon_prob" in

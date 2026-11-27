@@ -22721,7 +22721,7 @@ echo -e "${GREEN}PASS: --doctor validates startup-fatal scheduler env settings i
 
 # Positive LINUX_CLEANER_ACTION_TIMEOUT requires timeout(1) and positive
 # LINUX_CLEANER_LOCK_WAIT requires flock; --doctor probes timeout alongside the
-# other tools and flags missing tools for both clean-timer env and monitor.env.
+# other tools and flags missing tools for the clean-timer env (monitor.env runs a dry run and needs neither).
 echo -e "\n${BOLD}Test Case: Doctor Flags Scheduler Env Action-Timeout Or Lock-Wait Missing Tool${NC}"
 setup_mock_env
 if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" "$MOCK_HOME" <<'PY'; then
@@ -22862,15 +22862,14 @@ env_path.write_text("LINUX_CLEANER_ACTION_TIMEOUT=30s\n", encoding="utf-8")
 d_bad_t = json.loads(run_doc("--json", with_timeout=False, with_flock=True).stdout)
 assert d_bad_t["daily_timer_plan"]["problems"] == ["invalid action-timeout"], d_bad_t
 
-# 5. timeout hidden + positive action-timeout in monitor.env: --doctor --strict exits 1 naming the problem.
+# 5. timeout hidden + positive action-timeout in monitor.env: the monitor unit runs a dry
+# run, which needs no timeout(1), so monitor.env gets no prerequisite problem.
 env_path.unlink()
 mon_path.write_text("LINUX_CLEANER_ACTION_TIMEOUT=1800\n", encoding="utf-8")
 r_mon_t_txt = run_doc("--strict", with_timeout=False, with_flock=True)
-assert r_mon_t_txt.returncode == 1, r_mon_t_txt
-assert "WARN: monitor env:" in r_mon_t_txt.stdout and "action-timeout requires timeout" in r_mon_t_txt.stdout, r_mon_t_txt.stdout
+assert "requires timeout" not in r_mon_t_txt.stdout, r_mon_t_txt.stdout
 d_mon_t = json.loads(run_doc("--strict", "--json", with_timeout=False, with_flock=True).stdout)
-assert d_mon_t["ready"] is False and d_mon_t["monitor_env"]["status"] == "warn", d_mon_t
-assert d_mon_t["monitor_env"]["problems"] == ["action-timeout requires timeout"], d_mon_t
+assert d_mon_t["monitor_env"]["status"] == "ok" and d_mon_t["monitor_env"]["problems"] == [], d_mon_t
 mon_path.unlink()
 
 # 6. flock hidden + zero lock-wait does not add lock-wait requires flock.
@@ -22899,15 +22898,14 @@ env_path.write_text("LINUX_CLEANER_LOCK_WAIT=2147483648\n", encoding="utf-8")
 d_bad_f = json.loads(run_doc("--json", with_timeout=True, with_flock=False).stdout)
 assert d_bad_f["daily_timer_plan"]["problems"] == ["invalid lock-wait"], d_bad_f
 
-# 9. flock hidden + positive lock-wait in monitor.env: --doctor --strict exits 1 naming the problem.
+# 9. flock hidden + positive lock-wait in monitor.env: the monitor's dry run takes no
+# lock, so monitor.env gets no prerequisite problem.
 env_path.unlink()
 mon_path.write_text("LINUX_CLEANER_LOCK_WAIT=5\n", encoding="utf-8")
 r_mon_f_txt = run_doc("--strict", with_timeout=True, with_flock=False)
-assert r_mon_f_txt.returncode == 1, r_mon_f_txt
-assert "WARN: monitor env:" in r_mon_f_txt.stdout and "lock-wait requires flock" in r_mon_f_txt.stdout, r_mon_f_txt.stdout
+assert "lock-wait requires flock" not in r_mon_f_txt.stdout, r_mon_f_txt.stdout
 d_mon_f = json.loads(run_doc("--strict", "--json", with_timeout=True, with_flock=False).stdout)
-assert d_mon_f["ready"] is False and d_mon_f["monitor_env"]["status"] == "warn", d_mon_f
-assert d_mon_f["monitor_env"]["problems"] == ["lock-wait requires flock"], d_mon_f
+assert d_mon_f["monitor_env"]["status"] == "ok" and d_mon_f["monitor_env"]["problems"] == [], d_mon_f
 PY
   echo -e "${RED}FAIL: --doctor did not probe timeout(1) or flag missing timeout/flock for scheduler env settings.${NC}"
   exit 1
