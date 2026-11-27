@@ -13383,7 +13383,10 @@ echo -e "\n${BOLD}Test Case: Cxx Build Filter Spares Folders Of Checkouts${NC}"
 setup_mock_env
 cxb="$MOCK_HOME/cxb"
 # "**" spans at least one component, so each candidate sits one level below $cxb.
-mkdir -p "$cxb/w/builds/app" "$cxb/w/builds2/mk/.git" "$cxb/proj/build/Debug"
+mkdir -p "$cxb/w/builds/app" "$cxb/w/builds2/mk/.git" "$cxb/w/build-own/.git" "$cxb/proj/build/Debug"
+# build-own holds its own .git that git cannot count (as when git is missing or the
+# run is root): the filter itself must refuse it, not leave it to the git check.
+printf 'x\n' > "$cxb/w/build-own/CMakeCache.txt"
 printf 'project(x)\n' > "$cxb/w/builds/app/CMakeLists.txt"
 printf '[]\n' > "$cxb/w/builds/app/compile_commands.json"
 printf '[]\n' > "$cxb/w/builds2/mk/compile_commands.json"
@@ -13391,7 +13394,8 @@ printf 'x\n' > "$cxb/proj/build/Debug/CMakeCache.txt"
 find "$cxb" -exec touch -h -d '30 days ago' {} +
 printf 'safe|Cxx Build|%s/**/build*|cxx build|14||filter:cxx_build\n' "$cxb" > "$TEST_ENV_DIR/cxb.conf"
 cxb_out=$(PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/cxb.conf" --dry-run --show-matches </dev/null 2>&1) || true
-if grep -qF "$cxb/w/builds" <<< "$cxb_out" || ! grep -qF "$cxb/proj/build" <<< "$cxb_out"; then
+if grep -qF "$cxb/w/builds" <<< "$cxb_out" || grep -qF "$cxb/w/build-own" <<< "$cxb_out" \
+   || ! grep -qF "$cxb/proj/build" <<< "$cxb_out"; then
   echo -e "${RED}FAIL: filter:cxx_build matched a folder of checkouts or missed a real build tree.${NC}"
   printf '%s\n' "$cxb_out"
   exit 1
@@ -20780,7 +20784,7 @@ ro_parent = pathlib.Path(outside_dir) / "cxx_ro_parent"
 active_rw = ro_parent / "active_rw"
 active_ro = ro_parent / "active_ro"
 idle_rw = ro_parent / "idle_rw"
-tracked_rw = ro_parent / "tracked_rw"
+tracked_rw = ro_parent / "tracked_repo" / "build"
 for d in (active_rw, active_ro, idle_rw, tracked_rw):
     (d / "CMakeFiles").mkdir(parents=True, exist_ok=True)
     (d / "CMakeCache.txt").write_text("CMAKE_CACHE_MAJOR_VERSION:INTERNAL=3\n", encoding="utf-8")
@@ -20796,12 +20800,15 @@ os.utime(idle_rw, old_ts)
 os.utime(active_rw / "CMakeCache.txt", old_ts)
 os.utime(active_ro / "CMakeCache.txt", old_ts)
 
-# Mark tracked_rw as a git-tracked tree so git-tracked precedence still wins.
+# Put tracked_rw inside a repository with a tracked file so git-tracked precedence
+# still wins. The repository sits above the build dir: a .git inside it would make
+# filter:cxx_build drop the target before the git-tracked check runs.
 if (subprocess.run(["git", "--version"], capture_output=True).returncode == 0):
-    subprocess.run(["git", "init", "-q"], cwd=tracked_rw, check=True)
-    subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=tracked_rw, check=True)
-    subprocess.run(["git", "config", "user.name", "Test"], cwd=tracked_rw, check=True)
-    subprocess.run(["git", "add", "CMakeCache.txt"], cwd=tracked_rw, check=True)
+    tracked_repo = tracked_rw.parent
+    subprocess.run(["git", "init", "-q"], cwd=tracked_repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=tracked_repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tracked_repo, check=True)
+    subprocess.run(["git", "add", "build/CMakeCache.txt"], cwd=tracked_repo, check=True)
 else:
     tracked_rw = None
 
