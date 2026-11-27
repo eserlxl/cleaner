@@ -124,6 +124,6 @@ Alongside 5–8 field target rows, the config accepts a two-field directive:
 
 Alongside `protect|PATH`, the config accepts a two-field directive `include|PATH` (first field literally `include`, case-sensitive) handled in `load_config_lines` before validation, protection collection, and glob expansion.
 
-- **Validation**: Must have exactly 2 fields. `PATH` passes `expand_path_safe`, must be literal absolute without `\r`, `\n`, or glob characters (`*`, `?`, `[`), and must resolve to an existing readable regular file (`-f` and `-r`). Active ancestor canonical paths are tracked via `canonicalize_physical` to reject direct, indirect, or symlinked cycles while permitting sequential diamond includes; include depth is capped at `8`.
+- **Validation**: Must have exactly 2 fields. `PATH` passes `expand_path_safe`, must be literal absolute without `\r`, `\n`, or glob characters (`*`, `?`, `[`), and must resolve to an existing readable regular file (`-f` and `-r`). Active ancestor canonical paths are tracked via `_config_file_identity` (`realpath -e`) to reject direct, indirect, or symlinked cycles while permitting sequential diamond includes; include depth is capped at `8`.
 - **Attribution**: Records expanded from included files carry their true `(source_file, lineno)` across `validate_config_file`, `expand_config_globs` (via NUL-delimited streams and shared `**` prefix pre-scanning), and cleanup error paths, while `validate_config_file` reports total targets across the included tree (`OK: <N> targets in <CONFIG_FILE>`).
 
