@@ -642,9 +642,15 @@ or
 .B aged
 record whose payload is missing each count as one problem. A payload-less
 .B full
-record whose original path exists again is already restored, an
-aged-restored checkpoint carries no payload, and a session holding nothing has
-nothing to recover, so none of these count. A session with problems ends its
+record whose original path exists again (and is neither a symlink nor under a
+symlinked or non-directory ancestor) is already restored, an aged-restored
+checkpoint carries no payload, and a session holding nothing has nothing to
+recover, so none of these count. A session with payload and no record yet is not
+counted while another
+.B linux\-cleaner
+run holds
+.IR cleaner.lock .
+A session with problems ends its
 human line with
 .B corrupted
 and prints a
@@ -762,6 +768,8 @@ combined with
 .BR \-\-trash\-keep\-latest ,
 .BR \-\-notify ,
 .BR \-\-fail\-fast ,
+.BR \-\-show\-matches ,
+.BR \-\-exit\-code ,
 or
 .BR \-\-json .
 .TP
@@ -902,6 +910,8 @@ Cannot be combined with
 .BR \-\-log ,
 .BR \-\-log\-max\-size ,
 .BR \-\-fail\-fast ,
+.BR \-\-show\-matches ,
+.BR \-\-exit\-code ,
 or
 .BR \-\-json .
 .TP
@@ -1075,8 +1085,10 @@ emit a machine-readable JSON summary instead of plain text. Cannot be combined w
 .BR \-\-trash\-max\-size ,
 .BR \-\-trash\-keep\-latest ,
 .BR \-\-notify ,
+.BR \-\-fail\-fast ,
+.BR \-\-show\-matches ,
 or
-.BR \-\-fail\-fast .
+.BR \-\-exit\-code .
 .TP
 .B \-\-strict
 With
@@ -1421,7 +1433,12 @@ Wait up to a literal decimal 0..2147483647 seconds for the existing mutation loc
 (default 0; leading zeros normalized). Zero retains immediate contention failure
 and allows missing flock. Positive waits require flock and exit 1 on acquisition
 failure before target, session, report or log effects; lock-file opening may occur.
-Valid values are ignored by dry-run, inventories, report, check-config, init-config, init-env and doctor.
+Valid values are ignored by dry-run, inventories, report, check-config, init-config
+and doctor; the CLI flag is refused with
+.BR \-\-init\-env ,
+where only an inherited valid
+.B LINUX_CLEANER_LOCK_WAIT
+is ignored.
 Last CLI value overrides inherited input. Missing/empty CLI and invalid effective
 values fail before initialization or state creation. No retry loop is used.
 .TP
