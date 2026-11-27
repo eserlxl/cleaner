@@ -51,6 +51,7 @@ complete -c cleaner -l exclude-path -r -F -d 'With cleanup or --list-targets: sk
 complete -c cleaner -l skip-actions -d 'With cleanup or --list-targets: exclude all action:* targets (env: LINUX_CLEANER_SKIP_ACTIONS)'
 complete -c cleaner -l no-sudo -d 'With cleanup or --restore: never probe or invoke sudo; skip privileged paths/records cleanly (env: LINUX_CLEANER_NO_SUDO)'
 complete -c cleaner -l lock-wait -x -d 'With mutating runs: wait up to 0..2147483647 seconds for the lock (default: 0; env: LINUX_CLEANER_LOCK_WAIT)'
+complete -c cleaner -l skip-if-locked -d 'With mutating runs: exit 0 with one stderr line when the lock stays busy (env: LINUX_CLEANER_SKIP_IF_LOCKED)'
 complete -c cleaner -l min-reclaim -x -d 'With cleanup: skip the run when the planned reclaim is below SIZE (e.g. 500M, 2G)'
 complete -c cleaner -l max-reclaim -x -d 'With cleanup: skip the run when the planned reclaim exceeds SIZE (e.g. 5G, 20G; env: LINUX_CLEANER_MAX_RECLAIM)'
 complete -c cleaner -l min-free -x -d 'With cleanup: skip when the selected filesystem (default HOME) has at least SIZE free (e.g. 10G)'

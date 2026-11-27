@@ -168,6 +168,7 @@ _cleaner() {
       --skip-actions
       --no-sudo
       --lock-wait
+      --skip-if-locked
       --min-reclaim
       --max-reclaim
       --min-free

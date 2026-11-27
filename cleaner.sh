@@ -79,6 +79,7 @@ Options:
   --skip-actions             With cleanup or --list-targets: exclude all action:* targets (env: LINUX_CLEANER_SKIP_ACTIONS).
   --no-sudo                  With cleanup or --restore: never probe or invoke sudo; skip privileged paths/records cleanly (env: LINUX_CLEANER_NO_SUDO).
   --lock-wait SECONDS        With mutating runs: wait up to 0..2147483647 seconds for the lock (default: 0; env: LINUX_CLEANER_LOCK_WAIT).
+  --skip-if-locked           With mutating runs: when the lock stays busy (after any --lock-wait), print one stderr line and exit 0 without touching anything (env: LINUX_CLEANER_SKIP_IF_LOCKED).
   --min-reclaim SIZE         With cleanup: skip the run when the planned reclaim is below SIZE (e.g. 500M, 2G).
   --max-reclaim SIZE         With cleanup: skip the run when the planned reclaim exceeds SIZE (e.g. 5G, 20G; env: LINUX_CLEANER_MAX_RECLAIM).
   --min-free SIZE            With cleanup: skip the run when the selected filesystem (default: HOME) has at least SIZE free (e.g. 10G).
@@ -185,6 +186,8 @@ TRASH_MAX_SIZE_CLI=false
 TRASH_KEEP_LATEST_CLI=false
 LOCK_WAIT="${LINUX_CLEANER_LOCK_WAIT:-0}"
 LOCK_WAIT_CLI=false
+SKIP_IF_LOCKED=false
+SKIP_IF_LOCKED_CLI=false
 PURGE_TARGET=""
 LIST_SESSIONS=false
 LIST_TARGETS=false
@@ -250,6 +253,9 @@ case "${LINUX_CLEANER_SKIP_ACTIONS:-}" in
 esac
 case "${LINUX_CLEANER_NO_SUDO:-}" in
   1|true|TRUE|yes|YES) NO_SUDO=true ;;
+esac
+case "${LINUX_CLEANER_SKIP_IF_LOCKED:-}" in
+  1|true|TRUE|yes|YES) SKIP_IF_LOCKED=true ;;
 esac
 case "${LINUX_CLEANER_JSON:-}" in
   1|true|TRUE|yes|YES) JSON_OUTPUT=true ;;
@@ -682,6 +688,11 @@ while [[ $# -gt 0 ]]; do
       LOCK_WAIT="$2"
       LOCK_WAIT_CLI=true
       shift 2
+      ;;
+    --skip-if-locked)
+      SKIP_IF_LOCKED=true
+      SKIP_IF_LOCKED_CLI=true
+      shift
       ;;
     --min-reclaim)
       if [[ -z "${2:-}" ]]; then
@@ -1293,8 +1304,8 @@ fi
 
 # --init-env scaffolds only its supported timer keys; options it does not write to the
 # env file would otherwise be silently dropped.
-if [[ "$INIT_ENV" == true && ( "$CONFIG_CLI" == true || "$EXCLUDE_CLI" == true || "$LOCK_WAIT_CLI" == true || "$LOG_CLI" == true || "$LOG_MAX_SIZE_CLI" == true ) ]]; then
-  echo -e "${RED}Error: -c/--config, -e/--exclude, --lock-wait, --log, and --log-max-size cannot be combined with --init-env; set their LINUX_CLEANER_* keys by hand in the env file.${NC}" >&2
+if [[ "$INIT_ENV" == true && ( "$CONFIG_CLI" == true || "$EXCLUDE_CLI" == true || "$LOCK_WAIT_CLI" == true || "$SKIP_IF_LOCKED_CLI" == true || "$LOG_CLI" == true || "$LOG_MAX_SIZE_CLI" == true ) ]]; then
+  echo -e "${RED}Error: -c/--config, -e/--exclude, --lock-wait, --skip-if-locked, --log, and --log-max-size cannot be combined with --init-env; set their LINUX_CLEANER_* keys by hand in the env file.${NC}" >&2
   exit 1
 fi
 
@@ -7039,6 +7050,9 @@ fi
 # with an exclusive flock so overlapping timer and manual invocations cannot race on
 # the same files or quarantine sessions. Zero waits fail fast and permit missing
 # flock; positive waits require flock. Nonlocking modes ignore valid wait values.
+# --skip-if-locked turns a lock still busy after the wait into a clean exit 0 that
+# runs before any target, session, report, metrics, or log effect, so last-report.txt
+# keeps aging and --check-health still catches contention that persists.
 if [[ ( ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" ) && "$DRY_RUN_EXPLICIT" != true ) || -n "$HOLD_TARGET" || -n "$RELEASE_TARGET" || "$DRY_RUN" != true ]]; then
   if command -v flock >/dev/null 2>&1; then
     lock_dir="$HOME/.cache/linux-cleaner"
@@ -7062,6 +7076,10 @@ if [[ ( ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" ) && "$DRY_RUN_EXPL
     lock_args=(-n)
     [[ "$LOCK_WAIT" == 0 ]] || lock_args=(-w "$LOCK_WAIT")
     if ! flock "${lock_args[@]}" 9; then
+      if [[ "$SKIP_IF_LOCKED" == true ]]; then
+        echo "Skipped: another linux-cleaner run holds the lock (${lock_file})." >&2
+        exit 0
+      fi
       if [[ "$LOCK_WAIT" == 0 ]]; then
         echo -e "${RED}Error: another linux-cleaner run is in progress (lock: ${lock_file}).${NC}" >&2
       else

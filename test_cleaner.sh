@@ -8400,7 +8400,7 @@ try:
         "LINUX_CLEANER_TRASH_KEEP_DAYS=5", "LINUX_CLEANER_SKIP_ACTIONS=1",
     ]
 
-    # 10. CLI -c/--config, -e/--exclude, --lock-wait, --log, and --log-max-size are refused
+    # 10. CLI -c/--config, -e/--exclude, --lock-wait, --skip-if-locked, --log, and --log-max-size are refused
     #     with exit 1 and create nothing (instead of being silently dropped), while the same
     #     values arriving through LINUX_CLEANER_* mirrors do not fail or change the scaffold.
     for drop_label, drop_args in [
@@ -8409,6 +8409,7 @@ try:
         ("-c", ["--init-env", "-c", "/dev/null"]),
         ("--config", ["--init-env", "--config", str(doc_cfg)]),
         ("--lock-wait", ["--init-env", "--lock-wait", "5"]),
+        ("--skip-if-locked", ["--init-env", "--skip-if-locked"]),
         ("--log bare", ["--init-env", "--log"]),
         ("--log path", ["--init-env", "--log", str(root / "op.log")]),
         ("--log-max-size", ["--init-env", "--log-max-size", "1M"]),
@@ -8427,6 +8428,7 @@ try:
         ("LINUX_CLEANER_EXCLUDE", {"LINUX_CLEANER_EXCLUDE": "*.keep"}),
         ("LINUX_CLEANER_CONFIG", {"LINUX_CLEANER_CONFIG": "/dev/null"}),
         ("LINUX_CLEANER_LOCK_WAIT", {"LINUX_CLEANER_LOCK_WAIT": "5"}),
+        ("LINUX_CLEANER_SKIP_IF_LOCKED", {"LINUX_CLEANER_SKIP_IF_LOCKED": "1"}),
         ("LINUX_CLEANER_LOG", {"LINUX_CLEANER_LOG": str(root / "amb-op.log")}),
         ("LINUX_CLEANER_LOG_MAX_SIZE", {"LINUX_CLEANER_LOG_MAX_SIZE": "1M"}),
         ("all five mirrors", {
@@ -10050,7 +10052,7 @@ mx_subjects=(--exclude-from --skip-actions --no-sudo --only-target --only-target
 for mx_s in "${mx_subjects[@]}"; do
   mx_refused=""
   mx_partners=("${mx_flags[@]}")
-  [[ "$mx_s" == --init-env ]] && mx_partners+=(--config --exclude --lock-wait --log --log-max-size)
+  [[ "$mx_s" == --init-env ]] && mx_partners+=(--config --exclude --lock-wait --skip-if-locked --log --log-max-size)
   for mx_p in "${mx_partners[@]}"; do
     [[ "$mx_p" == "$mx_s" ]] && continue
     mx_ec=0
@@ -10082,7 +10084,7 @@ if mx_drift=$(python3 - "$TEST_ENV_DIR/mx_refused.txt" "$SCRIPT_DIR/docs/cli-ref
 import re, sys
 refused_file, readme, man, *universe = sys.argv[1:]
 universe = set(universe)
-init_env_only = {'--config', '--exclude', '--lock-wait', '--log', '--log-max-size'}
+init_env_only = {'--config', '--exclude', '--lock-wait', '--skip-if-locked', '--log', '--log-max-size'}
 refused = {}
 for line in open(refused_file):
     subj, *parts = line.split()
@@ -13687,6 +13689,75 @@ if ! run_test_case "Concurrent Run Lock Dry Run Unaffected" 0 "concurrent_lock_d
   exit 1
 fi
 
+# --skip-if-locked (and LINUX_CLEANER_SKIP_IF_LOCKED) turns the busy lock into a clean
+# exit 0 with one stderr line, before any target, session, or last-report.txt effect,
+# so --check-health keeps aging the previous report while contention persists.
+echo -e "\n${BOLD}Test Case: Skip If Locked (busy lock)${NC}"
+sil_report="$XDG_STATE_HOME/linux-cleaner/last-report.txt"
+sil_expected="Skipped: another linux-cleaner run holds the lock (${lock_file})."
+sil_state() {
+  stat -c '%n %s %y' "$sil_report" 2>&1
+  cksum "$sil_report" 2>&1
+  find "$lock_dir/quarantine" -printf '%p %s %T@\n' 2>&1 | LC_ALL=C sort
+}
+sil_before=$(sil_state)
+sil_fail=""
+sil_run() {
+  # sil_run <label> <extra env assignment or -> <args...>: expect exit 0, the skip line on
+  # stderr only, nothing on stdout, and unchanged report/quarantine state.
+  local label="$1" env_kv="$2" ec=0
+  shift 2
+  local -a env_args=()
+  [[ "$env_kv" == - ]] || env_args=("$env_kv")
+  env "${env_args[@]}" PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" "$@" \
+    < /dev/null > "$TEST_ENV_DIR/sil_out.log" 2> "$TEST_ENV_DIR/sil_err.log" || ec=$?
+  if [[ $ec -ne 0 ]] || [[ -s "$TEST_ENV_DIR/sil_out.log" ]] \
+     || [[ "$(cat "$TEST_ENV_DIR/sil_err.log")" != "$sil_expected" ]] \
+     || [[ "$(sil_state)" != "$sil_before" ]]; then
+    sil_fail+=" $label(ec=$ec)"
+    echo "--- $label stdout ---"; cat "$TEST_ENV_DIR/sil_out.log"
+    echo "--- $label stderr ---"; cat "$TEST_ENV_DIR/sil_err.log"
+  fi
+}
+sil_run clean - --config "$TEST_ENV_DIR/test_cleaner.conf" --clean --force --skip-if-locked
+sil_run clean-json - --config "$TEST_ENV_DIR/test_cleaner.conf" --clean --force --json --skip-if-locked
+sil_run env-mirror LINUX_CLEANER_SKIP_IF_LOCKED=yes --config "$TEST_ENV_DIR/test_cleaner.conf" --force
+sil_run restore - --restore latest --skip-if-locked
+sil_run purge LINUX_CLEANER_SKIP_IF_LOCKED=1 --purge-sessions all --force
+sil_run hold - --hold-session latest --skip-if-locked
+sil_run release - --release-session latest --skip-if-locked
+if [[ ! -f "$MOCK_HOME/.npm/_cacache/cache1.txt" || -e "$MOCK_HOME/.cache/lock_restored" \
+      || ! -f "$q_lock_sess/0_Lock_Target/item.txt" || -e "$q_lock_sess/.hold" ]]; then
+  sil_fail+=" files-changed"
+fi
+# A falsy mirror keeps the existing exit 1 lock error.
+sil_ec=0
+LINUX_CLEANER_SKIP_IF_LOCKED=0 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$TEST_ENV_DIR/test_cleaner.conf" --clean --force < /dev/null > "$TEST_ENV_DIR/sil_falsy.log" 2>&1 || sil_ec=$?
+if [[ $sil_ec -ne 1 ]] || ! grep -qF "$lock_expected_msg" "$TEST_ENV_DIR/sil_falsy.log" \
+   || grep -qF "Skipped: another linux-cleaner run" "$TEST_ENV_DIR/sil_falsy.log"; then
+  sil_fail+=" falsy-mirror(ec=$sil_ec)"
+fi
+# With --lock-wait the skip happens only after the wait expires.
+sil_ec=0
+sil_t0=$(date +%s%N)
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$TEST_ENV_DIR/test_cleaner.conf" --clean --force --lock-wait 1 --skip-if-locked \
+  < /dev/null > "$TEST_ENV_DIR/sil_wait_out.log" 2> "$TEST_ENV_DIR/sil_wait_err.log" || sil_ec=$?
+sil_elapsed_ms=$(( ($(date +%s%N) - sil_t0) / 1000000 ))
+if [[ $sil_ec -ne 0 || $sil_elapsed_ms -lt 900 ]] || [[ -s "$TEST_ENV_DIR/sil_wait_out.log" ]] \
+   || [[ "$(cat "$TEST_ENV_DIR/sil_wait_err.log")" != "$sil_expected" ]] \
+   || [[ "$(sil_state)" != "$sil_before" ]] || [[ ! -f "$MOCK_HOME/.npm/_cacache/cache1.txt" ]]; then
+  sil_fail+=" lock-wait(ec=$sil_ec,ms=$sil_elapsed_ms)"
+  cat "$TEST_ENV_DIR/sil_wait_out.log" "$TEST_ENV_DIR/sil_wait_err.log" 2>/dev/null || true
+fi
+if [[ -n "$sil_fail" ]]; then
+  exec 8>&-
+  echo -e "${RED}FAIL: --skip-if-locked did not skip a busy lock cleanly:$sil_fail${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --skip-if-locked exits 0 with one stderr line and no target, session, or report change while the lock is busy (also after --lock-wait expires).${NC}"
+
 # Release the lock and verify a mutating run now succeeds without contention.
 exec 8>&-
 if ! run_test_case "Concurrent Run Lock Released Clean Succeeds" 0 "concurrent_lock_after.log" \
@@ -13696,6 +13767,22 @@ if ! run_test_case "Concurrent Run Lock Released Clean Succeeds" 0 "concurrent_l
   cat "$TEST_ENV_DIR/concurrent_lock_after.log" 2>/dev/null || true
   exit 1
 fi
+
+# A free lock makes --skip-if-locked a no-op: the run cleans and saves its report.
+mkdir -p "$MOCK_HOME/.cache/aurman"
+echo "dummy aurman pkg" > "$MOCK_HOME/.cache/aurman/pkg1.tar.zst"
+sil_report_before=$(stat -c '%y %s' "$sil_report" 2>&1; cksum "$sil_report" 2>&1)
+if ! run_test_case "Skip If Locked (free lock runs normally)" 0 "sil_free.log" \
+       --config "$TEST_ENV_DIR/test_cleaner.conf" --only-target Aurman --clean --force --skip-if-locked \
+   || [[ -e "$MOCK_HOME/.cache/aurman/pkg1.tar.zst" ]] \
+   || grep -qF "Skipped: another linux-cleaner run" "$TEST_ENV_DIR/sil_free.log" \
+   || [[ "$(stat -c '%y %s' "$sil_report" 2>&1; cksum "$sil_report" 2>&1)" == "$sil_report_before" ]] \
+   || ! grep -q '^Result: cleaned=' "$sil_report"; then
+  echo -e "${RED}FAIL: --skip-if-locked changed a cleanup that found the lock free.${NC}"
+  cat "$TEST_ENV_DIR/sil_free.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: --skip-if-locked leaves an uncontended cleanup unchanged.${NC}"
 
 # A symlinked lock file is refused before any deletion.
 rm -f "$lock_file"
