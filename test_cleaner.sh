@@ -12934,6 +12934,33 @@ chmod 755 "$OUTSIDE_DIR/nix_parent"
 unset MOCK_USER_ACTION_LOG
 echo -e "${GREEN}PASS: user-level prune actions run with exact argv, zero sudo calls, and no 'requires root'.${NC}"
 
+# A user-level action:* row runs as the invoking user, never sudo, even when its
+# target path is unreadable to that user (docs/safety.md).
+echo -e "\n${BOLD}Test Case: User-Level Action Never Probes Sudo On Unreadable Path${NC}"
+setup_mock_env
+ua_path="$MOCK_HOME/.cache/ua_unreadable"
+mkdir -p "$ua_path"
+printf 'x\n' > "$ua_path/f"
+chmod 000 "$ua_path"
+printf 'safe|UA Prune|%s|user action unreadable|0||action:uv_cache_prune\n' "$ua_path" > "$TEST_ENV_DIR/ua.conf"
+printf '#!/usr/bin/env bash\nprintf "uv %%s\\n" "$*" >> "%s/ua_uv.calls"\nexit 0\n' "$TEST_ENV_DIR" > "$TEST_ENV_DIR/bin/uv"
+chmod +x "$TEST_ENV_DIR/bin/uv"
+: > "$TEST_ENV_DIR/ua_uv.calls"
+export MOCK_SUDO_LOG="$TEST_ENV_DIR/ua_sudo.calls"
+: > "$MOCK_SUDO_LOG"
+ua_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/ua.conf" --force \
+  </dev/null >"$TEST_ENV_DIR/ua.log" 2>&1 || ua_ec=$?
+unset MOCK_SUDO_LOG
+chmod 755 "$ua_path"
+rm -f "$TEST_ENV_DIR/bin/uv"
+if [[ "$ua_ec" -ne 0 ]] || [[ -s "$TEST_ENV_DIR/ua_sudo.calls" ]] || ! grep -q '^uv ' "$TEST_ENV_DIR/ua_uv.calls"; then
+  echo -e "${RED}FAIL: a user-level action on an unreadable path probed sudo or did not run as the user (ec=$ua_ec).${NC}"
+  cat "$TEST_ENV_DIR/ua_sudo.calls" "$TEST_ENV_DIR/ua.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: a user-level action on an unreadable path runs as the user without probing sudo.${NC}"
+
 # 2. Missing binary skips its row cleanly (no failure, exits 0, no sudo calls).
 setup_mock_env
 mkdir -p "$MOCK_HOME/.cache/uv" "$MOCK_HOME/.local/share/pnpm/store" "$MOCK_HOME/.cache/huggingface/hub" "$OUTSIDE_DIR/nix/store"

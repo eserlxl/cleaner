@@ -7988,7 +7988,7 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
         requires_sudo=false
         root_unavailable=false
         if { [[ "$custom_clean_cmd" == action:* ]] && ! action_is_user_level "$custom_clean_cmd"; } || \
-           [[ -e "$path" && ( ! -r "$path" || ( -d "$path" && ! -x "$path" ) ) ]] || \
+           { [[ "$custom_clean_cmd" != action:* && -e "$path" ]] && { [[ ! -r "$path" ]] || [[ -d "$path" && ! -x "$path" ]]; }; } || \
            { [[ "$custom_clean_cmd" != action:* ]] && path_lookup_blocked "$path"; } || \
            { [[ "$custom_clean_cmd" != action:* && "$safety_status" -eq 2 ]] && path_present false "$path" && \
              { { { [[ ! -d "$path" ]] || { ! has_positive_age "$effective_age" && [[ "$TARGET_EXCLUDE_ACTIVE" != true ]]; }; } && \
