@@ -19688,6 +19688,56 @@ ENV_FILE_PY
 fi
 echo -e "${GREEN}PASS: --env-file safely loads systemd-style profiles, overrides ambient env, respects CLI overrides, warns on unknown keys, refuses shell execution and --init-env.${NC}"
 
+# --env-file is pre-scanned from argv before the main parser, so the pre-scan must know
+# every option that takes a value (else that value is read as a flag), and every
+# LINUX_CLEANER_* key must be read after the file is loaded.
+echo -e "\n${BOLD}Test Case: Env File Pre-Scan Knows Every Value Option${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" <<'ENVFILE_PRESCAN_PY'; then
+import re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+help_opts = set()
+for line in src.splitlines():
+    m = re.match(r"^  (?:-[a-z], )?(--[a-z-]+) [A-Z]", line)
+    if m:
+        help_opts.add(m.group(1))
+help_opts.discard("--env-file")
+assert len(help_opts) > 20, help_opts
+start = src.index('_pre_args=("$@")')
+end = src.index('load_cli_env_file "$ENV_FILE"', start)
+block = src[start:end]
+m = re.search(r"\n\s+(-c\|--config\|[^)]*)\)\n\s+_pre_i=\$\(\(_pre_i \+ 2\)\)", block)
+assert m, "pre-scan value-option case arm not found"
+prescan = {o for o in m.group(1).split("|") if o.startswith("--")}
+missing = sorted(help_opts - prescan)
+assert not missing, missing
+# No LINUX_CLEANER_* mirror may be read before the env file is loaded.
+early = [l for l in src[:src.index('load_cli_env_file "$ENV_FILE"')].splitlines()
+         if re.search(r"\$\{LINUX_CLEANER_[A-Z0-9_]+:-", l)]
+assert not early, early
+ENVFILE_PRESCAN_PY
+  echo -e "${RED}FAIL: the --env-file pre-scan misses a value option or a mirror is read before the file loads.${NC}"
+  exit 1
+fi
+mkdir -p "$MOCK_HOME/.cache/envfile_lf_t"
+printf 'x\n' > "$MOCK_HOME/.cache/envfile_lf_t/f"
+printf 'safe|EnvFile LF|%s/.cache/envfile_lf_t|env file log format|0||\n' "$MOCK_HOME" > "$TEST_ENV_DIR/envfile_lf.conf"
+printf 'LINUX_CLEANER_LOG=%s/envfile_ops.log\nLINUX_CLEANER_LOG_FORMAT=json\n' "$MOCK_HOME" > "$TEST_ENV_DIR/envfile_lf.env"
+rm -f "$MOCK_HOME/envfile_ops.log"
+envfile_lf_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --env-file "$TEST_ENV_DIR/envfile_lf.env" \
+  --config "$TEST_ENV_DIR/envfile_lf.conf" --force </dev/null >/dev/null 2>&1 || envfile_lf_ec=$?
+envfile_mv_err=$(HOME="$MOCK_HOME" "$CLEANER_SH" --max-duration --env-file "$TEST_ENV_DIR/envfile_missing.env" --dry-run </dev/null 2>&1 >/dev/null) || true
+if [[ "$envfile_lf_ec" -ne 0 ]] || [[ ! -s "$MOCK_HOME/envfile_ops.log" ]] \
+   || ! python3 -c 'import json,sys; [json.loads(l) for l in open(sys.argv[1]) if l.strip()]' "$MOCK_HOME/envfile_ops.log" 2>/dev/null \
+   || ! grep -qF -- "--max-duration requires a value" <<< "$envfile_mv_err"; then
+  echo -e "${RED}FAIL: --env-file LINUX_CLEANER_LOG_FORMAT=json was ignored, or a value option swallowed --env-file (ec=$envfile_lf_ec).${NC}"
+  cat "$MOCK_HOME/envfile_ops.log" 2>/dev/null || true
+  printf '%s\n' "$envfile_mv_err"
+  exit 1
+fi
+echo -e "${GREEN}PASS: the --env-file pre-scan knows every value option and the file sets LINUX_CLEANER_LOG_FORMAT.${NC}"
+
 echo -e "\n${BOLD}Test Case: Doctor Trailing-Newline XDG_STATE_HOME Preservation${NC}"
 setup_mock_env
 doc_nl_xdg="$TEST_ENV_DIR/doc_state"$'\n\n'

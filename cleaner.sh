@@ -236,7 +236,7 @@ LOG_FILE=""
 LOG_MAX_SIZE=""
 LOG_MAX_SIZE_CLI=false
 LOG_MAX_SIZE_BYTES=0
-LOG_FORMAT="${LINUX_CLEANER_LOG_FORMAT:-}"
+LOG_FORMAT=""
 LOG_FORMAT_CLI=false
 
 # Single source of truth for every LINUX_CLEANER_* key read by cleaner.sh
@@ -447,7 +447,7 @@ while (( _pre_i < _pre_argc )); do
       _pre_init_env=true
       _pre_i=$((_pre_i + 1))
       ;;
-    -c|--config|-r|--risk|-e|--exclude|--exclude-from|--restore|--hold-session|--release-session|--only|--only-exact|--only-target|--only-target-exact|--exclude-target|--exclude-target-exact|--only-path|--exclude-path|--lock-wait|--min-reclaim|--max-reclaim|--min-free|--min-free-path|--min-interval|--min-age|--action-timeout|--trash-keep-days|--trash-max-size|--trash-keep-latest|--purge-sessions|--log-max-size|--check-health)
+    -c|--config|-r|--risk|-e|--exclude|--exclude-from|--restore|--hold-session|--release-session|--only|--only-exact|--only-target|--only-target-exact|--exclude-target|--exclude-target-exact|--only-path|--exclude-path|--lock-wait|--min-reclaim|--max-reclaim|--min-free|--min-free-path|--min-interval|--min-age|--action-timeout|--max-duration|--trash-keep-days|--trash-max-size|--trash-keep-latest|--purge-sessions|--log-max-size|--log-format|--check-health)
       _pre_i=$((_pre_i + 2))
       ;;
     --log)
@@ -473,6 +473,7 @@ unset _pre_args _pre_i _pre_argc _pre_init_env _pre_tok
 
 # Env mirrors for automation (same truthy set as common shell tools).
 LOCK_WAIT="${LINUX_CLEANER_LOCK_WAIT:-0}"
+LOG_FORMAT="${LINUX_CLEANER_LOG_FORMAT:-}"
 if [[ -n "${LINUX_CLEANER_LOG:-}" ]]; then
   LOG_ENABLED=true
   LOG_FILE="$LINUX_CLEANER_LOG"
