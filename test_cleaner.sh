@@ -4660,6 +4660,80 @@ else
   exit 1
 fi
 
+# In an aged (file-by-file) quarantine move, a cross-filesystem mv that fails
+# mid-copy leaves a truncated file in the recorded staging directory while the
+# source is intact. That partial staging copy must be dropped so the source
+# stays intact and a later --restore --backup-conflicts does not overwrite it.
+setup_mock_env
+aged_partial_src="$MOCK_HOME/.cache/aged_partial_src"
+mkdir -p "$aged_partial_src/nested"
+printf 'good-old-content\n' > "$aged_partial_src/good.txt"
+printf 'full-intact-content\n' > "$aged_partial_src/nested/partial.txt"
+touch -d '10 days ago' "$aged_partial_src/good.txt" "$aged_partial_src/nested/partial.txt"
+cat << 'EOF' > "$TEST_ENV_DIR/aged_partial_q.conf"
+safe|Aged Partial Target|$HOME/.cache/aged_partial_src|Aged target whose file mv fails mid-copy|7||
+EOF
+cat << 'AGED_PARTIAL_MV' > "$TEST_ENV_DIR/bin/mv"
+#!/usr/bin/env bash
+if [[ $# -eq 2 && "$1" != -* && "$2" == *"/.cache/linux-cleaner/quarantine/"*/* ]]; then
+  case "$1" in
+    */.cache/aged_partial_src/nested/partial.txt)
+      printf 'full' > "$2"
+      exit 1
+      ;;
+  esac
+fi
+exec /usr/bin/mv "$@"
+AGED_PARTIAL_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+aged_partial_ok=true
+if ! run_test_case "Aged Quarantine Drops Partial Copy" 1 "aged_partial_q.log" \
+     --config "$TEST_ENV_DIR/aged_partial_q.conf" --clean --force --trash; then
+  aged_partial_ok=false
+fi
+rm -f "$TEST_ENV_DIR/bin/mv"
+aged_partial_base="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+aged_partial_session=""
+aged_partial_left=""
+if [[ -d "$aged_partial_base" ]]; then
+  aged_partial_session=$(find "$aged_partial_base" -mindepth 1 -maxdepth 1 -type d -print -quit)
+fi
+if [[ -n "$aged_partial_session" ]]; then
+  aged_partial_left=$(find "$aged_partial_session" -name 'partial.txt' -print -quit)
+fi
+aged_partial_restore_ok=false
+if [[ "$aged_partial_ok" == true && -n "$aged_partial_session" && -z "$aged_partial_left" ]] \
+   && [[ -f "$aged_partial_session/0_Aged_Partial_Target/good.txt" ]] \
+   && grep -qx 'good-old-content' "$aged_partial_session/0_Aged_Partial_Target/good.txt" \
+   && [[ ! -e "$aged_partial_src/good.txt" ]] \
+   && [[ -f "$aged_partial_src/nested/partial.txt" ]] \
+   && grep -qx 'full-intact-content' "$aged_partial_src/nested/partial.txt"; then
+  if run_test_case "Aged Quarantine Restore After Dropped Partial Copy" 0 "aged_partial_restore.log" \
+       --restore "$(basename "$aged_partial_session")" --backup-conflicts; then
+    if [[ -f "$aged_partial_src/good.txt" ]] \
+       && grep -qx 'good-old-content' "$aged_partial_src/good.txt" \
+       && [[ -f "$aged_partial_src/nested/partial.txt" ]] \
+       && grep -qx 'full-intact-content' "$aged_partial_src/nested/partial.txt" \
+       && [[ -z "$(find "$aged_partial_src" -name '*.pre-restore-*' -print -quit)" ]] \
+       && [[ ! -d "$aged_partial_session" ]]; then
+      aged_partial_restore_ok=true
+    fi
+  fi
+fi
+if [[ "$aged_partial_restore_ok" == true ]]; then
+  echo -e "${GREEN}PASS: a failed aged quarantine mv dropped the partial staging copy and left the source intact.${NC}"
+else
+  echo -e "${RED}FAIL: aged quarantine kept a partial staging copy or altered the source.${NC}"
+  echo "session=${aged_partial_session:-<none>} leftover=${aged_partial_left:-<none>}"
+  find "$aged_partial_src" -print 2>/dev/null || true
+  if [[ -n "$aged_partial_session" ]]; then
+    find "$aged_partial_session" -print 2>/dev/null || true
+  fi
+  cat "$TEST_ENV_DIR/aged_partial_q.log" 2>/dev/null || true
+  cat "$TEST_ENV_DIR/aged_partial_restore.log" 2>/dev/null || true
+  exit 1
+fi
+
 # A move can succeed immediately before its quarantine.meta append fails. The
 # cleanup must report that failure, and restoring a recorded sibling must not
 # retire the session around the resulting unrecorded payload.

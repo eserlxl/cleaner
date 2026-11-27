@@ -8830,6 +8830,11 @@ for i in "${!parsed_names[@]}"; do
             fi
           else
             success=false
+            if path_present "$use_sudo" "$file" && path_present "$use_sudo" "$dest_file"; then
+              if ! with_sudo "$use_sudo" rm -f -- "$dest_file"; then
+                echo "${YELLOW}Warning: could not remove partial quarantine copy '$dest_file'.${NC}" >&2
+              fi
+            fi
           fi
         done < <(print0_with_status with_sudo "$use_sudo" find "$path" -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" \( -type f -o -type l \) "${find_mtime_args[@]}" -print0)
         [[ "$stream_rc" == 0 ]] || success=false
