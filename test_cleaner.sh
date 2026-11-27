@@ -19757,6 +19757,22 @@ if [[ "$help_ef_ok" != true ]] || HOME="$MOCK_HOME" "$CLEANER_SH" --env-file "$T
 fi
 echo -e "${GREEN}PASS: --help and --version exit 0 without opening --env-file.${NC}"
 
+# An inherited LINUX_CLEANER_FORCE=1 (the shipped env template sets it) must not make
+# --dry-run --exit-code or --dry-run --show-matches refuse: --dry-run overrides it.
+echo -e "\n${BOLD}Test Case: Preview Gates Ignore Inherited Force${NC}"
+setup_mock_env
+printf 'LINUX_CLEANER_FORCE=1\n' > "$TEST_ENV_DIR/force_env.env"
+pgf_ec=0; pgf_sm_ec=0; pgf_cli_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --env-file "$TEST_ENV_DIR/force_env.env" --dry-run --exit-code </dev/null >/dev/null 2>"$TEST_ENV_DIR/force_env.err" || pgf_ec=$?
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" LINUX_CLEANER_FORCE=1 "$CLEANER_SH" --dry-run --show-matches </dev/null >/dev/null 2>>"$TEST_ENV_DIR/force_env.err" || pgf_sm_ec=$?
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --force --dry-run --exit-code </dev/null >/dev/null 2>&1 || pgf_cli_ec=$?
+if grep -q 'cannot be combined' "$TEST_ENV_DIR/force_env.err" || [[ "$pgf_ec" -eq 1 || "$pgf_sm_ec" -ne 0 || "$pgf_cli_ec" -ne 1 ]]; then
+  echo -e "${RED}FAIL: an inherited LINUX_CLEANER_FORCE refused a --dry-run preview gate, or CLI --force stopped being refused (ec=$pgf_ec sm=$pgf_sm_ec cli=$pgf_cli_ec).${NC}"
+  cat "$TEST_ENV_DIR/force_env.err"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --dry-run --exit-code/--show-matches accept an inherited LINUX_CLEANER_FORCE; CLI --force stays refused.${NC}"
+
 echo -e "\n${BOLD}Test Case: Doctor Trailing-Newline XDG_STATE_HOME Preservation${NC}"
 setup_mock_env
 doc_nl_xdg="$TEST_ENV_DIR/doc_state"$'\n\n'

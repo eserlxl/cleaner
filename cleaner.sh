@@ -115,6 +115,8 @@ DRY_RUN_EXPLICIT=false
 CLEAN_EXPLICIT=false
 INTERACTIVE=false
 FORCE=false
+# Set only by -f/--force: a preview gate must not refuse an inherited LINUX_CLEANER_FORCE.
+FORCE_CLI=false
 YES_DANGER=false
 QUIET=false
 DEBUG=false
@@ -695,12 +697,14 @@ while [[ $# -gt 0 ]]; do
     -i|--interactive)
       INTERACTIVE=true
       FORCE=false
+      FORCE_CLI=false
       DRY_RUN=false
       DRY_RUN_EXPLICIT=false
       shift
       ;;
     -f|--force)
       FORCE=true
+      FORCE_CLI=true
       INTERACTIVE=false
       DRY_RUN=false
       DRY_RUN_EXPLICIT=false
@@ -1449,13 +1453,13 @@ if [[ -n "$HOLD_TARGET" || -n "$RELEASE_TARGET" ]]; then
 fi
 
 # Exit status signaling is only meaningful for a cleanup preview.
-if [[ "$EXIT_CODE" == true && ( "$DRY_RUN" != true || "$CLEAN_EXPLICIT" == true || "$FORCE" == true || "$INTERACTIVE" == true || -n "$RESTORE_TARGET" || -n "$PURGE_TARGET" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
+if [[ "$EXIT_CODE" == true && ( "$DRY_RUN" != true || "$CLEAN_EXPLICIT" == true || "$FORCE_CLI" == true || "$INTERACTIVE" == true || -n "$RESTORE_TARGET" || -n "$PURGE_TARGET" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
   echo -e "${RED}Error: --exit-code cannot be combined with --clean, --force, --interactive, --restore, --purge-sessions, --list-sessions, --hold-session, --release-session, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor.${NC}" >&2
   exit 1
 fi
 
 # Match listings are only meaningful for a text cleanup preview.
-if [[ "$SHOW_MATCHES" == true && ( "$DRY_RUN" != true || "$CLEAN_EXPLICIT" == true || "$FORCE" == true || "$INTERACTIVE" == true || "$JSON_OUTPUT" == true || -n "$RESTORE_TARGET" || -n "$PURGE_TARGET" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
+if [[ "$SHOW_MATCHES" == true && ( "$DRY_RUN" != true || "$CLEAN_EXPLICIT" == true || "$FORCE_CLI" == true || "$INTERACTIVE" == true || "$JSON_OUTPUT" == true || -n "$RESTORE_TARGET" || -n "$PURGE_TARGET" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
   echo -e "${RED}Error: --show-matches cannot be combined with --clean, --force, --interactive, --json, --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor.${NC}" >&2
   exit 1
 fi
