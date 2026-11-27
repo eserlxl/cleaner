@@ -119,6 +119,13 @@ if [[ -n "${MOCK_SUDO_UNLOCK_PATH:-}" && "${1:-}" == "find" ]]; then
   chmod u+rwx "$MOCK_SUDO_UNLOCK_PATH"
 fi
 
+# Test-only race hook: an executable that runs with the privileged command's
+# arguments just before it, so a test can swap a user-owned path for a symlink
+# at the moment a real user (or same-user malware) could.
+if [[ -n "${MOCK_SUDO_BEFORE:-}" && -x "$MOCK_SUDO_BEFORE" ]]; then
+  "$MOCK_SUDO_BEFORE" "$@"
+fi
+
 exec "$@"
 EOF
   chmod +x "$TEST_ENV_DIR/bin/sudo"
