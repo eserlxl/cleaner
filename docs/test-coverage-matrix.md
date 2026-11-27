@@ -257,7 +257,7 @@ Rows below moved here after the 1.5.0 release; add new unreleased rows only whil
 | Value-taking Options Doc Parity | `require_non_option_value`, `cleaner.1`, and `docs/cli-reference.md` name the same value-taking options | cleaner.sh, cleaner.1, docs/cli-reference.md |
 | Dry-Run Next Options And Cleanup Metrics Doc Parity | dry-run `Next:` replay options and `LINUX_CLEANER_METRICS_FILE` Prometheus gauge names match across code, man page, and docs | cleaner.sh, cleaner.1, docs/cli-reference.md, docs/env-automation-contract.md |
 | Man Page Renders Cleanly | shipped man page renders without roff diagnostics | cleaner.1 |
-| Check Config Filter Exclusion Messages | cleanup filter flags rejected with `--check-config` name the exact 8- or 9-mode refusal list | cleaner.sh |
+| Check Config Filter Exclusion Messages | cleanup filter flags rejected with `--check-config` name the exact 7-, 8- or 9-mode refusal list | cleaner.sh |
 | Bash Completion Drift and Functional Check | every `--long` option in `--help` appears in the bash, zsh and fish completion files | cleaner.sh, completions/cleaner.bash, completions/_cleaner, completions/cleaner.fish |
 | Zsh and Fish Completion Functional Check | zsh and fish completions offer `--purge-sessions` selectors and quarantine session names without unwanted trailing spaces | completions/_cleaner, completions/cleaner.fish |
 | Package Check Target | `aur/aurgen.install.yaml` sets `package.check: make check-package` and `make check-package` passes | aur/aurgen.install.yaml, Makefile |
