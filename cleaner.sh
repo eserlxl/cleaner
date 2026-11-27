@@ -4986,6 +4986,10 @@ restore_quarantine() {
       fi
     fi
     
+    # Probe and move one spelling: "file/" fails every existence test with ENOTDIR,
+    # so a trailing slash let a full record skip its conflict check and the
+    # failed-move cleanup then removed the existing file at the stripped path.
+    strip_trailing_slashes_to original_path "$original_path"
     local src_path="$restore_dir/$rel_path"
     if [[ "$DRY_RUN_EXPLICIT" == true ]]; then
       # Preview probes never elevate privileges or enter the mutating restore path.
@@ -5227,7 +5231,7 @@ restore_quarantine() {
         if ! move_has_room "$src_path" "$use_sudo" "$(dirname "$original_path")" "$use_sudo" ""; then
           echo "${RED}Error: Not enough free space to restore '$original_path' (needs $(format_bytes "$MOVE_NEED_BYTES"), $(format_bytes "$MOVE_AVAIL_BYTES") free); kept in quarantine.${NC}" >&2
           success=false
-        elif with_sudo "$use_sudo" mv "$src_path" "$original_path"; then
+        elif with_sudo "$use_sudo" mv -T -- "$src_path" "$original_path"; then
           with_sudo "$use_sudo" chown -hR "$uid:$gid" "$original_path" 2>/dev/null || true
         else
           success=false

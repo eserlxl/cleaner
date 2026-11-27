@@ -11897,6 +11897,24 @@ if ! python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert [r["status"]
 fi
 echo -e "${GREEN}PASS: the restore preview reports an unretirable aged-restored checkpoint as a conflict.${NC}"
 
+# A full record whose original path ends in "/" must still see the existing file
+# there: "file/" fails existence tests, and the failed-move cleanup then removed it.
+setup_mock_env
+slash_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-03-01_00-00-00"
+mkdir -p "$slash_session/0_x"
+printf 'payload\n' > "$slash_session/0_x/p"
+printf 'precious\n' > "$MOCK_HOME/slash_notes.txt"
+printf 'full|0_x|%s/slash_notes.txt/|false|%s|%s\n' "$MOCK_HOME" "$(id -u)" "$(id -g)" > "$slash_session/quarantine.meta"
+slash_out=$(PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --restore 2020-03-01_00-00-00 </dev/null 2>&1) || true
+if ! grep -qx 'precious' "$MOCK_HOME/slash_notes.txt" 2>/dev/null \
+   || ! grep -q 'already exists. Conflict detected' <<< "$slash_out" \
+   || [[ ! -f "$slash_session/0_x/p" ]]; then
+  echo -e "${RED}FAIL: a trailing slash on a full record's original path removed the existing file or lost the payload.${NC}"
+  printf '%s\n' "$slash_out"
+  exit 1
+fi
+echo -e "${GREEN}PASS: a full record with a trailing slash refuses an existing file as a conflict.${NC}"
+
 # Restore creates private directories even when sudo resets its command's umask.
 for restore_route in Direct Sudo; do
   setup_mock_env
@@ -21873,7 +21891,7 @@ try:
     mv_wrap = wrapper_bin / "mv"
     mv_wrap.write_text(
         f"#!/usr/bin/env bash\n"
-        f"if [[ \"$1\" == *'/quarantine/'* ]]; then exit 1; fi\n"
+        f"if [[ \"$*\" == *'/quarantine/'* ]]; then exit 1; fi\n"
         f"exec {real_mv!r} \"$@\"\n",
         encoding="utf-8",
     )
@@ -22055,7 +22073,7 @@ if [[ "$priv_ok" != true ]] \
    || ! grep -qxF -- "test -L $priv_full" "$priv_sudo_log" \
    || ! grep -qxF -- "test -e ${priv_full}.pre-restore-2026-03-10_00-00-00" "$priv_sudo_log" \
    || ! grep -qxF -- "mv -T -- $priv_full ${priv_full}.pre-restore-2026-03-10_00-00-00.1" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv $priv_sess/0_Full $priv_full" "$priv_sudo_log"; then
+   || ! grep -qxF -- "mv -T -- $priv_sess/0_Full $priv_full" "$priv_sudo_log"; then
   echo -e "${RED}FAIL: privileged full --backup-conflicts did not back up and restore through sudo.${NC}"
   cat "$TEST_ENV_DIR/priv_bc_full_ok.log" "$priv_sudo_log" 2>/dev/null || true
   exit 1
@@ -22104,7 +22122,7 @@ printf 'full|0_FullRb|%s|true|%s|%s\n' "$priv_frb" "$priv_uid" "$priv_gid" > "$p
 priv_real_mv=$(command -v mv)
 cat > "$TEST_ENV_DIR/bin/mv" <<PRIV_MV_FULL_WRAP
 #!/usr/bin/env bash
-if [[ "\${1:-}" == *'/quarantine/'* ]]; then
+if [[ "\$*" == *'/quarantine/'* ]]; then
   exit 1
 fi
 exec "$priv_real_mv" "\$@"
@@ -22126,7 +22144,7 @@ if [[ "$priv_ok" != true ]] \
    || ! grep -q '^full|0_FullRb|' "$priv_sess/quarantine.meta" \
    || ! grep -qxF -- '-n true' "$priv_sudo_log" \
    || ! grep -qxF -- "mv -T -- $priv_frb ${priv_frb}.pre-restore-2026-03-10_00-00-02" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv $priv_sess/0_FullRb $priv_frb" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -T -- $priv_sess/0_FullRb $priv_frb" "$priv_sudo_log" \
    || ! grep -qxF -- "mv -T -- ${priv_frb}.pre-restore-2026-03-10_00-00-02 $priv_frb" "$priv_sudo_log"; then
   echo -e "${RED}FAIL: privileged full --backup-conflicts rollback on failing mv did not route through sudo.${NC}"
   cat "$TEST_ENV_DIR/priv_bc_full_rb.log" "$priv_sudo_log" 2>/dev/null || true
@@ -22233,7 +22251,7 @@ printf 'aged|0_AgedRootRb|%s|true|%s|%s\naged|1_AgedInnerRb|%s|true|%s|%s\n' \
 priv_real_mv=$(command -v mv)
 cat > "$TEST_ENV_DIR/bin/mv" <<PRIV_MV_AGED_WRAP
 #!/usr/bin/env bash
-if [[ "\${1:-}" == *'/quarantine/'* ]]; then
+if [[ "\$*" == *'/quarantine/'* ]]; then
   exit 1
 fi
 exec "$priv_real_mv" "\$@"
@@ -22292,9 +22310,10 @@ printf 'original-full-content\n' > "$pc_full/live.txt"
 printf 'full|0_FullPartial|%s|false|%s|%s\n' "$pc_full" "$pc_uid" "$pc_gid" > "$pc_sess/quarantine.meta"
 cat > "$TEST_ENV_DIR/bin/mv" <<'PC_FULL_MV'
 #!/usr/bin/env bash
-if [[ $# -eq 2 && "$1" != -* && "$1" == */0_FullPartial ]]; then
-  mkdir -p -- "$2"
-  printf 'quar' > "$2/payload.txt"
+# The full restore moves with "mv -T -- SRC DEST".
+if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */0_FullPartial ]]; then
+  mkdir -p -- "$4"
+  printf 'quar' > "$4/payload.txt"
   exit 1
 fi
 exec /usr/bin/mv "$@"
@@ -22433,9 +22452,10 @@ printf 'original-live\n' > "$pc_lost/live.txt"
 printf 'full|0_FullLost|%s|false|%s|%s\n' "$pc_lost" "$pc_uid" "$pc_gid" > "$pc_sess/quarantine.meta"
 cat > "$TEST_ENV_DIR/bin/mv" <<'PC_LOST_MV'
 #!/usr/bin/env bash
-if [[ $# -eq 2 && "$1" != -* && "$1" == */0_FullLost ]]; then
-  cp -a -- "$1" "$2"
-  rm -f -- "$1/only.txt"
+# The full restore moves with "mv -T -- SRC DEST".
+if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */0_FullLost ]]; then
+  cp -a -- "$3" "$4"
+  rm -f -- "$3/only.txt"
   exit 1
 fi
 exec /usr/bin/mv "$@"
