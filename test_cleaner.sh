@@ -23407,6 +23407,116 @@ RETRY_FAILED_PY
 fi
 echo -e "${GREEN}PASS: --retry-failed and LINUX_CLEANER_RETRY_FAILED select only recorded failed targets and enforce report and mutex checks.${NC}"
 
+# Mutating --retry-failed runs read last-report.txt after acquiring cleaner.lock so
+# --skip-if-locked exits 0 on a busy lock even when the report has no failed targets.
+echo -e "\n${BOLD}Test Case: Retry Failed Defers Report Read Until Lock Acquired${NC}"
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'RETRY_FAILED_LOCK_PY'; then
+import os, pathlib, shutil, signal, subprocess, sys, tempfile, time
+
+cleaner, test_env = sys.argv[1], sys.argv[2]
+tmp = pathlib.Path(tempfile.mkdtemp(dir=test_env, prefix="retry_failed_lock_"))
+holder = None
+try:
+    home = tmp / "home"
+    state_dir = tmp / "state" / "linux-cleaner"
+    lock_dir = home / ".cache" / "linux-cleaner"
+    lock_file = lock_dir / "cleaner.lock"
+    target_dir = home / ".cache" / "alpha"
+    for d in (state_dir, lock_dir, target_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    (target_dir / "item.bin").write_text("payload", encoding="utf-8")
+
+    cfg = tmp / "retry_lock.conf"
+    cfg.write_text("safe|Alpha|$HOME/.cache/alpha|Alpha cache|0||\n", encoding="utf-8")
+
+    report_file = state_dir / "last-report.txt"
+    report_file.write_text(
+        "Saved: 2026-11-22T00:00:00\n"
+        "Result: cleaned=1 skipped=0 failed=0 elapsed=1s\n"
+        "Accounted bytes: quarantined=0 permanent=7\n",
+        encoding="utf-8",
+    )
+
+    base_env = {k: v for k, v in os.environ.items() if not k.startswith("LINUX_CLEANER_")}
+    base_env.update({
+        "HOME": str(home),
+        "NO_COLOR": "1",
+        "XDG_CONFIG_HOME": str(tmp / "xdg_cfg"),
+        "XDG_STATE_HOME": str(tmp / "state"),
+        "XDG_CACHE_HOME": str(tmp / "xdg_cache"),
+    })
+
+    def run_cli(args):
+        return subprocess.run(
+            ["bash", cleaner, "--config", str(cfg), *args],
+            env=base_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    holder = subprocess.Popen(
+        ["flock", str(lock_file), "sleep", "30"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + 10
+    while True:
+        assert holder.poll() is None, "background flock holder exited early"
+        probe = subprocess.run(["flock", "-n", str(lock_file), "true"], stdin=subprocess.DEVNULL, capture_output=True)
+        if probe.returncode != 0:
+            break
+        assert time.monotonic() < deadline, "background flock holder did not acquire lock in time"
+        time.sleep(0.05)
+
+    expected_skip = f"Skipped: another linux-cleaner run holds the lock ({lock_file})."
+    r_skip = run_cli(["--force", "--retry-failed", "--skip-if-locked"])
+    assert r_skip.returncode == 0, r_skip
+    assert r_skip.stdout == "", r_skip
+    assert r_skip.stderr.strip() == expected_skip, r_skip
+
+    r_noskip = run_cli(["--force", "--retry-failed"])
+    assert r_noskip.returncode == 1, r_noskip
+    assert "another linux-cleaner run is in progress" in r_noskip.stderr, r_noskip
+    assert "Skipped: another linux-cleaner run" not in r_noskip.stderr, r_noskip
+
+    # Non-locking modes still read the report immediately without taking the lock.
+    r_lt = run_cli(["--retry-failed", "--list-targets"])
+    assert r_lt.returncode == 1 and "--retry-failed found no failed targets" in r_lt.stderr, r_lt
+    r_dr = run_cli(["--retry-failed", "--dry-run"])
+    assert r_dr.returncode == 1 and "--retry-failed found no failed targets" in r_dr.stderr, r_dr
+
+    os.killpg(holder.pid, signal.SIGTERM)
+    holder.wait(timeout=10)
+    holder = None
+
+    # Once the lock is released, the mutating run reads the report under the lock and exits 1.
+    r_after = run_cli(["--force", "--retry-failed", "--skip-if-locked"])
+    assert r_after.returncode == 1 and "--retry-failed found no failed targets" in r_after.stderr, r_after
+finally:
+    if holder is not None:
+        try:
+            os.killpg(holder.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            holder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(holder.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            holder.wait(timeout=5)
+    shutil.rmtree(tmp, ignore_errors=True)
+RETRY_FAILED_LOCK_PY
+  echo -e "${RED}FAIL: --retry-failed under-lock test failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: mutating --retry-failed runs defer reading last-report.txt until after acquiring cleaner.lock.${NC}"
+
 # Provisional Result: incomplete report is written right before the mutating cleanup
 # pass (after confirmation, under the mutation lock, without touching metrics) so a
 # SIGKILLed run is not hidden by a previous success report.

@@ -7000,7 +7000,10 @@ if [[ "$LIST_SESSIONS" == true ]]; then
   exit 0
 fi
 
-if [[ "$RETRY_FAILED" == true ]]; then
+# Non-locking modes (--list-targets, previews) load --retry-failed here; mutating
+# cleanup runs defer until after the lock block so --skip-if-locked and --lock-wait
+# observe the settled report under the lock.
+if [[ "$RETRY_FAILED" == true && ( "$LIST_TARGETS" == true || "$DRY_RUN" == true ) ]]; then
   load_retry_failed_targets || exit 1
 fi
 
@@ -7117,6 +7120,10 @@ if [[ -n "${PURGE_TARGET:-}" ]]; then
     exit 1
   fi
   exit 0
+fi
+
+if [[ "$RETRY_FAILED" == true && "$DRY_RUN" != true ]]; then
+  load_retry_failed_targets || exit 1
 fi
 
 # Arm failure-metrics export only after pre-lock validation, non-cleanup dispatch,
