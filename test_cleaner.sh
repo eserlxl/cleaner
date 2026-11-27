@@ -19741,6 +19741,17 @@ if [[ "$envfile_lf_ec" -ne 0 ]] || [[ ! -s "$MOCK_HOME/envfile_ops.log" ]] \
 fi
 echo -e "${GREEN}PASS: the --env-file pre-scan knows every value option and the file sets LINUX_CLEANER_LOG_FORMAT.${NC}"
 
+# --help and --version exit at once, so a following --env-file must not be opened.
+echo -e "\n${BOLD}Test Case: Help And Version Ignore Env File${NC}"
+help_ef_ok=true
+HOME="$MOCK_HOME" "$CLEANER_SH" --help --env-file "$TEST_ENV_DIR/no_such.env" </dev/null >/dev/null 2>&1 || help_ef_ok=false
+HOME="$MOCK_HOME" "$CLEANER_SH" --env-file "$TEST_ENV_DIR/no_such.env" --version </dev/null >/dev/null 2>&1 || help_ef_ok=false
+if [[ "$help_ef_ok" != true ]] || HOME="$MOCK_HOME" "$CLEANER_SH" --env-file "$TEST_ENV_DIR/no_such.env" --dry-run </dev/null >/dev/null 2>&1; then
+  echo -e "${RED}FAIL: --help/--version opened --env-file, or a missing env file did not fail a real run.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --help and --version exit 0 without opening --env-file.${NC}"
+
 echo -e "\n${BOLD}Test Case: Doctor Trailing-Newline XDG_STATE_HOME Preservation${NC}"
 setup_mock_env
 doc_nl_xdg="$TEST_ENV_DIR/doc_state"$'\n\n'

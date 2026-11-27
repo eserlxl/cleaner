@@ -426,9 +426,15 @@ _pre_args=("$@")
 _pre_i=0
 _pre_argc=${#_pre_args[@]}
 _pre_init_env=false
+_pre_info=false
 while (( _pre_i < _pre_argc )); do
   _pre_tok="${_pre_args[_pre_i]}"
   case "$_pre_tok" in
+    # --help and --version print and exit at once; they must never open an env file.
+    -h|--help|-V|--version)
+      _pre_info=true
+      break
+      ;;
     --env-file)
       if [[ "$ENV_FILE_CLI" == true ]]; then
         echo -e "${RED}Error: --env-file cannot be specified more than once.${NC}" >&2
@@ -462,14 +468,14 @@ while (( _pre_i < _pre_argc )); do
       ;;
   esac
 done
-if [[ "$ENV_FILE_CLI" == true ]]; then
+if [[ "$ENV_FILE_CLI" == true && "$_pre_info" != true ]]; then
   if [[ "$_pre_init_env" == true ]]; then
     echo -e "${RED}Error: --env-file cannot be combined with --init-env.${NC}" >&2
     exit 1
   fi
   load_cli_env_file "$ENV_FILE"
 fi
-unset _pre_args _pre_i _pre_argc _pre_init_env _pre_tok
+unset _pre_args _pre_i _pre_argc _pre_init_env _pre_info _pre_tok
 
 # Env mirrors for automation (same truthy set as common shell tools).
 LOCK_WAIT="${LINUX_CLEANER_LOCK_WAIT:-0}"
