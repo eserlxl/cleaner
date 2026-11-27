@@ -44,6 +44,7 @@ Safely clean cache and temporary files defined in a configuration file.
 
 Options:
   -c, --config FILE          Path to a configuration file (default search order: XDG user config, then /etc/linux-cleaner/cleaner.conf, then cleaner.conf beside the script).
+  --env-file FILE            Load LINUX_CLEANER_* settings from a systemd-style KEY=value file without shell sourcing (CLI flags override; refused with --init-env).
   -d, --dry-run              Calculate and display potential space savings without deleting anything (default).
   --clean                    Perform cleanup with a summary confirmation prompt.
   -i, --interactive          Prompt for confirmation before cleaning each target.
@@ -190,7 +191,7 @@ TRASH_KEEP_LATEST=""
 TRASH_KEEP_DAYS_CLI=false
 TRASH_MAX_SIZE_CLI=false
 TRASH_KEEP_LATEST_CLI=false
-LOCK_WAIT="${LINUX_CLEANER_LOCK_WAIT:-0}"
+LOCK_WAIT="0"
 LOCK_WAIT_CLI=false
 SKIP_IF_LOCKED=false
 SKIP_IF_LOCKED_CLI=false
@@ -206,6 +207,8 @@ DOCTOR_STRICT=false
 CONFIG_DISCOVERED=false
 CONFIG_EXPLICIT=false
 CONFIG_CLI=false
+ENV_FILE=""
+ENV_FILE_CLI=false
 REPORT=false
 CHECK_HEALTH=""
 PLAN_REPORT_TEXT=""
@@ -230,11 +233,7 @@ CLEANUP_METRICS_ARMED=false
 LOG_ENABLED=false
 LOG_CLI=false
 LOG_FILE=""
-if [[ -n "${LINUX_CLEANER_LOG:-}" ]]; then
-  LOG_ENABLED=true
-  LOG_FILE="$LINUX_CLEANER_LOG"
-fi
-LOG_MAX_SIZE="${LINUX_CLEANER_LOG_MAX_SIZE:-}"
+LOG_MAX_SIZE=""
 LOG_MAX_SIZE_CLI=false
 LOG_MAX_SIZE_BYTES=0
 LOG_FORMAT="${LINUX_CLEANER_LOG_FORMAT:-}"
@@ -303,7 +302,182 @@ readonly -a CLEANER_BOOLEAN_ENV_KEYS=(
   LINUX_CLEANER_ALLOW_OUTSIDE_HOME
 )
 
+# Trim leading/trailing whitespace from arg 2 into the variable named by arg 1.
+trim_to() {
+  local trimmed="$2"
+  if [[ "$trimmed" == [[:space:]]* ]]; then
+    trimmed="${trimmed#"${trimmed%%[![:space:]]*}"}"
+  fi
+  if [[ "$trimmed" == *[[:space:]] ]]; then
+    trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+  fi
+  printf -v "$1" '%s' "$trimmed"
+}
+
+# Parse a systemd EnvironmentFile value: trim outer whitespace and strip at most
+# one matching outer '...' or "..." pair while preserving embedded quotes.
+unquote_env_value() {
+  local _uenv_out="$1" _uenv_val
+  trim_to _uenv_val "$2"
+  if [[ ${#_uenv_val} -ge 2 ]]; then
+    if [[ ( "${_uenv_val:0:1}" == '"' && "${_uenv_val: -1}" == '"' ) \
+       || ( "${_uenv_val:0:1}" == "'" && "${_uenv_val: -1}" == "'" ) ]]; then
+      _uenv_val="${_uenv_val:1:${#_uenv_val}-2}"
+      trim_to _uenv_val "$_uenv_val"
+    fi
+  fi
+  printf -v "$_uenv_out" '%s' "$_uenv_val"
+}
+
+# Read requested LINUX_CLEANER_* entries from a systemd EnvironmentFile (last wins).
+# When an optional third array name is given, record every unrecognized
+# LINUX_CLEANER_* key (deduplicated, preserving first-seen order).
+# When an optional fourth associative-array name is given, mark every recognized
+# key that appeared in the file (so empty assignments still override ambient env).
+read_systemd_env_file() {
+  local _rs_file="$1" _rs_line _rs_key _rs_val _rs_track_unknown=false _rs_track_assigned=false
+  local -n _rs_out="$2"
+  local -A _rs_seen_unknown=()
+  if [[ $# -ge 3 && -n "$3" ]]; then
+    local -n _rs_unknown="$3"
+    _rs_track_unknown=true
+  fi
+  if [[ $# -ge 4 && -n "$4" ]]; then
+    local -n _rs_assigned="$4"
+    _rs_track_assigned=true
+  fi
+  while IFS= read -r _rs_line || [[ -n "$_rs_line" ]]; do
+    trim_to _rs_line "$_rs_line"
+    [[ "$_rs_line" == *=* ]] || continue
+    # systemd strips whitespace around '=', so "KEY = value" assigns KEY too.
+    trim_to _rs_key "${_rs_line%%=*}"
+    [[ "$_rs_key" =~ ^LINUX_CLEANER_[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*$ ]] || continue
+    if [[ -n "${_rs_out[$_rs_key]+set}" ]]; then
+      unquote_env_value _rs_val "${_rs_line#*=}"
+      _rs_out["$_rs_key"]="$_rs_val"
+      if [[ "$_rs_track_assigned" == true ]]; then
+        _rs_assigned["$_rs_key"]=1
+      fi
+    elif [[ "$_rs_track_unknown" == true && -z "${_rs_seen_unknown[$_rs_key]+set}" ]]; then
+      _rs_seen_unknown["$_rs_key"]=1
+      _rs_unknown+=("$_rs_key")
+    fi
+  done < "$_rs_file"
+}
+
+# A missing value must not swallow the next flag: "-e $EMPTY --dry-run" would
+# otherwise turn the requested preview into a cleanup. Other single-dash values
+# stay valid (target NAMEs such as "-n" or "-e" are supported); only -d is refused.
+require_non_option_value() {
+  local flag="$1" val="$2"
+  if [[ "$val" =~ ^--[[:alpha:]] || "$val" == -d ]]; then
+    echo -e "${RED}Error: $flag requires a value, got option '$val'.${NC}" >&2
+    exit 1
+  fi
+}
+
+# Load recognized LINUX_CLEANER_* variables from a systemd-style KEY=value file
+# without shell sourcing. Overrides ambient values of assigned keys; warns once
+# on stderr per unrecognized LINUX_CLEANER_* key; ignores non-LINUX_CLEANER_ lines.
+load_cli_env_file() {
+  local _ef_path="$1" _ef_key="" _ef_unk=""
+  if [[ "$_ef_path" == *$'\n'* ]]; then
+    echo -e "${RED}Error: --env-file path cannot contain line feeds.${NC}" >&2
+    exit 1
+  fi
+  if [[ -d "$_ef_path" ]]; then
+    echo -e "${RED}Error: --env-file path '$_ef_path' is a directory, expected a regular file.${NC}" >&2
+    exit 1
+  fi
+  if [[ ! -e "$_ef_path" ]]; then
+    echo -e "${RED}Error: --env-file file '$_ef_path' does not exist.${NC}" >&2
+    exit 1
+  fi
+  if [[ ! -f "$_ef_path" ]]; then
+    echo -e "${RED}Error: --env-file path '$_ef_path' must be a regular file.${NC}" >&2
+    exit 1
+  fi
+  if [[ ! -r "$_ef_path" ]]; then
+    echo -e "${RED}Error: --env-file file '$_ef_path' is not readable.${NC}" >&2
+    exit 1
+  fi
+  local -A _ef_vars=() _ef_assigned=()
+  local -a _ef_unknown=()
+  for _ef_key in "${CLEANER_KNOWN_ENV_KEYS[@]}"; do
+    _ef_vars["$_ef_key"]=""
+  done
+  if ! read_systemd_env_file "$_ef_path" _ef_vars _ef_unknown _ef_assigned; then
+    echo -e "${RED}Error: Failed to read --env-file '$_ef_path'.${NC}" >&2
+    exit 1
+  fi
+  for _ef_key in "${CLEANER_KNOWN_ENV_KEYS[@]}"; do
+    if [[ -n "${_ef_assigned[$_ef_key]+set}" ]]; then
+      declare -gx -- "${_ef_key}=${_ef_vars[$_ef_key]}"
+    fi
+  done
+  for _ef_unk in "${_ef_unknown[@]}"; do
+    echo "Warning: --env-file '$_ef_path': ignoring unknown key '$_ef_unk'." >&2
+  done
+}
+
+# Pre-scan argv for --env-file before reading LINUX_CLEANER_* env mirrors so the
+# file overrides ambient env while explicit CLI flags still win over both.
+_pre_args=("$@")
+_pre_i=0
+_pre_argc=${#_pre_args[@]}
+_pre_init_env=false
+while (( _pre_i < _pre_argc )); do
+  _pre_tok="${_pre_args[_pre_i]}"
+  case "$_pre_tok" in
+    --env-file)
+      if [[ "$ENV_FILE_CLI" == true ]]; then
+        echo -e "${RED}Error: --env-file cannot be specified more than once.${NC}" >&2
+        exit 1
+      fi
+      if (( _pre_i + 1 >= _pre_argc )) || [[ -z "${_pre_args[_pre_i + 1]}" ]]; then
+        echo -e "${RED}Error: --env-file requires a file path argument.${NC}" >&2
+        exit 1
+      fi
+      require_non_option_value "$_pre_tok" "${_pre_args[_pre_i + 1]}"
+      ENV_FILE="${_pre_args[_pre_i + 1]}"
+      ENV_FILE_CLI=true
+      _pre_i=$((_pre_i + 2))
+      ;;
+    --init-env)
+      _pre_init_env=true
+      _pre_i=$((_pre_i + 1))
+      ;;
+    -c|--config|-r|--risk|-e|--exclude|--exclude-from|--restore|--hold-session|--release-session|--only|--only-exact|--only-target|--only-target-exact|--exclude-target|--exclude-target-exact|--only-path|--exclude-path|--lock-wait|--min-reclaim|--max-reclaim|--min-free|--min-free-path|--min-interval|--min-age|--action-timeout|--trash-keep-days|--trash-max-size|--trash-keep-latest|--purge-sessions|--log-max-size|--check-health)
+      _pre_i=$((_pre_i + 2))
+      ;;
+    --log)
+      if (( _pre_i + 1 < _pre_argc )) && [[ -n "${_pre_args[_pre_i + 1]}" && "${_pre_args[_pre_i + 1]}" != -* ]]; then
+        _pre_i=$((_pre_i + 2))
+      else
+        _pre_i=$((_pre_i + 1))
+      fi
+      ;;
+    *)
+      _pre_i=$((_pre_i + 1))
+      ;;
+  esac
+done
+if [[ "$ENV_FILE_CLI" == true ]]; then
+  if [[ "$_pre_init_env" == true ]]; then
+    echo -e "${RED}Error: --env-file cannot be combined with --init-env.${NC}" >&2
+    exit 1
+  fi
+  load_cli_env_file "$ENV_FILE"
+fi
+unset _pre_args _pre_i _pre_argc _pre_init_env _pre_tok
+
 # Env mirrors for automation (same truthy set as common shell tools).
+LOCK_WAIT="${LINUX_CLEANER_LOCK_WAIT:-0}"
+if [[ -n "${LINUX_CLEANER_LOG:-}" ]]; then
+  LOG_ENABLED=true
+  LOG_FILE="$LINUX_CLEANER_LOG"
+fi
+LOG_MAX_SIZE="${LINUX_CLEANER_LOG_MAX_SIZE:-}"
 if [[ -n "${LINUX_CLEANER_CONFIG:-}" ]]; then
   CONFIG_FILE="$LINUX_CLEANER_CONFIG"
 fi
@@ -479,17 +653,6 @@ notify_failed_exit() {
 }
 trap notify_failed_exit EXIT
 
-# A missing value must not swallow the next flag: "-e $EMPTY --dry-run" would
-# otherwise turn the requested preview into a cleanup. Other single-dash values
-# stay valid (target NAMEs such as "-n" or "-e" are supported); only -d is refused.
-require_non_option_value() {
-  local flag="$1" val="$2"
-  if [[ "$val" =~ ^--[[:alpha:]] || "$val" == -d ]]; then
-    echo -e "${RED}Error: $flag requires a value, got option '$val'.${NC}" >&2
-    exit 1
-  fi
-}
-
 # Parse command line options
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -501,6 +664,14 @@ while [[ $# -gt 0 ]]; do
       require_non_option_value "$1" "$2"
       CONFIG_FILE="$2"
       CONFIG_CLI=true
+      shift 2
+      ;;
+    --env-file)
+      if [[ -z "${2:-}" ]]; then
+        echo -e "${RED}Error: --env-file requires a file path argument.${NC}" >&2
+        exit 1
+      fi
+      require_non_option_value "$1" "$2"
       shift 2
       ;;
     -d|--dry-run)
@@ -1528,18 +1699,6 @@ set_default_config_candidates() {
     "$xdg_config_parent/linux-cleaner/cleaner.conf"
     "/etc/linux-cleaner/cleaner.conf"
     "$SCRIPT_DIR/cleaner.conf")
-}
-
-# Trim leading/trailing whitespace from arg 2 into the variable named by arg 1.
-trim_to() {
-  local trimmed="$2"
-  if [[ "$trimmed" == [[:space:]]* ]]; then
-    trimmed="${trimmed#"${trimmed%%[![:space:]]*}"}"
-  fi
-  if [[ "$trimmed" == *[[:space:]] ]]; then
-    trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
-  fi
-  printf -v "$1" '%s' "$trimmed"
 }
 
 # Replace every whole-token occurrence of $NAME (arg 2) with VALUE (arg 3) in
@@ -6136,52 +6295,12 @@ user_unit_state() {
   printf '%s' "$state"
 }
 
-# Parse a systemd EnvironmentFile value: trim outer whitespace and strip at most
-# one matching outer '...' or "..." pair while preserving embedded quotes.
-unquote_env_value() {
-  local _uenv_out="$1" _uenv_val
-  trim_to _uenv_val "$2"
-  if [[ ${#_uenv_val} -ge 2 ]]; then
-    if [[ ( "${_uenv_val:0:1}" == '"' && "${_uenv_val: -1}" == '"' ) \
-       || ( "${_uenv_val:0:1}" == "'" && "${_uenv_val: -1}" == "'" ) ]]; then
-      _uenv_val="${_uenv_val:1:${#_uenv_val}-2}"
-      trim_to _uenv_val "$_uenv_val"
-    fi
-  fi
-  printf -v "$_uenv_out" '%s' "$_uenv_val"
-}
-
-# Read requested LINUX_CLEANER_* entries from a systemd EnvironmentFile (last wins).
-# When an optional third array name is given, record every unrecognized
-# LINUX_CLEANER_* key (deduplicated, preserving first-seen order).
-read_systemd_env_file() {
-  local _rs_file="$1" _rs_line _rs_key _rs_val _rs_track_unknown=false
-  local -n _rs_out="$2"
-  local -A _rs_seen_unknown=()
-  if [[ $# -ge 3 && -n "$3" ]]; then
-    local -n _rs_unknown="$3"
-    _rs_track_unknown=true
-  fi
-  while IFS= read -r _rs_line || [[ -n "$_rs_line" ]]; do
-    trim_to _rs_line "$_rs_line"
-    [[ "$_rs_line" == *=* ]] || continue
-    # systemd strips whitespace around '=', so "KEY = value" assigns KEY too.
-    trim_to _rs_key "${_rs_line%%=*}"
-    [[ "$_rs_key" =~ ^LINUX_CLEANER_[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*$ ]] || continue
-    if [[ -n "${_rs_out[$_rs_key]+set}" ]]; then
-      unquote_env_value _rs_val "${_rs_line#*=}"
-      _rs_out["$_rs_key"]="$_rs_val"
-    elif [[ "$_rs_track_unknown" == true && -z "${_rs_seen_unknown[$_rs_key]+set}" ]]; then
-      _rs_seen_unknown["$_rs_key"]=1
-      _rs_unknown+=("$_rs_key")
-    fi
-  done < "$_rs_file"
-}
-
-# A manual run ignores the env file the daily timer reads, so its risk can differ
-# from the timer's; name the timer's state and risk. Units stay silent: systemd sets
-# JOURNAL_STREAM to the device:inode of a journal-bound stderr. Terminals inherit the
-# variable too (INVOCATION_ID as well), so only a matching stderr counts.
+# A manual run ignores the env file the daily timer reads unless loaded via
+# --env-file, so its risk can differ from the timer's; name the timer's state
+# and risk (and point at --env-file when the env file is readable and not
+# already loaded). Units stay silent: systemd sets JOURNAL_STREAM to the
+# device:inode of a journal-bound stderr. Terminals inherit the variable too
+# (INVOCATION_ID as well), so only a matching stderr counts.
 print_timer_note() {
   [[ "$QUIET" != true ]] || return 0
   if [[ -n "${JOURNAL_STREAM:-}" ]] \
@@ -6204,7 +6323,12 @@ print_timer_note() {
     risk="${timer_note_vars[LINUX_CLEANER_RISK]}"
     [[ -z "$risk" ]] && risk=safe
   fi
-  printf '%s\n\n' "Daily timer: ${state} risk=${risk} env=${env_label}"
+  if [[ "$ENV_FILE_CLI" != true && "$env_label" == "$env_file" ]]; then
+    printf 'Daily timer: %s risk=%s env=%s\n' "$state" "$risk" "$env_label"
+    printf '  (preview with: cleaner --env-file %q --dry-run)\n\n' "$env_file"
+  else
+    printf 'Daily timer: %s risk=%s env=%s\n\n' "$state" "$risk" "$env_label"
+  fi
 }
 
 # Point a confirmed manual cleanup at the installed-but-disabled daily timer.

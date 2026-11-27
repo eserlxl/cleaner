@@ -140,7 +140,7 @@ Existing invalid settings still error, including path scope combined with
 
 User linger may be required for timers without an active session.
 
-The timer has `Persistent=true`: enabling it after a missed 03:00 slot (for example a stamp left in `~/.local/share/systemd/timers/` by an earlier install) runs a cleanup immediately. Preview with `cleaner --dry-run` before enabling.
+The timer has `Persistent=true`: enabling it after a missed 03:00 slot (for example a stamp left in `~/.local/share/systemd/timers/` by an earlier install) runs a cleanup immediately. Preview the exact timer profile before enabling with `cleaner --env-file ~/.config/linux-cleaner/env --dry-run` (or `cleaner --dry-run` when no env file exists). Cron jobs and CI pipelines can reuse the same declarative `KEY=value` profile safely without shell `source` via `cleaner --env-file /path/to/profile.env --clean --force` (CLI flags still override values from the file).
 
 Before uninstalling or removing the package (`sudo make uninstall`, `pacman -R`), each user who enabled the timers runs `systemctl --user disable --now linux-cleaner-clean.timer linux-cleaner-retention.timer linux-cleaner-monitor.timer`, then `systemctl --user daemon-reload` after removal. Removal alone leaves enabled-unit links and loaded timer state.
 

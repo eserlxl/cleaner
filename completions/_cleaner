@@ -10,6 +10,7 @@ _cleaner() {
   fi
   _arguments \
     '(-c --config)'{-c,--config}'[Path to a configuration file (default search order: XDG user config, then /etc/linux-cleaner/cleaner.conf, then cleaner.conf beside the script)]:file:_files' \
+    '--env-file[Load LINUX_CLEANER_* settings from a systemd-style KEY=value file without shell sourcing (CLI flags override; refused with --init-env)]:file:_files' \
     '(-d --dry-run)'{-d,--dry-run}'[Calculate and display potential space savings without deleting anything (default)]' \
     '--clean[Perform cleanup with a summary confirmation prompt]' \
     '(-i --interactive)'{-i,--interactive}'[Prompt for confirmation before cleaning each target]' \

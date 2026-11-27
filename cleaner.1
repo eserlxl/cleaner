@@ -27,7 +27,12 @@ When linux\-cleaner\-clean.timer is installed, a manual run then prints
 \(lqDaily timer: STATE risk=RISK env=PATH\(rq: the timer's is\-enabled state and the
 risk its ~/.config/linux\-cleaner/env sets (safe when unset; env=none without the file;
 risk=unknown and \(lq(not readable)\(rq when it cannot be read), because manual runs
-do not read that file.
+do not read that file unless loaded via
+.BR \-\-env\-file .
+When that env file is readable and
+.B \-\-env\-file
+was not passed, a second indented line suggests previewing the timer's plan with
+.BR "cleaner \-\-env\-file PATH \-\-dry\-run" .
 Runs whose stderr is the journal (JOURNAL_STREAM matches it), such as the timer's own,
 omit the line.
 .B \-\-quiet
@@ -51,6 +56,36 @@ prints that file.
 .TP
 .BR \-c ", " \-\-config " " \fIFILE\fR
 Use a custom configuration file instead of the resolved default.
+.TP
+.B \-\-env\-file \fIFILE\fR
+Load recognized
+.B LINUX_CLEANER_*
+settings from a systemd\-style
+.B KEY=value
+file before reading environment mirrors, without shell sourcing.
+.I FILE
+must be a readable regular file (relative paths resolve against the current
+working directory); otherwise
+.B cleaner
+exits 1 before anything else runs. Values are trimmed and unquoted as under
+systemd
+.B EnvironmentFile=
+(last assignment per key wins; shell metacharacters are taken literally and
+never executed). Each recognized key overrides any ambient environment value of
+the same key, while explicit CLI flags still win over both (for example,
+.B "cleaner \-\-env\-file ~/.config/linux\-cleaner/env \-\-dry\-run"
+previews the timer's plan even when the file sets
+.BR LINUX_CLEANER_FORCE=1 ).
+Unrecognized
+.B LINUX_CLEANER_*
+keys print one warning each on stderr and are ignored; comments and
+non\-LINUX_CLEANER_ lines are ignored. CLI\-only (no environment mirror);
+repeating
+.B \-\-env\-file
+is an error (exit 1). Applies to every mode except
+.BR \-\-init\-env .
+Cannot be combined with
+.BR \-\-init\-env .
 .TP
 .BR \-d ", " \-\-dry\-run
 Calculate and display potential space savings without deleting anything (default).
@@ -899,6 +934,7 @@ it also notes that unattended timer runs still skip danger rows unless
 .B LINUX_CLEANER_YES_DANGER=1
 is added to the file by hand;
 .BR \-\-yes\-danger ,
+.BR \-\-env\-file ,
 .BR \-c / \-\-config ,
 .BR \-e / \-\-exclude ,
 .BR \-\-lock\-wait ,
@@ -938,6 +974,7 @@ Cannot be combined with
 .BR \-\-init\-config ,
 .BR \-\-overlay ,
 .BR \-\-doctor ,
+.BR \-\-env\-file ,
 .BR \-\-config ,
 .BR \-\-exclude ,
 .BR \-\-exclude\-from ,
@@ -2207,6 +2244,7 @@ Display the usage message and exit.
 .PP
 Value-taking options
 .RB ( \-c / \-\-config ,
+.BR \-\-env\-file ,
 .BR \-r / \-\-risk ,
 .BR \-e / \-\-exclude ,
 .BR \-\-exclude\-from ,

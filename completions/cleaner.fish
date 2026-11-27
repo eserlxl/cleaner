@@ -16,6 +16,7 @@ end
 # cleaner takes no positional arguments; options that take a file re-enable it.
 complete -c cleaner -f
 complete -c cleaner -s c -l config -r -F -d 'Path to a configuration file (default search order: XDG user config, then /etc/linux-cleaner/cleaner.conf, then cleaner.conf beside the script)'
+complete -c cleaner -l env-file -r -F -d 'Load LINUX_CLEANER_* settings from a systemd-style KEY=value file without shell sourcing (CLI flags override; refused with --init-env)'
 complete -c cleaner -s d -l dry-run -d 'Calculate and display potential space savings without deleting anything (default)'
 complete -c cleaner -l clean -d 'Perform cleanup with a summary confirmation prompt'
 complete -c cleaner -s i -l interactive -d 'Prompt for confirmation before cleaning each target'

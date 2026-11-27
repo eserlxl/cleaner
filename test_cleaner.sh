@@ -3731,7 +3731,7 @@ fi
 # Value-taking options named by require_non_option_value, cleaner.1, and docs/cli-reference.md.
 echo -e "\n${BOLD}Test Case: Value-taking Options Doc Parity${NC}"
 vt_expected=$(printf '%s\n' \
-  --config --risk --exclude --exclude-from --restore --only --only-exact --only-target \
+  --config --env-file --risk --exclude --exclude-from --restore --only --only-exact --only-target \
   --only-target-exact --exclude-target --exclude-target-exact --only-path \
   --exclude-path --lock-wait --check-health --min-reclaim --max-reclaim \
   --min-free --min-free-path --min-interval --min-age --action-timeout --max-duration --trash-keep-days --trash-max-size --trash-keep-latest --log-max-size --log-format --purge-sessions \
@@ -10027,11 +10027,13 @@ fi
 # a partner); extend the matrix if a mode-specific --json rule needs pinning.
 echo -e "\n${BOLD}Test Case: Mode Flag Exclusion Docs Parity${NC}"
 : > "$TEST_ENV_DIR/mx_empty.excl"
+: > "$TEST_ENV_DIR/mx_empty.env"
 mx_flags=(--restore --purge-sessions --list-sessions --hold-session --release-session --list-targets --check-config --report --check-health
   --init-config --init-env --doctor --exclude-from --skip-actions --no-sudo --only-target --only-target-exact --retry-failed --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --min-interval --min-age --action-timeout --max-duration --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --show-matches --exit-code)
 mx_args() {
   case "$1" in
     --config) echo "--config $TEST_ENV_DIR/test_cleaner.conf" ;;
+    --env-file) echo "--env-file $TEST_ENV_DIR/mx_empty.env" ;;
     --exclude) echo "--exclude *.tmp" ;;
     --lock-wait) echo "--lock-wait 5" ;;
     --log) echo "--log" ;;
@@ -10064,7 +10066,7 @@ mx_subjects=(--exclude-from --skip-actions --no-sudo --only-target --only-target
 for mx_s in "${mx_subjects[@]}"; do
   mx_refused=""
   mx_partners=("${mx_flags[@]}")
-  [[ "$mx_s" == --init-env ]] && mx_partners+=(--config --exclude --lock-wait --skip-if-locked --log --log-max-size --log-format)
+  [[ "$mx_s" == --init-env ]] && mx_partners+=(--env-file --config --exclude --lock-wait --skip-if-locked --log --log-max-size --log-format)
   for mx_p in "${mx_partners[@]}"; do
     [[ "$mx_p" == "$mx_s" ]] && continue
     mx_ec=0
@@ -10096,7 +10098,7 @@ if mx_drift=$(python3 - "$TEST_ENV_DIR/mx_refused.txt" "$SCRIPT_DIR/docs/cli-ref
 import re, sys
 refused_file, readme, man, *universe = sys.argv[1:]
 universe = set(universe)
-init_env_only = {'--config', '--exclude', '--lock-wait', '--skip-if-locked', '--log', '--log-max-size', '--log-format'}
+init_env_only = {'--env-file', '--config', '--exclude', '--lock-wait', '--skip-if-locked', '--log', '--log-max-size', '--log-format'}
 refused = {}
 for line in open(refused_file):
     subj, *parts = line.split()
@@ -16252,7 +16254,7 @@ if ! (
   # directory gets a trailing slash and special characters are quoted.
   # shellcheck disable=SC2329  # invoked indirectly by _cleaner
   compopt() { compopt_calls+=("$*"); }
-  for file_option in -c --config --exclude-from --log --only-path --exclude-path --min-free-path; do
+  for file_option in -c --config --env-file --exclude-from --log --only-path --exclude-path --min-free-path; do
     compopt_calls=()
     COMP_WORDS=(cleaner "$file_option" "$comp_file")
     COMP_CWORD=2
@@ -16558,7 +16560,7 @@ if command -v fish > /dev/null 2>&1; then
       | grep -q 'comp_file.txt'; then
     fish_comp_failed+=" bare-argument(file offered)"
   fi
-  for file_option in --config --exclude-from --log --min-free-path; do
+  for file_option in --config --env-file --exclude-from --log --min-free-path; do
     if ! (cd "$TEST_ENV_DIR/comp_work" && XDG_CONFIG_HOME="$TEST_ENV_DIR/fish_cfg" XDG_DATA_HOME="$TEST_ENV_DIR/fish_data" \
             fish --no-config -c "set -p fish_complete_path $SCRIPT_DIR/completions; complete -C 'cleaner $file_option '") \
           | grep -qx 'comp_file.txt'; then
@@ -17281,8 +17283,18 @@ run_test_case "Daily Timer Note (enabled, env risk)" 0 "timer_note_en.log" \
   --config "$TEST_ENV_DIR/timer_tip.conf" --dry-run || exit 1
 [[ "$(grep -cxF "Daily timer: enabled risk=medium env=$tn_env" "$TEST_ENV_DIR/timer_note_en.log" || true)" -eq 1 ]] \
   || tn_fail "enabled timer did not report the env file's last risk once." timer_note_en.log
+grep -qF "cleaner --env-file " "$TEST_ENV_DIR/timer_note_en.log" \
+  || tn_fail "enabled timer note did not suggest previewing with --env-file." timer_note_en.log
 grep -qxF "Plan: mode=dry-run risk=safe config=$TEST_ENV_DIR/timer_tip.conf" "$TEST_ENV_DIR/timer_note_en.log" \
   || tn_fail "the manual run picked up the timer env file's risk." timer_note_en.log
+run_test_case "Daily Timer Note (enabled, with --env-file)" 0 "timer_note_envfile.log" \
+  --config "$TEST_ENV_DIR/timer_tip.conf" --env-file "$tn_env" --dry-run || exit 1
+[[ "$(grep -cxF "Daily timer: enabled risk=medium env=$tn_env" "$TEST_ENV_DIR/timer_note_envfile.log" || true)" -eq 1 ]] \
+  || tn_fail "enabled timer with --env-file did not print its daily timer note once." timer_note_envfile.log
+! grep -qF "preview with: cleaner --env-file" "$TEST_ENV_DIR/timer_note_envfile.log" \
+  || tn_fail "daily timer note still printed --env-file hint when --env-file was already passed." timer_note_envfile.log
+grep -qxF "Plan: mode=dry-run risk=medium config=$TEST_ENV_DIR/timer_tip.conf" "$TEST_ENV_DIR/timer_note_envfile.log" \
+  || tn_fail "--env-file did not apply timer env risk to the manual preview." timer_note_envfile.log
 
 # 4. An unreadable env file is reported, not guessed.
 chmod 000 "$tn_env"
@@ -19425,6 +19437,256 @@ if ! run_test_case "Timer Note Spaced Assignment" 0 "envq_timer_spaced.log" \
 fi
 rm -f "$envq_env_dir/env" "$TEST_ENV_DIR/bin/systemctl"
 echo -e "${GREEN}PASS: systemd EnvironmentFile outer quotes are stripped without corrupting embedded quotes, and spaced assignments are read.${NC}"
+
+echo -e "\n${BOLD}Test Case: --env-file Loads Systemd Profiles Safely Without Shell Sourcing${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'ENV_FILE_PY'; then
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+cleaner, test_env = sys.argv[1], sys.argv[2]
+tmp = pathlib.Path(tempfile.mkdtemp(dir=test_env, prefix="env_file_"))
+try:
+    home = tmp / "home"
+    safe_dir = home / ".cache" / "ef_safe"
+    med_dir = home / ".cache" / "ef_med"
+    for d in (home, safe_dir, med_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    (safe_dir / "s.dat").write_text("safe-bytes", encoding="utf-8")
+    (med_dir / "m.dat").write_text("medium-bytes", encoding="utf-8")
+
+    conf = tmp / "ef.conf"
+    conf.write_text(
+        f"safe|EF Safe|{safe_dir}|Safe fixture|0||\n"
+        f"medium|EF Medium|{med_dir}|Medium fixture|0||\n",
+        encoding="utf-8",
+    )
+
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("LINUX_CLEANER_", "XDG_", "JOURNAL_STREAM"))
+    }
+    base_env.update({
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(tmp / "xdg_cfg"),
+        "XDG_STATE_HOME": str(tmp / "xdg_state"),
+        "XDG_CACHE_HOME": str(tmp / "xdg_cache"),
+        "NO_COLOR": "1",
+    })
+
+    def run_ef(args, extra_env=None, cwd=None):
+        env = dict(base_env)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            ["bash", cleaner, *args],
+            env=env,
+            cwd=str(cwd) if cwd is not None else None,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+    # 1. File setting LINUX_CLEANER_RISK=medium, LINUX_CLEANER_CONFIG, and
+    # LINUX_CLEANER_FORCE=1 makes --dry-run include the medium row without deleting.
+    timer_env = tmp / "timer.env"
+    timer_env.write_text(
+        f"LINUX_CLEANER_CONFIG={conf}\n"
+        "LINUX_CLEANER_RISK=medium\n"
+        "LINUX_CLEANER_FORCE=1\n",
+        encoding="utf-8",
+    )
+    r1 = run_ef(["--env-file", str(timer_env), "--dry-run", "--json"])
+    assert r1.returncode == 0, (r1.returncode, r1.stdout, r1.stderr)
+    assert (med_dir / "m.dat").is_file(), "CLI --dry-run did not override LINUX_CLEANER_FORCE=1"
+    j1 = json.loads(r1.stdout)
+    names1 = {t["name"]: t["status"] for t in j1["targets"]}
+    assert names1 == {"EF Safe": "found", "EF Medium": "found"}, j1
+
+    # 2. CLI --risk safe overrides LINUX_CLEANER_RISK=medium from the file.
+    r2 = run_ef(["--env-file", str(timer_env), "--risk", "safe", "--dry-run", "--json"])
+    assert r2.returncode == 0, (r2.returncode, r2.stdout, r2.stderr)
+    j2 = json.loads(r2.stdout)
+    names2 = {t["name"]: t["status"] for t in j2["targets"]}
+    assert "EF Medium" not in names2 and j2["hidden_by_risk"]["medium"] == 1, j2
+
+    # 3. Ambient LINUX_CLEANER_RISK is overridden by the file (both non-empty and empty),
+    # while an ambient key not mentioned in the file stays intact.
+    risk_only_env = tmp / "risk_only.env"
+    risk_only_env.write_text("LINUX_CLEANER_RISK=medium\n", encoding="utf-8")
+    r3 = run_ef(
+        ["-c", str(conf), "--env-file", str(risk_only_env), "--dry-run", "--json"],
+        extra_env={"LINUX_CLEANER_RISK": "safe", "LINUX_CLEANER_ONLY_TARGET": "EF Medium"},
+    )
+    assert r3.returncode == 0, (r3.returncode, r3.stdout, r3.stderr)
+    j3 = json.loads(r3.stdout)
+    assert [t["name"] for t in j3["targets"]] == ["EF Medium"], j3
+
+    clear_risk_env = tmp / "clear_risk.env"
+    clear_risk_env.write_text("LINUX_CLEANER_RISK=\n", encoding="utf-8")
+    r3b = run_ef(
+        ["-c", str(conf), "--env-file", str(clear_risk_env), "--dry-run", "--json"],
+        extra_env={"LINUX_CLEANER_RISK": "medium"},
+    )
+    assert r3b.returncode == 0, (r3b.returncode, r3b.stdout, r3b.stderr)
+    j3b = json.loads(r3b.stdout)
+    assert [t["name"] for t in j3b["targets"]] == ["EF Safe"] and j3b["hidden_by_risk"]["medium"] == 1, j3b
+
+    # 4. Quoted values unquote as systemd does, last assignment wins, and comments /
+    # non-LINUX_CLEANER_ lines are ignored without warning; relative path resolves against cwd.
+    spaced_dir = tmp / "dir with 'quote'"
+    spaced_dir.mkdir()
+    quoted_conf = spaced_dir / "q.conf"
+    shutil.copy2(conf, quoted_conf)
+    quoted_env = tmp / "quoted.env"
+    quoted_env.write_text(
+        "# LINUX_CLEANER_BOGUS_COMMENT=1\n"
+        "; LINUX_CLEANER_SEMI_COMMENT=1\n"
+        "OTHER_VAR=hello\n"
+        "MY_LINUX_CLEANER_OTHER=1\n"
+        f'LINUX_CLEANER_CONFIG = "{quoted_conf}"\n'
+        "LINUX_CLEANER_RISK='safe'\n"
+        '  LINUX_CLEANER_RISK = "  medium  " \n',
+        encoding="utf-8",
+    )
+    r4 = run_ef(["--env-file", "quoted.env", "--dry-run", "--json"], cwd=tmp)
+    assert r4.returncode == 0, (r4.returncode, r4.stdout, r4.stderr)
+    assert "Warning:" not in r4.stderr, r4.stderr
+    j4 = json.loads(r4.stdout)
+    assert j4["config"] == str(quoted_conf), j4
+    assert {t["name"] for t in j4["targets"]} == {"EF Safe", "EF Medium"}, j4
+
+    # 5. Unknown LINUX_CLEANER_* keys warn once each on stderr and are ignored.
+    unk_env = tmp / "unknown.env"
+    unk_env.write_text(
+        "LINUX_CLEANER_RISK=medium\n"
+        "LINUX_CLEANER_BOGUS=1\n"
+        "LINUX_CLEANER_BOGUS=2\n"
+        "LINUX_CLEANER_=empty\n",
+        encoding="utf-8",
+    )
+    r5 = run_ef(["-c", str(conf), "--env-file", str(unk_env), "--dry-run", "--json"])
+    assert r5.returncode == 0, (r5.returncode, r5.stdout, r5.stderr)
+    assert r5.stderr.count("LINUX_CLEANER_BOGUS") == 1, r5.stderr
+    assert r5.stderr.count("LINUX_CLEANER_'") == 1, r5.stderr
+    j5 = json.loads(r5.stdout)
+    assert {t["name"] for t in j5["targets"]} == {"EF Safe", "EF Medium"}, j5
+
+    # 6. Shell metacharacters are taken literally and never executed.
+    sentinel = tmp / "pwned_sentinel"
+    meta_env = tmp / "meta.env"
+    meta_env.write_text(
+        f'LINUX_CLEANER_EXCLUDE="$(touch {sentinel})"\n'
+        f"LINUX_CLEANER_ONLY_TARGET='`touch {sentinel}`'\n",
+        encoding="utf-8",
+    )
+    # Expect exit 1 only because no target NAME literally contains `touch ...`;
+    # the crucial invariant is that neither command substitution nor backticks ran.
+    r6 = run_ef(["-c", str(conf), "--env-file", str(meta_env), "--dry-run"])
+    assert r6.returncode == 1, (r6.returncode, r6.stdout, r6.stderr)
+    assert not sentinel.exists(), "shell metacharacter in --env-file was executed!"
+
+    # 7. Missing file, directory, non-regular file (FIFO), unreadable file, LF in path,
+    # missing/option value, and repeated --env-file all exit 1.
+    r_missing = run_ef(["-c", str(conf), "--env-file", str(tmp / "does_not_exist.env"), "--dry-run"])
+    assert r_missing.returncode == 1 and "does not exist" in r_missing.stderr, r_missing
+
+    r_dir = run_ef(["-c", str(conf), "--env-file", str(tmp), "--dry-run"])
+    assert r_dir.returncode == 1 and "directory" in r_dir.stderr, r_dir
+
+    fifo_path = tmp / "env.fifo"
+    os.mkfifo(fifo_path)
+    r_fifo = run_ef(["-c", str(conf), "--env-file", str(fifo_path), "--dry-run"])
+    assert r_fifo.returncode == 1 and "regular file" in r_fifo.stderr, r_fifo
+
+    if os.geteuid() != 0:
+        unreadable = tmp / "unreadable.env"
+        unreadable.write_text("LINUX_CLEANER_RISK=medium\n", encoding="utf-8")
+        unreadable.chmod(0o000)
+        try:
+            r_unr = run_ef(["-c", str(conf), "--env-file", str(unreadable), "--dry-run"])
+            assert r_unr.returncode == 1 and "not readable" in r_unr.stderr, r_unr
+        finally:
+            unreadable.chmod(0o644)
+
+    r_lf = run_ef(["-c", str(conf), "--env-file", f"{timer_env}\nextra", "--dry-run"])
+    assert r_lf.returncode == 1 and "line feeds" in r_lf.stderr, r_lf
+
+    for bad_args in (
+        ["--env-file"],
+        ["--env-file", ""],
+        ["--env-file", "--dry-run"],
+        ["--env-file", "-d"],
+        ["--env-file", str(timer_env), "--env-file", str(risk_only_env), "--dry-run"],
+    ):
+        rb = run_ef(bad_args)
+        assert rb.returncode == 1, (bad_args, rb.returncode, rb.stdout, rb.stderr)
+
+    # 8. --env-file with --init-env is refused in both orders and writes nothing.
+    ie_home = tmp / "ie_home"
+    ie_home.mkdir()
+    for ie_args in (
+        ["--env-file", str(timer_env), "--init-env"],
+        ["--init-env", "--env-file", str(timer_env)],
+    ):
+        rie = run_ef(ie_args, extra_env={"HOME": str(ie_home)})
+        assert rie.returncode == 1 and "cannot be combined with --init-env" in rie.stderr, (ie_args, rie)
+    assert not (ie_home / ".config" / "linux-cleaner" / "env").exists()
+
+    # 9. Works with other modes (--list-targets) and env-only / pre-mirror keys
+    # (LINUX_CLEANER_PREVIEW_METRICS_FILE, LINUX_CLEANER_LOG, LINUX_CLEANER_LOCK_WAIT).
+    preview_prom = tmp / "preview.prom"
+    log_path = home / "ef.log"
+    extras_env = tmp / "extras.env"
+    extras_env.write_text(
+        f"LINUX_CLEANER_CONFIG={conf}\n"
+        "LINUX_CLEANER_ONLY_TARGET=EF Medium\n"
+        f"LINUX_CLEANER_PREVIEW_METRICS_FILE={preview_prom}\n"
+        f"LINUX_CLEANER_LOG={log_path}\n"
+        "LINUX_CLEANER_LOG_MAX_SIZE=1M\n"
+        "LINUX_CLEANER_LOCK_WAIT=5\n",
+        encoding="utf-8",
+    )
+    r_lt = run_ef(["--env-file", str(extras_env), "--list-targets", "--json"])
+    assert r_lt.returncode == 0, (r_lt.returncode, r_lt.stdout, r_lt.stderr)
+    j_lt = json.loads(r_lt.stdout)
+    assert [t["name"] for t in j_lt["targets"]] == ["EF Medium"], j_lt
+
+    r_pm = run_ef(["--env-file", str(extras_env), "--risk", "medium", "--dry-run"])
+    assert r_pm.returncode == 0, (r_pm.returncode, r_pm.stdout, r_pm.stderr)
+    assert preview_prom.is_file() and "linux_cleaner_preview_reclaimable_bytes" in preview_prom.read_text(encoding="utf-8")
+
+    # Invalid LINUX_CLEANER_LOCK_WAIT in --env-file is caught by validation (proving pre-mirror ordering).
+    bad_lw = tmp / "bad_lw.env"
+    bad_lw.write_text("LINUX_CLEANER_LOCK_WAIT=notanumber\n", encoding="utf-8")
+    r_lw = run_ef(["-c", str(conf), "--env-file", str(bad_lw), "--dry-run"])
+    assert r_lw.returncode == 1 and "--lock-wait" in r_lw.stderr, r_lw
+
+    # 10. Turkish locale (tr_TR.UTF-8) handles I/i keys safely.
+    loc_out = subprocess.run(["locale", "-a"], capture_output=True, text=True, check=False).stdout
+    if re.search(r"^tr_TR\.utf-?8$", loc_out, flags=re.M | re.I):
+        tr_env = tmp / "tr.env"
+        tr_env.write_text("LINUX_CLEANER_RISK=medium\nLINUX_CLEANER_INVAL_KEY=1\n", encoding="utf-8")
+        r_tr = run_ef(["-c", str(conf), "--env-file", str(tr_env), "--dry-run", "--json"], extra_env={"LC_ALL": "tr_TR.UTF-8"})
+        assert r_tr.returncode == 0, (r_tr.returncode, r_tr.stdout, r_tr.stderr)
+        assert "LINUX_CLEANER_INVAL_KEY" in r_tr.stderr, r_tr.stderr
+        assert {t["name"] for t in json.loads(r_tr.stdout)["targets"]} == {"EF Safe", "EF Medium"}
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+ENV_FILE_PY
+  echo -e "${RED}FAIL: --env-file profile loading test failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --env-file safely loads systemd-style profiles, overrides ambient env, respects CLI overrides, warns on unknown keys, refuses shell execution and --init-env.${NC}"
 
 echo -e "\n${BOLD}Test Case: Doctor Trailing-Newline XDG_STATE_HOME Preservation${NC}"
 setup_mock_env
