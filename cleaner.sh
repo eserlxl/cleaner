@@ -3564,7 +3564,9 @@ validate_config_file() {
     field_count=$(( ${#config_pipes} + 1 ))
     IFS='|' read -r risk name raw_path desc min_age check_procs custom_clean_cmd trash_policy <<< "$config_line"
     trim_to risk "$risk"
-    [[ -z "$risk" || "$risk" =~ ^# ]] && continue
+    # Only a blank line or a comment is skipped: a row with fields but no risk level
+    # is a mistake, not a comment, and must fail validation instead of vanishing.
+    [[ ( -z "$risk" && "$field_count" -eq 1 ) || "$risk" =~ ^# ]] && continue
     if [[ "$risk" == "protect" ]]; then
       if [[ "$field_count" -ne 2 ]]; then
         _cfg_report_error "$config_src" "$config_lineno" true "Error: ${config_src}:${config_lineno}: protect line requires 2 fields (protect|PATH), found ${field_count}"

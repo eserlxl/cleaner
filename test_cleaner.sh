@@ -13031,6 +13031,21 @@ if grep -q 'BLOCKED\|process check failed' <<< "$dash_proc_out"; then
 fi
 echo -e "${GREEN}PASS: a process name starting with '-' is checked literally.${NC}"
 
+# A config row with fields but an empty risk level is a mistake, not a comment: it
+# must fail validation instead of being dropped without a word.
+echo -e "\n${BOLD}Test Case: Config Row With Empty Risk Fails Validation${NC}"
+setup_mock_env
+printf 'safe|Keep|%s/.cache/npm|keep|0||\n|NPM Cache|/tmp/npm|missing risk|0||\n' "$MOCK_HOME" > "$TEST_ENV_DIR/empty_risk.conf"
+er_ec=0
+HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/empty_risk.conf" --check-config </dev/null >"$TEST_ENV_DIR/empty_risk.log" 2>&1 || er_ec=$?
+if [[ "$er_ec" -ne 1 ]] || ! grep -q "empty_risk.conf:2: Error: Unknown risk level ''" "$TEST_ENV_DIR/empty_risk.log"; then
+  echo -e "${RED}FAIL: a row with an empty risk level was not rejected (ec=$er_ec).${NC}"
+  cat "$TEST_ENV_DIR/empty_risk.log"
+  exit 1
+fi
+echo -e "${GREEN}PASS: a config row with an empty risk level fails validation with its line.${NC}"
+
+
 
 # 2. Missing binary skips its row cleanly (no failure, exits 0, no sudo calls).
 setup_mock_env
