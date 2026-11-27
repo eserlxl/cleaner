@@ -3917,7 +3917,9 @@ chown_created_dirs_deepest_first() {
   done
   for (( _cd_level = _cd_max; _cd_level >= 0; _cd_level-- )); do
     for _cd_i in "${!_cd_dirs[@]}"; do
-      if (( _cd_depths[_cd_i] == _cd_level )); then
+      # A rollback may have put the original back at a created path; backups are
+      # only ever taken of non-directories, so a non-directory here is not ours.
+      if (( _cd_depths[_cd_i] == _cd_level )) && path_is_real_dir "$_cd_sudo" "${_cd_dirs[_cd_i]}"; then
         with_sudo "$_cd_sudo" chown -h "$_cd_owner" -- "${_cd_dirs[_cd_i]}" 2>/dev/null || true
       fi
     done

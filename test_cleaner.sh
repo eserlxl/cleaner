@@ -11835,6 +11835,46 @@ AGED_OWN_ORDER_PY
 fi
 echo -e "${GREEN}PASS: privileged aged restore chowns recreated directories to the recorded owner and leaves existing directories untouched.${NC}"
 
+# A failed privileged aged restore rolls a backed-up original back into a path it
+# had created; the deferred chown must not hand that original to the record owner.
+setup_mock_env
+aged_roll_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-02-05_00-00-00"
+aged_roll_root="$OUTSIDE_DIR/aged_roll_root"
+aged_roll_mid="$OUTSIDE_DIR/aged_roll_mid"
+mkdir -p "$aged_roll_session/0_AgedRoll" "$aged_roll_session/1_AgedRollMid/blk" "$aged_roll_mid"
+printf 'payload\n' > "$aged_roll_session/0_AgedRoll/failme.txt"
+printf 'payload\n' > "$aged_roll_session/1_AgedRollMid/blk/failme.txt"
+printf 'root original\n' > "$aged_roll_root"
+printf 'mid original\n' > "$aged_roll_mid/blk"
+printf 'aged|0_AgedRoll|%s|true|33|33\naged|1_AgedRollMid|%s|true|33|33\n' \
+  "$aged_roll_root" "$aged_roll_mid" > "$aged_roll_session/quarantine.meta"
+cat > "$TEST_ENV_DIR/bin/mv" <<'AGED_ROLL_MV'
+#!/usr/bin/env bash
+case "$1" in */failme.txt) exit 1 ;; esac
+exec /usr/bin/mv "$@"
+AGED_ROLL_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+aged_roll_log="$TEST_ENV_DIR/aged_roll_sudo.log"
+: > "$aged_roll_log"
+export MOCK_SUDO_LOG="$aged_roll_log"
+aged_roll_ok=true
+run_test_case "Privileged Aged Restore Rollback Keeps Original Ownership" 1 "aged_roll_restore.log" \
+  --restore 2020-02-05_00-00-00 --backup-conflicts || aged_roll_ok=false
+unset MOCK_SUDO_LOG
+rm -f "$TEST_ENV_DIR/bin/mv"
+if [[ "$aged_roll_ok" != true ]] \
+   || ! grep -qx 'root original' "$aged_roll_root" \
+   || ! grep -qx 'mid original' "$aged_roll_mid/blk" \
+   || ! grep -q "Rolled back pre-restore backup .* to '$aged_roll_root'" "$TEST_ENV_DIR/aged_roll_restore.log" \
+   || ! grep -q "Rolled back pre-restore backup .* to '$aged_roll_mid/blk'" "$TEST_ENV_DIR/aged_roll_restore.log" \
+   || grep -qxF -- "chown -h 33:33 -- $aged_roll_root" "$aged_roll_log" \
+   || grep -qxF -- "chown -h 33:33 -- $aged_roll_mid/blk" "$aged_roll_log"; then
+  echo -e "${RED}FAIL: a rolled-back original was chowned to the record owner or not restored.${NC}"
+  cat "$TEST_ENV_DIR/aged_roll_restore.log" "$aged_roll_log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: a failed privileged aged restore rolls originals back without chowning them.${NC}"
+
 # Restore creates private directories even when sudo resets its command's umask.
 for restore_route in Direct Sudo; do
   setup_mock_env
