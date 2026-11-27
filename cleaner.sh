@@ -3915,6 +3915,7 @@ cleaner_lock_held_by_other() {
 # their children are done, so no path component can be replaced mid-pass.
 chown_created_dirs_deepest_first() {
   local _cd_sudo="$1" _cd_owner="$2" _cd_dir _cd_slashes _cd_level _cd_max=0 _cd_i
+  local RESTORE_ANCESTOR_CONFLICT=""
   shift 2
   local -a _cd_dirs=("$@") _cd_depths=()
   for _cd_dir in "${_cd_dirs[@]}"; do
@@ -3926,7 +3927,11 @@ chown_created_dirs_deepest_first() {
     for _cd_i in "${!_cd_dirs[@]}"; do
       # A rollback may have put the original back at a created path; backups are
       # only ever taken of non-directories, so a non-directory here is not ours.
-      if (( _cd_depths[_cd_i] == _cd_level )) && path_is_real_dir "$_cd_sudo" "${_cd_dirs[_cd_i]}"; then
+      # Re-check ancestors too so a user-owned parent swapped for a symlink
+      # mid-restore cannot redirect chown -h outside the destination.
+      if (( _cd_depths[_cd_i] == _cd_level )) \
+         && ! restore_ancestor_conflict "$_cd_sudo" "${_cd_dirs[_cd_i]}" \
+         && path_is_real_dir "$_cd_sudo" "${_cd_dirs[_cd_i]}"; then
         with_sudo "$_cd_sudo" chown -h "$_cd_owner" -- "${_cd_dirs[_cd_i]}" 2>/dev/null || true
       fi
     done
@@ -4608,6 +4613,35 @@ restore_ancestor_conflict() {
   return 1
 }
 
+# True when a quarantined source path escapes SESSION_DIR, traverses a symlink
+# or non-directory ancestor, or (unless ALLOW_LEAF_LINK is true) is itself a
+# symlink. Sets RESTORE_SRC_CONFLICT to the offending path.
+restore_source_conflict() {
+  local use_sudo="$1" session_dir="$2" src="$3" allow_leaf_link="${4:-false}"
+  local clean_dir="" clean_src=""
+  RESTORE_SRC_CONFLICT=""
+  strip_trailing_slashes_to clean_dir "$session_dir"
+  clean_src="$src"
+  while [[ "$clean_src" == */ || "$clean_src" == */. ]]; do
+    clean_src="${clean_src%/}"
+    clean_src="${clean_src%/.}"
+  done
+  if [[ -z "$clean_dir" || "$clean_dir" == "/" || "$clean_src" != "$clean_dir/"?* ]] \
+     || [[ "$clean_src" == */. || "$clean_src" == */./* || "$clean_src" == */.. || "$clean_src" == */../* ]]; then
+    RESTORE_SRC_CONFLICT="$src"
+    return 0
+  fi
+  if restore_ancestor_conflict "$use_sudo" "$clean_src"; then
+    RESTORE_SRC_CONFLICT="$RESTORE_ANCESTOR_CONFLICT"
+    return 0
+  fi
+  if [[ "$allow_leaf_link" != true ]] && with_sudo "$use_sudo" test -L "$clean_src"; then
+    RESTORE_SRC_CONFLICT="$clean_src"
+    return 0
+  fi
+  return 1
+}
+
 # True when every entry under DEST (arg 2) still exists at the same relative path
 # under SRC (arg 3), so DEST is a redundant partial copy. Fails closed: an
 # unreadable listing counts as not redundant.
@@ -4813,7 +4847,9 @@ set_session_hold() {
 validate_restore_record() {
   local rel_path="$1" original_path="$2" use_sudo="$3" uid="$4" gid="$5"
   RESTORE_RECORD_ERROR=""
-  if [[ -z "$rel_path" || "$rel_path" == /* || "$rel_path" == ".." || "$rel_path" == ../* || "$rel_path" == */.. || "$rel_path" == */../* ]]; then
+  if [[ -z "$rel_path" || "$rel_path" == /* \
+        || "$rel_path" == "." || "$rel_path" == ./* || "$rel_path" == */. || "$rel_path" == */./* \
+        || "$rel_path" == ".." || "$rel_path" == ../* || "$rel_path" == */.. || "$rel_path" == */../* ]]; then
     RESTORE_RECORD_ERROR="invalid relative path '$rel_path'"
     return 1
   fi
@@ -4920,7 +4956,8 @@ restore_quarantine() {
   
   # Read metadata line by line
   # Format: TYPE|RELATIVE_PATH|ORIGINAL_PATH|USE_SUDO|UID|GID
-  local type rel_path original_path use_sudo uid gid meta_line RESTORE_RECORD_ERROR=""
+  local type rel_path original_path use_sudo uid gid meta_line
+  local RESTORE_RECORD_ERROR="" RESTORE_SRC_CONFLICT="" RESTORE_ANCESTOR_CONFLICT=""
   local overall_success=true
   local matched_any=false
   local cnt_would_restore=0 cnt_already_restored=0 cnt_missing=0
@@ -4991,6 +5028,12 @@ restore_quarantine() {
     # failed-move cleanup then removed the existing file at the stripped path.
     strip_trailing_slashes_to original_path "$original_path"
     local src_path="$restore_dir/$rel_path"
+    # Strip trailing / and /. so a symlinked payload cannot hide behind a
+    # trailing slash in lstat probes or find.
+    while [[ "$src_path" == */ || "$src_path" == */. ]]; do
+      src_path="${src_path%/}"
+      src_path="${src_path%/.}"
+    done
     if [[ "$DRY_RUN_EXPLICIT" == true ]]; then
       # Preview probes never elevate privileges or enter the mutating restore path.
       local preview_status="would restore" preview_file preview_dest preview_parent
@@ -4999,7 +5042,14 @@ restore_quarantine() {
       if [[ "$type" == aged-restored ]]; then
         # The real restore fails a checkpoint whose staging it cannot retire.
         preview_status="already restored"
-        aged_staging_unretirable "$src_path" && preview_status="conflict"
+        if restore_source_conflict false "$restore_dir" "$src_path" false \
+           || aged_staging_unretirable "$src_path"; then
+          preview_status="conflict"
+        fi
+      elif [[ "$type" != aged ]] && restore_source_conflict false "$restore_dir" "$src_path" false; then
+        preview_status="conflict"
+      elif [[ "$type" == aged ]] && restore_source_conflict false "$restore_dir" "$src_path" true; then
+        preview_status="conflict"
       elif [[ ! -e "$src_path" ]] || aged_payload_unusable "$type" "$src_path"; then
         if [[ "$type" == full ]] && path_present false "$original_path"; then
           # A symlinked destination or ancestor points elsewhere: not this record's restore.
@@ -5116,7 +5166,8 @@ restore_quarantine() {
       continue
     fi
     if [[ "$type" == aged-restored ]]; then
-      if retire_aged_staging "$src_path"; then
+      if ! restore_source_conflict false "$restore_dir" "$src_path" false \
+         && retire_aged_staging "$src_path"; then
         restored_rels+=("$rel_path")
         log_restore_outcome "$restore_dir" "$original_path" success
       else
@@ -5124,6 +5175,13 @@ restore_quarantine() {
         overall_success=false
         log_restore_outcome "$restore_dir" "$original_path" failed
       fi
+      continue
+    fi
+    if { [[ "$type" != aged ]] && restore_source_conflict false "$restore_dir" "$src_path" false; } \
+       || { [[ "$type" == aged ]] && restore_source_conflict false "$restore_dir" "$src_path" true; }; then
+      echo "${RED}Error: Quarantined source path '$src_path' escapes the session or traverses a symlink ('$RESTORE_SRC_CONFLICT'). Conflict detected, skipping.${NC}" >&2
+      overall_success=false
+      log_restore_outcome "$restore_dir" "$original_path" conflict
       continue
     fi
     if [[ ! -e "$src_path" ]] || aged_payload_unusable "$type" "$src_path"; then
@@ -5180,6 +5238,14 @@ restore_quarantine() {
       log_restore_outcome "$restore_dir" "$original_path" failed
       continue
     fi
+    # Re-verify payload confinement as root before any privileged step on the record.
+    if restore_source_conflict "$use_sudo" "$restore_dir" "$src_path" false \
+       || { [[ "$type" == "aged" ]] && ! path_is_real_dir "$use_sudo" "$src_path"; }; then
+      echo "${RED}Error: Quarantined source path '$src_path' escapes the session or traverses a symlink ('${RESTORE_SRC_CONFLICT:-$src_path}'). Conflict detected, skipping.${NC}" >&2
+      overall_success=false
+      log_restore_outcome "$restore_dir" "$original_path" conflict
+      continue
+    fi
     if [[ "$type" == "full" ]]; then
       local full_backup="" RESTORE_BACKUP_PATH="" clean_full_orig=""
       clean_full_orig=$(strip_trailing_slashes "$original_path")
@@ -5231,8 +5297,21 @@ restore_quarantine() {
         if ! move_has_room "$src_path" "$use_sudo" "$(dirname "$original_path")" "$use_sudo" ""; then
           echo "${RED}Error: Not enough free space to restore '$original_path' (needs $(format_bytes "$MOVE_NEED_BYTES"), $(format_bytes "$MOVE_AVAIL_BYTES") free); kept in quarantine.${NC}" >&2
           success=false
+        elif restore_source_conflict "$use_sudo" "$restore_dir" "$src_path" false; then
+          echo "${RED}Error: Quarantined source path '$src_path' escapes the session or traverses a symlink ('$RESTORE_SRC_CONFLICT'). Conflict detected, skipping.${NC}" >&2
+          success=false
+          had_conflict=true
+        elif restore_ancestor_conflict "$use_sudo" "$clean_full_orig"; then
+          echo "${RED}Error: Restore destination ancestor '$RESTORE_ANCESTOR_CONFLICT' for '$original_path' is a symlink or not a directory. Conflict detected, skipping.${NC}" >&2
+          success=false
+          had_conflict=true
         elif with_sudo "$use_sudo" mv -T -- "$src_path" "$original_path"; then
-          with_sudo "$use_sudo" chown -hR "$uid:$gid" "$original_path" 2>/dev/null || true
+          # Re-check ancestors after the move so a user-owned parent swapped for
+          # a symlink mid-restore cannot redirect chown -hR outside the destination.
+          if ! restore_ancestor_conflict "$use_sudo" "$clean_full_orig" \
+             && ! with_sudo "$use_sudo" test -L "$clean_full_orig"; then
+            with_sudo "$use_sudo" chown -hR "$uid:$gid" -- "$original_path" 2>/dev/null || true
+          fi
         else
           success=false
           # A cross-filesystem mv that fails mid-copy leaves a partial tree at
@@ -5416,8 +5495,29 @@ restore_quarantine() {
               fi
               leaf_backup="$RESTORE_BACKUP_PATH"
             fi
+            # Re-verify source confinement and destination ancestors immediately
+            # before the privileged move so a mid-restore symlink swap cannot
+            # steal a file outside the session or write outside the destination.
+            if [[ "$file" != "$src_path/"?* ]] \
+               || restore_source_conflict "$use_sudo" "$restore_dir" "$file" true; then
+              echo "${RED}Error: Quarantined source path '$file' escapes the session or traverses a symlink ('${RESTORE_SRC_CONFLICT:-$file}'). Conflict detected, skipping '$dest_file'.${NC}" >&2
+              success=false
+              had_conflict=true
+              _rollback_aged_backups "$use_sudo" "$dest_file" "$leaf_backup" "$dir_backup_target" "$dir_backup"
+              continue
+            fi
+            if restore_ancestor_conflict "$use_sudo" "$dest_file" \
+               || with_sudo "$use_sudo" test -L "$dest_file"; then
+              echo "${RED}Error: Restore destination path '$dest_file' or an ancestor is a symlink or not a directory. Conflict detected, skipping.${NC}" >&2
+              success=false
+              had_conflict=true
+              _rollback_aged_backups "$use_sudo" "$dest_file" "$leaf_backup" "$dir_backup_target" "$dir_backup"
+              continue
+            fi
             if with_sudo "$use_sudo" mv "$file" "$dest_file"; then
-              with_sudo "$use_sudo" chown -h "$uid:$gid" "$dest_file" 2>/dev/null || true
+              if ! restore_ancestor_conflict "$use_sudo" "$dest_file"; then
+                with_sudo "$use_sudo" chown -h "$uid:$gid" -- "$dest_file" 2>/dev/null || true
+              fi
             else
               success=false
               if path_present "$use_sudo" "$file" && path_present "$use_sudo" "$dest_file"; then

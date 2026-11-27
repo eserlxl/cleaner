@@ -11882,6 +11882,183 @@ if [[ "$aged_roll_ok" != true ]] \
 fi
 echo -e "${GREEN}PASS: a failed privileged aged restore rolls originals back without chowning them.${NC}"
 
+# A privileged restore must never move or chown a root-owned path reached through
+# a symlinked payload or ancestor inside the user-owned quarantine session, nor
+# accept a "." component (such as "0_aged/.") in quarantine.meta; --dry-run must
+# agree with the real restore.
+echo -e "\n${BOLD}Test Case: Privileged Restore Refuses A Symlinked Payload Path${NC}"
+setup_mock_env
+sym_pay_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-02-06_00-00-01"
+sym_pay_canary="$OUTSIDE_DIR/etc_canary"
+mkdir -p "$sym_pay_session/1_raced/sub" "$sym_pay_canary/cron.d" "$sym_pay_canary/raced_dir"
+printf 'root-canary-shadow\n' > "$sym_pay_canary/shadow"
+printf 'root-canary-cron\n' > "$sym_pay_canary/cron.d/job"
+printf 'root-canary-direct\n' > "$sym_pay_canary/direct_secret"
+printf 'root-canary-raced\n' > "$sym_pay_canary/raced_dir/secret.txt"
+printf 'staged-payload\n' > "$sym_pay_session/1_raced/sub/secret.txt"
+ln -s -- "$sym_pay_canary" "$sym_pay_session/escape"
+ln -s -- "$sym_pay_canary/cron.d" "$sym_pay_session/0_aged"
+ln -s -- "$sym_pay_canary/direct_secret" "$sym_pay_session/0_direct"
+sym_pay_uid=$(id -u)
+sym_pay_gid=$(id -g)
+cat > "$sym_pay_session/quarantine.meta" <<EOF
+full|escape/shadow|$MOCK_HOME/out_shadow|true|$sym_pay_uid|$sym_pay_gid
+aged|0_aged/.|$MOCK_HOME/out_cron|true|$sym_pay_uid|$sym_pay_gid
+full|0_direct|$MOCK_HOME/out_direct|true|$sym_pay_uid|$sym_pay_gid
+aged|escape/cron.d|$MOCK_HOME/out_escape_cron|true|$sym_pay_uid|$sym_pay_gid
+aged|1_raced|$MOCK_HOME/out_raced|true|$sym_pay_uid|$sym_pay_gid
+EOF
+sym_pay_prev_sudo="$TEST_ENV_DIR/sym_pay_prev_sudo.log"
+: > "$sym_pay_prev_sudo"
+export MOCK_SUDO_LOG="$sym_pay_prev_sudo"
+sym_pay_prev=$(PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --restore 2020-02-06_00-00-01 --dry-run --json </dev/null 2>/dev/null) || true
+unset MOCK_SUDO_LOG
+if ! python3 -c 'import json,sys; d=json.loads(sys.argv[1]); got=[(r["relative_path"], r["status"]) for r in d["records"]]; want=[("escape/shadow","conflict"),("0_aged/.","invalid_record"),("0_direct","conflict"),("escape/cron.d","conflict"),("1_raced","would_restore")]; assert got==want, got' "$sym_pay_prev" 2>/dev/null \
+   || [[ -s "$sym_pay_prev_sudo" ]]; then
+  echo -e "${RED}FAIL: --restore --dry-run did not report the expected conflict/invalid_record statuses for symlinked/dot payloads without sudo.${NC}"
+  printf '%s\n' "$sym_pay_prev"
+  cat "$sym_pay_prev_sudo" 2>/dev/null || true
+  exit 1
+fi
+sym_pay_sudo_log="$TEST_ENV_DIR/sym_pay_sudo.log"
+sym_pay_marker="$TEST_ENV_DIR/sym_pay_swapped"
+sym_pay_ops_log="$MOCK_HOME/.cache/linux-cleaner/operations.log"
+: > "$sym_pay_sudo_log"
+rm -f "$sym_pay_marker" "$sym_pay_ops_log"
+cat > "$TEST_ENV_DIR/sym_pay_hook.sh" <<'SYM_PAY_HOOK'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "bash" && "$*" == *"/out_raced/sub"* && ! -e "$SYM_PAY_MARKER" ]]; then
+  : > "$SYM_PAY_MARKER"
+  mv -T -- "$SYM_PAY_RACED_SUB" "${SYM_PAY_RACED_SUB}.aside"
+  ln -s -- "$SYM_PAY_RACED_CANARY" "$SYM_PAY_RACED_SUB"
+fi
+SYM_PAY_HOOK
+chmod +x "$TEST_ENV_DIR/sym_pay_hook.sh"
+export MOCK_SUDO_LOG="$sym_pay_sudo_log"
+export MOCK_SUDO_BEFORE="$TEST_ENV_DIR/sym_pay_hook.sh"
+export SYM_PAY_MARKER="$sym_pay_marker"
+export SYM_PAY_RACED_SUB="$sym_pay_session/1_raced/sub"
+export SYM_PAY_RACED_CANARY="$sym_pay_canary/raced_dir"
+sym_pay_ok=true
+run_test_case "Privileged Restore Refuses A Symlinked Payload Path" 1 "sym_pay_restore.log" \
+  --restore 2020-02-06_00-00-01 --log || sym_pay_ok=false
+unset MOCK_SUDO_LOG MOCK_SUDO_BEFORE SYM_PAY_MARKER SYM_PAY_RACED_SUB SYM_PAY_RACED_CANARY
+if [[ "$sym_pay_ok" != true ]] \
+   || [[ ! -e "$sym_pay_marker" ]] \
+   || ! grep -qx 'root-canary-shadow' "$sym_pay_canary/shadow" \
+   || ! grep -qx 'root-canary-cron' "$sym_pay_canary/cron.d/job" \
+   || ! grep -qx 'root-canary-direct' "$sym_pay_canary/direct_secret" \
+   || ! grep -qx 'root-canary-raced' "$sym_pay_canary/raced_dir/secret.txt" \
+   || [[ -e "$MOCK_HOME/out_shadow" || -e "$MOCK_HOME/out_cron" || -e "$MOCK_HOME/out_direct" || -e "$MOCK_HOME/out_escape_cron" || -e "$MOCK_HOME/out_raced/sub/secret.txt" ]] \
+   || grep -Eq '^mv ' "$sym_pay_sudo_log" \
+   || grep -Eq '^chown .*(out_shadow|out_cron|out_direct|out_escape_cron|secret\.txt|etc_canary)' "$sym_pay_sudo_log" \
+   || [[ "$(grep -c '^[^#[:space:]]' "$sym_pay_session/quarantine.meta")" -ne 5 ]] \
+   || ! grep -q "path='$MOCK_HOME/out_shadow' outcome=conflict" "$sym_pay_ops_log" \
+   || ! grep -q "path='$MOCK_HOME/out_cron' outcome=failed" "$sym_pay_ops_log" \
+   || ! grep -q "path='$MOCK_HOME/out_direct' outcome=conflict" "$sym_pay_ops_log" \
+   || ! grep -q "path='$MOCK_HOME/out_escape_cron' outcome=conflict" "$sym_pay_ops_log" \
+   || ! grep -q "path='$MOCK_HOME/out_raced' outcome=conflict" "$sym_pay_ops_log"; then
+  echo -e "${RED}FAIL: privileged restore followed a symlinked payload/ancestor or modified canary files.${NC}"
+  cat "$TEST_ENV_DIR/sym_pay_restore.log" "$sym_pay_sudo_log" "$sym_pay_ops_log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: privileged restore and preview refuse symlinked payload paths, '.' components, and mid-restore aged source swaps.${NC}"
+
+# If a user-owned ancestor above a privileged restore destination is renamed aside
+# and swapped for a symlink mid-restore, neither deferred directory chown nor the
+# post-move full-record chown -hR may follow the symlink into a canary tree.
+echo -e "\n${BOLD}Test Case: Privileged Restore Chown Rechecks Ancestors${NC}"
+setup_mock_env
+# (a) Aged restore: fire the swap from MOCK_SUDO_BEFORE at the first chown call
+# (the restored file's chown), before chown_created_dirs_deepest_first runs.
+rc_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-02-06_00-00-02"
+rc_canary="$OUTSIDE_DIR/etc_chown_canary"
+rc_ancestor="$MOCK_HOME/swap_parent"
+mkdir -p "$rc_session/0_AgedChown/sub" "$rc_canary/root/sub" "$rc_ancestor"
+printf 'leaf-data\n' > "$rc_session/0_AgedChown/sub/leaf.txt"
+printf 'root-only\n' > "$rc_canary/root/sub/sudoers_canary"
+printf 'aged|0_AgedChown|%s/root|true|33|33\n' "$rc_ancestor" > "$rc_session/quarantine.meta"
+rc_sudo_log="$TEST_ENV_DIR/rc_aged_sudo.log"
+rc_marker="$TEST_ENV_DIR/rc_aged_swapped"
+: > "$rc_sudo_log"
+rm -f "$rc_marker"
+cat > "$TEST_ENV_DIR/rc_aged_hook.sh" <<'RC_AGED_HOOK'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "chown" && ! -e "$RC_MARKER" ]]; then
+  : > "$RC_MARKER"
+  mv -T -- "$RC_ANCESTOR" "${RC_ANCESTOR}.aside"
+  ln -s -- "$RC_CANARY" "$RC_ANCESTOR"
+fi
+RC_AGED_HOOK
+chmod +x "$TEST_ENV_DIR/rc_aged_hook.sh"
+export MOCK_SUDO_LOG="$rc_sudo_log"
+export MOCK_SUDO_BEFORE="$TEST_ENV_DIR/rc_aged_hook.sh"
+export RC_MARKER="$rc_marker"
+export RC_ANCESTOR="$rc_ancestor"
+export RC_CANARY="$rc_canary"
+rc_aged_ok=true
+run_test_case "Privileged Restore Chown Rechecks Ancestors (Aged)" 0 "rc_aged_restore.log" \
+  --restore 2020-02-06_00-00-02 || rc_aged_ok=false
+unset MOCK_SUDO_LOG MOCK_SUDO_BEFORE RC_MARKER RC_ANCESTOR RC_CANARY
+if [[ "$rc_aged_ok" != true ]] \
+   || [[ ! -e "$rc_marker" ]] \
+   || [[ ! -L "$rc_ancestor" ]] \
+   || ! grep -qx 'root-only' "$rc_canary/root/sub/sudoers_canary" \
+   || ! grep -qx 'leaf-data' "${rc_ancestor}.aside/root/sub/leaf.txt" \
+   || grep -qxF -- "chown -h 33:33 -- $rc_ancestor/root/sub" "$rc_sudo_log" \
+   || grep -qxF -- "chown -h 33:33 -- $rc_ancestor/root" "$rc_sudo_log"; then
+  echo -e "${RED}FAIL: deferred chown_created_dirs_deepest_first followed a symlinked ancestor into the canary tree.${NC}"
+  cat "$TEST_ENV_DIR/rc_aged_restore.log" "$rc_sudo_log" 2>/dev/null || true
+  exit 1
+fi
+# (b) Full record: swap the user-owned ancestor right after mv so the post-move
+# chown -hR must see the symlinked ancestor and skip chowning through it.
+rc_full_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-02-06_00-00-03"
+rc_full_canary="$OUTSIDE_DIR/etc_full_chown_canary"
+rc_full_ancestor="$MOCK_HOME/swap_full_parent"
+mkdir -p "$rc_full_session/0_FullChown" "$rc_full_canary/target" "$rc_full_ancestor"
+printf 'full-payload\n' > "$rc_full_session/0_FullChown/item.txt"
+printf 'root-full-only\n' > "$rc_full_canary/target/secret.txt"
+printf 'full|0_FullChown|%s/target|true|33|33\n' "$rc_full_ancestor" > "$rc_full_session/quarantine.meta"
+rc_full_sudo_log="$TEST_ENV_DIR/rc_full_sudo.log"
+rc_full_mv_seen="$TEST_ENV_DIR/rc_full_mv_seen"
+rc_full_swapped="$TEST_ENV_DIR/rc_full_swapped"
+: > "$rc_full_sudo_log"
+rm -f "$rc_full_mv_seen" "$rc_full_swapped"
+cat > "$TEST_ENV_DIR/rc_full_hook.sh" <<'RC_FULL_HOOK'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "mv" ]]; then
+  : > "$RC_FULL_MV_SEEN"
+elif [[ -e "$RC_FULL_MV_SEEN" && ! -e "$RC_FULL_SWAPPED" ]] && [[ "${1:-}" == "test" || "${1:-}" == "chown" ]]; then
+  : > "$RC_FULL_SWAPPED"
+  mv -T -- "$RC_FULL_ANCESTOR" "${RC_FULL_ANCESTOR}.aside"
+  ln -s -- "$RC_FULL_CANARY" "$RC_FULL_ANCESTOR"
+fi
+RC_FULL_HOOK
+chmod +x "$TEST_ENV_DIR/rc_full_hook.sh"
+export MOCK_SUDO_LOG="$rc_full_sudo_log"
+export MOCK_SUDO_BEFORE="$TEST_ENV_DIR/rc_full_hook.sh"
+export RC_FULL_MV_SEEN="$rc_full_mv_seen"
+export RC_FULL_SWAPPED="$rc_full_swapped"
+export RC_FULL_ANCESTOR="$rc_full_ancestor"
+export RC_FULL_CANARY="$rc_full_canary"
+rc_full_ok=true
+run_test_case "Privileged Restore Chown Rechecks Ancestors (Full)" 0 "rc_full_restore.log" \
+  --restore 2020-02-06_00-00-03 || rc_full_ok=false
+unset MOCK_SUDO_LOG MOCK_SUDO_BEFORE RC_FULL_MV_SEEN RC_FULL_SWAPPED RC_FULL_ANCESTOR RC_FULL_CANARY
+if [[ "$rc_full_ok" != true ]] \
+   || [[ ! -e "$rc_full_swapped" ]] \
+   || [[ ! -L "$rc_full_ancestor" ]] \
+   || ! grep -qx 'root-full-only' "$rc_full_canary/target/secret.txt" \
+   || ! grep -qx 'full-payload' "${rc_full_ancestor}.aside/target/item.txt" \
+   || grep -q '^chown ' "$rc_full_sudo_log"; then
+  echo -e "${RED}FAIL: full-record post-move chown -hR followed a symlinked ancestor into the canary tree.${NC}"
+  cat "$TEST_ENV_DIR/rc_full_restore.log" "$rc_full_sudo_log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: privileged restore chown rechecks ancestors before deferred directory chown and full-record chown -hR.${NC}"
+
 # A restore preview agrees with the real restore on an aged-restored checkpoint whose
 # staging still holds a file: the real restore fails it, so the preview is a conflict.
 setup_mock_env
