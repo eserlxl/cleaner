@@ -15213,6 +15213,7 @@ assert d["failed_targets"] == [], d
 assert isinstance(d["quarantine_session"], str) and "/quarantine/" in d["quarantine_session"], d
 assert d["interrupted"] is None, d
 assert d["budget_stopped"] is None, d
+assert d["fail_fast_stopped"] is None, d
 assert d["retention_failed"] is None, d
 assert (d["quarantined_bytes"], d["permanent_bytes"]) == (1537, 0), d
 PY
@@ -15342,6 +15343,7 @@ assert d == {
     "quarantine_session": None,
     "interrupted": "SIGTERM",
     "budget_stopped": None,
+    "fail_fast_stopped": None,
     "retention_failed": None,
     "quarantined_bytes": None,
     "permanent_bytes": None,
@@ -16111,6 +16113,7 @@ d = json.load(open(sys.argv[1], encoding="utf-8"))
 assert d["result"] == "completed", d
 assert (d["cleaned"], d["skipped"], d["failed"]) == (1, 1, 0), d
 assert d["budget_stopped"] is True, d
+assert d["fail_fast_stopped"] is None, d
 assert d["interrupted"] is None and d["retention_failed"] is False, d
 PY
 then
@@ -17290,6 +17293,18 @@ EOF
       echo -e "${RED}FAIL: cleanup without --fail-fast no longer continues targets and retention.${NC}"
       exit 1
     fi
+    if ! run_test_case "Fail Fast Report JSON ($ff_kind enabled=$ff_enabled)" 0 "ff_report.json" --report --json \
+       || ! python3 - "$TEST_ENV_DIR/ff_report.json" "$ff_enabled" <<'FF_JSON'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+expected = True if sys.argv[2] == "true" else None
+assert d["fail_fast_stopped"] is expected, d
+assert d["budget_stopped"] is None, d
+FF_JSON
+    then
+      echo -e "${RED}FAIL: --report --json fail_fast_stopped drifted ($ff_kind enabled=$ff_enabled).${NC}"
+      exit 1
+    fi
   done
 done
 
@@ -17338,8 +17353,15 @@ if [[ ! -f "$ff_old/payload" ]] \
    || ! grep -q '^Reclaimed:' "$TEST_ENV_DIR/ff_notification.log" \
    || grep -q '^Stopped early:' "$TEST_ENV_DIR/ff_notification.log" \
    || ! grep -qx 'linux_cleaner_last_run_success 0' "$MOCK_HOME/ff.prom" \
-   || ! grep -qx 'linux_cleaner_targets{result="failed"} 1' "$MOCK_HOME/ff.prom"; then
-  echo -e "${RED}FAIL: inherited fail-fast lost retention protection, notification or metrics accounting.${NC}"
+   || ! grep -qx 'linux_cleaner_targets{result="failed"} 1' "$MOCK_HOME/ff.prom" \
+   || ! run_test_case "Fail Fast Cleanup (inherited, final target JSON)" 0 "ff_last_report.json" --report --json \
+   || ! python3 - "$TEST_ENV_DIR/ff_last_report.json" <<'FF_LAST_JSON'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d["fail_fast_stopped"] is True and d["budget_stopped"] is None, d
+FF_LAST_JSON
+then
+  echo -e "${RED}FAIL: inherited fail-fast lost retention protection, notification, JSON or metrics accounting.${NC}"
   exit 1
 fi
 
@@ -17354,8 +17376,44 @@ run_test_case "Fail Fast Cleanup (safety skip and blocked target)" 0 "ff_skips.l
   --config "$TEST_ENV_DIR/ff_skips.conf" --clean --force --fail-fast || exit 1
 if [[ ! -f "$MOCK_HOME/.cache/ff_blocked/file" || -e "$MOCK_HOME/.cache/ff_safe" ]] \
    || ! grep -q 'Result: cleaned=1 skipped=.*failed=0 ' "$TEST_ENV_DIR/ff_skips.log" \
-   || grep -q '^Stopped early:' "$TEST_ENV_DIR/ff_skips.log"; then
+   || grep -q '^Stopped early:' "$TEST_ENV_DIR/ff_skips.log" \
+   || ! run_test_case "Fail Fast Cleanup (safety skip report JSON)" 0 "ff_skips_report.json" --report --json \
+   || ! python3 - "$TEST_ENV_DIR/ff_skips_report.json" <<'FF_SKIPS_JSON'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d["fail_fast_stopped"] is None and d["budget_stopped"] is None, d
+FF_SKIPS_JSON
+then
   echo -e "${RED}FAIL: --fail-fast stopped on a safety skip or blocked target.${NC}"
+  exit 1
+fi
+
+# Mutating --clean --force --fail-fast --json reports fail_fast_stopped: true
+# directly on stdout and matches --report --json while preserving later targets.
+setup_mock_env
+mkdir -p "$MOCK_HOME/.cache/uv" "$MOCK_HOME/.cache/ff_json_later"
+printf 'first payload\n' > "$MOCK_HOME/.cache/uv/file"
+printf 'later payload\n' > "$MOCK_HOME/.cache/ff_json_later/file"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$TEST_ENV_DIR/bin/uv"
+chmod +x "$TEST_ENV_DIR/bin/uv"
+printf 'safe|First|%s/.cache/uv|first fixture|0||action:uv_cache_prune\nsafe|Later|%s/.cache/ff_json_later|later fixture|0||\n' \
+  "$MOCK_HOME" "$MOCK_HOME" > "$TEST_ENV_DIR/ff_json.conf"
+ff_json_ec=0
+HOME="$MOCK_HOME" PATH="$TEST_ENV_DIR/bin:$PATH" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/ff_json.conf" --clean --force --fail-fast --json \
+  < /dev/null > "$TEST_ENV_DIR/ff_json.out" 2>"$TEST_ENV_DIR/ff_json.err" || ff_json_ec=$?
+if [[ "$ff_json_ec" -ne 1 || ! -f "$MOCK_HOME/.cache/ff_json_later/file" ]] \
+   || ! run_test_case "Fail Fast Mutating JSON Report Parity" 0 "ff_json_rep.json" --report --json \
+   || ! cmp -s "$TEST_ENV_DIR/ff_json.out" "$TEST_ENV_DIR/ff_json_rep.json" \
+   || ! python3 - "$TEST_ENV_DIR/ff_json.out" <<'FF_MUT_JSON'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d["result"] == "completed" and d["failed"] == 1 and d["failed_targets"] == ["First"], d
+assert d["fail_fast_stopped"] is True and d["budget_stopped"] is None, d
+FF_MUT_JSON
+then
+  echo -e "${RED}FAIL: mutating --fail-fast --json did not emit fail_fast_stopped: true matching --report --json.${NC}"
+  cat "$TEST_ENV_DIR/ff_json.out" "$TEST_ENV_DIR/ff_json.err" 2>/dev/null || true
   exit 1
 fi
 

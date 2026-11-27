@@ -385,7 +385,11 @@ or
 With cleanup: after the first failed target's accounting and log entry, stop
 before the next target and skip inline retention, even if the last target failed.
 The run exits 1 and the printed and saved result report includes
-.BR "Stopped early: \-\-fail-fast after <name>; <N> targets not attempted" .
+.B "Stopped early: \-\-fail-fast after <name>; <N> targets not attempted"
+(exposed as additive nullable boolean
+.B fail_fast_stopped
+in
+.BR "\-\-report \-\-json" ).
 Safety skips and blocked targets do not trigger a stop. Without this option,
 cleanup and retention continue after target failures as before. Dry-run performs
 no cleanup and carries this option in its
@@ -531,12 +535,18 @@ in report order),
 .BR quarantine_session ,
 .BR interrupted ,
 .BR budget_stopped ,
+.BR fail_fast_stopped ,
 .BR retention_failed ,
 .BR quarantined_bytes / permanent_bytes ).
 The additive
 .B budget_stopped
 field is true when cleanup stopped early between targets after reaching
 .BR \-\-max\-duration ,
+and null when absent.
+The additive
+.B fail_fast_stopped
+field is true when cleanup stopped early after a target failure under
+.BR \-\-fail\-fast ,
 and null when absent.
 The additive
 .B retention_failed

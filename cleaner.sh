@@ -6056,7 +6056,7 @@ show_last_report() {
   fi
   if [[ "$JSON_OUTPUT" == true || -n "$CHECK_HEALTH" ]]; then
     local line saved="" result="" cleaned="null" skipped="null" failed="null" elapsed_seconds="null"
-    local failed_raw="" rest item first=true quarantine_session="" interrupted="" budget_stopped=null retention_failed=null
+    local failed_raw="" rest item first=true quarantine_session="" interrupted="" budget_stopped=null fail_fast_stopped=null retention_failed=null
     local quarantined_bytes=null permanent_bytes=null
     local -a failed_targets=() exact_failed_targets=()
     while IFS= read -r line || [[ -n "$line" ]]; do
@@ -6115,6 +6115,9 @@ show_last_report() {
         "Budget stopped: true")
           budget_stopped=true
           ;;
+        "Stopped early: --fail-fast "*)
+          fail_fast_stopped=true
+          ;;
         "Retention failed: true"|"Retention failed: false")
           retention_failed="${line#Retention failed: }"
           ;;
@@ -6169,8 +6172,8 @@ show_last_report() {
       else
         printf 'null'
       fi
-      printf ',"budget_stopped":%s,"retention_failed":%s,"quarantined_bytes":%s,"permanent_bytes":%s}\n' \
-        "$budget_stopped" "$retention_failed" "$quarantined_bytes" "$permanent_bytes"
+      printf ',"budget_stopped":%s,"fail_fast_stopped":%s,"retention_failed":%s,"quarantined_bytes":%s,"permanent_bytes":%s}\n' \
+        "$budget_stopped" "$fail_fast_stopped" "$retention_failed" "$quarantined_bytes" "$permanent_bytes"
     fi
   fi
   if [[ "$JSON_OUTPUT" != true ]]; then
