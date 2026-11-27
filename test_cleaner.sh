@@ -11789,6 +11789,29 @@ if [[ "$aged_own_ok" != true ]] \
   cat "$TEST_ENV_DIR/aged_own_restore.log" "$aged_own_sudo_log" 2>/dev/null || true
   exit 1
 fi
+# The recreated directories are handed to the owner only after every file is moved
+# (an earlier chown would let that user swap a child for a symlink under root's
+# writes), and deepest first, so each path still runs through root-owned parents.
+if ! python3 - "$aged_own_sudo_log" "$aged_own_existing" "$aged_own_missing" <<'AGED_OWN_ORDER_PY'; then
+import sys
+log, existing, missing = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = open(log, encoding="utf-8").read().split("\n")
+created = [existing + "/kept/new_sub", existing + "/kept/new_sub/deep", existing + "/blocked",
+           existing + "/blocked/nested", missing, missing + "/sub"]
+pos = {d: lines.index("chown -h 33:33 -- " + d) for d in created}
+def last_mv_into(root):
+    return max(i for i, l in enumerate(lines) if l.startswith("mv ") and l.split(" ")[-1].startswith(root))
+for d, p in pos.items():
+    root = existing if d.startswith(existing + "/") else missing
+    assert p > last_mv_into(root), (d, p, last_mv_into(root))
+assert pos[existing + "/kept/new_sub/deep"] < pos[existing + "/kept/new_sub"], pos
+assert pos[missing + "/sub"] < pos[missing], pos
+assert pos[existing + "/blocked/nested"] < pos[existing + "/blocked"], pos
+AGED_OWN_ORDER_PY
+  echo -e "${RED}FAIL: privileged aged restore chowned a recreated directory before its files were moved, or a parent before its child.${NC}"
+  cat "$aged_own_sudo_log" 2>/dev/null || true
+  exit 1
+fi
 echo -e "${GREEN}PASS: privileged aged restore chowns recreated directories to the recorded owner and leaves existing directories untouched.${NC}"
 
 # Restore creates private directories even when sudo resets its command's umask.

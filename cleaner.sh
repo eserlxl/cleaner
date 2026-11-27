@@ -3883,6 +3883,29 @@ cleaner_lock_held_by_other() {
   return 1
 }
 
+# Chown directories a privileged restore created, deepest first and without
+# following links, only after every file below them is in place: handing a
+# directory to the record's owner earlier would let that user swap a child for a
+# symlink while root is still writing through it. Ancestors stay root-owned until
+# their children are done, so no path component can be replaced mid-pass.
+chown_created_dirs_deepest_first() {
+  local _cd_sudo="$1" _cd_owner="$2" _cd_dir _cd_slashes _cd_level _cd_max=0 _cd_i
+  shift 2
+  local -a _cd_dirs=("$@") _cd_depths=()
+  for _cd_dir in "${_cd_dirs[@]}"; do
+    _cd_slashes="${_cd_dir//[!\/]/}"
+    _cd_depths+=("${#_cd_slashes}")
+    (( ${#_cd_slashes} > _cd_max )) && _cd_max=${#_cd_slashes}
+  done
+  for (( _cd_level = _cd_max; _cd_level >= 0; _cd_level-- )); do
+    for _cd_i in "${!_cd_dirs[@]}"; do
+      if (( _cd_depths[_cd_i] == _cd_level )); then
+        with_sudo "$_cd_sudo" chown -h "$_cd_owner" -- "${_cd_dirs[_cd_i]}" 2>/dev/null || true
+      fi
+    done
+  done
+}
+
 # An aged record's payload is the run's own staging directory: a symlink or a
 # non-directory there holds nothing --restore can walk, so it counts as missing.
 aged_payload_unusable() {
@@ -5239,6 +5262,7 @@ restore_quarantine() {
         aged_root_backup="$RESTORE_BACKUP_PATH"
       fi
       local aged_root_created=false
+      local -a aged_new_dirs=()
       if ! with_sudo "$use_sudo" test -d "$clean_aged_orig"; then
         aged_root_created=true
       fi
@@ -5253,9 +5277,7 @@ restore_quarantine() {
           fi
         fi
       else
-        if [[ "$aged_root_created" == true ]]; then
-          with_sudo "$use_sudo" chown -h "$uid:$gid" -- "$clean_aged_orig" 2>/dev/null || true
-        fi
+        [[ "$aged_root_created" == true ]] && aged_new_dirs+=("$clean_aged_orig")
         if ! move_has_room "$src_path" "$use_sudo" "$clean_aged_orig" "$use_sudo" ""; then
           echo "${RED}Error: Not enough free space to restore '$original_path' (needs $(format_bytes "$MOVE_NEED_BYTES"), $(format_bytes "$MOVE_AVAIL_BYTES") free); kept in quarantine.${NC}" >&2
           success=false
@@ -5276,7 +5298,6 @@ restore_quarantine() {
             local dest_parent check_dir="$clean_aged_orig" rel_dir part path_conflict=false
             local leaf_backup="" dir_backup="" dir_backup_target="" dir_backup_rc=0 leaf_backup_rc=0
             local -a missing_dirs=()
-            local created_dir=""
             # Parameter expansion keeps a trailing line feed that $(dirname) would strip.
             dest_parent="${dest_file%/*}"
             if [[ "$dest_parent" != "$clean_aged_orig" ]]; then
@@ -5308,7 +5329,7 @@ restore_quarantine() {
                       path_conflict=true
                       break
                     fi
-                    with_sudo "$use_sudo" chown -h "$uid:$gid" -- "$check_dir" 2>/dev/null || true
+                    aged_new_dirs+=("$check_dir")
                   else
                     echo "${RED}Error: Restore destination path '$check_dir' exists and is not a directory. Conflict detected, skipping '$dest_file'.${NC}" >&2
                     path_conflict=true
@@ -5333,11 +5354,7 @@ restore_quarantine() {
               _rollback_aged_backups "$use_sudo" "$dest_file" "" "$dir_backup_target" "$dir_backup"
               continue
             fi
-            if [[ ${#missing_dirs[@]} -gt 0 ]]; then
-              for created_dir in "${missing_dirs[@]}"; do
-                with_sudo "$use_sudo" chown -h "$uid:$gid" -- "$created_dir" 2>/dev/null || true
-              done
-            fi
+            [[ ${#missing_dirs[@]} -gt 0 ]] && aged_new_dirs+=("${missing_dirs[@]}")
             if path_present "$use_sudo" "$dest_file"; then
               if [[ "$BACKUP_CONFLICTS" != true ]]; then
                 echo "${RED}Error: Restore destination file '$dest_file' already exists. Conflict detected, skipping.${NC}" >&2
@@ -5385,6 +5402,9 @@ restore_quarantine() {
                 echo "${RED}Error: Failed to roll back pre-restore backup '$aged_root_backup' to '$clean_aged_orig'.${NC}" >&2
               fi
             fi
+          fi
+          if [[ ${#aged_new_dirs[@]} -gt 0 ]]; then
+            chown_created_dirs_deepest_first "$use_sudo" "$uid:$gid" "${aged_new_dirs[@]}"
           fi
         fi
       fi
