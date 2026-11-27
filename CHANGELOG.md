@@ -75,6 +75,10 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 - Replaced `$(trim ...)` subshell forks with in-process `trim_to` across config validation, target listing, protected path collection, `--only-target`/`--exclude`/process-pattern trimming, quarantine inspection/restore loops, `--doctor` error formatting, and cleanup target loops, cutting subprocess forks on multi-hundred-target runs.
 
 ### Fixed
+- `filter:cxx_build` no longer takes a folder of project checkouts for build output: a build marker one level down that sits beside a `CMakeLists.txt` or `meson.build`, or any `.git` within two levels, now means source. With the shipped `/opt/**/build*` row, an idle `builds` folder of repositories could otherwise be deleted.
+- A target that is git repository metadata (a `.git` directory or file, a path inside one, or a bare repository) is now skipped; `ls-files` counts none of it as tracked, so the git-tracked guard let it through.
+- The symlink refusal now looks past trailing `.` and `..` components: `link/.` (the link's target) and `link/..` (that target's parent) were cleaned while `link` itself was refused.
+- The operation log is now created and written through its resolved path, so a `..` in `--log` can no longer create a directory outside `$HOME`.
 - `--init-config` now refuses a symlinked `XDG_CONFIG_HOME` parent also when the variable ends in `/`; the trailing slash made the symlink check follow the link and write through it.
 - `--doctor` warns (and fails `--strict`) when `~/.cache/linux-cleaner/quarantine` exists but is not a directory, instead of reporting zero sessions.
 - `--report --json` treats `Result:` counters with leading zeros (a hand-edited report) as malformed (`null`) instead of emitting invalid JSON numbers, so `--check-health` fails on them.
