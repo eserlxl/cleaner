@@ -16623,6 +16623,21 @@ if [[ "$cq_out" != "$cq_expected" || "$cq_fish_ok" != true ]]; then
 fi
 echo -e "${GREEN}PASS: bash quotes spaced session names and survives a quoted HOME; fish offers no bundled short options.${NC}"
 
+# zsh actions must hand _arguments' description options to compadd, or a matcher-list
+# (oh-my-zsh enables case-insensitive matching by default) and group formats skip them.
+echo -e "\n${BOLD}Test Case: Zsh Session Actions Pass Description Options${NC}"
+zsh_compadd_total=$(grep -o 'compadd ' "$SCRIPT_DIR/completions/_cleaner" | wc -l)
+# shellcheck disable=SC2016  # the literal ${expl[@]} text is what is searched for
+zsh_compadd_expl=$(grep -o 'compadd "${expl\[@\]}"' "$SCRIPT_DIR/completions/_cleaner" | wc -l)
+# shellcheck disable=SC2016  # the literal ${expl[@]} text is what is searched for
+if [[ "$zsh_compadd_total" -eq 0 || "$zsh_compadd_total" -ne "$zsh_compadd_expl" ]] \
+   || ! grep -q '{compadd "${expl\[@\]}" -- latest' "$SCRIPT_DIR/completions/_cleaner"; then
+  echo -e "${RED}FAIL: a zsh compadd action in completions/_cleaner drops \"\${expl[@]}\".${NC}"
+  printf 'compadd calls: %s, with expl: %s\n' "$zsh_compadd_total" "$zsh_compadd_expl"
+  exit 1
+fi
+echo -e "${GREEN}PASS: zsh session actions pass \"\${expl[@]}\" to every compadd.${NC}"
+
 # Match stderr directly: run_test_case merges it into stdout's log stream.
 echo -e "\n${BOLD}Test Case: Journal Error Priority Line${NC}"
 setup_mock_env
