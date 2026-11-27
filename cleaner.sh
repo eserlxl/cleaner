@@ -6961,7 +6961,7 @@ get_fs_avail_bytes() {
 }
 
 # Preflight: probe the GNU-coreutils behaviors this tool depends on (du -sb,
-# stat -c, find -print0/-quit, GNU realpath) against a throwaway temp path.
+# stat -c, find -print0/-quit, GNU realpath, mv -T) against a throwaway temp path.
 # Returns 0 if all pass. No side effects beyond a self-cleaned temp dir.
 check_gnu_userland() {
   local probe_dir probe_file ok=0
@@ -6972,6 +6972,8 @@ check_gnu_userland() {
   stat -c '%u' "$probe_file" >/dev/null 2>&1 || ok=1
   find "$probe_dir" -print0 -quit >/dev/null 2>&1 || ok=1
   realpath "$probe_file" >/dev/null 2>&1 || ok=1
+  # Last: it moves the probe. State files are published with mv -T.
+  mv -fT -- "$probe_file" "$probe_dir/moved" >/dev/null 2>&1 || ok=1
   rm -rf "$probe_dir"
   return "$ok"
 }
@@ -7270,7 +7272,7 @@ run_doctor() {
   local doctor_rc=0 cfg_path="$CONFIG_FILE" cfg_source="explicit" bin_path i cfg_err="" cfg_rc=0
   local -a doc_warnings=()
   local cfg_status="ok" cfg_has_err=false
-  local gnu_ok=true gnu_detail="GNU userland available (du -sb, stat -c, find -print0/-quit, realpath)"
+  local gnu_ok=true gnu_detail="GNU userland available (du -sb, stat -c, find -print0/-quit, realpath, mv -T)"
   local pgrep_avail=false pgrep_path="" flock_avail=false flock_path=""
   local git_avail=false git_path="" notify_avail=false notify_path=""
   local timeout_avail=false timeout_path=""
@@ -7324,7 +7326,7 @@ run_doctor() {
     [[ "$JSON_OUTPUT" == true ]] || printf 'OK: check_gnu_userland: %s\n' "$gnu_detail"
   else
     gnu_ok=false
-    gnu_detail="missing required GNU userland support (du -sb, stat -c, find -print0/-quit, realpath)"
+    gnu_detail="missing required GNU userland support (du -sb, stat -c, find -print0/-quit, realpath, mv -T)"
     doc_warnings+=("check_gnu_userland: $gnu_detail")
     [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: check_gnu_userland: %s\n' "$gnu_detail"
     doctor_rc=1
@@ -8470,7 +8472,7 @@ fi
 # the deletion path; check them before any destructive operation.
 if check_gnu_userland; then GNU_USERLAND_OK=true; else GNU_USERLAND_OK=false; fi
 if [[ "$GNU_USERLAND_OK" != true ]]; then
-  echo -e "${RED}Error: GNU coreutils are required for cleanup (du -sb, stat -c, find -print0/-quit, GNU realpath). Refusing to delete on a non-GNU userland; re-run with --dry-run for a best-effort preview.${NC}" >&2
+  echo -e "${RED}Error: GNU coreutils are required for cleanup (du -sb, stat -c, find -print0/-quit, GNU realpath, mv -T). Refusing to delete on a non-GNU userland; re-run with --dry-run for a best-effort preview.${NC}" >&2
   exit 1
 fi
 

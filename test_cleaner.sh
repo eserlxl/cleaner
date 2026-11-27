@@ -4176,6 +4176,25 @@ else
   echo -e "${RED}FAIL: non-GNU --force did not exit 1.${NC}"
   exit 1
 fi
+# (b2) An mv without -T (old BusyBox, BSD) fails the probe: state files are published with mv -T.
+setup_mock_env
+# shellcheck disable=SC2016  # literal $a/$@ are the stub's own positionals
+printf '#!/bin/sh\nfor a in "$@"; do case "$a" in --) break;; -*T*) exit 1;; esac; done; exec /usr/bin/mv "$@"\n' > "$TEST_ENV_DIR/bin/mv"
+chmod +x "$TEST_ENV_DIR/bin/mv"
+if run_test_case "GNU Guard Refuses mv Without -T" 1 "gnu_refuse_mv.log" --config "$TEST_ENV_DIR/test_cleaner.conf" --force; then
+  if grep -q "GNU coreutils are required" "$TEST_ENV_DIR/gnu_refuse_mv.log" && \
+     [[ -f "$MOCK_HOME/.npm/_cacache/cache1.txt" ]]; then
+    echo -e "${GREEN}PASS: GNU guard refused --force with an mv lacking -T; nothing was deleted.${NC}"
+  else
+    echo -e "${RED}FAIL: GNU guard missed an mv without -T or deleted files.${NC}"
+    cat "$TEST_ENV_DIR/gnu_refuse_mv.log"
+    exit 1
+  fi
+else
+  echo -e "${RED}FAIL: --force with an mv lacking -T did not exit 1.${NC}"
+  exit 1
+fi
+rm -f "$TEST_ENV_DIR/bin/mv"
 # (c) Non-GNU userland refuses before a skipped --min-reclaim cleanup can run quarantine retention
 setup_mock_env
 gnu_skip_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
@@ -11351,7 +11370,7 @@ done
 setup_mock_env
 missing_action_bin="$TEST_ENV_DIR/missing_action_bin"
 mkdir -p "$missing_action_bin"
-for tool in bash basename cat dirname realpath sed du awk tr id sort find stat date rm mktemp; do
+for tool in bash basename cat dirname realpath sed du awk tr id sort find stat date rm mv mktemp; do
   ln -s "$(command -v "$tool")" "$missing_action_bin/$tool"
 done
 rm "$TEST_ENV_DIR/bin/dnf"
@@ -11385,7 +11404,7 @@ printf 'found\n' > "$MOCK_HOME/.cache/reason_found/item.txt"
 printf 'blocked\n' > "$MOCK_HOME/.cache/reason_blocked/item.txt"
 missing_action_bin="$TEST_ENV_DIR/missing_action_bin"
 mkdir -p "$missing_action_bin"
-for tool in bash basename cat dirname realpath sed du awk tr id sort find stat date rm mktemp; do
+for tool in bash basename cat dirname realpath sed du awk tr id sort find stat date rm mv mktemp; do
   ln -s "$(command -v "$tool")" "$missing_action_bin/$tool"
 done
 ln -s "$TEST_ENV_DIR/bin/pgrep" "$missing_action_bin/pgrep"
@@ -13535,7 +13554,7 @@ setup_mock_env
 mkdir -p "$MOCK_HOME/.cache/uv" "$MOCK_HOME/.local/share/pnpm/store" "$MOCK_HOME/.cache/huggingface/hub" "$OUTSIDE_DIR/nix/store"
 user_missing_bin="$TEST_ENV_DIR/user_missing_bin"
 mkdir -p "$user_missing_bin"
-for tool in bash basename cat dirname realpath sed du df awk tr id sort find stat date rm mktemp; do
+for tool in bash basename cat dirname realpath sed du df awk tr id sort find stat date rm mv mktemp; do
   ln -s "$(command -v "$tool")" "$user_missing_bin/$tool"
 done
 # The mock pgrep keeps a real uv/hf process on the host from blocking these rows.
