@@ -10,7 +10,7 @@ set -euo pipefail
 CLEANER_START_SECONDS=$SECONDS
 
 # Determine script directory to find the default configuration file
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Config resolution: an explicit -c/--config wins; otherwise the default is
 # resolved by search order (XDG user > /etc > dev checkout) after arg parsing.
 CONFIG_FILE=""

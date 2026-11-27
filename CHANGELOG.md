@@ -72,6 +72,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 - Replaced `$(trim ...)` subshell forks with in-process `trim_to` across config validation, target listing, protected path collection, `--only-target`/`--exclude`/process-pattern trimming, quarantine inspection/restore loops, `--doctor` error formatting, and cleanup target loops, cutting subprocess forks on multi-hundred-target runs.
 
 ### Fixed
+- `cleaner.sh`, `install.sh`, `release-notes.sh` and the test scripts now resolve their own directory with `CDPATH` cleared, so running one by a relative path with `CDPATH` exported no longer captures the directory twice (install failed; a checkout run missed the `cleaner.conf` beside the script).
 - A config row with fields but an empty risk level (`|NPM Cache|/path|...`) now fails validation with its file and line; it was silently skipped like a comment.
 - `--exclude` holding only separators or blanks (`","`, `" , "`) no longer switches targets to file-by-file mode, which left each target directory behind.
 - An interactive run on a terminal now prompts for `sudo` (`sudo -v`) when a target needs root and no credentials are cached; the prompt gate looked at a stdin the analysis loop had redirected, so every such target was skipped without asking. A run without a terminal still never prompts.

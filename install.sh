@@ -15,7 +15,7 @@ BINNAME="${BINNAME-cleaner}"
 PKGNAME="${PKGNAME-linux-cleaner}"
 UNITS="linux-cleaner-clean.service linux-cleaner-clean.timer linux-cleaner-retention.service linux-cleaner-retention.timer linux-cleaner-monitor.service linux-cleaner-monitor.timer"
 
-SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
+SRC_DIR="$(CDPATH='' cd -- "$(dirname "$0")" && pwd)"
 
 usage() {
   echo "Usage: $0 [install|uninstall]"

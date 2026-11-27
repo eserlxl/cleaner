@@ -16,7 +16,7 @@ fi
 export LC_COLLATE=C
 
 # Find absolute path of the cleaner.sh directory
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLEANER_SH="$SCRIPT_DIR/cleaner.sh"
 
 # Colors for test output
@@ -5088,6 +5088,21 @@ install_bad_ec=0
 sh "$SCRIPT_DIR/install.sh" not-a-command > "$TEST_ENV_DIR/install_bad.log" 2>&1 || install_bad_ec=$?
 if [[ $install_bad_ec -ne 0 ]] && grep -q "Usage:" "$TEST_ENV_DIR/install_bad.log"; then
   echo -e "${GREEN}PASS: install.sh rejects unknown subcommands with usage and exit 1.${NC}"
+
+# An exported CDPATH makes `cd DIR` print DIR, which a `$(cd ... && pwd)` would capture
+# twice. install.sh run by a relative path must still find its own source tree.
+echo -e "\n${BOLD}Test Case: Install Ignores An Exported CDPATH${NC}"
+setup_mock_env
+cdp_root="$TEST_ENV_DIR/cdpath_root"
+cdp_ec=0
+(cd "$SCRIPT_DIR/.." && CDPATH=.:/tmp DESTDIR="$cdp_root" PREFIX=/usr \
+  sh "$(basename "$SCRIPT_DIR")/install.sh" install) </dev/null >"$TEST_ENV_DIR/cdpath.log" 2>&1 || cdp_ec=$?
+if [[ "$cdp_ec" -ne 0 || ! -x "$cdp_root/usr/bin/cleaner" ]]; then
+  echo -e "${RED}FAIL: install.sh run by a relative path with CDPATH exported did not install (ec=$cdp_ec).${NC}"
+  cat "$TEST_ENV_DIR/cdpath.log"
+  exit 1
+fi
+echo -e "${GREEN}PASS: install.sh resolves its source tree with CDPATH exported.${NC}"
 else
   echo -e "${RED}FAIL: install.sh accepted or silently ignored an unknown subcommand (ec=$install_bad_ec).${NC}"
   cat "$TEST_ENV_DIR/install_bad.log"
