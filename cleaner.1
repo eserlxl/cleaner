@@ -3004,6 +3004,7 @@ in text and JSON previews and cleanup, even with
 .BR \-\-force .
 This preserves quarantine sessions, operations.log, and the live cleaner.lock.
 With Git available, targets containing git-tracked files are skipped even with \-\-force, unless the cleaner runs as root or the target is unreadable without sudo.
+A .git directory or file and any path inside one are always skipped as git repository metadata, also as root or without Git.
 .SH FILES
 .TP
 .I ~/.config/linux\-cleaner/cleaner.conf

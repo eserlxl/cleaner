@@ -5693,7 +5693,9 @@ git_isolated() {
 # none of those as tracked, so they would otherwise look safe to delete.
 count_git_tracked() {
   local target_path="$1" git_dir="$1" pathspec=. count=0 inside_work_tree inside_git_dir
-  [[ "${target_path%/}" == .git || "${target_path%/}" == */.git ]] && return 2
+  # By name first, so the refusal holds where git cannot run (root, no git, a corrupt
+  # config): the path is a .git entry or lies inside one.
+  [[ "/${target_path%/}/" == */.git/* ]] && return 2
   if [[ "$EUID" -ne 0 ]] && command -v git >/dev/null 2>&1; then
     if inside_git_dir=$(git_isolated -c core.fsmonitor=false -c safe.directory='*' -C "$( [[ -d "$target_path" ]] && printf '%s' "$target_path" || dirname -- "$target_path")" rev-parse --is-inside-git-dir 2>/dev/null) \
        && [[ "$inside_git_dir" == true ]]; then

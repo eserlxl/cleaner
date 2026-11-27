@@ -13421,7 +13421,18 @@ if [[ ! -d "$grm/repo/.git/objects" || ! -d "$grm/bare.git/objects" ]] || [[ "$(
   cat "$TEST_ENV_DIR/grm.log"
   exit 1
 fi
-echo -e "${GREEN}PASS: .git directories, paths inside them and bare repositories are refused.${NC}"
+# The name check holds where git cannot answer (root, no git, a corrupt config).
+mkdir -p "$TEST_ENV_DIR/grm_gitfail"
+printf '#!/usr/bin/env bash\nexit 128\n' > "$TEST_ENV_DIR/grm_gitfail/git"
+chmod +x "$TEST_ENV_DIR/grm_gitfail/git"
+printf 'safe|G Obj|%s/repo/.git/objects|g|0||\n' "$grm" > "$TEST_ENV_DIR/grm_nogit.conf"
+PATH="$TEST_ENV_DIR/grm_gitfail:$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/grm_nogit.conf" --force </dev/null >"$TEST_ENV_DIR/grm_nogit.log" 2>&1 || true
+if [[ ! -d "$grm/repo/.git/objects" ]] || ! grep -q 'is git repository metadata' "$TEST_ENV_DIR/grm_nogit.log"; then
+  echo -e "${RED}FAIL: a path inside .git was cleaned when git could not answer.${NC}"
+  cat "$TEST_ENV_DIR/grm_nogit.log"
+  exit 1
+fi
+echo -e "${GREEN}PASS: .git directories, paths inside them and bare repositories are refused, with or without git.${NC}"
 
 # The symlink refusal looks past trailing "." and "..": "link/." is the link's target
 # and "link/.." that target's parent.
