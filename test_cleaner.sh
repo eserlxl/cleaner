@@ -16016,8 +16016,10 @@ for ec_mode in --clean --force -f --interactive -i --restore --purge-sessions \
     exit 1
   fi
 done
+# An inherited force without --dry-run is a cleanup run: refused. (With --dry-run it is a
+# preview and accepted; see "Preview Gates Ignore Inherited Force".)
 if ! LINUX_CLEANER_FORCE=1 run_test_case "Exit Code Rejects Inherited Force" 1 "exit_code_force.log" \
-       --config "$TEST_ENV_DIR/show_matches.conf" --dry-run --exit-code \
+       --config "$TEST_ENV_DIR/show_matches.conf" --exit-code \
    || ! run_test_case "Exit Code With Match Listing" 2 "exit_code_matches.log" \
        --config "$TEST_ENV_DIR/show_matches.conf" --show-matches --exit-code \
    || ! grep -qxF "    $sm_dir/old file.txt" "$TEST_ENV_DIR/exit_code_matches.log"; then
