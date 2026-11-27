@@ -12961,6 +12961,56 @@ if [[ "$ua_ec" -ne 0 ]] || [[ -s "$TEST_ENV_DIR/ua_sudo.calls" ]] || ! grep -q '
 fi
 echo -e "${GREEN}PASS: a user-level action on an unreadable path runs as the user without probing sudo.${NC}"
 
+# An interactive run must be able to prompt for sudo: the analysis loop reads its
+# rows from a redirected stdin, so the prompt gate uses the run's starting terminal.
+# script(1) gives the run a real terminal; without it the check is skipped.
+echo -e "\n${BOLD}Test Case: Interactive Run Prompts For Sudo${NC}"
+if command -v script > /dev/null 2>&1; then
+  setup_mock_env
+  st_dir="$OUTSIDE_DIR/sudo_tty_target"
+  mkdir -p "$st_dir"
+  printf 'x\n' > "$st_dir/f"
+  chmod 000 "$st_dir"
+  printf 'safe|Sudo TTY|%s|sudo tty prompt|0||\n' "$st_dir" > "$TEST_ENV_DIR/sudo_tty.conf"
+  mkdir -p "$TEST_ENV_DIR/sudo_tty_bin"
+  cat > "$TEST_ENV_DIR/sudo_tty_bin/sudo" <<'SUDO_TTY_STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${SUDO_TTY_LOG:?}"
+case "${1:-}" in
+  -n) exit 1 ;;
+  -v) exit 0 ;;
+esac
+[[ "${1:-}" == find || "${1:-}" == test ]] && chmod u+rwx "${SUDO_TTY_UNLOCK:?}"
+exec "$@"
+SUDO_TTY_STUB
+  chmod +x "$TEST_ENV_DIR/sudo_tty_bin/sudo"
+  : > "$TEST_ENV_DIR/sudo_tty.calls"
+  SUDO_TTY_LOG="$TEST_ENV_DIR/sudo_tty.calls" SUDO_TTY_UNLOCK="$st_dir" PATH="$TEST_ENV_DIR/sudo_tty_bin:$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+    script -q -e -c "\"$CLEANER_SH\" --config \"$TEST_ENV_DIR/sudo_tty.conf\" --force" /dev/null \
+    </dev/null >"$TEST_ENV_DIR/sudo_tty.log" 2>&1 || true
+  chmod 755 "$st_dir" 2>/dev/null || true
+  if ! grep -qx -- '-v' "$TEST_ENV_DIR/sudo_tty.calls" || ! grep -q 'Please authenticate for sudo' "$TEST_ENV_DIR/sudo_tty.log"; then
+    echo -e "${RED}FAIL: an interactive run with a root-requiring target never prompted for sudo.${NC}"
+    cat "$TEST_ENV_DIR/sudo_tty.calls" "$TEST_ENV_DIR/sudo_tty.log" 2>/dev/null || true
+    exit 1
+  fi
+  : > "$TEST_ENV_DIR/sudo_tty.calls"
+  mkdir -p "$st_dir"
+  printf 'x\n' > "$st_dir/f"
+  chmod 000 "$st_dir"
+  SUDO_TTY_LOG="$TEST_ENV_DIR/sudo_tty.calls" SUDO_TTY_UNLOCK="$st_dir" PATH="$TEST_ENV_DIR/sudo_tty_bin:$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+    "$CLEANER_SH" --config "$TEST_ENV_DIR/sudo_tty.conf" --force </dev/null >/dev/null 2>&1 || true
+  chmod 755 "$st_dir" 2>/dev/null || true
+  if grep -qx -- '-v' "$TEST_ENV_DIR/sudo_tty.calls"; then
+    echo -e "${RED}FAIL: a run without a terminal prompted for sudo.${NC}"
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: an interactive run prompts for sudo; a run without a terminal never does.${NC}"
+else
+  echo -e "${GREEN}PASS (skipped): script(1) is not installed; cannot give the run a terminal.${NC}"
+fi
+
+
 # 2. Missing binary skips its row cleanly (no failure, exits 0, no sudo calls).
 setup_mock_env
 mkdir -p "$MOCK_HOME/.cache/uv" "$MOCK_HOME/.local/share/pnpm/store" "$MOCK_HOME/.cache/huggingface/hub" "$OUTSIDE_DIR/nix/store"

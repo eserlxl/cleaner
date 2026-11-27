@@ -114,6 +114,9 @@ DRY_RUN=true
 DRY_RUN_EXPLICIT=false
 CLEAN_EXPLICIT=false
 INTERACTIVE=false
+# Whether the run started on a terminal: sudo may prompt only then (ensure_sudo).
+STDIN_WAS_TTY=false
+[[ -t 0 ]] && STDIN_WAS_TTY=true
 FORCE=false
 # Set only by -f/--force: a preview gate must not refuse an inherited LINUX_CLEANER_FORCE.
 FORCE_CLI=false
@@ -5487,7 +5490,9 @@ ensure_sudo() {
   if sudo -n true 2>/dev/null 9>&- 8>&-; then
     return 0
   fi
-  if [[ ! -t 0 ]]; then
+  # STDIN_WAS_TTY, not -t 0: callers run inside loops that redirect stdin, which
+  # would hide the terminal of an interactive run. No terminal never prompts.
+  if [[ "${STDIN_WAS_TTY:-false}" != true ]]; then
     SUDO_AUTH_FAILED=true
     return 1
   fi
