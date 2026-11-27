@@ -10548,10 +10548,12 @@ fi
 # A wildcard in the first component would make find walk the whole filesystem.
 cat > "$TEST_ENV_DIR/glob_root.conf" <<'GLOBROOT'
 safe|Root Wildcard|/*/build|Wildcard at the filesystem root|0||
+safe|Root Dot|/./*/build|Root spelled with a dot|0||
+safe|Root Climb|/tmp/../*/build|Root reached through ..|0||
 GLOBROOT
 if run_test_case "Wildcard Root Refusal" 0 "glob_root.log" \
      --list-targets --config "$TEST_ENV_DIR/glob_root.conf"; then
-  if grep -q "wildcard must follow a literal directory" "$TEST_ENV_DIR/glob_root.log" \
+  if [[ "$(grep -c "wildcard must follow a literal directory" "$TEST_ENV_DIR/glob_root.log")" -eq 3 ]] \
      && grep -q '/\*/build' "$TEST_ENV_DIR/glob_root.log"; then
     echo -e "${GREEN}PASS: a root-level wildcard warns and stays unexpanded instead of scanning the filesystem.${NC}"
   else

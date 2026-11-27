@@ -2752,6 +2752,9 @@ _expand_glob_parse_pattern() {
   if [[ "$head" == */* ]]; then
     prefix="${head%/*}"
     tail_part="${raw#"$prefix"/}"
+    # A prefix such as "/." or "/tmp/.." still names the filesystem root; treat it
+    # as root so the root-wildcard refusal applies instead of a walk of "/".
+    [[ -n "$prefix" && "$(canonicalize_physical "$prefix" 2>/dev/null)" == / ]] && prefix=""
   else
     prefix=""
     tail_part="$raw"
