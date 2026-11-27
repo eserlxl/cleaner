@@ -4658,6 +4658,73 @@ partial_copy_still_in_source() {
   [[ "$stream_rc" == 0 ]]
 }
 
+# True when DIR is an existing real directory with no symlinked or
+# non-directory ancestor, verified as root when USE_SUDO is true.
+quarantine_dir_safe() {
+  local use_sudo="$1" dir=""
+  strip_trailing_slashes_to dir "$2"
+  [[ -n "$dir" ]] || return 1
+  ! restore_ancestor_conflict "$use_sudo" "$dir" && path_is_real_dir "$use_sudo" "$dir"
+}
+
+# True when DEST does not exist (not even as a dangling symlink) and its parent
+# and every ancestor are real directories.
+quarantine_new_dest_safe() {
+  local use_sudo="$1" dest="" parent=""
+  strip_trailing_slashes_to dest "$2"
+  [[ -n "$dest" && "$dest" != "/" ]] || return 1
+  parent="${dest%/*}"
+  [[ -n "$parent" ]] || parent="/"
+  quarantine_dir_safe "$use_sudo" "$parent" && ! path_present "$use_sudo" "$dest"
+}
+
+# Verify the staging root and create each missing component from BASE_DIR to
+# DEST_DIR without mkdir -p, refusing any symlink or non-directory component.
+quarantine_ensure_staging_dir() {
+  local use_sudo="$1" base_dir="" dest_dir="" rel_dir="" cur="" rest="" comp=""
+  strip_trailing_slashes_to base_dir "$2"
+  strip_trailing_slashes_to dest_dir "$3"
+  quarantine_dir_safe "$use_sudo" "$base_dir" || return 1
+  [[ "$dest_dir" == "$base_dir" ]] && return 0
+  [[ "$dest_dir" == "$base_dir"/* ]] || return 1
+  rel_dir="${dest_dir#"$base_dir"/}"
+  cur="$base_dir"
+  rest="$rel_dir"
+  while [[ -n "$rest" ]]; do
+    if [[ "$rest" == */* ]]; then
+      comp="${rest%%/*}"
+      rest="${rest#*/}"
+    else
+      comp="$rest"
+      rest=""
+    fi
+    [[ -n "$comp" && "$comp" != "." ]] || continue
+    [[ "$comp" != ".." ]] || return 1
+    cur="$cur/$comp"
+    if path_present "$use_sudo" "$cur"; then
+      path_is_real_dir "$use_sudo" "$cur" || return 1
+    else
+      with_sudo "$use_sudo" mkdir -- "$cur" || return 1
+    fi
+  done
+  return 0
+}
+
+# True when a privileged target still resolves as root to its planned canonical
+# path with no symlink at the target itself or any ancestor.
+privileged_target_path_unchanged() {
+  local clean_path="" resolved=""
+  strip_trailing_slashes_to clean_path "$1"
+  [[ -n "$clean_path" && "$clean_path" == /* && "$clean_path" != "/" ]] || return 1
+  if with_sudo true test -L "$clean_path" || restore_ancestor_conflict true "$clean_path"; then
+    return 1
+  fi
+  resolved=$(with_sudo true realpath -e -- "$clean_path" 2>/dev/null && printf '.') || return 1
+  resolved=${resolved%.}
+  resolved=${resolved%$'\n'}
+  [[ "$resolved" == "$clean_path" ]]
+}
+
 # Move a whole target into quarantine and record it in quarantine.meta. The
 # record is written ONLY after the move actually succeeded: a record for a file
 # that never moved makes every later --restore of the session fail on a missing
@@ -4672,12 +4739,31 @@ partial_copy_still_in_source() {
 # Returns non-zero if the move (or the sudo chown that follows it) failed.
 quarantine_move_full() {
   local src="$1" dest="$2" rel="$3" use_sudo="$4" owner_info="$5"
-  local moved=false ok=true session_dir="" dest_leaf=""
+  local moved=false ok=true session_dir="" dest_leaf="" mv_rc=0
 
-  if with_sudo "$use_sudo" mv "$src" "$dest"; then
+  if [[ "$use_sudo" = true ]]; then
+    if ! privileged_target_path_unchanged "$src"; then
+      echo "  ${RED}Error: Target path '$src' changed since analysis; refusing to move to quarantine.${NC}" >&2
+      return 1
+    fi
+    if ! quarantine_new_dest_safe true "$dest"; then
+      echo "  ${RED}Error: Quarantine destination '$dest' already exists or has a symlinked/non-directory ancestor; refusing to move '$src'.${NC}" >&2
+      return 1
+    fi
+    with_sudo true mv -T -- "$src" "$dest" || mv_rc=$?
+  else
+    with_sudo false mv "$src" "$dest" || mv_rc=$?
+  fi
+
+  if [[ "$mv_rc" -eq 0 ]]; then
     moved=true
     if [[ "$use_sudo" = true ]]; then
-      with_sudo true chown -R "$(id -u):$(id -g)" "$dest" || ok=false
+      if restore_ancestor_conflict true "$dest" || with_sudo true test -L "$dest"; then
+        echo "  ${RED}Error: Quarantine destination '$dest' or an ancestor became a symlink; refusing to chown.${NC}" >&2
+        ok=false
+      else
+        with_sudo true chown -hR -- "$(id -u):$(id -g)" "$dest" || ok=false
+      fi
     fi
   else
     ok=false
@@ -4695,7 +4781,9 @@ quarantine_move_full() {
       fi
       if [[ -n "$dest_leaf" && "$dest_leaf" != */* && "$dest_leaf" != "." \
             && "$dest_leaf" != ".." && "$dest_leaf" != *$'\n'* ]] \
-         && path_present "$use_sudo" "$dest"; then
+         && path_present "$use_sudo" "$dest" \
+         && ! with_sudo "$use_sudo" test -L "$dest" \
+         && { [[ "$use_sudo" != true ]] || ! restore_ancestor_conflict true "$dest"; }; then
         if ! partial_copy_still_in_source "$use_sudo" "$dest" "$src"; then
           echo "${YELLOW}Warning: kept partial quarantine copy '$dest': it holds files no longer present in '$src'.${NC}" >&2
         elif ! with_sudo "$use_sudo" rm -rf -- "$dest"; then
@@ -4754,7 +4842,18 @@ delete_path_full() {
   [[ "$use_sudo" = true ]] && via=" with sudo"
 
   status_echo "  Cleaning ${YELLOW}${label}${NC} at '${target}'${via}..."
-  if with_sudo "$use_sudo" rm -rf "$target"; then
+  if [[ "$use_sudo" = true ]]; then
+    if ! privileged_target_path_unchanged "$target"; then
+      printf "  %sError: Refusing to delete '%s'%s: path changed since analysis.%s\n" "$RED" "$target" "$via" "$NC" >&2
+      OPERATION_FAILED=true
+      target_failed=true
+      return 0
+    fi
+    if with_sudo true rm -rf -- "$target"; then
+      total_deleted_bytes=$((total_deleted_bytes + bytes))
+      return 0
+    fi
+  elif with_sudo false rm -rf "$target"; then
     total_deleted_bytes=$((total_deleted_bytes + bytes))
     return 0
   fi
@@ -8988,7 +9087,11 @@ for i in "${!parsed_names[@]}"; do
 
   row_uses_trash=false
   target_uses_trash "$row_trash_policy" && row_uses_trash=true
-  if [[ "$row_uses_trash" = true ]] && ! quarantine_has_room "$path" "$use_sudo" "$size"; then
+  if [[ "$use_sudo" = true ]] && ! privileged_target_path_unchanged "$path"; then
+    printf "  %sError: Skipping '%s' ('%s'): path changed since analysis; left in place.%s\n" "$RED" "$name" "$path" "$NC" >&2
+    OPERATION_FAILED=true
+    target_failed=true
+  elif [[ "$row_uses_trash" = true ]] && ! quarantine_has_room "$path" "$use_sudo" "$size"; then
     echo "  ${RED}Error: Not enough free space to quarantine '$name' (needs $(format_bytes "$size"), $(format_bytes "$MOVE_AVAIL_BYTES") free); left in place.${NC}" >&2
     OPERATION_FAILED=true
     target_failed=true
@@ -9031,66 +9134,120 @@ for i in "${!parsed_names[@]}"; do
     success=true
     # Failures below are recorded per target; under set -e a bare failing
     # command would otherwise end the whole run and skip every later target.
-    with_sudo "$use_sudo" mkdir -p "$(dirname "$q_target")" || success=false
-    # Unknown ownership falls back to root for a privileged target, else to us.
-    owner_fallback="$(id -u)|$(id -g)"
-    [[ "$use_sudo" = true ]] && owner_fallback="0|0"
-    owner_info=$(with_sudo "$use_sudo" stat -c '%u|%g' "$path" 2>/dev/null || echo "$owner_fallback")
+    if [[ "$use_sudo" = true ]]; then
+      if ! quarantine_dir_safe true "$QUARANTINE_DIR"; then
+        echo "  ${RED}Error: Quarantine session directory '$QUARANTINE_DIR' is not a safe real directory; leaving '$name' in place.${NC}" >&2
+        success=false
+      fi
+    else
+      with_sudo false mkdir -p "$(dirname "$q_target")" || success=false
+    fi
 
-    if has_positive_age "$age" || [[ "$TARGET_EXCLUDE_ACTIVE" == true ]]; then
-      # File-by-file quarantine
-      if path_is_real_dir "$use_sudo" "$path"; then
-        find_mtime_args=()
-        if has_positive_age "$age"; then
-          find_mtime_args+=("-mtime" "+$age")
-        fi
-        
-        aged_moved=false
-        with_sudo "$use_sudo" mkdir -p "$q_target" || success=false
-        stream_rc=""
-        while IFS= read -r -d '' file; do
-          if [[ -z "$file" ]]; then
-            IFS= read -r -d '' stream_rc
-            break
+    if [[ "$success" = true ]]; then
+      # Unknown ownership falls back to root for a privileged target, else to us.
+      owner_fallback="$(id -u)|$(id -g)"
+      [[ "$use_sudo" = true ]] && owner_fallback="0|0"
+      owner_info=$(with_sudo "$use_sudo" stat -c '%u|%g' "$path" 2>/dev/null || echo "$owner_fallback")
+
+      if has_positive_age "$age" || [[ "$TARGET_EXCLUDE_ACTIVE" == true ]]; then
+        # File-by-file quarantine
+        if path_is_real_dir "$use_sudo" "$path"; then
+          find_mtime_args=()
+          if has_positive_age "$age"; then
+            find_mtime_args+=("-mtime" "+$age")
           fi
-          rel_path="${file#"$path"/}"
-          dest_file="$q_target/$rel_path"
-          # ${dest_file%/*}, not $(dirname): keep a trailing line feed in a directory name.
-          if ! with_sudo "$use_sudo" mkdir -p "${dest_file%/*}"; then
-            success=false
-            continue
-          fi
-          if with_sudo "$use_sudo" mv "$file" "$dest_file"; then
-            if [[ "$aged_moved" = false ]]; then
-              aged_moved=true
-              # A missed record would leave every later file unrestorable.
-              echo "aged|${i}_${safe_name}|$path|$use_sudo|$owner_info" >> "$QUARANTINE_DIR/quarantine.meta" || { success=false; break; }
+          
+          aged_moved=false
+          if [[ "$use_sudo" = true ]]; then
+            if ! quarantine_new_dest_safe true "$q_target"; then
+              echo "  ${RED}Error: Quarantine staging path '$q_target' already exists or has a symlinked/non-directory ancestor; leaving '$name' in place.${NC}" >&2
+              success=false
+            elif ! with_sudo true mkdir -- "$q_target"; then
+              success=false
             fi
           else
-            success=false
-            if path_present "$use_sudo" "$file" && path_present "$use_sudo" "$dest_file"; then
-              if ! with_sudo "$use_sudo" rm -f -- "$dest_file"; then
-                echo "${YELLOW}Warning: could not remove partial quarantine copy '$dest_file'.${NC}" >&2
+            with_sudo false mkdir -p "$q_target" || success=false
+          fi
+          if [[ "$success" = true ]]; then
+            stream_rc=""
+            while IFS= read -r -d '' file; do
+              if [[ -z "$file" ]]; then
+                IFS= read -r -d '' stream_rc
+                break
+              fi
+              rel_path="${file#"$path"/}"
+              dest_file="$q_target/$rel_path"
+              # ${dest_file%/*}, not $(dirname): keep a trailing line feed in a directory name.
+              if [[ "$use_sudo" = true ]]; then
+                if ! quarantine_ensure_staging_dir true "$q_target" "${dest_file%/*}"; then
+                  echo "  ${RED}Error: Quarantine staging directory '${dest_file%/*}' has a symlink or non-directory component; leaving remaining files for '$name' in place.${NC}" >&2
+                  success=false
+                  break
+                fi
+                if ! privileged_target_path_unchanged "$path"; then
+                  echo "  ${RED}Error: Target path '$path' changed since analysis; leaving remaining files for '$name' in place.${NC}" >&2
+                  success=false
+                  break
+                fi
+                if ! quarantine_new_dest_safe true "$dest_file"; then
+                  echo "  ${RED}Error: Quarantine destination '$dest_file' already exists or has a symlinked/non-directory ancestor; leaving '$file' in place.${NC}" >&2
+                  success=false
+                  break
+                fi
+                mv_rc=0
+                with_sudo true mv -T -- "$file" "$dest_file" || mv_rc=$?
+              else
+                if ! with_sudo false mkdir -p "${dest_file%/*}"; then
+                  success=false
+                  continue
+                fi
+                mv_rc=0
+                with_sudo false mv "$file" "$dest_file" || mv_rc=$?
+              fi
+              if [[ "$mv_rc" -eq 0 ]]; then
+                if [[ "$aged_moved" = false ]]; then
+                  aged_moved=true
+                  # A missed record would leave every later file unrestorable.
+                  echo "aged|${i}_${safe_name}|$path|$use_sudo|$owner_info" >> "$QUARANTINE_DIR/quarantine.meta" || { success=false; break; }
+                fi
+              else
+                success=false
+                if path_present "$use_sudo" "$file" && path_present "$use_sudo" "$dest_file" \
+                   && ! with_sudo "$use_sudo" test -L "$dest_file" \
+                   && { [[ "$use_sudo" != true ]] || quarantine_dir_safe true "${dest_file%/*}"; }; then
+                  if ! with_sudo "$use_sudo" rm -f -- "$dest_file"; then
+                    echo "${YELLOW}Warning: could not remove partial quarantine copy '$dest_file'.${NC}" >&2
+                  fi
+                fi
+              fi
+            done < <(print0_with_status with_sudo "$use_sudo" find "$path" -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" \( -type f -o -type l \) "${find_mtime_args[@]}" -print0)
+            [[ "$stream_rc" == 0 ]] || success=false
+            if [[ "$use_sudo" != true ]] || quarantine_dir_safe true "$q_target"; then
+              with_sudo "$use_sudo" find "$q_target" -depth -type d -empty -delete 2>/dev/null || true
+            fi
+            if [[ "$aged_moved" = true && "$use_sudo" = true ]]; then
+              if quarantine_dir_safe true "$q_target"; then
+                with_sudo true chown -hR -- "$(id -u):$(id -g)" "$q_target" || success=false
+              else
+                echo "  ${RED}Error: Quarantine staging directory '$q_target' or an ancestor became a symlink; refusing to chown.${NC}" >&2
+                success=false
               fi
             fi
+            if [[ "$use_sudo" != true ]] || privileged_target_path_unchanged "$path"; then
+              with_sudo "$use_sudo" find "$path" -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" -type d -empty -delete 2>/dev/null || true
+            fi
           fi
-        done < <(print0_with_status with_sudo "$use_sudo" find "$path" -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" \( -type f -o -type l \) "${find_mtime_args[@]}" -print0)
-        [[ "$stream_rc" == 0 ]] || success=false
-        with_sudo "$use_sudo" find "$q_target" -depth -type d -empty -delete 2>/dev/null || true
-        if [[ "$aged_moved" = true && "$use_sudo" = true ]]; then
-          with_sudo true chown -R "$(id -u):$(id -g)" "$q_target" || success=false
+        else
+          # Single file or symlink
+          if ! quarantine_move_full "$path" "$q_target" "${i}_${safe_name}" "$use_sudo" "$owner_info"; then
+            success=false
+          fi
         fi
-        with_sudo "$use_sudo" find "$path" -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" -type d -empty -delete 2>/dev/null || true
       else
-        # Single file or symlink
+        # Full folder/file quarantine (no age limit, no exclusions)
         if ! quarantine_move_full "$path" "$q_target" "${i}_${safe_name}" "$use_sudo" "$owner_info"; then
           success=false
         fi
-      fi
-    else
-      # Full folder/file quarantine (no age limit, no exclusions)
-      if ! quarantine_move_full "$path" "$q_target" "${i}_${safe_name}" "$use_sudo" "$owner_info"; then
-        success=false
       fi
     fi
     
@@ -9115,8 +9272,14 @@ for i in "${!parsed_names[@]}"; do
         [[ "$use_sudo" = true ]] && via=" with sudo"
 
         status_echo "  Cleaning filtered files in ${YELLOW}$name${NC}${via}..."
-        if with_sudo "$use_sudo" find "$path" -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" \( -type f -o -type l \) "${find_mtime_args[@]}" -delete; then
-          with_sudo "$use_sudo" find "$path" -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" -type d -empty -delete 2>/dev/null || true
+        if [[ "$use_sudo" = true ]] && ! privileged_target_path_unchanged "$path"; then
+          printf "  %sError: Refusing to clean '%s'%s: path changed since analysis.%s\n" "$RED" "$path" "$via" "$NC" >&2
+          OPERATION_FAILED=true
+          target_failed=true
+        elif with_sudo "$use_sudo" find "$path" -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" \( -type f -o -type l \) "${find_mtime_args[@]}" -delete; then
+          if [[ "$use_sudo" != true ]] || privileged_target_path_unchanged "$path"; then
+            with_sudo "$use_sudo" find "$path" -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" -type d -empty -delete 2>/dev/null || true
+          fi
           total_deleted_bytes=$((total_deleted_bytes + size))
         else
           printf "  %sError: Failed to completely clean aged/filtered files in '%s'%s%s\n" "$RED" "$path" "$via" "$NC" >&2

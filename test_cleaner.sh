@@ -21235,6 +21235,186 @@ ACTIVE_CXX_RO_PY
   echo -e "${GREEN}PASS: active readable filter:cxx_build trees under 0555 parents report clean without sudo while idle and git-tracked siblings preserve their guards.${NC}"
 fi
 
+if [[ "$EUID" -ne 0 ]]; then
+  echo -e "\n${BOLD}Test Case: Privileged Quarantine Refuses A Swapped Staging Path${NC}"
+  setup_mock_env
+  pq_canary_full="$OUTSIDE_DIR/etc_canary_qfull"
+  pq_src_full="$MOCK_HOME/.cache/priv_q_full"
+  mkdir -p "$pq_canary_full" "$pq_src_full"
+  printf 'root-canary\n' > "$pq_canary_full/passwd"
+  printf 'keep-source\n' > "$pq_src_full/payload.txt"
+  chmod 000 "$pq_src_full"
+  cat > "$TEST_ENV_DIR/priv_q_full.conf" <<'EOF'
+safe|Priv Quarantine Full|$HOME/.cache/priv_q_full|Privileged full quarantine race|0||
+EOF
+  pq_full_marker="$TEST_ENV_DIR/q_full_swapped"
+  pq_full_log="$TEST_ENV_DIR/q_full.sudo"
+  : > "$pq_full_log"
+  cat > "$TEST_ENV_DIR/hook_q_full.sh" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "du" ]]; then
+  chmod 755 "$pq_src_full" 2>/dev/null || true
+fi
+if [[ ! -f "$pq_full_marker" && -d "$MOCK_HOME/.cache/linux-cleaner/quarantine" ]]; then
+  sess=\$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null)
+  if [[ -n "\$sess" ]]; then
+    : > "$pq_full_marker"
+    ln -s "$pq_canary_full" "\$sess/0_Priv_Quarantine_Full"
+  fi
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_q_full.sh"
+  pq_full_ok=true
+  MOCK_SUDO_LOG="$pq_full_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_q_full.sh" \
+    run_test_case "Privileged Full Quarantine Swapped Staging Path" 1 "priv_q_full.log" \
+      --config "$TEST_ENV_DIR/priv_q_full.conf" --clean --trash --force || pq_full_ok=false
+  chmod 755 "$pq_src_full" 2>/dev/null || true
+  if [[ "$pq_full_ok" != true ]] \
+     || [[ ! -f "$pq_full_marker" ]] \
+     || ! grep -qx 'keep-source' "$pq_src_full/payload.txt" \
+     || ! grep -qx 'root-canary' "$pq_canary_full/passwd" \
+     || [[ -e "$pq_canary_full/priv_q_full" ]] \
+     || grep -qE '^(mv|chown|rm) ' "$pq_full_log" \
+     || grep -qF "$pq_canary_full" "$pq_full_log"; then
+    echo -e "${RED}FAIL: privileged full quarantine followed or mutated a swapped staging symlink.${NC}"
+    cat "$TEST_ENV_DIR/priv_q_full.log" "$pq_full_log" 2>/dev/null || true
+    exit 1
+  fi
+
+  setup_mock_env
+  pq_canary_aged="$OUTSIDE_DIR/etc_canary_qaged"
+  pq_src_aged="$MOCK_HOME/.cache/priv_q_aged"
+  mkdir -p "$pq_canary_aged" "$pq_src_aged/nested"
+  printf 'root-canary-aged\n' > "$pq_canary_aged/passwd"
+  printf 'keep-aged\n' > "$pq_src_aged/nested/old.txt"
+  touch -d '10 days ago' "$pq_src_aged/nested/old.txt"
+  chmod 000 "$pq_src_aged"
+  cat > "$TEST_ENV_DIR/priv_q_aged.conf" <<'EOF'
+safe|Priv Quarantine Aged|$HOME/.cache/priv_q_aged|Privileged aged quarantine race|7||
+EOF
+  pq_aged_marker="$TEST_ENV_DIR/q_aged_swapped"
+  pq_aged_log="$TEST_ENV_DIR/q_aged.sudo"
+  : > "$pq_aged_log"
+  cat > "$TEST_ENV_DIR/hook_q_aged.sh" <<EOF
+#!/usr/bin/env bash
+if [[ ! -f "$pq_aged_marker" && -d "$MOCK_HOME/.cache/linux-cleaner/quarantine" ]]; then
+  sess=\$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null)
+  if [[ -n "\$sess" ]]; then
+    : > "$pq_aged_marker"
+    ln -s "$pq_canary_aged" "\$sess/0_Priv_Quarantine_Aged"
+  fi
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_q_aged.sh"
+  pq_aged_ok=true
+  MOCK_SUDO_UNLOCK_PATH="$pq_src_aged" MOCK_SUDO_LOG="$pq_aged_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_q_aged.sh" \
+    run_test_case "Privileged Aged Quarantine Swapped Staging Path" 1 "priv_q_aged.log" \
+      --config "$TEST_ENV_DIR/priv_q_aged.conf" --clean --trash --force || pq_aged_ok=false
+  chmod 755 "$pq_src_aged" 2>/dev/null || true
+  if [[ "$pq_aged_ok" != true ]] \
+     || [[ ! -f "$pq_aged_marker" ]] \
+     || ! grep -qx 'keep-aged' "$pq_src_aged/nested/old.txt" \
+     || ! grep -qx 'root-canary-aged' "$pq_canary_aged/passwd" \
+     || [[ -e "$pq_canary_aged/nested" ]] \
+     || grep -qE '^(mkdir|mv|chown|rm) ' "$pq_aged_log" \
+     || grep -qF "$pq_canary_aged" "$pq_aged_log"; then
+    echo -e "${RED}FAIL: privileged aged quarantine followed or mutated a swapped staging symlink.${NC}"
+    cat "$TEST_ENV_DIR/priv_q_aged.log" "$pq_aged_log" 2>/dev/null || true
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: privileged full and aged quarantine refuse a swapped staging symlink and leave source and canary intact.${NC}"
+fi
+
+if [[ "$EUID" -ne 0 ]]; then
+  echo -e "\n${BOLD}Test Case: Privileged Delete Rechecks The Path After Confirmation${NC}"
+  setup_mock_env
+  pd_canary_full="$OUTSIDE_DIR/etc_canary_del_full"
+  pd_src_full="$MOCK_HOME/.cache/priv_del_full"
+  pd_saved_full="$TEST_ENV_DIR/saved_cache_full"
+  mkdir -p "$pd_canary_full/priv_del_full" "$pd_src_full"
+  printf 'must-survive-full\n' > "$pd_canary_full/priv_del_full/secret.txt"
+  printf 'cache-data\n' > "$pd_src_full/cache.txt"
+  chmod 000 "$pd_src_full"
+  cat > "$TEST_ENV_DIR/priv_del_full.conf" <<'EOF'
+safe|Priv Delete Full|$HOME/.cache/priv_del_full|Privileged full delete race|0||
+EOF
+  pd_full_marker="$TEST_ENV_DIR/del_full_swapped"
+  pd_full_log="$TEST_ENV_DIR/del_full.sudo"
+  pd_full_report="${XDG_STATE_HOME:-$MOCK_HOME/.local/state}/linux-cleaner/last-report.txt"
+  : > "$pd_full_log"
+  cat > "$TEST_ENV_DIR/hook_del_full.sh" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "du" ]]; then
+  chmod 755 "$pd_src_full" 2>/dev/null || true
+fi
+if [[ ! -f "$pd_full_marker" && -f "$pd_full_report" ]]; then
+  : > "$pd_full_marker"
+  mv "$MOCK_HOME/.cache" "$pd_saved_full"
+  ln -s "$pd_canary_full" "$MOCK_HOME/.cache"
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_del_full.sh"
+  pd_full_ok=true
+  MOCK_SUDO_LOG="$pd_full_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_del_full.sh" \
+    run_test_case "Privileged Full Delete Path Swap After Confirmation" 1 "priv_del_full.log" \
+      --config "$TEST_ENV_DIR/priv_del_full.conf" --clean --force || pd_full_ok=false
+  chmod 755 "$pd_saved_full/priv_del_full" "$pd_src_full" 2>/dev/null || true
+  if [[ "$pd_full_ok" != true ]] \
+     || [[ ! -f "$pd_full_marker" ]] \
+     || ! grep -qx 'must-survive-full' "$pd_canary_full/priv_del_full/secret.txt" \
+     || ! grep -qx 'cache-data' "$pd_saved_full/priv_del_full/cache.txt" \
+     || ! grep -qF "path changed since analysis" "$TEST_ENV_DIR/priv_del_full.log" \
+     || grep -qE '^rm ' "$pd_full_log" \
+     || grep -qF "$pd_canary_full" "$pd_full_log"; then
+    echo -e "${RED}FAIL: privileged full delete did not refuse a path whose parent was swapped for a symlink after analysis.${NC}"
+    cat "$TEST_ENV_DIR/priv_del_full.log" "$pd_full_log" 2>/dev/null || true
+    exit 1
+  fi
+
+  setup_mock_env
+  pd_canary_aged="$OUTSIDE_DIR/etc_canary_del_aged"
+  pd_src_aged="$MOCK_HOME/.cache/priv_del_aged"
+  pd_saved_aged="$TEST_ENV_DIR/saved_cache_aged"
+  mkdir -p "$pd_canary_aged/priv_del_aged" "$pd_src_aged"
+  printf 'must-survive-aged\n' > "$pd_canary_aged/priv_del_aged/secret_old.txt"
+  printf 'old-cache\n' > "$pd_src_aged/old.txt"
+  touch -d '10 days ago' "$pd_canary_aged/priv_del_aged/secret_old.txt" "$pd_src_aged/old.txt"
+  chmod 000 "$pd_src_aged"
+  cat > "$TEST_ENV_DIR/priv_del_aged.conf" <<'EOF'
+safe|Priv Delete Aged|$HOME/.cache/priv_del_aged|Privileged aged delete race|7||
+EOF
+  pd_aged_marker="$TEST_ENV_DIR/del_aged_swapped"
+  pd_aged_log="$TEST_ENV_DIR/del_aged.sudo"
+  pd_aged_report="${XDG_STATE_HOME:-$MOCK_HOME/.local/state}/linux-cleaner/last-report.txt"
+  : > "$pd_aged_log"
+  cat > "$TEST_ENV_DIR/hook_del_aged.sh" <<EOF
+#!/usr/bin/env bash
+if [[ ! -f "$pd_aged_marker" && -f "$pd_aged_report" ]]; then
+  : > "$pd_aged_marker"
+  mv "$MOCK_HOME/.cache" "$pd_saved_aged"
+  ln -s "$pd_canary_aged" "$MOCK_HOME/.cache"
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_del_aged.sh"
+  pd_aged_ok=true
+  MOCK_SUDO_UNLOCK_PATH="$pd_src_aged" MOCK_SUDO_LOG="$pd_aged_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_del_aged.sh" \
+    run_test_case "Privileged Aged Delete Path Swap After Confirmation" 1 "priv_del_aged.log" \
+      --config "$TEST_ENV_DIR/priv_del_aged.conf" --clean --force || pd_aged_ok=false
+  chmod 755 "$pd_saved_aged/priv_del_aged" "$pd_src_aged" 2>/dev/null || true
+  if [[ "$pd_aged_ok" != true ]] \
+     || [[ ! -f "$pd_aged_marker" ]] \
+     || ! grep -qx 'must-survive-aged' "$pd_canary_aged/priv_del_aged/secret_old.txt" \
+     || ! grep -qx 'old-cache' "$pd_saved_aged/priv_del_aged/old.txt" \
+     || ! grep -qF "path changed since analysis" "$TEST_ENV_DIR/priv_del_aged.log" \
+     || grep -qE '^rm | -delete' "$pd_aged_log" \
+     || grep -qF "$pd_canary_aged" "$pd_aged_log"; then
+    echo -e "${RED}FAIL: privileged aged delete did not refuse a path whose parent was swapped for a symlink after analysis.${NC}"
+    cat "$TEST_ENV_DIR/priv_del_aged.log" "$pd_aged_log" 2>/dev/null || true
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: privileged full and aged delete re-verify the target path as root and refuse symlink-swapped paths.${NC}"
+fi
+
 echo -e "\n${BOLD}Test Case: Config Include Directive Overlay And Guards${NC}"
 setup_mock_env
 if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" "$MOCK_HOME" <<'INCLUDE_PY'; then
