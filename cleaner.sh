@@ -3378,33 +3378,44 @@ quarantine_unrecorded_entry_count() {
 CLEANER_LOCK_BUSY_CACHE=""
 
 # True when another process currently holds cleaner.lock. Read-only: reads
-# /proc/locks instead of taking even a shared lock, so the probe never makes a
+# /proc instead of taking even a shared lock, so the probe never makes a
 # concurrent fail-fast run lose the lock; never creates the lock file, refuses
-# symlinks, and reports false when this process holds the lock itself. Lines
-# match on the inode only, because btrfs subvolumes and overlayfs report another
-# device to stat than /proc/locks prints; a holder fd that -ef the lock file
-# then confirms the device too. The lock lives under $HOME, so the holder is
-# this user and its fds are readable.
+# symlinks, and reports false when this process holds the lock itself.
+# /proc/locks is only a cheap gate on the inode: it prints the PID that placed
+# the lock, which for `exec 9>file; flock -n 9` is the exited flock(1) child,
+# and btrfs/overlayfs show another device there than stat. The holder is then
+# confirmed by an fd that -ef the lock file and carries a FLOCK in its fdinfo.
+# The lock lives under $HOME, so a holder is this user and readable.
 cleaner_lock_held_by_other() {
   if [[ -n "${CLEANER_LOCK_BUSY_CACHE:-}" ]]; then
     [[ "$CLEANER_LOCK_BUSY_CACHE" == true ]]
     return
   fi
   CLEANER_LOCK_BUSY_CACHE=false
-  local probe_dir="$HOME/.cache/linux-cleaner" probe_file lock_inode lock_kind lock_pid lock_dev lock_fd
+  local probe_dir="$HOME/.cache/linux-cleaner" probe_file lock_inode lock_kind lock_dev lock_fd lock_pid lock_line gate=false
   probe_file="$probe_dir/cleaner.lock"
   [[ -z "${lock_file:-}" && ! -L "$probe_dir" && -f "$probe_file" && ! -L "$probe_file" && -r /proc/locks ]] || return 1
   lock_inode=$(stat -c '%i' -- "$probe_file" 2>/dev/null) || return 1
   [[ "$lock_inode" =~ ^[0-9]+$ ]] || return 1
-  while read -r _ lock_kind _ _ lock_pid lock_dev _; do
-    [[ "$lock_kind" == FLOCK && "${lock_dev##*:}" == "$lock_inode" && "$lock_pid" =~ ^[0-9]+$ ]] || continue
-    for lock_fd in "/proc/$lock_pid/fd/"*; do
-      if [[ "$lock_fd" -ef "$probe_file" ]]; then
+  while read -r _ lock_kind _ _ _ lock_dev _; do
+    if [[ "$lock_kind" == FLOCK && "${lock_dev##*:}" == "$lock_inode" ]]; then
+      gate=true
+      break
+    fi
+  done < /proc/locks
+  [[ "$gate" == true ]] || return 1
+  for lock_fd in /proc/[0123456789]*/fd/*; do
+    [[ "$lock_fd" -ef "$probe_file" ]] || continue
+    lock_pid=${lock_fd#/proc/}
+    lock_pid=${lock_pid%%/*}
+    [[ "$lock_pid" != "$$" && "$lock_pid" != "${BASHPID:-}" ]] || continue
+    while IFS= read -r lock_line; do
+      if [[ "$lock_line" == lock:*FLOCK* ]]; then
         CLEANER_LOCK_BUSY_CACHE=true
         return 0
       fi
-    done
-  done < /proc/locks
+    done 2>/dev/null < "/proc/$lock_pid/fdinfo/${lock_fd##*/}"
+  done
   return 1
 }
 

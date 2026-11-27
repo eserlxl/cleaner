@@ -23063,7 +23063,7 @@ sess_b.mkdir(parents=True)
 
 lock_file.parent.mkdir(parents=True, exist_ok=True)
 holder = subprocess.Popen(
-    ["flock", str(lock_file), "sleep", "30"],
+    ["bash", "-c", "exec 9>\"$1\"; flock -n 9; exec sleep 30", "_", str(lock_file)],
     start_new_session=True,
     stdout=subprocess.DEVNULL,
     stderr=subprocess.DEVNULL,
