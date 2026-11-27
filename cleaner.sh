@@ -2659,15 +2659,24 @@ GLOB_RECURSION_MAX_DEPTH=10
 # maxdepth 2 covers the marker sitting in the directory itself and one level below,
 # which is where a qmake per-kit layout (build/Desktop-Debug) keeps it.
 is_cxx_build_dir() {
-  local dir="$1"
+  local dir="$1" marker
   [[ -d "$dir" ]] || return 1
   [[ ! -e "$dir/CMakeLists.txt" && ! -e "$dir/meson.build" ]] || return 1
-  [[ -n $(find "$dir" -mindepth 1 -maxdepth 2 \
+  # A build tree never holds a repository: a .git within two levels means this is a
+  # directory of projects (a "builds" folder of checkouts), not build output.
+  [[ -z $(find "$dir" -mindepth 1 -maxdepth 2 -name .git -print -quit 2>/dev/null) ]] || return 1
+  # A marker one level down counts only when its directory is not itself a source
+  # tree: a project checkout keeps compile_commands.json beside its CMakeLists.txt.
+  while IFS= read -r -d '' marker; do
+    [[ -e "${marker%/*}/CMakeLists.txt" || -e "${marker%/*}/meson.build" ]] && continue
+    return 0
+  done < <(find "$dir" -mindepth 1 -maxdepth 2 \
             \( -type f -o -type d \) \
             \( -name CMakeCache.txt -o -name CMakeFiles -o -name build.ninja \
                -o -name meson-info -o -name compile_commands.json \
                -o -name .qmake.stash \) \
-            -print -quit 2>/dev/null) ]]
+            -print0 2>/dev/null)
+  return 1
 }
 
 # True when a candidate path relative to the literal prefix ($1) matches a
@@ -8024,7 +8033,6 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
     exit 1
   fi
   stripped_path=$(strip_trailing_slashes "$expanded_path")
-  
   # Resolve to canonical; a failed final symlink stays display-only and refused.
   safety_status=0
   if [[ -n "$ONLY_PATH" ]]; then

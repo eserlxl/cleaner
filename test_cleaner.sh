@@ -13377,6 +13377,28 @@ if [[ "$rlz_ec" -ne 1 ]] || ! python3 -c 'import json,sys; d=json.loads(sys.argv
 fi
 echo -e "${GREEN}PASS: --report --json stays valid and --check-health fails on leading-zero counters.${NC}"
 
+# filter:cxx_build must never take a folder of project checkouts for build output:
+# a marker beside a CMakeLists.txt, or any .git within two levels, means source.
+echo -e "\n${BOLD}Test Case: Cxx Build Filter Spares Folders Of Checkouts${NC}"
+setup_mock_env
+cxb="$MOCK_HOME/cxb"
+# "**" spans at least one component, so each candidate sits one level below $cxb.
+mkdir -p "$cxb/w/builds/app" "$cxb/w/builds2/mk/.git" "$cxb/proj/build/Debug"
+printf 'project(x)\n' > "$cxb/w/builds/app/CMakeLists.txt"
+printf '[]\n' > "$cxb/w/builds/app/compile_commands.json"
+printf '[]\n' > "$cxb/w/builds2/mk/compile_commands.json"
+printf 'x\n' > "$cxb/proj/build/Debug/CMakeCache.txt"
+find "$cxb" -exec touch -h -d '30 days ago' {} +
+printf 'safe|Cxx Build|%s/**/build*|cxx build|14||filter:cxx_build\n' "$cxb" > "$TEST_ENV_DIR/cxb.conf"
+cxb_out=$(PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/cxb.conf" --dry-run --show-matches </dev/null 2>&1) || true
+if grep -qF "$cxb/w/builds" <<< "$cxb_out" || ! grep -qF "$cxb/proj/build" <<< "$cxb_out"; then
+  echo -e "${RED}FAIL: filter:cxx_build matched a folder of checkouts or missed a real build tree.${NC}"
+  printf '%s\n' "$cxb_out"
+  exit 1
+fi
+echo -e "${GREEN}PASS: filter:cxx_build spares folders of checkouts and still finds a multi-config build tree.${NC}"
+
+
 
 
 
