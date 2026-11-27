@@ -22966,6 +22966,141 @@ PY
 fi
 echo -e "${GREEN}PASS: --list-sessions and --doctor flag corrupted quarantine sessions read-only and keep already-restored records healthy.${NC}"
 
+# A payload-less full record whose original path is a symlink (including a
+# dangling symlink) or sits below a symlinked ancestor must be flagged unhealthy
+# to match --restore, and a record-less session with payload must not be flagged
+# corrupted while another process holds cleaner.lock.
+echo -e "\n${BOLD}Test Case: Quarantine Session Health Parity With --restore And Active Lock${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$MOCK_HOME" <<'PY'; then
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+cleaner = sys.argv[1]
+home = Path(sys.argv[2])
+env = {"HOME": str(home), "PATH": os.environ["PATH"], "NO_COLOR": "1"}
+q_base = home / ".cache" / "linux-cleaner" / "quarantine"
+lock_file = home / ".cache" / "linux-cleaner" / "cleaner.lock"
+
+cfg_dir = home / ".config" / "linux-cleaner"
+cfg_dir.mkdir(parents=True, exist_ok=True)
+cfg = cfg_dir / "cleaner.conf"
+dummy = home / "dummy_health_parity"
+dummy.mkdir(exist_ok=True)
+cfg.write_text(f"safe|Dummy|{dummy}|dummy desc|0||\n", encoding="utf-8")
+
+def run(*args):
+    return subprocess.run([cleaner, *args], env=env,
+                          capture_output=True, text=True, check=False, timeout=30)
+
+# (a) Payload-less full record whose original path is a dangling symlink:
+# --list-sessions --json reports healthy: false and --restore latest --force exits 1.
+sess_a = q_base / "20260101-000000-1"
+sess_a.mkdir(parents=True)
+gone = home / "gone"
+gone.symlink_to("/nonexistent")
+(sess_a / "quarantine.meta").write_text(f"full|gone|{gone}|false|||\n", encoding="utf-8")
+
+r = run("--list-sessions", "--json")
+assert r.returncode == 0, r
+lj = json.loads(r.stdout)
+assert lj["corrupted_count"] == 1, lj
+assert len(lj["sessions"]) == 1 and lj["sessions"][0]["healthy"] is False, lj
+assert lj["sessions"][0]["problem_record_count"] == 1, lj
+assert not lock_file.exists(), "read-only --list-sessions created cleaner.lock"
+
+r = run("--restore", "latest", "--force")
+assert r.returncode == 1, r
+
+# Also cover a payload-less full record under a symlinked ancestor.
+real_anc = home / "real_anc"
+real_anc.mkdir()
+(real_anc / "item").write_text("x\n", encoding="utf-8")
+sym_anc = home / "sym_anc"
+sym_anc.symlink_to(real_anc)
+sess_anc = q_base / "20260101-000000-2"
+sess_anc.mkdir(parents=True)
+(sess_anc / "quarantine.meta").write_text(f"full|item|{sym_anc}/item|false|||\n", encoding="utf-8")
+
+r = run("--list-sessions", "--json")
+assert r.returncode == 0, r
+lj = json.loads(r.stdout)
+by_ts = {s["timestamp"]: s for s in lj["sessions"]}
+assert by_ts["20260101-000000-2"]["healthy"] is False, by_ts
+assert by_ts["20260101-000000-2"]["problem_record_count"] == 1, by_ts
+assert lj["corrupted_count"] == 2, lj
+
+# (b) Record-less session with payload while another process holds cleaner.lock:
+# corrupted_count is 0 while held, and becomes 1 once the lock holder ends.
+for child in q_base.iterdir():
+    if child.is_dir():
+        for p in sorted(child.rglob("*"), reverse=True):
+            p.unlink() if p.is_file() or p.is_symlink() else p.rmdir()
+        child.rmdir()
+
+sess_b = q_base / "20260101-000000-3"
+sess_b.mkdir(parents=True)
+(sess_b / "in_flight_payload").write_text("moving\n", encoding="utf-8")
+
+lock_file.parent.mkdir(parents=True, exist_ok=True)
+holder = subprocess.Popen(
+    ["flock", str(lock_file), "sleep", "30"],
+    start_new_session=True,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+try:
+    deadline = time.monotonic() + 5.0
+    locked = False
+    while time.monotonic() < deadline:
+        if lock_file.exists():
+            probe = subprocess.run(["flock", "-s", "-n", str(lock_file), "true"],
+                                   check=False, timeout=5)
+            if probe.returncode != 0:
+                locked = True
+                break
+        time.sleep(0.02)
+    assert locked, "background flock holder did not acquire cleaner.lock in time"
+
+    r = run("--list-sessions", "--json")
+    assert r.returncode == 0, r
+    lj = json.loads(r.stdout)
+    assert lj["corrupted_count"] == 0, lj
+    assert len(lj["sessions"]) == 1 and lj["sessions"][0]["healthy"] is True, lj
+
+    r = run("--doctor", "--strict", "--json", "--config", str(cfg))
+    assert r.returncode == 0, r
+    dj = json.loads(r.stdout)
+    assert dj["quarantine"]["corrupted_count"] == 0, dj["quarantine"]
+finally:
+    try:
+        os.killpg(holder.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    holder.wait(timeout=10)
+
+r = run("--list-sessions", "--json")
+assert r.returncode == 0, r
+lj = json.loads(r.stdout)
+assert lj["corrupted_count"] == 1, lj
+assert len(lj["sessions"]) == 1 and lj["sessions"][0]["healthy"] is False, lj
+assert lj["sessions"][0]["problem_record_count"] == 1, lj
+
+r = run("--doctor", "--strict", "--json", "--config", str(cfg))
+assert r.returncode == 1, r
+dj = json.loads(r.stdout)
+assert dj["quarantine"]["corrupted_count"] == 1, dj["quarantine"]
+PY
+  echo -e "${RED}FAIL: Quarantine Session Health Parity With --restore And Active Lock checks failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: Session health check agrees with --restore on symlink conflicts and skips record-less payloads while another run holds cleaner.lock.${NC}"
+
 # --doctor warns when the enabled clean timer's config quarantines rows via field 8
 # without a retention bound, even when LINUX_CLEANER_TRASH is not enabled.
 echo -e "\n${BOLD}Test Case: Doctor Quarantine Retention Warning For Field-8 Quarantine Config${NC}"

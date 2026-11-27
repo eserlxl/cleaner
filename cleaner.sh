@@ -3373,19 +3373,51 @@ quarantine_unrecorded_entry_count() {
   printf '%s\n' "$count"
 }
 
+# Cached result ("true" or "false") of probing whether another process holds
+# cleaner.lock, computed at most once per run when primed before subshells.
+CLEANER_LOCK_BUSY_CACHE=""
+
+# True when another process currently holds cleaner.lock. Read-only: reads
+# /proc/locks instead of taking even a shared lock, so the probe never makes a
+# concurrent fail-fast run lose the lock; never creates the lock file, refuses
+# symlinks, and reports false when this process holds the lock itself.
+cleaner_lock_held_by_other() {
+  if [[ -n "${CLEANER_LOCK_BUSY_CACHE:-}" ]]; then
+    [[ "$CLEANER_LOCK_BUSY_CACHE" == true ]]
+    return
+  fi
+  CLEANER_LOCK_BUSY_CACHE=false
+  local probe_dir="$HOME/.cache/linux-cleaner" probe_file lock_id lock_major lock_minor lock_inode lock_kind lock_dev
+  probe_file="$probe_dir/cleaner.lock"
+  [[ -z "${lock_file:-}" && ! -L "$probe_dir" && -f "$probe_file" && ! -L "$probe_file" && -r /proc/locks ]] || return 1
+  lock_id=$(stat -c '%Hd %Ld %i' -- "$probe_file" 2>/dev/null) || return 1
+  read -r lock_major lock_minor lock_inode <<< "$lock_id"
+  [[ "$lock_major" =~ ^[0-9]+$ && "$lock_minor" =~ ^[0-9]+$ && "$lock_inode" =~ ^[0-9]+$ ]] || return 1
+  lock_id=$(printf '%02x:%02x:%s' "$lock_major" "$lock_minor" "$lock_inode")
+  while read -r _ lock_kind _ _ _ lock_dev _; do
+    if [[ "$lock_kind" == FLOCK && "$lock_dev" == "$lock_id" ]]; then
+      CLEANER_LOCK_BUSY_CACHE=true
+      return 0
+    fi
+  done < /proc/locks
+  return 1
+}
+
 # Count the recoverability defects of one quarantine session, read-only and
 # without sudo, using the same record rules as --restore: unreadable metadata,
-# missing or record-less metadata while the session still holds payload, records
-# validate_restore_record rejects or of unknown type, and full/aged records whose
-# payload is gone. A payload-less full record whose original path exists again is
-# the "already restored" state --restore drops, and an aged-restored checkpoint
-# has no payload, so neither counts. A session holding nothing at all (an aged
-# target with nothing old) has nothing to recover and counts zero. Always prints
-# a count: an unreadable session counts as a defect, never as an error.
+# missing or record-less metadata while the session still holds payload (unless
+# another process holds cleaner.lock and may still be writing its first record),
+# records validate_restore_record rejects or of unknown type, and full/aged
+# records whose payload is gone. A payload-less full record whose non-symlink
+# original path exists again under real directory ancestors is the "already
+# restored" state --restore drops, and an aged-restored checkpoint has no
+# payload, so neither counts. A session holding nothing at all (an aged target
+# with nothing old) has nothing to recover and counts zero. Always prints a
+# count: an unreadable session counts as a defect, never as an error.
 quarantine_session_problem_count() {
   local session="$1" meta="$1/quarantine.meta" records="" meta_line payload=""
-  local type rel_path original_path use_sudo uid gid src count=0 active=0
-  local RESTORE_RECORD_ERROR=""
+  local type rel_path original_path use_sudo uid gid src clean_orig count=0 active=0
+  local RESTORE_RECORD_ERROR="" RESTORE_ANCESTOR_CONFLICT=""
   if [[ -f "$meta" ]]; then
     if ! records=$(cat -- "$meta" 2>/dev/null && printf '.'); then
       printf '1\n'
@@ -3420,11 +3452,14 @@ quarantine_session_problem_count() {
       continue
     fi
     if [[ "$type" == full ]] && path_present false "$original_path"; then
-      continue
+      clean_orig=$(strip_trailing_slashes "$original_path")
+      if [[ ! -L "$clean_orig" ]] && ! restore_ancestor_conflict false "$clean_orig"; then
+        continue
+      fi
     fi
     count=$((count + 1))
   done <<< "$records"
-  if (( active == 0 )); then
+  if (( active == 0 )) && ! cleaner_lock_held_by_other; then
     if ! payload=$(find "$session" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! -name .hold -print -quit 2>/dev/null) \
        || [[ -n "$payload" ]]; then
       count=$((count + 1))
@@ -3446,7 +3481,10 @@ print_session_contents() {
   if (( unrecorded > 0 )); then
     printf '      Unrecorded entries: %s — inspect this session manually before restore or purge.\n' "$unrecorded"
   fi
-  [[ -n "$problems" ]] || problems=$(quarantine_session_problem_count "$session")
+  if [[ -z "$problems" ]]; then
+    cleaner_lock_held_by_other || true
+    problems=$(quarantine_session_problem_count "$session")
+  fi
   if (( problems > 0 )); then
     printf '      %sCorrupted: %s problem record(s) — missing metadata or payload, or malformed records; this session cannot be fully restored.%s\n' "$YELLOW" "$problems" "$NC"
   fi
@@ -3560,6 +3598,9 @@ emit_list_sessions_json() {
     fi
   fi
 
+  if [[ ${#sessions[@]} -gt 0 ]]; then
+    cleaner_lock_held_by_other || true
+  fi
   for session in "${sessions[@]}"; do
     size_bytes=$(quarantine_size_bytes "$session") || return 1
     session_sizes+=("$size_bytes")
@@ -3628,6 +3669,7 @@ list_quarantine_sessions() {
   fi
   echo "${BOLD}${BLUE}=== Quarantine Sessions ===${NC}"
   local session ts size mdate held problems corrupted
+  cleaner_lock_held_by_other || true
   for session in "${sessions[@]}"; do
     ts=$(basename "$session")
     size=$({ du -sh "$session" 2>/dev/null || true; } | awk '{print $1}')
@@ -6862,6 +6904,9 @@ run_doctor() {
   else
     if [[ -d "$quarantine_base" && ! -L "$quarantine_base" ]]; then
       q_session_count=${#q_sessions[@]}
+      if (( q_session_count > 0 )); then
+        cleaner_lock_held_by_other || true
+      fi
       for q_sess in "${q_sessions[@]}"; do
         session_is_held "$q_sess" && q_held_count=$((q_held_count + 1))
         q_problems=$(quarantine_session_problem_count "$q_sess")
