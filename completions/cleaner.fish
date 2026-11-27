@@ -67,6 +67,7 @@ complete -c cleaner -l purge-sessions -x -a 'latest all older-than: max-size: ke
 complete -c cleaner -l allow-outside-home -d 'Deprecated no-op; targets outside HOME are always allowed'
 complete -c cleaner -l log -r -F -d 'Append an operation log (opt-in, off by default; kept under your HOME)'
 complete -c cleaner -l log-max-size -x -d 'With --log: rotate the log to <log>.1 once it reaches SIZE bytes (0 disables; env: LINUX_CLEANER_LOG_MAX_SIZE)'
+complete -c cleaner -l log-format -x -a 'text json' -d 'With --log: format of operation log entries: text (default) or json (NDJSON; env: LINUX_CLEANER_LOG_FORMAT)'
 complete -c cleaner -s q -l quiet -d 'Suppress per-target status lines; keep errors, totals, and final summary'
 complete -c cleaner -l debug -d 'Show per-target FOUND, CLEAN and PROTECTED lines (suppressed by default; overridden by --quiet)'
 complete -c cleaner -l show-matches -d 'List eligible paths under each ordinary target in a text dry run (overridden by --quiet)'

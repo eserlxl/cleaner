@@ -242,6 +242,35 @@ to disable rotation). Symlinked active or
 paths are never rotated. Mirrors
 .BR LINUX_CLEANER_LOG_MAX_SIZE .
 .TP
+.BI \-\-log\-format " FORMAT"
+With
+.B \-\-log
+or
+.BR LINUX_CLEANER_LOG ,
+choose the operation log entry format: literal
+.B text
+(default, unchanged human-readable lines) or
+.B json
+(one escaped NDJSON object per line carrying
+.BR timestamp ,
+.BR ts ,
+.BR mode ,
+.BR action ,
+.BR outcome ,
+.BR target ,
+.BR id ,
+.BR path ,
+and
+.BR bytes ,
+plus
+.BR risk ,
+.BR reason ,
+.BR session ,
+and
+.B signal
+when applicable). Case-sensitive; exits 1 without logging enabled or on invalid values. Mirrors
+.BR LINUX_CLEANER_LOG_FORMAT .
+.TP
 .BR \-q ", " \-\-quiet
 Suppress per-target status lines and the decorative header; errors, total
 savings, and the final summary still print.
@@ -875,8 +904,9 @@ is added to the file by hand;
 .BR \-\-lock\-wait ,
 .BR \-\-skip\-if\-locked ,
 .BR \-\-log ,
+.BR \-\-log\-max\-size ,
 and
-.B \-\-log\-max\-size
+.B \-\-log\-format
 are refused with
 .BR \-\-init\-env .
 Values are validated before anything is created, only these flags decide what is
@@ -928,6 +958,7 @@ Cannot be combined with
 .BR \-\-max\-duration ,
 .BR \-\-log ,
 .BR \-\-log\-max\-size ,
+.BR \-\-log\-format ,
 .BR \-\-fail\-fast ,
 .BR \-\-show\-matches ,
 .BR \-\-exit\-code ,
@@ -1036,9 +1067,13 @@ when LINUX_CLEANER_MAX_DURATION is not a non-negative integer;
 .B "; invalid lock-wait"
 when LINUX_CLEANER_LOCK_WAIT is not an integer from 0 to 2147483647;
 .B "; log-max-size without log"
-when LINUX_CLEANER_LOG_MAX_SIZE is set without LINUX_CLEANER_LOG; and
+when LINUX_CLEANER_LOG_MAX_SIZE is set without LINUX_CLEANER_LOG;
 .B "; invalid log-max-size"
-when LINUX_CLEANER_LOG_MAX_SIZE is not a valid size.
+when LINUX_CLEANER_LOG_MAX_SIZE is not a valid size;
+.B "; log-format without log"
+when LINUX_CLEANER_LOG_FORMAT is set without LINUX_CLEANER_LOG; and
+.B "; invalid log-format"
+when LINUX_CLEANER_LOG_FORMAT is not text or json.
 It also appends
 .B "; unknown key <KEY>"
 for any unrecognized LINUX_CLEANER_* assignment (non\-LINUX_CLEANER_* keys are ignored) and
@@ -2181,7 +2216,7 @@ Value-taking options
 .BR \-\-exclude\-path ", " \-\-lock\-wait ", " \-\-min\-reclaim ", " \-\-max\-reclaim ,
 .BR \-\-check\-health ,
 .BR \-\-min\-free ", " \-\-min\-free\-path ", " \-\-min\-interval ", " \-\-min\-age ", " \-\-action\-timeout ", " \-\-max\-duration ,
-.BR \-\-trash\-keep\-days ", " \-\-trash\-max\-size ", " \-\-trash\-keep\-latest ", " \-\-log\-max\-size ,
+.BR \-\-trash\-keep\-days ", " \-\-trash\-max\-size ", " \-\-trash\-keep\-latest ", " \-\-log\-max\-size ", " \-\-log\-format ,
 and
 .BR \-\-purge\-sessions )
 refuse a following long option
@@ -2238,6 +2273,24 @@ is active (overridden by CLI
 Setting
 .B LINUX_CLEANER_LOG_MAX_SIZE
 without enabling logging exits
+.BR 1 .
+.TP
+.B LINUX_CLEANER_LOG_FORMAT
+Literal
+.B text
+(default) or
+.B json
+(NDJSON) enabling
+.B \-\-log\-format
+when
+.B \-\-log
+or
+.B LINUX_CLEANER_LOG
+is active (case-sensitive; overridden by CLI
+.BR \-\-log\-format ).
+Setting
+.B LINUX_CLEANER_LOG_FORMAT
+without enabling logging or to any other non-empty value exits
 .BR 1 .
 .TP
 .B LINUX_CLEANER_QUIET

@@ -95,6 +95,7 @@ Options:
   --allow-outside-home       Deprecated no-op; targets outside HOME are always allowed.
   --log [FILE]               Append an operation log (opt-in, off by default; kept under your HOME).
   --log-max-size SIZE        With --log: rotate the log to <log>.1 once it reaches SIZE bytes (0 disables; env: LINUX_CLEANER_LOG_MAX_SIZE).
+  --log-format FORMAT        With --log: format of operation log entries: text (default) or json (NDJSON; env: LINUX_CLEANER_LOG_FORMAT).
   -q, --quiet                Suppress per-target status lines; keep errors, totals, and final summary.
   --debug                    Show per-target FOUND, CLEAN and PROTECTED lines (suppressed by default; overridden by --quiet).
   --show-matches             List eligible paths under each ordinary target in a text dry run (overridden by --quiet).
@@ -236,6 +237,8 @@ fi
 LOG_MAX_SIZE="${LINUX_CLEANER_LOG_MAX_SIZE:-}"
 LOG_MAX_SIZE_CLI=false
 LOG_MAX_SIZE_BYTES=0
+LOG_FORMAT="${LINUX_CLEANER_LOG_FORMAT:-}"
+LOG_FORMAT_CLI=false
 
 # Single source of truth for every LINUX_CLEANER_* key read by cleaner.sh
 # (used by --doctor when auditing systemd EnvironmentFiles).
@@ -243,6 +246,7 @@ readonly -a CLEANER_KNOWN_ENV_KEYS=(
   LINUX_CLEANER_CONFIG
   LINUX_CLEANER_LOG
   LINUX_CLEANER_LOG_MAX_SIZE
+  LINUX_CLEANER_LOG_FORMAT
   LINUX_CLEANER_QUIET
   LINUX_CLEANER_DEBUG
   LINUX_CLEANER_NOTIFY
@@ -909,6 +913,16 @@ while [[ $# -gt 0 ]]; do
       LOG_MAX_SIZE_CLI=true
       shift 2
       ;;
+    --log-format)
+      if [[ -z "${2:-}" ]]; then
+        echo -e "${RED}Error: --log-format requires a format argument (text or json).${NC}" >&2
+        exit 1
+      fi
+      require_non_option_value "$1" "$2"
+      LOG_FORMAT="$2"
+      LOG_FORMAT_CLI=true
+      shift 2
+      ;;
     -V|--version)
       echo "$(basename "$0") $VERSION"
       exit 0
@@ -1229,6 +1243,20 @@ if [[ -n "$LOG_MAX_SIZE" && "$INIT_ENV" != true ]]; then
   fi
 fi
 
+if [[ -n "$LOG_FORMAT" && "$INIT_ENV" != true ]]; then
+  if [[ "$LOG_ENABLED" != true ]]; then
+    echo -e "${RED}Error: --log-format requires --log or LINUX_CLEANER_LOG.${NC}" >&2
+    exit 1
+  fi
+  case "$LOG_FORMAT" in
+    text|json) ;;
+    *)
+      echo -e "${RED}Error: --log-format expects 'text' or 'json', got '${LOG_FORMAT}'.${NC}" >&2
+      exit 1
+      ;;
+  esac
+fi
+
 # A hold only flips one session's marker: refuse every other mode, filter, preview,
 # or JSON request so nobody believes it also cleaned, restored, or narrowed something.
 if [[ -n "$HOLD_TARGET" || -n "$RELEASE_TARGET" ]]; then
@@ -1438,8 +1466,8 @@ fi
 
 # --init-env scaffolds only its supported timer keys; options it does not write to the
 # env file would otherwise be silently dropped.
-if [[ "$INIT_ENV" == true && ( "$CONFIG_CLI" == true || "$EXCLUDE_CLI" == true || "$LOCK_WAIT_CLI" == true || "$SKIP_IF_LOCKED_CLI" == true || "$LOG_CLI" == true || "$LOG_MAX_SIZE_CLI" == true ) ]]; then
-  echo -e "${RED}Error: -c/--config, -e/--exclude, --lock-wait, --skip-if-locked, --log, and --log-max-size cannot be combined with --init-env; set their LINUX_CLEANER_* keys by hand in the env file.${NC}" >&2
+if [[ "$INIT_ENV" == true && ( "$CONFIG_CLI" == true || "$EXCLUDE_CLI" == true || "$LOCK_WAIT_CLI" == true || "$SKIP_IF_LOCKED_CLI" == true || "$LOG_CLI" == true || "$LOG_MAX_SIZE_CLI" == true || "$LOG_FORMAT_CLI" == true ) ]]; then
+  echo -e "${RED}Error: -c/--config, -e/--exclude, --lock-wait, --skip-if-locked, --log, --log-max-size, and --log-format cannot be combined with --init-env; set their LINUX_CLEANER_* keys by hand in the env file.${NC}" >&2
   exit 1
 fi
 
@@ -3166,6 +3194,111 @@ log_operation() {
   fi
 }
 
+# Format one structured operation-log entry as byte-identical text (default) or
+# one json_escape-d NDJSON object per line (--log-format json), then append via
+# log_operation so $HOME confinement and --log-max-size rotation apply identically.
+log_operation_event() {
+  [[ "${LOG_ENABLED:-false}" == true ]] || return 0
+  local ev_mode="" ev_outcome="" ev_risk="" ev_target="" ev_path="" ev_bytes=""
+  local ev_action="" ev_reason="" ev_session="" ev_signal=""
+  local has_target=false has_path=false
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --mode) ev_mode="$2"; shift 2 ;;
+      --outcome) ev_outcome="$2"; shift 2 ;;
+      --risk) ev_risk="$2"; shift 2 ;;
+      --target) ev_target="$2"; has_target=true; shift 2 ;;
+      --path) ev_path="$2"; has_path=true; shift 2 ;;
+      --bytes) ev_bytes="$2"; shift 2 ;;
+      --action) ev_action="$2"; shift 2 ;;
+      --reason) ev_reason="$2"; shift 2 ;;
+      --session) ev_session="$2"; shift 2 ;;
+      --signal) ev_signal="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+
+  local ev_ts
+  ev_ts=$(date '+%Y-%m-%dT%H:%M:%S')
+
+  if [[ "${LOG_FORMAT:-text}" != "json" ]]; then
+    local text_line="${ev_ts} mode=${ev_mode}"
+    case "$ev_mode" in
+      purge)
+        text_line+=" session='${ev_session}' outcome=${ev_outcome}"
+        ;;
+      restore)
+        text_line+=" session='${ev_session}' path='${ev_path}' outcome=${ev_outcome}"
+        ;;
+      run)
+        text_line+=" outcome=${ev_outcome} signal=${ev_signal}"
+        ;;
+      action)
+        text_line+=" risk=${ev_risk} target='${ev_target}' path='${ev_path}' action=${ev_action} outcome=${ev_outcome}"
+        ;;
+      *)
+        text_line+=" risk=${ev_risk} target='${ev_target}' path='${ev_path}' outcome=${ev_outcome}"
+        [[ -n "$ev_reason" ]] && text_line+=" reason=${ev_reason}"
+        ;;
+    esac
+    log_operation "$text_line"
+    return 0
+  fi
+
+  local esc_ts="" esc_mode="" esc_action="" esc_outcome="" esc_risk=""
+  local esc_target="" esc_path="" esc_reason="" esc_session="" esc_signal=""
+  local ev_id="" norm_bytes="" json_action_val="$ev_mode" json_line=""
+  [[ -n "$ev_action" ]] && json_action_val="$ev_action"
+  json_escape "$ev_ts" esc_ts
+  json_escape "$ev_mode" esc_mode
+  json_escape "$json_action_val" esc_action
+  json_line="{\"timestamp\":\"${esc_ts}\",\"ts\":\"${esc_ts}\",\"mode\":\"${esc_mode}\",\"action\":\"${esc_action}\""
+  if [[ -n "$ev_outcome" ]]; then
+    json_escape "$ev_outcome" esc_outcome
+    json_line+=",\"outcome\":\"${esc_outcome}\""
+  else
+    json_line+=",\"outcome\":null"
+  fi
+  if [[ -n "$ev_risk" ]]; then
+    json_escape "$ev_risk" esc_risk
+    json_line+=",\"risk\":\"${esc_risk}\""
+  fi
+  if [[ "$has_target" == true ]]; then
+    target_name_slug_to ev_id "$ev_target"
+    json_escape "$ev_target" esc_target
+    json_line+=",\"target\":\"${esc_target}\",\"id\":\"${ev_id}\""
+  else
+    json_line+=",\"target\":null,\"id\":null"
+  fi
+  if [[ "$has_path" == true ]]; then
+    json_escape "$ev_path" esc_path
+    json_line+=",\"path\":\"${esc_path}\""
+  else
+    json_line+=",\"path\":null"
+  fi
+  if [[ -n "$ev_bytes" && "$ev_bytes" =~ ^[0123456789]+$ ]]; then
+    norm_bytes="${ev_bytes#"${ev_bytes%%[!0]*}"}"
+    norm_bytes="${norm_bytes:-0}"
+    json_line+=",\"bytes\":${norm_bytes}"
+  else
+    json_line+=",\"bytes\":null"
+  fi
+  if [[ -n "$ev_reason" ]]; then
+    json_escape "$ev_reason" esc_reason
+    json_line+=",\"reason\":\"${esc_reason}\""
+  fi
+  if [[ -n "$ev_session" ]]; then
+    json_escape "$ev_session" esc_session
+    json_line+=",\"session\":\"${esc_session}\""
+  fi
+  if [[ -n "$ev_signal" ]]; then
+    json_escape "$ev_signal" esc_signal
+    json_line+=",\"signal\":\"${esc_signal}\""
+  fi
+  json_line+="}"
+  log_operation "$json_line"
+}
+
 # Print configured cleanup targets (strictly read-only): NAME, risk, path, and
 # description for every active config line. No disk analysis or mutation.
 list_config_targets() {
@@ -4094,12 +4227,12 @@ purge_quarantine_sessions() {
     if rm -rf "$d"; then
       echo "${GREEN}Purged $(basename "$d")${NC}"
       purged=$((purged + 1))
-      log_operation "$(date '+%Y-%m-%dT%H:%M:%S') mode=purge session='$(basename "$d")' outcome=success"
+      log_operation_event --mode purge --session "$(basename "$d")" --outcome success
     else
       echo "${RED}Error: Failed to purge '$d'.${NC}" >&2
       OPERATION_FAILED=true
       purge_status=1
-      log_operation "$(date '+%Y-%m-%dT%H:%M:%S') mode=purge session='$(basename "$d")' outcome=failed"
+      log_operation_event --mode purge --session "$(basename "$d")" --outcome failed
     fi
   done
 
@@ -4332,7 +4465,7 @@ delete_path_full() {
 
 # Log one restored (or skipped) quarantine record; a no-op unless logging is on.
 log_restore_outcome() {
-  log_operation "$(date '+%Y-%m-%dT%H:%M:%S') mode=restore session='$(basename "$1")' path='$2' outcome=$3"
+  log_operation_event --mode restore --session "$(basename "$1")" --path "$2" --outcome "$3"
 }
 
 # Scratch stays beside the session so an interrupted rewrite is not payload.
@@ -5195,7 +5328,7 @@ warn_root_skip() {
   if target_uses_trash "$trash_policy"; then
     mode=quarantine
   fi
-  log_operation "$(date '+%Y-%m-%dT%H:%M:%S') mode=${mode} risk=${risk} target='${name}' path='${path}' outcome=skipped reason=requires-root"
+  log_operation_event --mode "$mode" --risk "$risk" --target "$name" --path "$path" --outcome skipped --reason requires-root
 }
 
 # Check if the path is safe to delete
@@ -6688,6 +6821,7 @@ _collect_scheduler_env_problems() {
   local _keep_latest="${_sched_vars[LINUX_CLEANER_TRASH_KEEP_LATEST]:-}"
   local _log="${_sched_vars[LINUX_CLEANER_LOG]:-}"
   local _log_max_size="${_sched_vars[LINUX_CLEANER_LOG_MAX_SIZE]:-}"
+  local _log_format="${_sched_vars[LINUX_CLEANER_LOG_FORMAT]:-}"
   local _min_reclaim="${_sched_vars[LINUX_CLEANER_MIN_RECLAIM]:-}"
   local _max_reclaim="${_sched_vars[LINUX_CLEANER_MAX_RECLAIM]:-}"
   local _min_free="${_sched_vars[LINUX_CLEANER_MIN_FREE]:-}"
@@ -6815,6 +6949,15 @@ _collect_scheduler_env_problems() {
     if ! parse_size_bytes "$_log_max_size" >/dev/null 2>&1; then
       _out_problems+=("invalid log-max-size")
     fi
+  fi
+  if [[ -n "$_log_format" ]]; then
+    if [[ -z "$_log" ]]; then
+      _out_problems+=("log-format without log")
+    fi
+    case "$_log_format" in
+      text|json) ;;
+      *) _out_problems+=("invalid log-format") ;;
+    esac
   fi
   if [[ $# -ge 4 && -n "$4" ]]; then
     local -n _sched_unknown="$4"
@@ -8016,7 +8159,7 @@ handle_cleanup_signal() {
   journal_error_line "Cleanup interrupted: ${sig} ${context}."
   save_last_cleanup_report
   notify_cleanup_result
-  log_operation "$(date '+%Y-%m-%dT%H:%M:%S') mode=run outcome=interrupted signal=${sig}"
+  log_operation_event --mode run --outcome interrupted --signal "$sig"
   exit "$code"
 }
 
@@ -8375,7 +8518,7 @@ for i in "${!parsed_names[@]}"; do
       total_deleted_bytes=$((total_deleted_bytes + credited_bytes))
       total_action_bytes=$((total_action_bytes + credited_bytes))
       result_cleaned=$((result_cleaned + 1))
-      log_operation "$(date '+%Y-%m-%dT%H:%M:%S') mode=action risk=${risk_level} target='${name}' path='${path}' action=${custom_clean_cmd} outcome=success"
+      log_operation_event --mode action --risk "$risk_level" --target "$name" --path "$path" --action "$custom_clean_cmd" --bytes "$credited_bytes" --outcome success
     else
       if [[ "$ACTION_TIMED_OUT" == true ]]; then
         echo "  ${RED}Error: Action '$custom_clean_cmd' for '$name' timed out after ${ACTION_TIMEOUT} seconds.${NC}" >&2
@@ -8386,7 +8529,7 @@ for i in "${!parsed_names[@]}"; do
       result_failed=$((result_failed + 1))
       result_failed_names+="${result_failed_names:+, }${name}"
       RESULT_FAILED_TARGETS+=("$name")
-      log_operation "$(date '+%Y-%m-%dT%H:%M:%S') mode=action risk=${risk_level} target='${name}' path='${path}' action=${custom_clean_cmd} outcome=failed"
+      log_operation_event --mode action --risk "$risk_level" --target "$name" --path "$path" --action "$custom_clean_cmd" --outcome failed
       if [[ "$FAIL_FAST" == true ]]; then
         fail_fast_stopped="$name"
         break
@@ -8541,15 +8684,19 @@ for i in "${!parsed_names[@]}"; do
   # action path logs and continues before reaching here). Records only
   # path/metadata the tool already prints -- never file contents.
   if [[ "$LOG_ENABLED" == true ]]; then
+    op_bytes=""
+    op_session=""
     if [[ "$target_failed" == true ]]; then
       op_outcome=failed
     else
       op_outcome=success
+      op_bytes="$size"
+      [[ "$row_uses_trash" = true && -n "${QUARANTINE_DIR:-}" ]] && op_session="${QUARANTINE_DIR##*/}"
     fi
     if [[ "$row_uses_trash" = true ]]; then
-      log_operation "$(date '+%Y-%m-%dT%H:%M:%S') mode=quarantine risk=${risk_level} target='${name}' path='${path}' outcome=${op_outcome}"
+      log_operation_event --mode quarantine --risk "$risk_level" --target "$name" --path "$path" --bytes "$op_bytes" --session "$op_session" --outcome "$op_outcome"
     else
-      log_operation "$(date '+%Y-%m-%dT%H:%M:%S') mode=delete risk=${risk_level} target='${name}' path='${path}' outcome=${op_outcome}"
+      log_operation_event --mode delete --risk "$risk_level" --target "$name" --path "$path" --bytes "$op_bytes" --outcome "$op_outcome"
     fi
   fi
   if [[ "$target_failed" == true ]]; then

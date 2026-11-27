@@ -3734,7 +3734,7 @@ vt_expected=$(printf '%s\n' \
   --config --risk --exclude --exclude-from --restore --only --only-exact --only-target \
   --only-target-exact --exclude-target --exclude-target-exact --only-path \
   --exclude-path --lock-wait --check-health --min-reclaim --max-reclaim \
-  --min-free --min-free-path --min-interval --min-age --action-timeout --max-duration --trash-keep-days --trash-max-size --trash-keep-latest --log-max-size --purge-sessions \
+  --min-free --min-free-path --min-interval --min-age --action-timeout --max-duration --trash-keep-days --trash-max-size --trash-keep-latest --log-max-size --log-format --purge-sessions \
   --hold-session --release-session | sort)
 vt_parser=$(awk '
   function emit(    n, i, p) {
@@ -8404,7 +8404,7 @@ try:
         "LINUX_CLEANER_TRASH_KEEP_DAYS=5", "LINUX_CLEANER_SKIP_ACTIONS=1",
     ]
 
-    # 10. CLI -c/--config, -e/--exclude, --lock-wait, --skip-if-locked, --log, and --log-max-size are refused
+    # 10. CLI -c/--config, -e/--exclude, --lock-wait, --skip-if-locked, --log, --log-max-size, and --log-format are refused
     #     with exit 1 and create nothing (instead of being silently dropped), while the same
     #     values arriving through LINUX_CLEANER_* mirrors do not fail or change the scaffold.
     for drop_label, drop_args in [
@@ -8418,6 +8418,8 @@ try:
         ("--log path", ["--init-env", "--log", str(root / "op.log")]),
         ("--log-max-size", ["--init-env", "--log-max-size", "1M"]),
         ("--log + --log-max-size", ["--init-env", "--log", "--log-max-size", "1M"]),
+        ("--log-format", ["--init-env", "--log-format", "json"]),
+        ("--log + --log-format", ["--init-env", "--log", "--log-format", "json"]),
     ]:
         drop_home = root / f"drop-{abs(hash(drop_label))}"
         shutil.rmtree(drop_home, ignore_errors=True)
@@ -8435,12 +8437,14 @@ try:
         ("LINUX_CLEANER_SKIP_IF_LOCKED", {"LINUX_CLEANER_SKIP_IF_LOCKED": "1"}),
         ("LINUX_CLEANER_LOG", {"LINUX_CLEANER_LOG": str(root / "amb-op.log")}),
         ("LINUX_CLEANER_LOG_MAX_SIZE", {"LINUX_CLEANER_LOG_MAX_SIZE": "1M"}),
-        ("all five mirrors", {
+        ("LINUX_CLEANER_LOG_FORMAT", {"LINUX_CLEANER_LOG_FORMAT": "json"}),
+        ("all mirrors", {
             "LINUX_CLEANER_EXCLUDE": "x",
             "LINUX_CLEANER_CONFIG": "/dev/null",
             "LINUX_CLEANER_LOCK_WAIT": "5",
             "LINUX_CLEANER_LOG": "1",
             "LINUX_CLEANER_LOG_MAX_SIZE": "1M",
+            "LINUX_CLEANER_LOG_FORMAT": "json",
         }),
     ]
     for m_idx, (m_label, m_env) in enumerate(mirror_cases):
@@ -10032,6 +10036,7 @@ mx_args() {
     --lock-wait) echo "--lock-wait 5" ;;
     --log) echo "--log" ;;
     --log-max-size) echo "--log-max-size 1M" ;;
+    --log-format) echo "--log-format json" ;;
     --restore) echo "--restore 20200101_000000" ;;
     --hold-session|--release-session) echo "$1 20200101_000000" ;;
     --purge-sessions) echo "--purge-sessions all" ;;
@@ -10059,7 +10064,7 @@ mx_subjects=(--exclude-from --skip-actions --no-sudo --only-target --only-target
 for mx_s in "${mx_subjects[@]}"; do
   mx_refused=""
   mx_partners=("${mx_flags[@]}")
-  [[ "$mx_s" == --init-env ]] && mx_partners+=(--config --exclude --lock-wait --skip-if-locked --log --log-max-size)
+  [[ "$mx_s" == --init-env ]] && mx_partners+=(--config --exclude --lock-wait --skip-if-locked --log --log-max-size --log-format)
   for mx_p in "${mx_partners[@]}"; do
     [[ "$mx_p" == "$mx_s" ]] && continue
     mx_ec=0
@@ -10091,7 +10096,7 @@ if mx_drift=$(python3 - "$TEST_ENV_DIR/mx_refused.txt" "$SCRIPT_DIR/docs/cli-ref
 import re, sys
 refused_file, readme, man, *universe = sys.argv[1:]
 universe = set(universe)
-init_env_only = {'--config', '--exclude', '--lock-wait', '--skip-if-locked', '--log', '--log-max-size'}
+init_env_only = {'--config', '--exclude', '--lock-wait', '--skip-if-locked', '--log', '--log-max-size', '--log-format'}
 refused = {}
 for line in open(refused_file):
     subj, *parts = line.split()
@@ -16147,6 +16152,16 @@ if ! (
   HOME="$MOCK_HOME" _cleaner
   [[ "${COMPREPLY[*]}" == "safe medium danger" ]] || exit 1
 
+  COMP_WORDS=(cleaner --log-format "")
+  COMP_CWORD=2
+  HOME="$MOCK_HOME" _cleaner
+  [[ "${COMPREPLY[*]}" == "text json" ]] || exit 1
+
+  COMP_WORDS=(cleaner --log-format j)
+  COMP_CWORD=2
+  HOME="$MOCK_HOME" _cleaner
+  [[ "${COMPREPLY[*]}" == "json" ]] || exit 1
+
   COMP_WORDS=(cleaner --ri)
   COMP_CWORD=1
   HOME="$MOCK_HOME" _cleaner
@@ -16244,7 +16259,7 @@ if ! (
     HOME="$MOCK_HOME" _cleaner
     [[ " ${compopt_calls[*]} " == *" -o filenames "* ]] || exit 1
   done
-  for word_option in -r --restore --check-health; do
+  for word_option in -r --restore --check-health --log-format; do
     compopt_calls=()
     COMP_WORDS=(cleaner "$word_option" "")
     COMP_CWORD=2
@@ -16560,6 +16575,11 @@ if command -v fish > /dev/null 2>&1; then
             fish --no-config -c "set -p fish_complete_path $SCRIPT_DIR/completions; complete -C 'cleaner --risk '" \
           | cut -f1 | sort | tr '\n' ' ')" != "danger medium safe " ]]; then
     fish_comp_failed+=" --risk(values)"
+  fi
+  if [[ "$(XDG_CONFIG_HOME="$TEST_ENV_DIR/fish_cfg" XDG_DATA_HOME="$TEST_ENV_DIR/fish_data" \
+            fish --no-config -c "set -p fish_complete_path $SCRIPT_DIR/completions; complete -C 'cleaner --log-format '" \
+          | cut -f1 | sort | tr '\n' ' ')" != "json text " ]]; then
+    fish_comp_failed+=" --log-format(values)"
   fi
   if [[ -n "$fish_comp_failed" ]]; then
     echo -e "${RED}FAIL: fish completion offered file names for bare arguments or value options, none for --config/--log/--only-path, or the wrong --risk levels:$fish_comp_failed.${NC}"
@@ -21263,6 +21283,237 @@ then
 fi
 echo -e "${GREEN}PASS: --log-max-size and LINUX_CLEANER_LOG_MAX_SIZE rotate logs safely under \$HOME, refuse symlinks, and pass parity.${NC}"
 
+echo -e "\n${BOLD}Test Case: LogFormatNDJSON${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'LOG_FMT_PY'
+import json, os, pathlib, re, shutil, subprocess, sys, tempfile
+
+cleaner, test_env = sys.argv[1:]
+tmp = pathlib.Path(tempfile.mkdtemp(dir=test_env, prefix="cleaner-lfmt-"))
+iso_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$")
+try:
+    def base_env(home, state, extra_path=None):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("LINUX_CLEANER_", "XDG_"))}
+        env["HOME"] = str(home)
+        env["XDG_CONFIG_HOME"] = str(home / ".config")
+        env["XDG_CACHE_HOME"] = str(home / ".cache")
+        env["XDG_DATA_HOME"] = str(home / ".local/share")
+        env["XDG_STATE_HOME"] = str(state)
+        env["NO_COLOR"] = "1"
+        if extra_path:
+            env["PATH"] = f"{extra_path}:{env.get('PATH', '')}"
+        return env
+
+    def run_cli(env, args):
+        return subprocess.run(
+            ["bash", cleaner] + args,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def parse_ndjson(path):
+        raw_lines = path.read_text(encoding="utf-8").splitlines()
+        assert raw_lines, f"expected non-empty NDJSON log at {path}"
+        objs = []
+        for ln in raw_lines:
+            obj = json.loads(ln)
+            assert isinstance(obj, dict), obj
+            assert iso_re.match(obj["timestamp"]), obj
+            assert obj["ts"] == obj["timestamp"], obj
+            for req in ("mode", "action", "outcome", "target", "id", "path", "bytes"):
+                assert req in obj, (req, obj)
+            objs.append(obj)
+        return objs
+
+    # 1. Default text and explicit --log-format text stay byte-identical (not JSON).
+    h1 = tmp / "h1"
+    s1 = tmp / "s1"
+    f_def = h1 / "cache_def" / "a.txt"
+    f_def.parent.mkdir(parents=True)
+    f_def.write_text("hello", encoding="utf-8")
+    cfg1 = tmp / "c1.conf"
+    cfg1.write_text(f"safe|Default Cache|{f_def}|desc|0||\n", encoding="utf-8")
+    env1 = base_env(h1, s1)
+    log_def = h1 / "default.log"
+    log_txt = h1 / "text.log"
+
+    r_def = run_cli(env1, ["--config", str(cfg1), "--clean", "--force", "--log", str(log_def)])
+    assert r_def.returncode == 0, r_def
+    f_def.write_text("hello", encoding="utf-8")
+    r_txt = run_cli(env1, ["--config", str(cfg1), "--clean", "--force", "--log", str(log_txt), "--log-format", "text"])
+    assert r_txt.returncode == 0, r_txt
+    def_line = log_def.read_text(encoding="utf-8").strip()
+    txt_line = log_txt.read_text(encoding="utf-8").strip()
+    assert def_line.split(" ", 1)[1] == f"mode=delete risk=safe target='Default Cache' path='{f_def}' outcome=success", def_line
+    assert txt_line.split(" ", 1)[1] == def_line.split(" ", 1)[1], (def_line, txt_line)
+
+    # 2. --log-format json escapes quotes, apostrophes, backslashes, tabs and produces accurate id/bytes under tr_TR.UTF-8.
+    h2 = tmp / "h2"
+    s2 = tmp / "s2"
+    special_dir = h2 / "app's \"cache\" dir"
+    special_dir.mkdir(parents=True)
+    special_file = special_dir / "f.bin"
+    special_file.write_text("hello", encoding="utf-8")
+    special_name = 'I App\'s "Cache"\\Tab\tName'
+    cfg2 = tmp / "c2.conf"
+    cfg2.write_text(f"safe|{special_name}|{special_file}|desc|0||\n", encoding="utf-8")
+    env2 = base_env(h2, s2)
+    locales = subprocess.run(["locale", "-a"], capture_output=True, text=True).stdout
+    if re.search(r"tr_TR\.utf8", locales, re.I):
+        env2["LC_ALL"] = "tr_TR.UTF-8"
+    log_j = h2 / "ops.jsonl"
+    r_j = run_cli(env2, ["--config", str(cfg2), "--clean", "--force", "--log", str(log_j), "--log-format", "json"])
+    assert r_j.returncode == 0, r_j
+    objs2 = parse_ndjson(log_j)
+    assert len(objs2) == 1, objs2
+    o = objs2[0]
+    assert o["mode"] == "delete" and o["action"] == "delete" and o["outcome"] == "success", o
+    assert o["risk"] == "safe" and o["target"] == special_name and o["id"] == "i_app_s_cache_tab_name", o
+    assert o["path"] == str(special_file) and o["bytes"] == 5, o
+
+    # 3. Quarantine, restore, and purge all emit valid NDJSON through the same file.
+    h3 = tmp / "h3"
+    s3 = tmp / "s3"
+    t3 = h3 / "q_target"
+    t3.mkdir(parents=True)
+    (t3 / "payload.txt").write_text("1234567", encoding="utf-8")
+    cfg3 = tmp / "c3.conf"
+    cfg3.write_text(f"safe|Quar Target|{t3}|desc|0||\n", encoding="utf-8")
+    env3 = base_env(h3, s3)
+    log3 = h3 / "lifecycle.jsonl"
+
+    rq = run_cli(env3, ["--config", str(cfg3), "--clean", "--force", "--trash", "--log", str(log3), "--log-format", "json"])
+    assert rq.returncode == 0, rq
+    rr = run_cli(env3, ["--restore", "latest", "--log", str(log3), "--log-format", "json"])
+    assert rr.returncode == 0, rr
+    rq2 = run_cli(env3, ["--config", str(cfg3), "--clean", "--force", "--trash", "--log", str(log3), "--log-format", "json"])
+    assert rq2.returncode == 0, rq2
+    rp = run_cli(env3, ["--purge-sessions", "latest", "--force", "--log", str(log3), "--log-format", "json"])
+    assert rp.returncode == 0, rp
+
+    objs3 = parse_ndjson(log3)
+    assert [x["mode"] for x in objs3] == ["quarantine", "restore", "quarantine", "purge"], objs3
+    assert objs3[0]["target"] == "Quar Target" and objs3[0]["id"] == "quar_target" and objs3[0]["path"] == str(t3)
+    assert isinstance(objs3[0]["bytes"], int) and objs3[0]["bytes"] >= 7 and objs3[0].get("session")
+    assert objs3[1]["target"] is None and objs3[1]["id"] is None and objs3[1]["path"] == str(t3) and objs3[1]["bytes"] is None
+    assert objs3[1]["outcome"] == "success" and objs3[1].get("session")
+    assert objs3[3]["target"] is None and objs3[3]["id"] is None and objs3[3]["path"] is None and objs3[3]["bytes"] is None
+    assert objs3[3]["outcome"] == "success" and objs3[3].get("session")
+
+    # 4. Predefined action (success + failure), root-skip (non-root), and SIGTERM interruption emit valid NDJSON.
+    h4 = tmp / "h4"
+    s4 = tmp / "s4"
+    bin4 = tmp / "bin4"
+    uv_dir = h4 / "uv_cache"
+    for d in (bin4, uv_dir):
+        d.mkdir(parents=True)
+    uv_stub = bin4 / "uv"
+    uv_stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    os.chmod(uv_stub, 0o755)
+    cfg4 = tmp / "c4.conf"
+    cfg4.write_text(f"safe|UV Cache|{uv_dir}|uv|0||action:uv_cache_prune\n", encoding="utf-8")
+    env4 = base_env(h4, s4, extra_path=bin4)
+    log4 = h4 / "actions.jsonl"
+
+    ra_ok = run_cli(env4, ["--config", str(cfg4), "--clean", "--force", "--log", str(log4), "--log-format", "json"])
+    assert ra_ok.returncode == 0, ra_ok
+    uv_stub.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    os.chmod(uv_stub, 0o755)
+    ra_fail = run_cli(env4, ["--config", str(cfg4), "--clean", "--force", "--log", str(log4), "--log-format", "json"])
+    assert ra_fail.returncode == 1, ra_fail
+    objs4 = parse_ndjson(log4)
+    assert len(objs4) == 2, objs4
+    assert objs4[0]["mode"] == "action" and objs4[0]["action"] == "action:uv_cache_prune" and objs4[0]["outcome"] == "success"
+    assert objs4[0]["target"] == "UV Cache" and objs4[0]["id"] == "uv_cache" and isinstance(objs4[0]["bytes"], int)
+    assert objs4[1]["mode"] == "action" and objs4[1]["action"] == "action:uv_cache_prune" and objs4[1]["outcome"] == "failed"
+    assert objs4[1]["bytes"] is None
+
+    if os.geteuid() != 0:
+        apt_stub = bin4 / "apt-get"
+        apt_stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        os.chmod(apt_stub, 0o755)
+        cfg_root = tmp / "c_root.conf"
+        cfg_root.write_text("medium|APT Cache|/var/cache/apt/archives|apt|0||action:apt_clean\n", encoding="utf-8")
+        log_root = h4 / "root_skip.jsonl"
+        r_rs = run_cli(env4, ["--config", str(cfg_root), "--risk", "medium", "--no-sudo", "--clean", "--force", "--log", str(log_root), "--log-format", "json"])
+        assert r_rs.returncode == 0, r_rs
+        if log_root.exists():
+            rs_objs = parse_ndjson(log_root)
+            assert any(x["outcome"] == "skipped" and x.get("reason") == "requires-root" and x["id"] == "apt_cache" and x["bytes"] is None for x in rs_objs), rs_objs
+
+    uv_stub.write_text("#!/usr/bin/env bash\nkill -TERM \"$PPID\"\nexit 0\n", encoding="utf-8")
+    os.chmod(uv_stub, 0o755)
+    log_sig = h4 / "sig.jsonl"
+    r_sig = run_cli(env4, ["--config", str(cfg4), "--clean", "--force", "--log", str(log_sig), "--log-format", "json"])
+    assert r_sig.returncode == 143, r_sig
+    sig_objs = parse_ndjson(log_sig)
+    assert any(x["mode"] == "run" and x["outcome"] == "interrupted" and x.get("signal") == "SIGTERM" and x["bytes"] is None for x in sig_objs), sig_objs
+
+    # 5. LINUX_CLEANER_LOG_FORMAT env mirror, CLI override, and --log-max-size rotation with JSON.
+    h5 = tmp / "h5"
+    s5 = tmp / "s5"
+    t5 = h5 / "rot_tgt"
+    t5.mkdir(parents=True)
+    (t5 / "a").write_text("abc", encoding="utf-8")
+    cfg5 = tmp / "c5.conf"
+    cfg5.write_text(f"safe|Rot Target|{t5}|desc|0||\n", encoding="utf-8")
+    env5 = base_env(h5, s5)
+    log5 = h5 / "rot.jsonl"
+    r_env = run_cli(
+        env5 | {"LINUX_CLEANER_LOG": str(log5), "LINUX_CLEANER_LOG_FORMAT": "json"},
+        ["--config", str(cfg5), "--clean", "--force"],
+    )
+    assert r_env.returncode == 0, r_env
+    assert len(parse_ndjson(log5)) == 1
+    # Rotation with --log-max-size keeps both .1 and active log valid NDJSON; CLI overrides bogus env.
+    t5.mkdir(parents=True, exist_ok=True)
+    (t5 / "b").write_text("defg", encoding="utf-8")
+    r_rot = run_cli(
+        env5 | {"LINUX_CLEANER_LOG": str(log5), "LINUX_CLEANER_LOG_FORMAT": "bogus"},
+        ["--config", str(cfg5), "--clean", "--force", "--log-format", "json", "--log-max-size", "64"],
+    )
+    assert r_rot.returncode == 0, r_rot
+    assert (h5 / "rot.jsonl.1").is_file()
+    assert len(parse_ndjson(h5 / "rot.jsonl.1")) == 1
+    assert len(parse_ndjson(log5)) == 1
+    # CLI --log-format text overrides LINUX_CLEANER_LOG_FORMAT=json.
+    t5.mkdir(parents=True, exist_ok=True)
+    (t5 / "c").write_text("hi", encoding="utf-8")
+    log5_txt = h5 / "ovr_txt.log"
+    r_ovr_txt = run_cli(
+        env5 | {"LINUX_CLEANER_LOG_FORMAT": "json"},
+        ["--config", str(cfg5), "--clean", "--force", "--log", str(log5_txt), "--log-format", "text"],
+    )
+    assert r_ovr_txt.returncode == 0, r_ovr_txt
+    assert "mode=delete risk=safe target='Rot Target'" in log5_txt.read_text(encoding="utf-8")
+
+    # 6. Validation errors all exit 1.
+    for bad_args, bad_env, expected_err in [
+        (["--config", str(cfg1), "--log", "--log-format"], {}, "--log-format requires a format argument"),
+        (["--config", str(cfg1), "--log", "--log-format", ""], {}, "--log-format requires a format argument"),
+        (["--config", str(cfg1), "--log", "--log-format", "--dry-run"], {}, "requires a value, got option"),
+        (["--config", str(cfg1), "--dry-run", "--log-format", "json"], {}, "--log-format requires --log"),
+        (["--config", str(cfg1), "--dry-run", "--log-format", "text"], {}, "--log-format requires --log"),
+        (["--config", str(cfg1), "--dry-run"], {"LINUX_CLEANER_LOG_FORMAT": "json"}, "--log-format requires --log"),
+        (["--config", str(cfg1), "--log", "--log-format", "bad", "--dry-run"], {}, "--log-format expects 'text' or 'json'"),
+        (["--config", str(cfg1), "--log", "--log-format", "JSON", "--dry-run"], {}, "--log-format expects 'text' or 'json'"),
+        (["--config", str(cfg1), "--log", "--log-format", "TEXT", "--dry-run"], {}, "--log-format expects 'text' or 'json'"),
+        (["--config", str(cfg1), "--dry-run"], {"LINUX_CLEANER_LOG": str(h1 / "x.log"), "LINUX_CLEANER_LOG_FORMAT": "ndjson"}, "--log-format expects 'text' or 'json'"),
+    ]:
+        rb = run_cli(env1 | bad_env, bad_args)
+        assert rb.returncode == 1 and expected_err in rb.stderr, (bad_args, bad_env, rb)
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+LOG_FMT_PY
+then
+  echo -e "${RED}FAIL: --log-format NDJSON audit log check failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --log-format text|json and LINUX_CLEANER_LOG_FORMAT emit valid NDJSON, preserve default text output, rotate cleanly, and validate inputs.${NC}"
+
 echo -e "\n${BOLD}Test Case: Doctor Quarantine Retention Keep-Days Validation And Daily Timer Plan Max-Size JSON${NC}"
 python3 - "$CLEANER_SH" <<'PY'
 import json
@@ -21422,7 +21673,8 @@ with tempfile.TemporaryDirectory() as td:
         "LINUX_CLEANER_MAX_DURATION=0\n"
         "LINUX_CLEANER_LOCK_WAIT=0002147483647\n"
         "LINUX_CLEANER_LOG=$HOME/ops.log\n"
-        "LINUX_CLEANER_LOG_MAX_SIZE=1M\n",
+        "LINUX_CLEANER_LOG_MAX_SIZE=1M\n"
+        "LINUX_CLEANER_LOG_FORMAT=json\n",
         encoding="utf-8",
     )
     r_ok_txt = run_doc()
@@ -21445,7 +21697,8 @@ with tempfile.TemporaryDirectory() as td:
         "LINUX_CLEANER_ACTION_TIMEOUT=30s\n"
         "LINUX_CLEANER_MAX_DURATION=30s\n"
         "LINUX_CLEANER_LOCK_WAIT=2147483648\n"
-        "LINUX_CLEANER_LOG_MAX_SIZE=bad\n",
+        "LINUX_CLEANER_LOG_MAX_SIZE=bad\n"
+        "LINUX_CLEANER_LOG_FORMAT=JSON\n",
         encoding="utf-8",
     )
     expected_problems = {
@@ -21459,6 +21712,8 @@ with tempfile.TemporaryDirectory() as td:
         "invalid lock-wait",
         "log-max-size without log",
         "invalid log-max-size",
+        "log-format without log",
+        "invalid log-format",
     }
     r_bad_txt = run_doc()
     assert r_bad_txt.returncode == 0, r_bad_txt
@@ -21962,7 +22217,8 @@ with tempfile.TemporaryDirectory() as td:
         'LINUX_CLEANER_MAX_DURATION=30\n'
         'LINUX_CLEANER_LOCK_WAIT=005\n'
         'LINUX_CLEANER_LOG=$HOME/mon.log\n'
-        'LINUX_CLEANER_LOG_MAX_SIZE=1M\n',
+        'LINUX_CLEANER_LOG_MAX_SIZE=1M\n'
+        'LINUX_CLEANER_LOG_FORMAT=json\n',
         encoding="utf-8",
     )
     r_ok = run_doc("--json", "--strict")
@@ -21985,7 +22241,8 @@ with tempfile.TemporaryDirectory() as td:
         "LINUX_CLEANER_ACTION_TIMEOUT=nope\n"
         "LINUX_CLEANER_MAX_DURATION=nope\n"
         "LINUX_CLEANER_LOCK_WAIT=9999999999\n"
-        "LINUX_CLEANER_LOG_MAX_SIZE=bad\n",
+        "LINUX_CLEANER_LOG_MAX_SIZE=bad\n"
+        "LINUX_CLEANER_LOG_FORMAT=JSON\n",
         encoding="utf-8",
     )
     r_warn_txt = run_doc()
@@ -22012,6 +22269,8 @@ with tempfile.TemporaryDirectory() as td:
         "invalid lock-wait",
         "log-max-size without log",
         "invalid log-max-size",
+        "log-format without log",
+        "invalid log-format",
     }
     assert set(d_warn["monitor_env"]["problems"]) == expected_warn, d_warn
 
