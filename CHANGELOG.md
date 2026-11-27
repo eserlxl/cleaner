@@ -17,6 +17,9 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ### Added
 
+- Added `--env-file FILE`: load `LINUX_CLEANER_*` settings from a systemd-style `KEY=value` file (such as the timer's `~/.config/linux-cleaner/env`) without shell sourcing, so `cleaner --env-file ~/.config/linux-cleaner/env --dry-run` previews what the timer will do; file values override the ambient environment, CLI flags still win, unknown keys warn, and `--init-env` refuses it.
+- Added `--log-format text|json` (`LINUX_CLEANER_LOG_FORMAT`): with `json`, each operation-log entry is one escaped NDJSON object carrying the target name, id slug, path and bytes; `text` stays the byte-identical default.
+- Added `--max-duration SECONDS` (`LINUX_CLEANER_MAX_DURATION`): a cleanup run stops starting new targets once the budget has elapsed, counts the rest as skipped, records `Budget stopped: true` (`--report --json` `budget_stopped`), and still exits `0`; such a run never starts a `--min-interval` cooldown.
 - Added `--min-interval SECONDS` (`LINUX_CLEANER_MIN_INTERVAL`, also scaffolded by `--init-env`): a cleanup run skips with exit `0` when the saved report records a successful completed cleanup less than `SECONDS` ago, checked under the lock before any disk analysis; failed, interrupted, incomplete or skip-gate reports never suppress a run, `0` disables it, and `--dry-run` reports `would_skip: "skipped_within_min_interval"`.
 - Added the `linux_cleaner_quarantine_corrupted_sessions` gauge to `LINUX_CLEANER_METRICS_FILE`, counting the sessions the `--list-sessions` integrity audit flags.
 - Added an env-file audit to `--doctor`: an unknown `LINUX_CLEANER_*` key (`unknown key <KEY>`) or a boolean key whose value is not `0|false|FALSE|no|NO|1|true|TRUE|yes|YES` (`invalid boolean <KEY>`, e.g. `LINUX_CLEANER_TRASH=on`, which runs treat as off) in the clean timer's env or `monitor.env` is a warning that fails `--strict`.
