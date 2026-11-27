@@ -22143,6 +22143,20 @@ try:
     assert set(d_cr["daily_timer_plan"]["problems"]) == {"only-path with keep-days", "exclude-from invalid"}, d_cr
     assert d_cr["monitor_env"]["status"] == "conflict", d_cr
     assert set(d_cr["monitor_env"]["problems"]) == {"only-path with keep-days", "exclude-from invalid"}, d_cr
+
+    # 4. Combining both only-target keys with LINUX_CLEANER_RETRY_FAILED=1 reports conflicting only-target once per env file.
+    conflict_text = (
+        "LINUX_CLEANER_ONLY_TARGET=OK\n"
+        "LINUX_CLEANER_ONLY_TARGET_EXACT=OK\n"
+        "LINUX_CLEANER_RETRY_FAILED=1\n"
+    )
+    (cfg_dir / "env").write_text(conflict_text, encoding="utf-8")
+    (cfg_dir / "monitor.env").write_text(conflict_text, encoding="utf-8")
+    r_dup = run_doc("--json")
+    assert r_dup.returncode == 0, r_dup
+    d_dup = json.loads(r_dup.stdout)
+    assert d_dup["daily_timer_plan"]["problems"].count("conflicting only-target") == 1, d_dup
+    assert d_dup["monitor_env"]["problems"].count("conflicting only-target") == 1, d_dup
 finally:
     shutil.rmtree(root, ignore_errors=True)
 PY

@@ -6477,14 +6477,13 @@ _collect_scheduler_env_problems() {
   fi
   if [[ -n "$_only_tgt" && -n "$_only_tgt_exact" ]]; then
     _out_problems+=("conflicting only-target")
-  fi
-  case "$_retry_failed" in
-    1|true|TRUE|yes|YES)
-      if [[ -n "$_only_tgt" || -n "$_only_tgt_exact" ]]; then
+  elif [[ -n "$_only_tgt" || -n "$_only_tgt_exact" ]]; then
+    case "$_retry_failed" in
+      1|true|TRUE|yes|YES)
         _out_problems+=("conflicting only-target")
-      fi
-      ;;
-  esac
+        ;;
+    esac
+  fi
   if [[ -n "$_only_tgt" ]] && ! _split_name_patterns_status "$_only_tgt" _sched_pats; then
     _out_problems+=("invalid only-target")
   fi
