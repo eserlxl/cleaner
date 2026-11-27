@@ -23139,6 +23139,35 @@ if [[ "$json_fd_elapsed" -ge 10 ]] \
 fi
 echo -e "${GREEN}PASS: a --json cleanup run closes its result pipe even when a helper outlives it.${NC}"
 
+# A --json cleanup run whose report cannot be saved must not print an older run's report.
+echo -e "\n${BOLD}Test Case: JSON Result Not Stale When Report Save Fails${NC}"
+setup_mock_env
+mkdir -p "$MOCK_HOME/.cache/json_stale_t"
+printf 'x\n' > "$MOCK_HOME/.cache/json_stale_t/f"
+printf 'safe|JSON Stale|%s/.cache/json_stale_t|json stale test|0||\n' "$MOCK_HOME" > "$TEST_ENV_DIR/json_stale.conf"
+json_stale_first=$(PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$TEST_ENV_DIR/json_stale.conf" --clean --force --json </dev/null 2>/dev/null) || true
+mkdir -p "$MOCK_HOME/.cache/json_stale_t"
+printf 'x\n' > "$MOCK_HOME/.cache/json_stale_t/f"
+cat > "$TEST_ENV_DIR/bin/mktemp" <<'JSON_STALE_MKTEMP'
+#!/usr/bin/env bash
+case "$*" in *last-report.*) exit 1 ;; esac
+exec /usr/bin/mktemp "$@"
+JSON_STALE_MKTEMP
+chmod +x "$TEST_ENV_DIR/bin/mktemp"
+json_stale_out=$(PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$TEST_ENV_DIR/json_stale.conf" --clean --force --json </dev/null 2>"$TEST_ENV_DIR/json_stale.err") || true
+rm -f "$TEST_ENV_DIR/bin/mktemp"
+if ! python3 -c 'import json,sys; json.loads(sys.argv[1])' "$json_stale_first" 2>/dev/null \
+   || [[ -n "$json_stale_out" ]] \
+   || ! grep -q 'Warning: could not create a temporary cleanup report' "$TEST_ENV_DIR/json_stale.err"; then
+  echo -e "${RED}FAIL: a --json run that could not save its report printed a stale or missing result.${NC}"
+  printf 'first=%s\nsecond=%s\n' "$json_stale_first" "$json_stale_out"
+  cat "$TEST_ENV_DIR/json_stale.err" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: a --json run that cannot save its report prints no older run's JSON.${NC}"
+
 # A root-owned danger row that --json will skip without --yes-danger must not call ensure_sudo.
 echo -e "\n${BOLD}Test Case: JSON Danger Skip Does Not Invoke Sudo${NC}"
 setup_mock_env

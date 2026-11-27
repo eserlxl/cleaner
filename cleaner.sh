@@ -6024,12 +6024,14 @@ write_last_report_file() {
     echo "Warning: could not save the cleanup report." >&2
     return 0
   fi
+  # Only a saved final result may be printed by --json; never an older run's report.
+  [[ -n "${RESULT_REPORT_TEXT:-}" && "${RESULT_REPORT_TEXT:-}" != "Result: incomplete"* ]] && LAST_REPORT_WRITTEN=true
+  return 0
 }
 
 # Every cleanup exit records its outcome in both the saved report and the metrics file.
 save_last_cleanup_report() {
   write_last_report_file
-  [[ -n "${RESULT_REPORT_TEXT:-}" && "${RESULT_REPORT_TEXT:-}" != "Result: incomplete"* ]] && LAST_REPORT_WRITTEN=true
   write_cleanup_metrics
 }
 
