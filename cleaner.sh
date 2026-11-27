@@ -4024,8 +4024,8 @@ _emit_session_targets_json() {
 _emit_purge_preview_json() {
   local selector="$1" target_cnt="$2"
   shift 2
-  local -a sessions=() held_list=() sess_sizes=() sess_unrec=()
-  local i=0 s ts sb sh ur total_bytes=0 total_human="" first=true esc=""
+  local -a sessions=() held_list=() sess_sizes=() sess_unrec=() sess_problems=()
+  local i=0 s ts sb sh ur pr healthy="" corrupted_count=0 total_bytes=0 total_human="" first=true esc=""
   while (( i < target_cnt )); do
     sessions+=("$1")
     shift
@@ -4033,12 +4033,18 @@ _emit_purge_preview_json() {
   done
   held_list=("$@")
 
+  if [[ ${#sessions[@]} -gt 0 ]]; then
+    cleaner_lock_held_by_other || true
+  fi
   for s in "${sessions[@]}"; do
     sb=$(quarantine_size_bytes "$s") || return 1
     sess_sizes+=("$sb")
     total_bytes=$((total_bytes + sb))
     ur=$(quarantine_unrecorded_entry_count "$s") || return 1
     sess_unrec+=("$ur")
+    pr=$(quarantine_session_problem_count "$s")
+    sess_problems+=("$pr")
+    (( pr == 0 )) || corrupted_count=$((corrupted_count + 1))
   done
   total_human=$(format_bytes "$total_bytes")
 
@@ -4048,9 +4054,11 @@ _emit_purge_preview_json() {
     ts=$(basename "$s")
     sb="${sess_sizes[$i]}"
     sh=$(format_bytes "$sb")
+    healthy=true
+    (( sess_problems[i] == 0 )) || healthy=false
     [[ "$i" -eq 0 ]] || printf ','
-    printf '{"timestamp":"%s","size_bytes":%s,"size_human":"%s","unrecorded_entry_count":%s,"targets":[' \
-      "$(json_escape "$ts")" "$sb" "$(json_escape "$sh")" "${sess_unrec[$i]}"
+    printf '{"timestamp":"%s","size_bytes":%s,"size_human":"%s","unrecorded_entry_count":%s,"problem_record_count":%s,"healthy":%s,"targets":[' \
+      "$(json_escape "$ts")" "$sb" "$(json_escape "$sh")" "${sess_unrec[$i]}" "${sess_problems[$i]}" "$healthy"
     _emit_session_targets_json "$s/quarantine.meta"
     printf ']}'
   done
@@ -4062,8 +4070,8 @@ _emit_purge_preview_json() {
     json_escape "$s" esc
     printf '"%s"' "$esc"
   done
-  printf '],"purge_count":%d,"held_skipped_count":%d,"total_reclaimable_bytes":%s,"total_reclaimable_human":"%s"}\n' \
-    "${#sessions[@]}" "${#held_list[@]}" "$total_bytes" "$(json_escape "$total_human")"
+  printf '],"purge_count":%d,"held_skipped_count":%d,"total_reclaimable_bytes":%s,"total_reclaimable_human":"%s","corrupted_count":%d}\n' \
+    "${#sessions[@]}" "${#held_list[@]}" "$total_bytes" "$(json_escape "$total_human")" "$corrupted_count"
 }
 
 # List quarantine sessions (strictly read-only): print each session's

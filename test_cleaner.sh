@@ -7534,6 +7534,7 @@ for sel in ("older-than:30", "max-size:1G", "keep-latest:5"):
         "held_skipped_count": 0,
         "total_reclaimable_bytes": 0,
         "total_reclaimable_human": "0 B",
+        "corrupted_count": 0,
     }, de
 
 # Build populated sessions with aged/aged-restored/unrecorded entries and one held session.
@@ -7572,11 +7573,14 @@ for args, extra in (
     exp_s2 = int(subprocess.check_output(["du", "-sb", str(s2)], text=True).split()[0])
     exp_s3 = int(subprocess.check_output(["du", "-sb", str(s3)], text=True).split()[0])
     assert da["sessions"][0]["size_bytes"] == exp_s2 and da["sessions"][0]["unrecorded_entry_count"] == 1, da["sessions"][0]
+    assert da["sessions"][0]["problem_record_count"] == 0 and da["sessions"][0]["healthy"] is True, da["sessions"][0]
     assert da["sessions"][0]["targets"] == [
         {"type": "full", "path": "/tmp/p_b"},
         {"type": "aged", "path": "/tmp/p_ag"},
     ], da["sessions"][0]
     assert da["sessions"][1]["size_bytes"] == exp_s3 and da["sessions"][1]["unrecorded_entry_count"] == 0, da["sessions"][1]
+    assert da["sessions"][1]["problem_record_count"] == 0 and da["sessions"][1]["healthy"] is True, da["sessions"][1]
+    assert da["corrupted_count"] == 0, da
     assert da["total_reclaimable_bytes"] == exp_s2 + exp_s3 and da["total_reclaimable_human"], da
     assert not (home / ".cache/linux-cleaner/cleaner.lock").exists()
 
@@ -7590,9 +7594,78 @@ assert r_held_latest.returncode == 1 and r_held_latest.stdout == "" and "is held
 r_all_held = run_p(["--purge-sessions", "all", "--dry-run", "--json"])
 assert r_all_held.returncode == 0 and r_all_held.stderr == "", r_all_held
 dah = json.loads(r_all_held.stdout)
-assert dah["purge_count"] == 0 and dah["held_skipped_count"] == 3 and dah["total_reclaimable_bytes"] == 0 and dah["total_reclaimable_human"] == "0 B", dah
+assert dah["purge_count"] == 0 and dah["held_skipped_count"] == 3 and dah["corrupted_count"] == 0 and dah["total_reclaimable_bytes"] == 0 and dah["total_reclaimable_human"] == "0 B", dah
 (s2 / ".hold").unlink()
 (s3 / ".hold").unlink()
+
+# Session integrity reporting: healthy vs corrupted sessions, held corrupted skipped,
+# and active cleaner.lock priming for a record-less in-flight session.
+int_home = te / "purge_json_integrity_home"
+int_q = int_home / ".cache/linux-cleaner/quarantine"
+int_q.mkdir(parents=True, exist_ok=True)
+int_ok = int_q / "2026-02-01_00-00-00"
+int_bad = int_q / "2026-02-02_00-00-00"
+int_held_bad = int_q / "2026-02-03_00-00-00"
+int_inflight = int_q / "2026-02-04_00-00-00"
+for d in (int_ok, int_bad, int_held_bad, int_inflight):
+    d.mkdir(parents=True, exist_ok=True)
+(int_ok / "ok_item").write_bytes(b"ok")
+(int_ok / "quarantine.meta").write_text(f"full|ok_item|{int_home}/orig_ok|false|1000|1000\n", encoding="utf-8")
+(int_bad / "quarantine.meta").write_text(
+    f"full|missing_payload|{int_home}/orig_missing|false|1000|1000\n"
+    f"full|bad_sudo|{int_home}/orig_bad|maybe|1000|1000\n",
+    encoding="utf-8",
+)
+(int_held_bad / ".hold").write_text("hold\n", encoding="utf-8")
+(int_held_bad / "orphan_held").write_bytes(b"h")
+(int_inflight / "in_flight_item").write_bytes(b"writing")
+
+def run_int(args):
+    return subprocess.run(
+        ["bash", cleaner] + args,
+        env=env | {"HOME": str(int_home)},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+# Without cleaner.lock held, both int_bad (2 problems) and int_inflight (1 problem) are corrupted;
+# int_held_bad is skipped by hold and does not add to corrupted_count.
+r_int = run_int(["--purge-sessions", "all", "--dry-run", "--json"])
+assert r_int.returncode == 0 and r_int.stderr == "", r_int
+di = json.loads(r_int.stdout)
+assert di["purge_count"] == 3 and di["held_skipped"] == ["2026-02-03_00-00-00"] and di["held_skipped_count"] == 1, di
+assert di["corrupted_count"] == 2, di
+by_ts = {s["timestamp"]: s for s in di["sessions"]}
+assert by_ts["2026-02-01_00-00-00"]["problem_record_count"] == 0 and by_ts["2026-02-01_00-00-00"]["healthy"] is True, by_ts
+assert by_ts["2026-02-02_00-00-00"]["problem_record_count"] == 2 and by_ts["2026-02-02_00-00-00"]["healthy"] is False, by_ts
+assert by_ts["2026-02-04_00-00-00"]["problem_record_count"] == 1 and by_ts["2026-02-04_00-00-00"]["healthy"] is False, by_ts
+
+# Named selectors report integrity for that single session.
+r_one_ok = run_int(["--purge-sessions", "2026-02-01_00-00-00", "--dry-run", "--json"])
+assert r_one_ok.returncode == 0 and r_one_ok.stderr == "", r_one_ok
+d_ok = json.loads(r_one_ok.stdout)
+assert d_ok["corrupted_count"] == 0 and d_ok["sessions"][0]["problem_record_count"] == 0 and d_ok["sessions"][0]["healthy"] is True, d_ok
+
+r_one_bad = run_int(["--purge-sessions", "2026-02-02_00-00-00", "--dry-run", "--json"])
+assert r_one_bad.returncode == 0 and r_one_bad.stderr == "", r_one_bad
+d_bad = json.loads(r_one_bad.stdout)
+assert d_bad["corrupted_count"] == 1 and d_bad["sessions"][0]["problem_record_count"] == 2 and d_bad["sessions"][0]["healthy"] is False, d_bad
+
+# While another process holds cleaner.lock, the record-less in-flight session is not flagged corrupted.
+int_lock = int_home / ".cache/linux-cleaner/cleaner.lock"
+int_lock.write_text("", encoding="utf-8")
+with int_lock.open("r+") as lk:
+    fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    r_locked = run_int(["--purge-sessions", "all", "--dry-run", "--json"])
+    assert r_locked.returncode == 0 and r_locked.stderr == "", r_locked
+    dl = json.loads(r_locked.stdout)
+    assert dl["corrupted_count"] == 1, dl
+    dl_by_ts = {s["timestamp"]: s for s in dl["sessions"]}
+    assert dl_by_ts["2026-02-01_00-00-00"]["problem_record_count"] == 0 and dl_by_ts["2026-02-01_00-00-00"]["healthy"] is True, dl_by_ts
+    assert dl_by_ts["2026-02-02_00-00-00"]["problem_record_count"] == 2 and dl_by_ts["2026-02-02_00-00-00"]["healthy"] is False, dl_by_ts
+    assert dl_by_ts["2026-02-04_00-00-00"]["problem_record_count"] == 0 and dl_by_ts["2026-02-04_00-00-00"]["healthy"] is True, dl_by_ts
 
 # Unreadable metadata fails closed BEFORE stdout JSON emission; mutating JSON combinations reject.
 if os.geteuid() != 0:

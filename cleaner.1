@@ -616,8 +616,18 @@ With
 and an active explicit
 .BR \-\-dry\-run ,
 emit a machine-readable JSON retention preview
-.RB ( selector ", " sessions ", " held_skipped ", " purge_count ", " held_skipped_count ,
-.BR total_reclaimable_bytes ", and " total_reclaimable_human )
+.RB ( selector ", " sessions
+with
+.BR timestamp ,
+.BR size_bytes ,
+.BR size_human ,
+.BR unrecorded_entry_count ,
+.BR problem_record_count ,
+.BR healthy ,
+and
+.BR targets ;
+.BR held_skipped ", " purge_count ", " held_skipped_count ,
+.BR total_reclaimable_bytes ", " total_reclaimable_human ", and " corrupted_count )
 instead of plain text; mutating purges (including
 .BR "\-\-purge\-sessions SESSION \-\-dry\-run \-\-force" )
 still reject
@@ -2109,8 +2119,18 @@ With both an active explicit
 and
 .BR \-\-json ,
 emits one JSON retention preview object
-.RB ( selector ", " sessions ", " held_skipped ", " purge_count ", " held_skipped_count ,
-.BR total_reclaimable_bytes ", and " total_reclaimable_human )
+.RB ( selector ", " sessions
+with
+.BR timestamp ,
+.BR size_bytes ,
+.BR size_human ,
+.BR unrecorded_entry_count ,
+.BR problem_record_count ,
+.BR healthy ,
+and
+.BR targets ;
+.BR held_skipped ", " purge_count ", " held_skipped_count ,
+.BR total_reclaimable_bytes ", " total_reclaimable_human ", and " corrupted_count )
 instead of plain text; mutating purges (without an active
 .BR \-\-dry\-run ,
 such as
