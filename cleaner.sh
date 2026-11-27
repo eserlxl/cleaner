@@ -3372,11 +3372,13 @@ log_operation() {
   # Guard against standalone extracted unit tests (set -u without LOG_MAX_SIZE_BYTES).
   local max_bytes="${LOG_MAX_SIZE_BYTES:-0}"
   if [[ "$max_bytes" =~ ^[[:digit:]]+$ ]] && (( max_bytes > 0 )); then
-    local log_bytes=0 rotated="${target}.1" resolved_rotated=""
-    if [[ -L "$target" ]]; then
+    # Rotate the file the append writes to: the literal path may not exist when it
+    # climbs through ".." components (see the append below).
+    local log_bytes=0 rotated="${resolved_target}.1" resolved_rotated=""
+    if [[ -L "$target" || -L "$resolved_target" ]]; then
       echo -e "  [${YELLOW:-}LOG${NC:-}] Warning: refusing to rotate symlinked log '$target'." >&2
-    elif [[ -f "$target" ]]; then
-      log_bytes=$({ wc -c < "$target"; } 2>/dev/null || printf 0)
+    elif [[ -f "$resolved_target" ]]; then
+      log_bytes=$({ wc -c < "$resolved_target"; } 2>/dev/null || printf 0)
       log_bytes=${log_bytes//[[:space:]]/}
       if [[ "$log_bytes" =~ ^[[:digit:]]+$ ]] && (( log_bytes > 0 && log_bytes >= max_bytes )); then
         if [[ -L "$rotated" || -d "$rotated" ]]; then
@@ -3384,7 +3386,7 @@ log_operation() {
         elif ! resolved_rotated=$(canonicalize_physical "$rotated") || \
              { [[ "$resolved_rotated" != "$resolved_home" && "$resolved_rotated" != "$resolved_home"/* ]]; }; then
           echo -e "  [${YELLOW:-}LOG${NC:-}] Warning: refusing to rotate log outside \$HOME ('$rotated')." >&2
-        elif ! mv -f -- "$target" "$rotated" 2>/dev/null; then
+        elif ! mv -f -- "$resolved_target" "$rotated" 2>/dev/null; then
           echo -e "  [${YELLOW:-}LOG${NC:-}] Warning: could not rotate log '$target' to '$rotated'." >&2
         fi
       fi

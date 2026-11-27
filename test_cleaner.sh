@@ -13463,11 +13463,16 @@ printf 'safe|LogP|%s/.cache/logp_t|log path|0||\n' "$MOCK_HOME" > "$TEST_ENV_DIR
 logp_out="$TEST_ENV_DIR/logp_outside"
 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/logp.conf" --force \
   --log "$logp_out/../mock_home/logp.log" </dev/null >/dev/null 2>&1 || true
-if [[ -e "$logp_out" || ! -s "$MOCK_HOME/logp.log" ]]; then
-  echo -e "${RED}FAIL: --log created a directory outside HOME or wrote no log.${NC}"
+# Rotation must find that resolved file too, though the literal path does not exist.
+mkdir -p "$MOCK_HOME/.cache/logp_t"
+printf 'x\n' > "$MOCK_HOME/.cache/logp_t/f"
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/logp.conf" --force \
+  --log "$logp_out/../mock_home/logp.log" --log-max-size 1 </dev/null >/dev/null 2>&1 || true
+if [[ -e "$logp_out" || ! -s "$MOCK_HOME/logp.log" || ! -s "$MOCK_HOME/logp.log.1" ]]; then
+  echo -e "${RED}FAIL: --log created a directory outside HOME, wrote no log, or never rotated it.${NC}"
   exit 1
 fi
-echo -e "${GREEN}PASS: --log creates nothing outside HOME and still writes the resolved log.${NC}"
+echo -e "${GREEN}PASS: --log creates nothing outside HOME and writes and rotates the resolved log.${NC}"
 
 
 
