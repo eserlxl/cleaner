@@ -123,7 +123,7 @@ The full safety model is in [docs/safety.md](docs/safety.md); recovery steps are
 Targets live in [`cleaner.conf`](cleaner.conf), one pipe-delimited row per target:
 
 ```text
-RISK_LEVEL|NAME|PATH_EXPRESSION|DESCRIPTION|MIN_AGE_DAYS|CHECK_PROCESSES|CUSTOM_ACTION
+RISK_LEVEL|NAME|PATH_EXPRESSION|DESCRIPTION|MIN_AGE_DAYS|CHECK_PROCESSES|CUSTOM_ACTION|TRASH_POLICY
 safe|NPM Cache|$HOME/.npm/_cacache|NPM dependency cache files|0|node,npm|
 protect|$HOME/Projects
 ```

@@ -62,8 +62,8 @@ Field-change checklist (see [config-field-governance.md](docs/config-field-gover
 5. Roll CHANGELOG `[Unreleased]` under the correct heading.
 
 - **Config contract.** Targets are pipe-delimited lines:
-  `RISK_LEVEL|NAME|PATH_EXPRESSION|DESCRIPTION|MIN_AGE_DAYS|CHECK_PROCESSES|CUSTOM_ACTION`.
-  The first five fields are required; the last two are optional.
+  `RISK_LEVEL|NAME|PATH_EXPRESSION|DESCRIPTION|MIN_AGE_DAYS|CHECK_PROCESSES|CUSTOM_ACTION|TRASH_POLICY`.
+  The first five fields are required; the last three are optional.
 
 
 ## Worked example: add a safe cache target and test

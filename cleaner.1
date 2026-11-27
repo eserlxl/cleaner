@@ -22,7 +22,9 @@ When selected targets exceed the risk ceiling, the risk totals are followed by
 and one \(lqHidden by risk: name, ...\(rq line.
 These targets are counted and named after name/path filters, without size analysis;
 they do not contribute to reclaimable bytes. Both lines are omitted when none are hidden.
-JSON and metrics are unchanged.
+Dry\-run JSON carries the same counts and names in its
+.B hidden_by_risk
+object; metrics are unchanged.
 When linux\-cleaner\-clean.timer is installed, a manual run then prints
 \(lqDaily timer: STATE risk=RISK env=PATH\(rq: the timer's is\-enabled state and the
 risk its ~/.config/linux\-cleaner/env sets (safe when unset; env=none without the file;
@@ -43,8 +45,11 @@ A trash cleanup that quarantined something then prints
 \(lqUndo: cleaner \-\-restore SESSION\(rq (not under
 .BR \-\-quiet ,
 and not in the saved report).
+.B \-\-dry\-run \-\-json
+includes neither report; a mutating
 .B \-\-json
-includes neither report.
+cleanup sends the text result report to stderr and prints the saved report JSON on stdout (see
+.BR \-\-json ).
 A non-dry-run cleanup also saves both reports, with a timestamp and
 without color codes, under the state directory (see
 .BR FILES ).
@@ -556,7 +561,11 @@ rejects
 .BR \-\-json ),
 the run cleans as usual, then prints on stdout exactly the object
 .B "cleaner \-\-report \-\-json"
-would print for the report this run saved, including after a skip gate,
+would print for the report this run saved, including after a report\-saving skip gate
+.RB ( \-\-min\-reclaim ,
+.BR \-\-max\-reclaim ,
+.BR \-\-min\-free ,
+nothing to clean),
 inline retention, or an interruption; exit codes are unchanged.
 Every other line the run would print on stdout (progress, the result block,
 retention output,
@@ -571,7 +580,11 @@ is skipped with a stderr note instead of prompting.
 without
 .B \-\-force
 still asks its summary confirmation on stderr; a run that saves no report
-(declined confirmation, refused before cleanup, unwritable state directory)
+(declined confirmation, refusal before cleanup, a
+.B \-\-min\-interval
+or
+.B \-\-skip\-if\-locked
+skip, or an unwritable state directory)
 prints nothing on stdout.
 With
 .BR \-\-doctor ,
