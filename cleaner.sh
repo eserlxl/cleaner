@@ -5049,6 +5049,9 @@ restore_quarantine() {
 
   local restore_dir=""
   resolve_quarantine_session_dir "$target" restore_dir
+  # Physical form, so the per-record confinement checks do not refuse a session
+  # reached through a symlinked ancestor of HOME (/home -> /var/home).
+  restore_dir=$(canonicalize_physical "$restore_dir") || exit 1
 
   # A kept session must keep its retention age (older-than reads this mtime).
   local session_mtime=""
@@ -9118,6 +9121,9 @@ for i in "${!parsed_names[@]}"; do
       (umask 077; mkdir -p "$quarantine_base")
       # mkdir -p can race with a swap of the base for a symlink.
       refuse_symlinked_quarantine "$quarantine_base" || exit 1
+      # Physical form: the root-side re-checks refuse any symlinked ancestor, and a
+      # HOME reached through one (/home -> /var/home) must not refuse every move.
+      quarantine_base=$(canonicalize_physical "$quarantine_base") || exit 1
       session_suffix=0
       while true; do
         if [[ "$session_suffix" -eq 0 ]]; then
