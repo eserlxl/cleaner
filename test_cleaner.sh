@@ -1239,6 +1239,11 @@ if ! run_test_case "List Sessions Refuses Non-Directory Quarantine Base" 1 "list
    || ! run_test_case "Purge Keep-Latest Refuses Non-Directory Quarantine Base" 1 "purge_latest_nondir_q.log" \
      --purge-sessions keep-latest:1 --force \
    || ! grep -qF "$non_dir_q_msg" "$TEST_ENV_DIR/purge_latest_nondir_q.log" \
+   || ! run_test_case "Trash Clean Refuses Non-Directory Quarantine Base" 1 "trash_nondir_q.log" \
+     --config "$TEST_ENV_DIR/test_cleaner.conf" --clean --trash --force \
+   || ! grep -qF "$non_dir_q_msg" "$TEST_ENV_DIR/trash_nondir_q.log" \
+   || grep -qF "mkdir:" "$TEST_ENV_DIR/trash_nondir_q.log" \
+   || [[ ! -f "$MOCK_HOME/.npm/_cacache/cache1.txt" ]] \
    || ! run_test_case "Inline Retention Refuses Non-Directory Quarantine Base" 1 "inline_nondir_q.log" \
      --config "$TEST_ENV_DIR/test_cleaner.conf" --clean --force --trash-keep-days 30 \
    || ! grep -qF "$non_dir_q_msg" "$TEST_ENV_DIR/inline_nondir_q.log" \
@@ -1251,10 +1256,10 @@ if ! run_test_case "List Sessions Refuses Non-Directory Quarantine Base" 1 "list
    || ! grep -qF "$non_dir_q_msg" "$TEST_ENV_DIR/hold_nondir_q.log" \
    || [[ ! -f "$non_dir_q_base" || "$(cat "$non_dir_q_base")" != "not-a-dir" ]]; then
   echo -e "${RED}FAIL: non-directory quarantine base was not refused consistently.${NC}"
-  cat "$TEST_ENV_DIR/list_nondir_q.log" "$TEST_ENV_DIR/purge_old_nondir_q.log" "$TEST_ENV_DIR/inline_nondir_q.log" 2>/dev/null || true
+  cat "$TEST_ENV_DIR/list_nondir_q.log" "$TEST_ENV_DIR/purge_old_nondir_q.log" "$TEST_ENV_DIR/trash_nondir_q.log" "$TEST_ENV_DIR/inline_nondir_q.log" 2>/dev/null || true
   exit 1
 fi
-echo -e "${GREEN}PASS: a regular file at the quarantine base is refused by list, purge, inline retention, restore, and hold.${NC}"
+echo -e "${GREEN}PASS: a regular file at the quarantine base is refused by list, purge, trash, inline retention, restore, and hold.${NC}"
 
 # 6b. Test Case: same-second trash runs allocate distinct, chronologically sortable sessions
 setup_mock_env
@@ -23617,48 +23622,83 @@ if [[ "$EUID" -ne 0 ]]; then
   echo -e "\n${BOLD}Test Case: Privileged Blocked Dot-Dot Target Resolves As Root${NC}"
   setup_mock_env
   bd_priv="$OUTSIDE_DIR/priv_dotdot_root"
+  bd_priv_loop="$OUTSIDE_DIR/priv_dotdot_loop"
+  bd_priv_reg="$OUTSIDE_DIR/priv_dotdot_reg"
   bd_canary="$OUTSIDE_DIR/priv_dotdot_canary"
   bd_prot="$OUTSIDE_DIR/priv_dotdot_prot"
-  mkdir -p "$bd_priv" "$bd_canary/sub" "$bd_prot/nested/sub"
+  mkdir -p "$bd_priv" "$bd_priv_loop" "$bd_priv_reg/keep" "$bd_canary/sub" "$bd_prot/nested/sub"
   printf 'keep-priv-root\n' > "$bd_priv/keep.txt"
   printf 'keep-canary\n' > "$bd_canary/secret.txt"
   printf 'keep-prot\n' > "$bd_prot/keep.txt"
+  printf 'regfile-data\n' > "$bd_priv_reg/regfile"
+  printf 'keep-reg-sibling\n' > "$bd_priv_reg/keep/canary.txt"
   ln -s "$bd_canary/sub" "$bd_priv/link"
   ln -s "$bd_prot/nested" "$bd_priv/to_prot"
-  chmod 000 "$bd_priv"
+  ln -s loop "$bd_priv_loop/loop"
+  bd_priv_dl="$OUTSIDE_DIR/priv_dotdot_dangling"
+  mkdir -p "$bd_priv_dl/keep"
+  printf 'keep-dangling-sibling\n' > "$bd_priv_dl/keep/canary.txt"
+  ln -s "$OUTSIDE_DIR/priv_dotdot_missing" "$bd_priv_dl/dlink"
+  chmod 000 "$bd_priv" "$bd_priv_loop" "$bd_priv_reg" "$bd_priv_dl"
   cat > "$TEST_ENV_DIR/priv_dotdot.conf" <<EOF
 protect|$bd_prot
 safe|Blocked Link DotDot|$bd_priv/link/..|Symlink followed by .. inside blocked dir|0||
 safe|Blocked Prot DotDot|$bd_priv/to_prot/sub/../..|Symlink followed by ../.. resolving to protected dir|0||
+safe|Blocked Loop Sub|$bd_priv_loop/loop/sub|Symlink loop inside blocked dir|0||
+safe|Blocked Regfile DotDot|$bd_priv_reg/regfile/../keep|Regular file followed by .. inside blocked dir|0||
+safe|Blocked Dangling DotDot|$bd_priv_dl/dlink/../keep|Dangling symlink followed by .. inside blocked dir|0||
 EOF
   bd_marker="$TEST_ENV_DIR/dotdot_unlocked"
   bd_log="$TEST_ENV_DIR/dotdot.sudo"
-  : > "$bd_log"
   cat > "$TEST_ENV_DIR/hook_dotdot.sh" <<EOF
 #!/usr/bin/env bash
-if [[ ! -f "$bd_marker" ]]; then
-  : > "$bd_marker"
-  chmod 700 "$bd_priv"
-fi
+case "\$*" in
+  *"$bd_priv"*) : > "$bd_marker"; chmod 700 "$bd_priv" ;;
+  *"$bd_priv_loop"*) : > "$bd_marker"; chmod 700 "$bd_priv_loop" ;;
+  *"$bd_priv_reg"*) : > "$bd_marker"; chmod 700 "$bd_priv_reg" ;;
+  *"$bd_priv_dl"*) : > "$bd_marker"; chmod 700 "$bd_priv_dl" ;;
+esac
 EOF
   chmod +x "$TEST_ENV_DIR/hook_dotdot.sh"
+  : > "$bd_log"
+  bd_json_ok=true
+  MOCK_SUDO_LOG="$bd_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_dotdot.sh" \
+    run_test_case "Privileged Blocked Dot-Dot Target Resolves As Root JSON" 0 "priv_dotdot_json.log" \
+      --config "$TEST_ENV_DIR/priv_dotdot.conf" --dry-run --json || bd_json_ok=false
+  chmod 000 "$bd_priv" "$bd_priv_loop" "$bd_priv_reg" "$bd_priv_dl" 2>/dev/null || true
+  rm -f "$bd_marker"
+  : > "$bd_log"
   bd_ok=true
   MOCK_SUDO_LOG="$bd_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_dotdot.sh" \
     run_test_case "Privileged Blocked Dot-Dot Target Resolves As Root" 0 "priv_dotdot.log" \
       --config "$TEST_ENV_DIR/priv_dotdot.conf" --clean --force || bd_ok=false
-  chmod 700 "$bd_priv" 2>/dev/null || true
-  if [[ "$bd_ok" != true ]] \
+  chmod 700 "$bd_priv" "$bd_priv_loop" "$bd_priv_reg" "$bd_priv_dl" 2>/dev/null || true
+  bd_json_check=true
+  python3 - "$TEST_ENV_DIR/priv_dotdot_json.log" <<'PY' || bd_json_check=false
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+by_name = {t["name"]: t for t in d["targets"]}
+for name in ("Blocked Loop Sub", "Blocked Regfile DotDot", "Blocked Dangling DotDot"):
+    t = by_name[name]
+    assert t["status"] == "skipped" and t["reason"] == "could not resolve target path as root", t
+PY
+  if [[ "$bd_json_ok" != true || "$bd_ok" != true || "$bd_json_check" != true ]] \
      || [[ ! -f "$bd_marker" ]] \
      || ! grep -qx 'keep-priv-root' "$bd_priv/keep.txt" \
      || ! grep -qx 'keep-canary' "$bd_canary/secret.txt" \
      || ! grep -qx 'keep-prot' "$bd_prot/keep.txt" \
+     || ! grep -qx 'keep-reg-sibling' "$bd_priv_reg/keep/canary.txt" \
+     || ! grep -qx 'keep-dangling-sibling' "$bd_priv_dl/keep/canary.txt" \
      || ! grep -qF "Refusing to delete symlink target" "$TEST_ENV_DIR/priv_dotdot.log" \
+     || ! grep -qF "Blocked Loop Sub: skipped: could not resolve target path as root." "$TEST_ENV_DIR/priv_dotdot.log" \
+     || ! grep -qF "Blocked Regfile DotDot: skipped: could not resolve target path as root." "$TEST_ENV_DIR/priv_dotdot.log" \
+     || ! grep -qF "Blocked Dangling DotDot: skipped: could not resolve target path as root." "$TEST_ENV_DIR/priv_dotdot.log" \
      || grep -qE '^rm ' "$bd_log"; then
-    echo -e "${RED}FAIL: privileged blocked '..' target bypassed root resolution or deleted the blocked parent/protected dir.${NC}"
-    cat "$TEST_ENV_DIR/priv_dotdot.log" "$bd_log" 2>/dev/null || true
+    echo -e "${RED}FAIL: privileged blocked '..' target bypassed root resolution or deleted the blocked parent/protected/sibling dir.${NC}"
+    cat "$TEST_ENV_DIR/priv_dotdot_json.log" "$TEST_ENV_DIR/priv_dotdot.log" "$bd_log" 2>/dev/null || true
     exit 1
   fi
-  echo -e "${GREEN}PASS: privileged blocked '..' targets resolve as root, refuse symlink probes, and re-run safety gates.${NC}"
+  echo -e "${GREEN}PASS: privileged blocked '..' targets resolve as root, refuse symlink probes and non-descendable paths, and re-run safety gates.${NC}"
 fi
 
 if [[ "$EUID" -ne 0 ]]; then
@@ -28666,6 +28706,87 @@ PY
   exit 1
 fi
 echo -e "${GREEN}PASS: session health counts symlinked and symlink-traversing payload paths across all health surfaces.${NC}"
+
+# A session whose quarantine.meta is a directory or symlink (dangling or to a
+# regular file) must count as corrupted across all health surfaces instead of
+# looking absent/healthy while --restore fails.
+echo -e "\n${BOLD}Test Case: Session Health Counts Directory And Symlinked quarantine.meta${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$MOCK_HOME" "$OUTSIDE_DIR" <<'PY'; then
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+cleaner = sys.argv[1]
+home = Path(sys.argv[2])
+outside = Path(sys.argv[3])
+q_base = home / ".cache" / "linux-cleaner" / "quarantine"
+cfg_dir = home / ".config" / "linux-cleaner"
+cfg_dir.mkdir(parents=True, exist_ok=True)
+cfg = cfg_dir / "cleaner.conf"
+dummy = home / "dummy_meta_health"
+dummy.mkdir(exist_ok=True)
+cfg.write_text(f"safe|Dummy|{dummy}|dummy desc|0||\n", encoding="utf-8")
+
+env = {"HOME": str(home), "PATH": os.environ["PATH"], "NO_COLOR": "1"}
+
+def run(*args):
+    return subprocess.run([cleaner, *args], env=env,
+                          capture_output=True, text=True, check=False, timeout=30)
+
+# 1. quarantine.meta is a directory
+s_dir = q_base / "20260101-000002-1"
+(s_dir / "quarantine.meta").mkdir(parents=True)
+
+# 2. quarantine.meta is a dangling symlink
+s_dang = q_base / "20260101-000002-2"
+s_dang.mkdir(parents=True)
+(s_dang / "quarantine.meta").symlink_to(outside / "no_such_meta")
+
+# 3. quarantine.meta is a symlink to an existing regular file
+ext_meta = outside / "real_meta_file"
+ext_meta.write_text("# empty\n", encoding="utf-8")
+s_sym = q_base / "20260101-000002-3"
+s_sym.mkdir(parents=True)
+(s_sym / "quarantine.meta").symlink_to(ext_meta)
+
+sessions = ["20260101-000002-1", "20260101-000002-2", "20260101-000002-3"]
+
+r = run("--list-sessions")
+assert r.returncode == 0, r
+assert r.stdout.count("Corrupted: 1 problem record(s)") == 3, r.stdout
+
+r = run("--list-sessions", "--json")
+assert r.returncode == 0, r
+lj = json.loads(r.stdout)
+assert lj["corrupted_count"] == 3, lj
+by_ts = {s["timestamp"]: s for s in lj["sessions"]}
+for ts in sessions:
+    assert by_ts[ts]["healthy"] is False and by_ts[ts]["problem_record_count"] == 1, by_ts[ts]
+
+r = run("--purge-sessions", "all", "--dry-run", "--json")
+assert r.returncode == 0, r
+pj = json.loads(r.stdout)
+assert pj["corrupted_count"] == 3, pj
+p_by_ts = {s["timestamp"]: s for s in pj["sessions"]}
+for ts in sessions:
+    assert p_by_ts[ts]["healthy"] is False and p_by_ts[ts]["problem_record_count"] == 1, p_by_ts[ts]
+
+r = run("--doctor", "--strict", "--json", "--config", str(cfg))
+assert r.returncode == 1, r
+dj = json.loads(r.stdout)
+assert dj["quarantine"]["corrupted_count"] == 3, dj["quarantine"]
+
+for ts in ("20260101-000002-1", "20260101-000002-2"):
+    rr = run("--restore", ts, "--force")
+    assert rr.returncode == 1 and "Metadata file 'quarantine.meta' not found" in rr.stderr, (ts, rr)
+PY
+  echo -e "${RED}FAIL: Session Health Counts Directory And Symlinked quarantine.meta checks failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: session health counts directory and symlinked quarantine.meta across all health surfaces.${NC}"
 
 
 

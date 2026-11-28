@@ -4117,7 +4117,8 @@ aged_staging_unretirable() {
 }
 
 # Count the recoverability defects of one quarantine session, read-only and
-# without sudo, using the same record rules as --restore: unreadable metadata,
+# without sudo, using the same record rules as --restore: symlinked,
+# non-regular, or unreadable metadata,
 # missing or record-less metadata while the session still holds payload (unless
 # another process holds cleaner.lock and may still be writing its first record),
 # records validate_restore_record rejects or of unknown type, source paths that
@@ -4135,6 +4136,10 @@ quarantine_session_problem_count() {
   local type rel_path original_path use_sudo uid gid src clean_orig count=0 active=0
   local RESTORE_RECORD_ERROR="" RESTORE_ANCESTOR_CONFLICT="" RESTORE_SRC_CONFLICT=""
   if ! canon_session=$(canonicalize_physical "$session" 2>/dev/null); then
+    printf '1\n'
+    return 0
+  fi
+  if [[ -L "$meta" || ( -e "$meta" && ! -f "$meta" ) ]]; then
     printf '1\n'
     return 0
   fi
@@ -5049,7 +5054,8 @@ quarantine_new_dest_safe() {
 # Canonicalize a target whose unprivileged lookup was blocked, in one root call.
 # Prints the resolved path and returns 0 when the target exists as root, or 2
 # when it does not exist; returns 3 if PROBE itself is a symlink; returns 1 on
-# resolution error or a line feed in the resolved path.
+# resolution error, stepping past a non-directory or dangling symlink, or a
+# line feed in the resolved path.
 canonicalize_physical_privileged() {
   local target="$1" probe="$2" out="" rc=0 script=""
   if [[ "$target" != /* ]]; then
@@ -5062,8 +5068,22 @@ canonicalize_physical_privileged() {
   # shellcheck disable=SC2016
   {
     script='target=$1; probe=$2; if [[ -L "$probe" ]]; then exit 3; fi; printf -v nl "\n"; '
-    script+='resolved=$(realpath -m -- "$target" 2>/dev/null && printf ".") || exit 1; '
+    script+='IFS=/ read -r -a parts <<< "$target"; resolved="/"; cannot_descend=false; '
+    script+='for comp in "${parts[@]}"; do [[ -z "$comp" ]] && continue; '
+    script+='[[ "$cannot_descend" == true ]] && exit 1; [[ "$comp" == "." ]] && continue; '
+    script+='if [[ "$comp" == ".." ]]; then '
+    script+='if [[ -e "$resolved" || -L "$resolved" ]]; then '
+    script+='resolved=$(realpath -- "$resolved" 2>/dev/null && printf ".") || exit 1; '
     script+='resolved=${resolved%.}; resolved=${resolved%"$nl"}; '
+    script+='[[ "$resolved" == /* && "$resolved" != *"$nl"* && -d "$resolved" ]] || exit 1; fi; '
+    script+='resolved=$(dirname -- "$resolved") || exit 1; '
+    script+='else if [[ "$resolved" == "/" ]]; then next="/$comp"; else next="$resolved/$comp"; fi; '
+    script+='if [[ -e "$next" || -L "$next" ]]; then '
+    script+='resolved=$(realpath -- "$next" 2>/dev/null && printf ".") || exit 1; '
+    script+='resolved=${resolved%.}; resolved=${resolved%"$nl"}; '
+    script+='[[ "$resolved" == /* && "$resolved" != *"$nl"* ]] || exit 1; '
+    script+='[[ -d "$resolved" ]] || cannot_descend=true; '
+    script+='else resolved="$next"; fi; fi; done; '
     script+='[[ "$resolved" == /* && "$resolved" != *"$nl"* ]] || exit 1; printf "%s." "$resolved"; '
     script+='[[ -e "$target" ]] && exit 0; exit 2'
   }
@@ -5247,7 +5267,9 @@ move_has_room() {
 quarantine_has_room() {
   local target="$1" use_sudo="$2" bytes="$3" base
   base="$HOME/.cache/linux-cleaner/quarantine"
+  refuse_symlinked_quarantine "$base" || exit 1
   (umask 077; mkdir -p "$base") || return 0
+  refuse_symlinked_quarantine "$base" || exit 1
   move_has_room "$target" "$use_sudo" "$base" false "$bytes"
 }
 
