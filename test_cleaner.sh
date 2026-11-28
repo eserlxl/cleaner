@@ -12397,6 +12397,33 @@ if ! grep -qx 'precious' "$MOCK_HOME/slash_notes.txt" 2>/dev/null \
 fi
 echo -e "${GREEN}PASS: a full record with a trailing slash refuses an existing file as a conflict.${NC}"
 
+# The root ancestor probe fails closed: a probe that cannot run (no process slot,
+# interrupted) must refuse the privileged step, not read as "no conflict".
+echo -e "\n${BOLD}Test Case: Ancestor Probe Failure Fails Closed${NC}"
+setup_mock_env
+pf_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-04-01_00-00-00"
+pf_dest="$OUTSIDE_DIR/probe_fail_full"
+mkdir -p "$pf_session/0_P" "$TEST_ENV_DIR/probefail_bin"
+printf 'payload\n' > "$pf_session/0_P/f"
+printf 'full|0_P|%s|true|%s|%s\n' "$pf_dest" "$(id -u)" "$(id -g)" > "$pf_session/quarantine.meta"
+cat > "$TEST_ENV_DIR/probefail_bin/sudo" <<'PROBEFAIL_SUDO'
+#!/usr/bin/env bash
+# Fail only restore_ancestor_conflict's root walk; every other call goes through.
+if [[ "${1:-}" == bash && "${3:-}" == *'printf "%s" "$cur"'* ]]; then
+  exit 126
+fi
+exec "$TEST_ENV_DIR/bin/sudo" "$@"
+PROBEFAIL_SUDO
+chmod +x "$TEST_ENV_DIR/probefail_bin/sudo"
+pf_out=$(PATH="$TEST_ENV_DIR/probefail_bin:$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --restore 2020-04-01_00-00-00 </dev/null 2>&1) || true
+if [[ -e "$pf_dest" ]] || [[ ! -f "$pf_session/0_P/f" ]] \
+   || ! grep -q 'Conflict detected' <<< "$pf_out"; then
+  echo -e "${RED}FAIL: a failed root ancestor probe let a privileged restore proceed.${NC}"
+  printf '%s\n' "$pf_out"
+  exit 1
+fi
+echo -e "${GREEN}PASS: a failed root ancestor probe refuses the privileged restore and keeps the payload.${NC}"
+
 # Restore creates private directories even when sudo resets its command's umask.
 for restore_route in Direct Sudo; do
   setup_mock_env

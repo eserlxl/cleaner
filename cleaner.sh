@@ -4602,7 +4602,7 @@ restore_ancestor_conflict() {
     # One root process walks the whole chain: privileged restores and quarantine
     # moves re-check it before every file, and a sudo call per level is slow.
     # shellcheck disable=SC2016
-    RESTORE_ANCESTOR_CONFLICT=$(with_sudo true bash -c '
+    if ! RESTORE_ANCESTOR_CONFLICT=$(with_sudo true bash -c '
       cur=$1
       while [[ "$cur" == /?* ]]; do
         cur=${cur%/*}
@@ -4611,7 +4611,11 @@ restore_ancestor_conflict() {
           printf "%s" "$cur"
           break
         fi
-      done' _ "$cur") || true
+      done' _ "$cur"); then
+      # A probe that could not run proves nothing: fail closed, naming the path.
+      RESTORE_ANCESTOR_CONFLICT="$cur"
+      return 0
+    fi
     [[ -n "$RESTORE_ANCESTOR_CONFLICT" ]]
     return
   fi
