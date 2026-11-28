@@ -3922,6 +3922,12 @@ else
   echo -e "${RED}FAIL: cleaner.1 .TH version '$man_th_version' != --version '$tool_version'.${NC}"
   exit 1
 fi
+if ! LC_ALL=C grep -qE '^(<<<<<<< |=======$|>>>>>>> )' "$SCRIPT_DIR/CHANGELOG.md"; then
+  echo -e "${GREEN}PASS: CHANGELOG.md carries no merge-conflict markers.${NC}"
+else
+  echo -e "${RED}FAIL: CHANGELOG.md contains merge-conflict marker lines.${NC}"
+  exit 1
+fi
 
 # Count the '- ' entries stranded under CHANGELOG's [Unreleased] heading. A release cut
 # while this is non-zero silently drops them: release.yml builds its notes by extracting
@@ -8025,8 +8031,13 @@ with tempfile.TemporaryDirectory(prefix="purge-preview-", dir=sys.argv[2]) as di
         if selector == "max-size:budget":
             budget = sum(int(subprocess.check_output(["du", "-sb", str(s)]).split()[0]) for s in sessions[2:])
             selector = f"max-size:{budget}"
-        expected_rows = [f"  {names[i]}  size=" + subprocess.check_output(
-            ["du", "-sh", str(sessions[i])], text=True).split()[0] for i in selected]
+        expected_rows = [
+            f"  {names[i]}  size="
+            + subprocess.check_output(["du", "-sh", str(sessions[i])], text=True).split()[0]
+            + "  date="
+            + subprocess.check_output(["stat", "-c", "%y", str(sessions[i])], text=True).split(".")[0]
+            for i in selected
+        ]
         log = home / "operations.log"
         log.write_text("existing log\n")
         report = home / "state/linux-cleaner/last-report.txt"
@@ -8253,6 +8264,34 @@ assert r_one_bad.returncode == 0 and r_one_bad.stderr == "", r_one_bad
 d_bad = json.loads(r_one_bad.stdout)
 assert d_bad["corrupted_count"] == 1 and d_bad["sessions"][0]["problem_record_count"] == 2 and d_bad["sessions"][0]["healthy"] is False, d_bad
 
+# Human --purge-sessions --dry-run and interactive confirmation headers match --list-sessions (date= and corrupted tag).
+def hdr_for(session_dir, corrupted):
+    sz = subprocess.check_output(["du", "-sh", str(session_dir)], text=True).split()[0]
+    md = subprocess.check_output(["stat", "-c", "%y", str(session_dir)], text=True).split(".")[0]
+    return f"  {session_dir.name}  size={sz}  date={md}" + ("  corrupted" if corrupted else "")
+
+r_int_txt = run_int(["--purge-sessions", "all", "--dry-run"])
+assert r_int_txt.returncode == 0 and r_int_txt.stderr == "", r_int_txt
+txt_headers = [ln for ln in r_int_txt.stdout.splitlines() if ln.startswith("  2026-02-")]
+assert txt_headers == [
+    hdr_for(int_ok, False),
+    hdr_for(int_bad, True),
+    hdr_for(int_inflight, True),
+], (txt_headers, r_int_txt.stdout)
+
+r_int_confirm = subprocess.run(
+    ["bash", cleaner, "--purge-sessions", "2026-02-02_00-00-00"],
+    env=env | {"HOME": str(int_home), "NO_COLOR": "1"},
+    input="n\n",
+    capture_output=True,
+    text=True,
+    timeout=20,
+)
+assert r_int_confirm.returncode == 0 and r_int_confirm.stderr == "", r_int_confirm
+assert "=== Purge Quarantine Sessions ===" in r_int_confirm.stdout, r_int_confirm.stdout
+assert hdr_for(int_bad, True) in r_int_confirm.stdout.splitlines(), r_int_confirm.stdout
+assert int_bad.exists(), "declined purge deleted session"
+
 # While another process holds cleaner.lock, the record-less in-flight session is not flagged corrupted.
 int_lock = int_home / ".cache/linux-cleaner/cleaner.lock"
 int_lock.write_text("", encoding="utf-8")
@@ -8266,14 +8305,33 @@ with int_lock.open("r+") as lk:
     assert dl_by_ts["2026-02-01_00-00-00"]["problem_record_count"] == 0 and dl_by_ts["2026-02-01_00-00-00"]["healthy"] is True, dl_by_ts
     assert dl_by_ts["2026-02-02_00-00-00"]["problem_record_count"] == 2 and dl_by_ts["2026-02-02_00-00-00"]["healthy"] is False, dl_by_ts
     assert dl_by_ts["2026-02-04_00-00-00"]["problem_record_count"] == 0 and dl_by_ts["2026-02-04_00-00-00"]["healthy"] is True, dl_by_ts
+    r_locked_txt = run_int(["--purge-sessions", "all", "--dry-run"])
+    assert r_locked_txt.returncode == 0 and r_locked_txt.stderr == "", r_locked_txt
+    locked_headers = [ln for ln in r_locked_txt.stdout.splitlines() if ln.startswith("  2026-02-")]
+    assert locked_headers == [
+        hdr_for(int_ok, False),
+        hdr_for(int_bad, True),
+        hdr_for(int_inflight, False),
+    ], (locked_headers, r_locked_txt.stdout)
 
-# Unreadable metadata fails closed BEFORE stdout JSON emission; mutating JSON combinations reject.
+# Unreadable metadata fails closed BEFORE stdout JSON emission with a single clean Error line; mutating JSON combinations reject.
 if os.geteuid() != 0:
     meta2 = s2 / "quarantine.meta"
     meta2.chmod(0)
     try:
-        r_unr = run_p(["--purge-sessions", "2026-01-02_00-00-00", "--dry-run", "--json"])
-        assert r_unr.returncode == 1 and r_unr.stdout == "" and r_unr.stderr, r_unr
+        for unr_args, expect_empty_stdout in (
+            (["--purge-sessions", "2026-01-02_00-00-00", "--dry-run", "--json"], True),
+            (["--purge-sessions", "2026-01-02_00-00-00", "--dry-run"], False),
+            (["--list-sessions", "--json"], True),
+            (["--list-sessions"], False),
+        ):
+            r_unr = run_p(unr_args)
+            assert r_unr.returncode == 1, (unr_args, r_unr)
+            if expect_empty_stdout:
+                assert r_unr.stdout == "", (unr_args, r_unr)
+            err_lines = r_unr.stderr.splitlines()
+            assert len(err_lines) == 1 and "Error: Failed to read quarantine metadata" in err_lines[0], (unr_args, r_unr)
+            assert "Permission denied" not in r_unr.stderr, (unr_args, r_unr)
     finally:
         meta2.chmod(0o644)
 
@@ -10826,6 +10884,20 @@ roll_refused "9.9.11 2026-01-02" "link found in"
 write_roll_fixture $'- An entry.\n'
 sed -i 's/^## \[Unreleased\]$/## Unreleased/' "$rn_roll"
 roll_refused "9.9.11 2026-01-02" "has no entries to roll"
+# Merge-conflict marker lines must be refused cleanly by both roll and extract without touching CHANGELOG.
+for rn_marker in "<<<<<<< HEAD" "=======" ">>>>>>> topic"; do
+  write_roll_fixture $'- An entry.\n'"${rn_marker}"$'\n'
+  roll_refused "9.9.11 2026-01-02" "merge-conflict markers"
+  rn_cm_ec=0
+  CHANGELOG="$rn_roll" "$rn_sh" extract 1.0.0 > "$TEST_ENV_DIR/extract_cm.out" 2> "$TEST_ENV_DIR/extract_cm.err" || rn_cm_ec=$?
+  if [[ $rn_cm_ec -ne 1 ]] || [[ -s "$TEST_ENV_DIR/extract_cm.out" ]] \
+     || ! grep -qF "Error:" "$TEST_ENV_DIR/extract_cm.err" \
+     || ! grep -qF "merge-conflict markers" "$TEST_ENV_DIR/extract_cm.err"; then
+    echo -e "${RED}FAIL: release-notes.sh extract did not refuse conflict marker '$rn_marker' cleanly (ec=$rn_cm_ec).${NC}"
+    cat "$TEST_ENV_DIR/extract_cm.out" "$TEST_ENV_DIR/extract_cm.err"
+    exit 1
+  fi
+done
 write_roll_fixture $'- An entry.\n'
 rn_nofile_ec=0
 CHANGELOG="$TEST_ENV_DIR/no-such-changelog.md" "$rn_sh" roll 9.9.11 2026-01-02 > "$TEST_ENV_DIR/roll_nofile.log" 2>&1 || rn_nofile_ec=$?
@@ -10891,15 +10963,30 @@ if locale -a 2>/dev/null | grep -qiE '^tr_TR\.utf-?8$'; then
     exit 1
   fi
 fi
-# A failed duplicate check (unreadable changelog) must stop, never continue to the write.
+# An unreadable changelog (mode 0000) must fail cleanly with Error and exit 1 (no raw awk/grep Permission denied).
 if [[ "$EUID" -ne 0 ]]; then
   chmod 000 "$rn_roll"
   rn_unreadable_ec=0
-  CHANGELOG="$rn_roll" "$rn_sh" roll 9.9.12 2026-01-03 > "$TEST_ENV_DIR/roll_unreadable.log" 2>&1 || rn_unreadable_ec=$?
+  CHANGELOG="$rn_roll" "$rn_sh" roll 9.9.12 2026-01-03 > "$TEST_ENV_DIR/roll_unreadable.out" 2> "$TEST_ENV_DIR/roll_unreadable.err" || rn_unreadable_ec=$?
+  rn_ext_unreadable_ec=0
+  CHANGELOG="$rn_roll" "$rn_sh" extract 1.0.0 > "$TEST_ENV_DIR/extract_unreadable.out" 2> "$TEST_ENV_DIR/extract_unreadable.err" || rn_ext_unreadable_ec=$?
   chmod 0644 "$rn_roll"
-  if [[ $rn_unreadable_ec -eq 0 ]] || ! grep -qF "could not check" "$TEST_ENV_DIR/roll_unreadable.log"; then
-    echo -e "${RED}FAIL: release-notes.sh roll continued after its duplicate check failed (ec=$rn_unreadable_ec).${NC}"
-    cat "$TEST_ENV_DIR/roll_unreadable.log"
+  if [[ $rn_unreadable_ec -ne 1 ]] || [[ -s "$TEST_ENV_DIR/roll_unreadable.out" ]] \
+     || ! grep -qF "Error:" "$TEST_ENV_DIR/roll_unreadable.err" \
+     || ! grep -qF "not readable" "$TEST_ENV_DIR/roll_unreadable.err" \
+     || grep -qi "Permission denied" "$TEST_ENV_DIR/roll_unreadable.err" \
+     || [[ "$(wc -l < "$TEST_ENV_DIR/roll_unreadable.err")" -ne 1 ]]; then
+    echo -e "${RED}FAIL: release-notes.sh roll did not fail cleanly on unreadable changelog (ec=$rn_unreadable_ec).${NC}"
+    cat "$TEST_ENV_DIR/roll_unreadable.out" "$TEST_ENV_DIR/roll_unreadable.err"
+    exit 1
+  fi
+  if [[ $rn_ext_unreadable_ec -ne 1 ]] || [[ -s "$TEST_ENV_DIR/extract_unreadable.out" ]] \
+     || ! grep -qF "Error:" "$TEST_ENV_DIR/extract_unreadable.err" \
+     || ! grep -qF "not readable" "$TEST_ENV_DIR/extract_unreadable.err" \
+     || grep -qi "Permission denied" "$TEST_ENV_DIR/extract_unreadable.err" \
+     || [[ "$(wc -l < "$TEST_ENV_DIR/extract_unreadable.err")" -ne 1 ]]; then
+    echo -e "${RED}FAIL: release-notes.sh extract did not fail cleanly on unreadable changelog (ec=$rn_ext_unreadable_ec).${NC}"
+    cat "$TEST_ENV_DIR/extract_unreadable.out" "$TEST_ENV_DIR/extract_unreadable.err"
     exit 1
   fi
 fi
@@ -26547,6 +26634,30 @@ with tempfile.TemporaryDirectory() as td:
     d_inv = json.loads(r_inv.stdout.decode("utf-8"))
     assert d_inv["daily_timer_plan"]["problems"] == ["min-reclaim exceeds max-reclaim"], d_inv
 
+    # 3c. LINUX_CLEANER_LOG is validated with the same expansion, canonicalization, and HOME confinement as log_operation.
+    outside_link = root / "outside-log-link"
+    outside_link.symlink_to("/tmp/outside-cleaner.log")
+    for bad_log in (
+        "/var/log/cleaner.log",
+        "$HOME/absent/../ops.log",
+        str(outside_link),
+        "../outside.log",
+    ):
+        env_path.write_text(f"LINUX_CLEANER_LOG={bad_log}\n", encoding="utf-8")
+        r_blog_txt = run_doc("--strict")
+        assert r_blog_txt.returncode == 1, (bad_log, r_blog_txt)
+        assert "; invalid log" in r_blog_txt.stdout.decode("utf-8"), (bad_log, r_blog_txt)
+        r_blog_json = run_doc("--json", "--strict")
+        assert r_blog_json.returncode == 1, (bad_log, r_blog_json)
+        d_blog = json.loads(r_blog_json.stdout.decode("utf-8"))
+        assert d_blog["daily_timer_plan"]["problems"] == ["invalid log"], (bad_log, d_blog)
+    for good_log in ("~/.cache/linux-cleaner/ops.log", "ops.log"):
+        env_path.write_text(f"LINUX_CLEANER_LOG={good_log}\n", encoding="utf-8")
+        r_glog = run_doc("--json", "--strict")
+        assert r_glog.returncode == 0, (good_log, r_glog)
+        d_glog = json.loads(r_glog.stdout.decode("utf-8"))
+        assert d_glog["daily_timer_plan"]["problems"] == [], (good_log, d_glog)
+
     # 4. Non-ASCII Arabic-Indic digits under tr_TR.UTF-8 fail integer and size checks.
     if has_tr_locale:
         env_path.write_bytes(
@@ -26556,7 +26667,7 @@ with tempfile.TemporaryDirectory() as td:
             b"LINUX_CLEANER_ACTION_TIMEOUT=\xd9\xa1\n"
             b"LINUX_CLEANER_MAX_DURATION=\xd9\xa1\n"
             b"LINUX_CLEANER_LOCK_WAIT=\xd9\xa1\n"
-            b"LINUX_CLEANER_LOG=/tmp/ops.log\n"
+            b"LINUX_CLEANER_LOG=$HOME/ops.log\n"
             b"LINUX_CLEANER_LOG_MAX_SIZE=\xd9\xa1M\n"
         )
         r_tr = run_doc("--json", locale="tr_TR.UTF-8")
@@ -27561,19 +27672,21 @@ with tempfile.TemporaryDirectory() as td:
     }
     assert set(d_warn["monitor_env"]["problems"]) == expected_warn, d_warn
 
-    # 4. Missing config + min-free-path without min-free.
+    # 4. Missing config + min-free-path without min-free + invalid log.
     mon_path.write_text(
         "LINUX_CLEANER_CONFIG=missing.conf\n"
-        "LINUX_CLEANER_MIN_FREE_PATH=/tmp\n",
+        "LINUX_CLEANER_MIN_FREE_PATH=/tmp\n"
+        "LINUX_CLEANER_LOG=/var/log/cleaner.log\n",
         encoding="utf-8",
     )
-    r_cfg_missing = run_doc("--json")
-    assert r_cfg_missing.returncode == 0, r_cfg_missing.stderr
+    r_cfg_missing = run_doc("--json", "--strict")
+    assert r_cfg_missing.returncode == 1, r_cfg_missing.stderr
     d_cfg_missing = json.loads(r_cfg_missing.stdout)
     assert d_cfg_missing["monitor_env"]["status"] == "warn", d_cfg_missing
     assert set(d_cfg_missing["monitor_env"]["problems"]) == {
         "config not readable",
         "min-free-path without min-free",
+        "invalid log",
     }, d_cfg_missing
 
     # 5. Combined ONLY_PATH conflicts + invalid setting keep status=conflict & legacy WARN lines.

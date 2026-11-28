@@ -1183,6 +1183,8 @@ when LINUX_CLEANER_LOCK_WAIT is not an integer from 0 to 2147483647;
 when LINUX_CLEANER_LOCK_WAIT is a positive integer and flock(1) is not found on PATH
 (this and the timeout check apply to the clean timer env only: the monitor unit runs
 a dry run, which needs neither tool);
+.B "; invalid log"
+when LINUX_CLEANER_LOG fails safe placeholder expansion, cannot be physically canonicalized, or resolves outside HOME;
 .B "; log-max-size without log"
 when LINUX_CLEANER_LOG_MAX_SIZE is set without LINUX_CLEANER_LOG;
 .B "; invalid log-max-size"
@@ -1199,7 +1201,7 @@ when any boolean LINUX_CLEANER_* mirror has a non\-empty value outside
 0, false, FALSE, no, NO, 1, true, TRUE, yes, or YES (after trimming surrounding
 whitespace and one matching outer quote pair); metrics file keys are recognized
 without probing paths on disk.
-Relative LINUX_CLEANER_CONFIG and LINUX_CLEANER_EXCLUDE_FROM paths are checked under HOME, where the user service starts.
+Relative LINUX_CLEANER_CONFIG, LINUX_CLEANER_EXCLUDE_FROM, and LINUX_CLEANER_LOG paths are checked under HOME, where the user service starts.
 Values are trimmed of surrounding whitespace, as systemd does.
 An env file that exists but cannot be read prints
 .B "WARN: daily timer plan: env file not readable (path)"
@@ -2184,7 +2186,7 @@ skipped only when
 .B \-\-force
 is given. An explicit
 .B \-\-dry\-run
-prints selected session names and sizes under a \(lqWould purge\(rq heading,
+prints selected session names, sizes, dates, and corruption status under a \(lqWould purge\(rq heading,
 including notes for held sessions skipped by bulk selectors, and exits 0 without
 confirmation, deletion, a lock, or log/report writes, even with inherited
 .BR LINUX_CLEANER_FORCE .

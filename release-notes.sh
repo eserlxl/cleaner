@@ -21,6 +21,27 @@ usage() {
   echo "Usage: $(basename "$0") extract <version> | roll <version> [<YYYY-MM-DD>]" >&2
 }
 
+check_changelog_file() {
+  if [[ ! -f "$CHANGELOG" ]]; then
+    echo "Error: changelog not found at '$CHANGELOG'." >&2
+    exit 1
+  fi
+  if [[ ! -r "$CHANGELOG" ]]; then
+    echo "Error: changelog at '$CHANGELOG' is not readable." >&2
+    exit 1
+  fi
+  # Refuse unresolved git merge-conflict markers before extracting or rewriting.
+  local conflict_rc=0
+  LC_ALL=C grep -qE '^(<<<<<<< |=======$|>>>>>>> )' "$CHANGELOG" 2>/dev/null || conflict_rc=$?
+  if [[ "$conflict_rc" -eq 0 ]]; then
+    echo "Error: '$CHANGELOG' contains merge-conflict markers." >&2
+    exit 1
+  elif [[ "$conflict_rc" -ne 1 ]]; then
+    echo "Error: could not read '$CHANGELOG'." >&2
+    exit 1
+  fi
+}
+
 # Print the changelog block for <version>. The block ends at the next '## [' heading,
 # at the trailing link-definition footer ('[1.0.0]: https://...'), or at EOF. The footer
 # stop is not cosmetic: a link definition does not start with '## [', so an extractor
@@ -28,10 +49,7 @@ usage() {
 extract() {
   local version="$1"
 
-  if [[ ! -f "$CHANGELOG" ]]; then
-    echo "Error: changelog not found at '$CHANGELOG'." >&2
-    exit 1
-  fi
+  check_changelog_file
 
   local notes
   notes=$(awk -v ver="$version" '
@@ -72,10 +90,7 @@ roll() {
     echo "Error: date '$date' is not YYYY-MM-DD." >&2
     exit 1
   fi
-  if [[ ! -f "$CHANGELOG" ]]; then
-    echo "Error: changelog not found at '$CHANGELOG'." >&2
-    exit 1
-  fi
+  check_changelog_file
   # Only grep's "no match" (1) may continue; 2 means the check itself failed.
   local dup_rc=0
   grep -q "^## \[${version//./\\.}\]" "$CHANGELOG" || dup_rc=$?

@@ -4022,7 +4022,7 @@ quarantine_unrecorded_entry_count() {
   local session="$1" meta="$1/quarantine.meta" records="" entry mtype rel top_rel count=0
   local -A ref_seen=()
   if [[ ! -L "$meta" && -f "$meta" ]]; then
-    if ! records=$(cat -- "$meta" && printf '.'); then
+    if [[ ! -r "$meta" ]] || ! records=$(cat -- "$meta" 2>/dev/null && printf '.'); then
       echo "Error: Failed to read quarantine metadata '$meta'." >&2
       return 1
     fi
@@ -4719,12 +4719,17 @@ purge_quarantine_sessions() {
   if [[ "$DRY_RUN_EXPLICIT" != true ]]; then
     echo "${BOLD}${BLUE}=== Purge Quarantine Sessions ===${NC}"
   fi
-  local ts size
+  local ts size mdate problems corrupted
+  cleaner_lock_held_by_other || true
   for d in "${targets[@]}"; do
     ts=$(basename "$d")
     size=$({ du -sh "$d" 2>/dev/null || true; } | awk '{print $1}')
-    echo "  ${ts}  size=${size:-?}"
-    print_session_contents "$d" || return 1
+    mdate=$(stat -c '%y' "$d" 2>/dev/null | cut -d'.' -f1)
+    problems=$(quarantine_session_problem_count "$d")
+    corrupted=""
+    (( problems == 0 )) || corrupted="  corrupted"
+    echo "  ${ts}  size=${size:-?}  date=${mdate:-?}${corrupted}"
+    print_session_contents "$d" "$problems" || return 1
   done
 
   [[ "$DRY_RUN_EXPLICIT" != true ]] || return 0
@@ -8506,6 +8511,20 @@ _collect_scheduler_env_problems() {
       _out_problems+=("invalid lock-wait")
     elif [[ "$_flock_avail" != true && -n "${_lock_wait#"${_lock_wait%%[!0]*}"}" ]]; then
       _out_problems+=("lock-wait requires flock")
+    fi
+  fi
+  if [[ -n "$_log" ]]; then
+    local _log_exp="" _log_resolved="" _home_resolved=""
+    if ! expand_path_safe "$_log" _log_exp; then
+      _out_problems+=("invalid log")
+    else
+      # The user service starts in HOME, so a relative log path resolves there.
+      [[ "$_log_exp" == /* ]] || _log_exp="$_cfg_base/$_log_exp"
+      if ! _log_resolved=$(canonicalize_physical "$_log_exp") \
+         || ! _home_resolved=$(canonicalize_physical "$_cfg_base") \
+         || { [[ "$_log_resolved" != "$_home_resolved" && "$_log_resolved" != "$_home_resolved"/* ]]; }; then
+        _out_problems+=("invalid log")
+      fi
     fi
   fi
   if [[ -n "$_log_max_size" ]]; then
