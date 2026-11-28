@@ -4655,11 +4655,123 @@ restore_source_conflict() {
   return 1
 }
 
+# True when PATH has no symlinked or non-directory ancestor and is not itself a
+# symlink, verified as root when USE_SUDO is true.
+_restore_cleanup_path_safe() {
+  local use_sudo="$1" clean_path="" RESTORE_ANCESTOR_CONFLICT=""
+  strip_trailing_slashes_to clean_path "$2"
+  [[ -n "$clean_path" ]] || return 1
+  ! restore_ancestor_conflict "$use_sudo" "$clean_path" && ! with_sudo "$use_sudo" test -L "$clean_path"
+}
+
+# Verify every ancestor of DIR and create missing components one by one with
+# umask 077 and mkdir -- (no mkdir -p), refusing any symlink or non-directory
+# component. Returns 0 on success (setting RESTORE_MKDIR_CREATED=true iff DIR
+# itself was newly created), 2 on symlink/non-directory conflict (setting
+# RESTORE_ANCESTOR_CONFLICT), or 1 on other mkdir failure.
+_restore_mkdir_components() {
+  local use_sudo="$1" target="" out="" rc=0
+  RESTORE_ANCESTOR_CONFLICT=""
+  RESTORE_MKDIR_CREATED=false
+  strip_trailing_slashes_to target "$2"
+  if [[ -z "$target" || "$target" != /* ]]; then
+    RESTORE_ANCESTOR_CONFLICT="$2"
+    return 2
+  fi
+  [[ "$target" == "/" ]] && return 0
+  if [[ "$use_sudo" == true ]]; then
+    # One root process checks all ancestors and creates missing components
+    # without following symlinks (single line so MOCK_SUDO_LOG stays 1 line/call).
+    # shellcheck disable=SC2016
+    out=$(with_sudo true bash -c 'umask 077; target=$1; rest=${target#/}; cur=""; created=0; while [[ -n "$rest" ]]; do if [[ "$rest" == */* ]]; then comp=${rest%%/*}; rest=${rest#*/}; else comp=$rest; rest=""; fi; [[ -n "$comp" && "$comp" != "." ]] || continue; if [[ "$comp" == ".." ]]; then printf "%s." "$target"; exit 2; fi; cur="$cur/$comp"; if [[ -L "$cur" ]]; then printf "%s." "$cur"; exit 2; elif [[ -d "$cur" ]]; then created=0; elif [[ -e "$cur" ]]; then printf "%s." "$cur"; exit 2; else if ! mkdir -- "$cur"; then if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then printf "%s." "$cur"; exit 2; fi; exit 1; fi; created=1; fi; done; if [[ "$created" -eq 1 ]]; then printf "created"; fi; exit 0' _ "$target") || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+      [[ "$out" == "created" ]] && RESTORE_MKDIR_CREATED=true
+      return 0
+    elif [[ "$rc" -eq 2 ]]; then
+      RESTORE_ANCESTOR_CONFLICT="${out%.}"
+      [[ -n "$RESTORE_ANCESTOR_CONFLICT" ]] || RESTORE_ANCESTOR_CONFLICT="$target"
+      return 2
+    fi
+    return 1
+  fi
+
+  local rest="${target#/}" cur="" comp="" created=0
+  while [[ -n "$rest" ]]; do
+    if [[ "$rest" == */* ]]; then
+      comp="${rest%%/*}"
+      rest="${rest#*/}"
+    else
+      comp="$rest"
+      rest=""
+    fi
+    [[ -n "$comp" && "$comp" != "." ]] || continue
+    if [[ "$comp" == ".." ]]; then
+      RESTORE_ANCESTOR_CONFLICT="$target"
+      return 2
+    fi
+    cur="$cur/$comp"
+    if [[ -L "$cur" ]]; then
+      RESTORE_ANCESTOR_CONFLICT="$cur"
+      return 2
+    elif [[ -d "$cur" ]]; then
+      created=0
+    elif [[ -e "$cur" ]]; then
+      RESTORE_ANCESTOR_CONFLICT="$cur"
+      return 2
+    else
+      if ! (umask 077; mkdir -- "$cur"); then
+        if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then
+          RESTORE_ANCESTOR_CONFLICT="$cur"
+          return 2
+        fi
+        return 1
+      fi
+      created=1
+    fi
+  done
+  [[ "$created" -eq 1 ]] && RESTORE_MKDIR_CREATED=true
+  return 0
+}
+
+# One root call per aged file: verify source confinement, destination root and
+# ancestors, walk/create intermediate directories component-by-component without
+# mkdir -p, and inspect the destination leaf. Appends newly created directories
+# to AGED_PREP_CREATED, sets RESTORE_PREP_CONFLICT on refusal, and returns:
+#   0  ready for mv -T
+#   10 source escapes session or traverses a symlink/non-directory
+#   11 destination root or ancestor is a symlink or not a directory
+#   12 intermediate destination component is a symlink
+#   13 intermediate destination component exists and is not a directory
+#   14 destination leaf is a symlink
+#   15 destination leaf exists (not a symlink)
+#   16 mkdir failed
+_aged_restore_prepare_privileged() {
+  local restore_dir="$1" src_path="$2" file="$3" clean_aged_orig="$4" file_rel="$5" dest_file="$6"
+  local prep_tag="" prep_val="" prep_rc=""
+  RESTORE_PREP_CONFLICT=""
+  AGED_PREP_CREATED=()
+  # shellcheck disable=SC2016
+  while IFS= read -r -d '' prep_tag; do
+    if [[ -z "$prep_tag" ]]; then
+      IFS= read -r -d '' prep_rc
+      break
+    fi
+    IFS= read -r -d '' prep_val || break
+    case "$prep_tag" in
+      C) AGED_PREP_CREATED+=("$prep_val") ;;
+      E) RESTORE_PREP_CONFLICT="$prep_val" ;;
+    esac
+  done < <(print0_with_status with_sudo true bash -c 'clean_dir=$1; clean_src_root=$2; file=$3; aged_root=$4; file_rel=$5; dest_file=$6; clean_src=$file; while [[ "$clean_src" == */ || "$clean_src" == */. ]]; do clean_src=${clean_src%/}; clean_src=${clean_src%/.}; done; if [[ -z "$clean_dir" || "$clean_dir" == "/" || "$clean_src" != "$clean_dir/"?* || "$clean_src" != "$clean_src_root/"?* ]] || [[ "$clean_src" == */. || "$clean_src" == */./* || "$clean_src" == */.. || "$clean_src" == */../* ]]; then printf "E\0%s\0" "$file"; exit 10; fi; cur=$clean_src; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 10; fi; done; cur=$aged_root; if [[ -L "$cur" ]] || [[ ! -d "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 11; fi; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 11; fi; done; umask 077; if [[ "$file_rel" == */* ]]; then rel_dir=${file_rel%/*}; cur=$aged_root; while [[ -n "$rel_dir" ]]; do if [[ "$rel_dir" == */* ]]; then part=${rel_dir%%/*}; rel_dir=${rel_dir#*/}; else part=$rel_dir; rel_dir=""; fi; [[ -n "$part" && "$part" != "." ]] || continue; if [[ "$part" == ".." ]]; then printf "E\0%s\0" "$cur/$part"; exit 11; fi; cur="$cur/$part"; if [[ -L "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 12; elif [[ -d "$cur" ]]; then continue; elif [[ -e "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 13; else if ! mkdir -- "$cur"; then if [[ -L "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 12; elif [[ -e "$cur" && ! -d "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 13; fi; printf "E\0%s\0" "$cur"; exit 16; fi; printf "C\0%s\0" "$cur"; fi; done; fi; if [[ -L "$dest_file" ]]; then printf "E\0%s\0" "$dest_file"; exit 14; elif [[ -e "$dest_file" ]]; then printf "E\0%s\0" "$dest_file"; exit 15; fi; exit 0' _ "$restore_dir" "$src_path" "$file" "$clean_aged_orig" "$file_rel" "$dest_file")
+  [[ "$prep_rc" =~ ^[[:digit:]]+$ ]] || return 1
+  return "$prep_rc"
+}
+
 # True when every entry under DEST (arg 2) still exists at the same relative path
 # under SRC (arg 3), so DEST is a redundant partial copy. Fails closed: an
-# unreadable listing counts as not redundant.
+# unreadable listing or symlinked destination/ancestor counts as not redundant.
 partial_copy_still_in_source() {
   local use_sudo="$1" dest="$2" src="$3" entry="" stream_rc="" rel
+  _restore_cleanup_path_safe "$use_sudo" "$dest" || return 1
   while IFS= read -r -d '' entry; do
     if [[ -z "$entry" ]]; then
       IFS= read -r -d '' stream_rc
@@ -4986,12 +5098,16 @@ validate_restore_record() {
 # on invalid path or move error.
 _backup_restore_conflict() {
   local use_sudo="$1" dest="$2" session_name="$3"
-  local clean_dest base cand suffix=0
+  local clean_dest base cand suffix=0 RESTORE_ANCESTOR_CONFLICT=""
   RESTORE_BACKUP_PATH=""
   strip_trailing_slashes_to clean_dest "$dest"
   if [[ -z "$clean_dest" || "$clean_dest" == "/" ]]; then
     echo "${RED}Error: Refusing to back up unsafe restore destination '$dest'.${NC}" >&2
     return 1
+  fi
+  if restore_ancestor_conflict "$use_sudo" "$clean_dest"; then
+    echo "${RED}Error: Restore destination ancestor '$RESTORE_ANCESTOR_CONFLICT' for '$clean_dest' is a symlink or not a directory. Conflict detected, skipping.${NC}" >&2
+    return 2
   fi
   if with_sudo "$use_sudo" test -L "$clean_dest"; then
     echo "${RED}Error: Restore destination '$clean_dest' is a symlink. Conflict detected, skipping.${NC}" >&2
@@ -5007,6 +5123,16 @@ _backup_restore_conflict() {
     fi
     cand="${base}.${suffix}"
   done
+  if [[ "$use_sudo" == true ]]; then
+    if restore_ancestor_conflict true "$clean_dest"; then
+      echo "${RED}Error: Restore destination ancestor '$RESTORE_ANCESTOR_CONFLICT' for '$clean_dest' is a symlink or not a directory. Conflict detected, skipping.${NC}" >&2
+      return 2
+    fi
+    if with_sudo true test -L "$clean_dest"; then
+      echo "${RED}Error: Restore destination '$clean_dest' is a symlink. Conflict detected, skipping.${NC}" >&2
+      return 2
+    fi
+  fi
   if ! with_sudo "$use_sudo" mv -T -- "$clean_dest" "$cand"; then
     echo "${RED}Error: Failed to back up existing restore conflict '$clean_dest' to '$cand'.${NC}" >&2
     return 1
@@ -5020,22 +5146,35 @@ _backup_restore_conflict() {
 # failed aged file restore, preserving any directory already holding restored files.
 _rollback_aged_backups() {
   local use_sudo="$1" dest_file="$2" leaf_backup="$3" dir_target="$4" dir_backup="$5"
-  if [[ -n "$leaf_backup" ]] && ! path_present "$use_sudo" "$dest_file"; then
-    if with_sudo "$use_sudo" mv -T -- "$leaf_backup" "$dest_file" 2>/dev/null; then
-      echo "Rolled back pre-restore backup '$leaf_backup' to '$dest_file'." >&2
-    else
-      echo "${RED}Error: Failed to roll back pre-restore backup '$leaf_backup' to '$dest_file'.${NC}" >&2
+  if [[ -n "$leaf_backup" ]]; then
+    if ! _restore_cleanup_path_safe "$use_sudo" "$dest_file" \
+       || with_sudo "$use_sudo" test -L "$leaf_backup"; then
+      echo "${YELLOW}Warning: skipping rollback of '$leaf_backup' to '$dest_file': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
+    elif ! path_present "$use_sudo" "$dest_file"; then
+      if with_sudo "$use_sudo" mv -T -- "$leaf_backup" "$dest_file" 2>/dev/null; then
+        echo "Rolled back pre-restore backup '$leaf_backup' to '$dest_file'." >&2
+      else
+        echo "${RED}Error: Failed to roll back pre-restore backup '$leaf_backup' to '$dest_file'.${NC}" >&2
+      fi
     fi
   fi
   if [[ -n "$dir_backup" && -n "$dir_target" ]]; then
-    # Remove any empty directories created at or beneath $dir_target (using find so
-    # >PATH_MAX trees created by mkdir -p are pruned cleanly via *at syscalls).
-    with_sudo "$use_sudo" find "$dir_target" -depth -type d -empty -delete 2>/dev/null || true
-    if ! path_present "$use_sudo" "$dir_target"; then
-      if with_sudo "$use_sudo" mv -T -- "$dir_backup" "$dir_target" 2>/dev/null; then
-        echo "Rolled back pre-restore backup '$dir_backup' to '$dir_target'." >&2
-      else
-        echo "${RED}Error: Failed to roll back pre-restore backup '$dir_backup' to '$dir_target'.${NC}" >&2
+    if ! _restore_cleanup_path_safe "$use_sudo" "$dir_target" \
+       || with_sudo "$use_sudo" test -L "$dir_backup"; then
+      echo "${YELLOW}Warning: skipping rollback of '$dir_backup' to '$dir_target': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
+    else
+      # Remove any empty directories created at or beneath $dir_target (using find so
+      # >PATH_MAX trees created by mkdir are pruned cleanly via *at syscalls).
+      with_sudo "$use_sudo" find "$dir_target" -depth -type d -empty -delete 2>/dev/null || true
+      if [[ "$use_sudo" == true ]] \
+         && { ! _restore_cleanup_path_safe true "$dir_target" || with_sudo true test -L "$dir_backup"; }; then
+        echo "${YELLOW}Warning: skipping rollback of '$dir_backup' to '$dir_target': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
+      elif ! path_present "$use_sudo" "$dir_target"; then
+        if with_sudo "$use_sudo" mv -T -- "$dir_backup" "$dir_target" 2>/dev/null; then
+          echo "Rolled back pre-restore backup '$dir_backup' to '$dir_target'." >&2
+        else
+          echo "${RED}Error: Failed to roll back pre-restore backup '$dir_backup' to '$dir_target'.${NC}" >&2
+        fi
       fi
     fi
   fi
@@ -5404,20 +5543,29 @@ restore_quarantine() {
       fi
 
       # A failed mkdir must reach the reconciliation below, not abort under set -e.
-      # Set umask after sudo; the child shell expands its positional path argument.
-      # shellcheck disable=SC2016
-      if ! with_sudo "$use_sudo" bash -c 'umask 077; mkdir -p -- "$1"' _ "$(dirname "$original_path")"; then
+      # Create missing parent components one by one without mkdir -p so a swapped
+      # symlinked ancestor cannot redirect directory creation.
+      local full_parent="" full_mkdir_rc=0 RESTORE_MKDIR_CREATED=false
+      full_parent="${clean_full_orig%/*}"
+      [[ -n "$full_parent" ]] || full_parent="/"
+      _restore_mkdir_components "$use_sudo" "$full_parent" || full_mkdir_rc=$?
+      if [[ "$full_mkdir_rc" -ne 0 ]]; then
         success=false
+        if [[ "$full_mkdir_rc" -eq 2 ]]; then
+          echo "${RED}Error: Restore destination ancestor '$RESTORE_ANCESTOR_CONFLICT' for '$original_path' is a symlink or not a directory. Conflict detected, skipping.${NC}" >&2
+          had_conflict=true
+        fi
       else
-        if ! move_has_room "$src_path" "$use_sudo" "$(dirname "$original_path")" "$use_sudo" ""; then
+        if ! move_has_room "$src_path" "$use_sudo" "$full_parent" "$use_sudo" ""; then
           echo "${RED}Error: Not enough free space to restore '$original_path' (needs $(format_bytes "$MOVE_NEED_BYTES"), $(format_bytes "$MOVE_AVAIL_BYTES") free); kept in quarantine.${NC}" >&2
           success=false
         elif restore_source_conflict "$use_sudo" "$restore_dir" "$src_path" false; then
           echo "${RED}Error: Quarantined source path '$src_path' escapes the session or traverses a symlink ('$RESTORE_SRC_CONFLICT'). Conflict detected, skipping.${NC}" >&2
           success=false
           had_conflict=true
-        elif restore_ancestor_conflict "$use_sudo" "$clean_full_orig"; then
-          echo "${RED}Error: Restore destination ancestor '$RESTORE_ANCESTOR_CONFLICT' for '$original_path' is a symlink or not a directory. Conflict detected, skipping.${NC}" >&2
+        elif restore_ancestor_conflict "$use_sudo" "$clean_full_orig" \
+             || with_sudo "$use_sudo" test -L "$clean_full_orig"; then
+          echo "${RED}Error: Restore destination path '$original_path' or an ancestor ('${RESTORE_ANCESTOR_CONFLICT:-$original_path}') is a symlink or not a directory. Conflict detected, skipping.${NC}" >&2
           success=false
           had_conflict=true
         elif with_sudo "$use_sudo" mv -T -- "$src_path" "$original_path"; then
@@ -5436,19 +5584,28 @@ restore_quarantine() {
           if [[ -n "$clean_full_orig" && "$clean_full_orig" != "/" ]] \
              && path_present "$use_sudo" "$src_path" \
              && path_present "$use_sudo" "$clean_full_orig"; then
-            if ! partial_copy_still_in_source "$use_sudo" "$clean_full_orig" "$src_path"; then
+            if ! _restore_cleanup_path_safe "$use_sudo" "$clean_full_orig"; then
+              echo "${YELLOW}Warning: skipping cleanup of partial restore copy '$clean_full_orig': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
+            elif ! partial_copy_still_in_source "$use_sudo" "$clean_full_orig" "$src_path"; then
               echo "${YELLOW}Warning: kept partial restore copy '$clean_full_orig': it holds files no longer present in '$src_path'.${NC}" >&2
+            elif [[ "$use_sudo" == true ]] && ! _restore_cleanup_path_safe true "$clean_full_orig"; then
+              echo "${YELLOW}Warning: skipping cleanup of partial restore copy '$clean_full_orig': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
             elif ! with_sudo "$use_sudo" rm -rf -- "$clean_full_orig"; then
               echo "${YELLOW}Warning: could not remove partial restore copy '$clean_full_orig'.${NC}" >&2
             fi
           fi
         fi
       fi
-      if [[ "$success" == false && -n "$full_backup" ]] && ! path_present "$use_sudo" "$clean_full_orig"; then
-        if with_sudo "$use_sudo" mv -T -- "$full_backup" "$clean_full_orig" 2>/dev/null; then
-          echo "Rolled back pre-restore backup '$full_backup' to '$clean_full_orig'." >&2
-        else
-          echo "${RED}Error: Failed to roll back pre-restore backup '$full_backup' to '$clean_full_orig'.${NC}" >&2
+      if [[ "$success" == false && -n "$full_backup" ]]; then
+        if ! _restore_cleanup_path_safe "$use_sudo" "$clean_full_orig" \
+           || with_sudo "$use_sudo" test -L "$full_backup"; then
+          echo "${YELLOW}Warning: skipping rollback of '$full_backup' to '$clean_full_orig': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
+        elif ! path_present "$use_sudo" "$clean_full_orig"; then
+          if with_sudo "$use_sudo" mv -T -- "$full_backup" "$clean_full_orig" 2>/dev/null; then
+            echo "Rolled back pre-restore backup '$full_backup' to '$clean_full_orig'." >&2
+          else
+            echo "${RED}Error: Failed to roll back pre-restore backup '$full_backup' to '$clean_full_orig'.${NC}" >&2
+          fi
         fi
       fi
     elif [[ "$type" == "aged" ]]; then
@@ -5491,33 +5648,52 @@ restore_quarantine() {
         fi
         aged_root_backup="$RESTORE_BACKUP_PATH"
       fi
-      local aged_root_created=false
+      local aged_root_created=false RESTORE_MKDIR_CREATED=false aged_root_mkdir_rc=0
       local -a aged_new_dirs=()
-      if ! with_sudo "$use_sudo" test -d "$clean_aged_orig"; then
-        aged_root_created=true
-      fi
-      # shellcheck disable=SC2016
-      if ! with_sudo "$use_sudo" bash -c 'umask 077; mkdir -p -- "$1"' _ "$clean_aged_orig"; then
+      _restore_mkdir_components "$use_sudo" "$clean_aged_orig" || aged_root_mkdir_rc=$?
+      if [[ "$aged_root_mkdir_rc" -ne 0 ]]; then
         success=false
-        if [[ -n "$aged_root_backup" ]] && ! path_present "$use_sudo" "$clean_aged_orig"; then
-          if with_sudo "$use_sudo" mv -T -- "$aged_root_backup" "$clean_aged_orig" 2>/dev/null; then
-            echo "Rolled back pre-restore backup '$aged_root_backup' to '$clean_aged_orig'." >&2
-          else
-            echo "${RED}Error: Failed to roll back pre-restore backup '$aged_root_backup' to '$clean_aged_orig'.${NC}" >&2
+        if [[ "$aged_root_mkdir_rc" -eq 2 ]]; then
+          echo "${RED}Error: Restore destination path '$clean_aged_orig' or an ancestor ('$RESTORE_ANCESTOR_CONFLICT') is a symlink or not a directory. Conflict detected, skipping.${NC}" >&2
+          had_conflict=true
+        fi
+        if [[ -n "$aged_root_backup" ]]; then
+          if ! _restore_cleanup_path_safe "$use_sudo" "$clean_aged_orig" \
+             || with_sudo "$use_sudo" test -L "$aged_root_backup"; then
+            echo "${YELLOW}Warning: skipping rollback of '$aged_root_backup' to '$clean_aged_orig': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
+          elif ! path_present "$use_sudo" "$clean_aged_orig"; then
+            if with_sudo "$use_sudo" mv -T -- "$aged_root_backup" "$clean_aged_orig" 2>/dev/null; then
+              echo "Rolled back pre-restore backup '$aged_root_backup' to '$clean_aged_orig'." >&2
+            else
+              echo "${RED}Error: Failed to roll back pre-restore backup '$aged_root_backup' to '$clean_aged_orig'.${NC}" >&2
+            fi
           fi
         fi
       else
+        aged_root_created="$RESTORE_MKDIR_CREATED"
         [[ "$aged_root_created" == true ]] && aged_new_dirs+=("$clean_aged_orig")
         if ! move_has_room "$src_path" "$use_sudo" "$clean_aged_orig" "$use_sudo" ""; then
           echo "${RED}Error: Not enough free space to restore '$original_path' (needs $(format_bytes "$MOVE_NEED_BYTES"), $(format_bytes "$MOVE_AVAIL_BYTES") free); kept in quarantine.${NC}" >&2
           success=false
-          if [[ -n "$aged_root_backup" ]] \
-             && with_sudo "$use_sudo" rmdir -- "$clean_aged_orig" 2>/dev/null \
-             && with_sudo "$use_sudo" mv -T -- "$aged_root_backup" "$clean_aged_orig" 2>/dev/null; then
-            echo "Rolled back pre-restore backup '$aged_root_backup' to '$clean_aged_orig'." >&2
+          if [[ -n "$aged_root_backup" ]]; then
+            if ! _restore_cleanup_path_safe "$use_sudo" "$clean_aged_orig" \
+               || with_sudo "$use_sudo" test -L "$aged_root_backup"; then
+              echo "${YELLOW}Warning: skipping rollback of '$aged_root_backup' to '$clean_aged_orig': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
+            elif with_sudo "$use_sudo" rmdir -- "$clean_aged_orig" 2>/dev/null; then
+              if [[ "$use_sudo" == true ]] \
+                 && { ! _restore_cleanup_path_safe true "$clean_aged_orig" || with_sudo true test -L "$aged_root_backup"; }; then
+                echo "${YELLOW}Warning: skipping rollback of '$aged_root_backup' to '$clean_aged_orig': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
+              elif with_sudo "$use_sudo" mv -T -- "$aged_root_backup" "$clean_aged_orig" 2>/dev/null; then
+                echo "Rolled back pre-restore backup '$aged_root_backup' to '$clean_aged_orig'." >&2
+              else
+                echo "${RED}Error: Failed to roll back pre-restore backup '$aged_root_backup' to '$clean_aged_orig'.${NC}" >&2
+              fi
+            fi
           fi
         else
           stream_rc=""
+          local RESTORE_PREP_CONFLICT=""
+          local -a AGED_PREP_CREATED=()
           while IFS= read -r -d '' file; do
             if [[ -z "$file" ]]; then
               IFS= read -r -d '' stream_rc
@@ -5525,132 +5701,246 @@ restore_quarantine() {
             fi
             local file_rel="${file#"$src_path"/}"
             local dest_file="$clean_aged_orig/$file_rel"
-            local dest_parent check_dir="$clean_aged_orig" rel_dir part path_conflict=false
             local leaf_backup="" dir_backup="" dir_backup_target="" dir_backup_rc=0 leaf_backup_rc=0
-            local -a missing_dirs=()
-            # Parameter expansion keeps a trailing line feed that $(dirname) would strip.
-            dest_parent="${dest_file%/*}"
-            if [[ "$dest_parent" != "$clean_aged_orig" ]]; then
-              rel_dir="${file_rel%/*}"
-              while [[ -n "$rel_dir" ]]; do
-                part="${rel_dir%%/*}"
-                check_dir="$check_dir/$part"
-                if with_sudo "$use_sudo" test -L "$check_dir"; then
-                  echo "${RED}Error: Restore destination path '$check_dir' is a symlink. Conflict detected, skipping '$dest_file'.${NC}" >&2
-                  path_conflict=true
-                  break
-                elif with_sudo "$use_sudo" test -d "$check_dir"; then
-                  :
-                elif with_sudo "$use_sudo" test -e "$check_dir"; then
-                  if [[ "$BACKUP_CONFLICTS" == true ]]; then
-                    dir_backup_rc=0
-                    _backup_restore_conflict "$use_sudo" "$check_dir" "$session_name" || dir_backup_rc=$?
-                    if [[ "$dir_backup_rc" -ne 0 ]]; then
-                      path_conflict=true
-                      break
-                    fi
-                    dir_backup="$RESTORE_BACKUP_PATH"
-                    dir_backup_target="$check_dir"
-                    # shellcheck disable=SC2016
-                    if ! with_sudo "$use_sudo" bash -c 'umask 077; mkdir -p -- "$1"' _ "$check_dir"; then
-                      with_sudo "$use_sudo" mv -T -- "$dir_backup" "$check_dir" 2>/dev/null || true
-                      dir_backup=""
-                      dir_backup_target=""
-                      path_conflict=true
-                      break
-                    fi
-                    aged_new_dirs+=("$check_dir")
-                  else
-                    echo "${RED}Error: Restore destination path '$check_dir' exists and is not a directory. Conflict detected, skipping '$dest_file'.${NC}" >&2
-                    path_conflict=true
+            if [[ "$use_sudo" == true ]]; then
+              # Steady state: 1 root call checks source confinement, destination
+              # ancestors, intermediate dirs (creating missing ones without -p),
+              # and leaf state; 1 mv -T; 1 root call re-checks ancestors + chown -h.
+              local prep_rc=0 prep_tries=0 prep_ready=false dir_mkdir_rc=0
+              while (( prep_tries < 3 )); do
+                prep_tries=$((prep_tries + 1))
+                prep_rc=0
+                _aged_restore_prepare_privileged "$restore_dir" "$src_path" "$file" "$clean_aged_orig" "$file_rel" "$dest_file" || prep_rc=$?
+                [[ ${#AGED_PREP_CREATED[@]} -gt 0 ]] && aged_new_dirs+=("${AGED_PREP_CREATED[@]}")
+                case "$prep_rc" in
+                  0)
+                    prep_ready=true
                     break
-                  fi
-                else
-                  missing_dirs+=("$check_dir")
-                fi
-                [[ "$rel_dir" == "$part" ]] && break
-                rel_dir="${rel_dir#*/}"
+                    ;;
+                  10)
+                    echo "${RED}Error: Quarantined source path '$file' escapes the session or traverses a symlink ('${RESTORE_PREP_CONFLICT:-$file}'). Conflict detected, skipping '$dest_file'.${NC}" >&2
+                    had_conflict=true
+                    break
+                    ;;
+                  11)
+                    echo "${RED}Error: Restore destination path '$dest_file' or an ancestor ('${RESTORE_PREP_CONFLICT:-$dest_file}') is a symlink or not a directory. Conflict detected, skipping.${NC}" >&2
+                    had_conflict=true
+                    break
+                    ;;
+                  12)
+                    echo "${RED}Error: Restore destination path '${RESTORE_PREP_CONFLICT:-$dest_file}' is a symlink. Conflict detected, skipping '$dest_file'.${NC}" >&2
+                    had_conflict=true
+                    break
+                    ;;
+                  13)
+                    if [[ "$BACKUP_CONFLICTS" == true && -z "$dir_backup" && -n "$RESTORE_PREP_CONFLICT" ]]; then
+                      dir_backup_rc=0
+                      _backup_restore_conflict true "$RESTORE_PREP_CONFLICT" "$session_name" || dir_backup_rc=$?
+                      if [[ "$dir_backup_rc" -ne 0 ]]; then
+                        [[ "$dir_backup_rc" -eq 2 ]] && had_conflict=true
+                        break
+                      fi
+                      dir_backup="$RESTORE_BACKUP_PATH"
+                      dir_backup_target="$RESTORE_PREP_CONFLICT"
+                      dir_mkdir_rc=0
+                      _restore_mkdir_components true "$dir_backup_target" || dir_mkdir_rc=$?
+                      if [[ "$dir_mkdir_rc" -ne 0 ]]; then
+                        if [[ "$dir_mkdir_rc" -eq 2 ]]; then
+                          echo "${RED}Error: Restore destination path '$dir_backup_target' or an ancestor ('$RESTORE_ANCESTOR_CONFLICT') is a symlink or not a directory. Conflict detected, skipping '$dest_file'.${NC}" >&2
+                          had_conflict=true
+                        fi
+                        break
+                      fi
+                      aged_new_dirs+=("$dir_backup_target")
+                      continue
+                    fi
+                    echo "${RED}Error: Restore destination path '${RESTORE_PREP_CONFLICT:-$dest_file}' exists and is not a directory. Conflict detected, skipping '$dest_file'.${NC}" >&2
+                    had_conflict=true
+                    break
+                    ;;
+                  14)
+                    echo "${RED}Error: Restore destination file '$dest_file' is a symlink. Conflict detected, skipping.${NC}" >&2
+                    had_conflict=true
+                    break
+                    ;;
+                  15)
+                    if [[ "$BACKUP_CONFLICTS" == true && -z "$leaf_backup" ]]; then
+                      leaf_backup_rc=0
+                      _backup_restore_conflict true "$dest_file" "$session_name" || leaf_backup_rc=$?
+                      if [[ "$leaf_backup_rc" -ne 0 ]]; then
+                        [[ "$leaf_backup_rc" -eq 2 ]] && had_conflict=true
+                        break
+                      fi
+                      leaf_backup="$RESTORE_BACKUP_PATH"
+                      continue
+                    fi
+                    echo "${RED}Error: Restore destination file '$dest_file' already exists. Conflict detected, skipping.${NC}" >&2
+                    had_conflict=true
+                    break
+                    ;;
+                  *)
+                    break
+                    ;;
+                esac
               done
-            fi
-            if [[ "$path_conflict" = true ]]; then
-              success=false
-              had_conflict=true
-              _rollback_aged_backups "$use_sudo" "$dest_file" "" "$dir_backup_target" "$dir_backup"
-              continue
-            fi
-            # shellcheck disable=SC2016
-            if ! with_sudo "$use_sudo" bash -c 'umask 077; mkdir -p -- "$1"' _ "$dest_parent"; then
-              success=false
-              _rollback_aged_backups "$use_sudo" "$dest_file" "" "$dir_backup_target" "$dir_backup"
-              continue
-            fi
-            [[ ${#missing_dirs[@]} -gt 0 ]] && aged_new_dirs+=("${missing_dirs[@]}")
-            if path_present "$use_sudo" "$dest_file"; then
-              if [[ "$BACKUP_CONFLICTS" != true ]]; then
-                echo "${RED}Error: Restore destination file '$dest_file' already exists. Conflict detected, skipping.${NC}" >&2
+              if [[ "$prep_ready" != true ]]; then
                 success=false
-                had_conflict=true
-                _rollback_aged_backups "$use_sudo" "$dest_file" "" "$dir_backup_target" "$dir_backup"
+                _rollback_aged_backups true "$dest_file" "$leaf_backup" "$dir_backup_target" "$dir_backup"
                 continue
               fi
-              if with_sudo "$use_sudo" test -L "$dest_file"; then
-                echo "${RED}Error: Restore destination file '$dest_file' is a symlink. Conflict detected, skipping.${NC}" >&2
+              if with_sudo true mv -T -- "$file" "$dest_file"; then
+                # Re-check ancestors as root in the same process as chown -h so a
+                # mid-restore swap cannot redirect chown without a 4th sudo call.
+                # shellcheck disable=SC2016
+                with_sudo true bash -c 'cur=$2; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then exit 1; fi; done; chown -h "$1" -- "$2"' _ "$uid:$gid" "$dest_file" 2>/dev/null || true
+              else
                 success=false
-                had_conflict=true
-                _rollback_aged_backups "$use_sudo" "$dest_file" "" "$dir_backup_target" "$dir_backup"
-                continue
-              fi
-              leaf_backup_rc=0
-              _backup_restore_conflict "$use_sudo" "$dest_file" "$session_name" || leaf_backup_rc=$?
-              if [[ "$leaf_backup_rc" -ne 0 ]]; then
-                success=false
-                [[ "$leaf_backup_rc" -eq 2 ]] && had_conflict=true
-                _rollback_aged_backups "$use_sudo" "$dest_file" "" "$dir_backup_target" "$dir_backup"
-                continue
-              fi
-              leaf_backup="$RESTORE_BACKUP_PATH"
-            fi
-            # Re-verify source confinement and destination ancestors immediately
-            # before the privileged move so a mid-restore symlink swap cannot
-            # steal a file outside the session or write outside the destination.
-            if [[ "$file" != "$src_path/"?* ]] \
-               || restore_source_conflict "$use_sudo" "$restore_dir" "$file" true; then
-              echo "${RED}Error: Quarantined source path '$file' escapes the session or traverses a symlink ('${RESTORE_SRC_CONFLICT:-$file}'). Conflict detected, skipping '$dest_file'.${NC}" >&2
-              success=false
-              had_conflict=true
-              _rollback_aged_backups "$use_sudo" "$dest_file" "$leaf_backup" "$dir_backup_target" "$dir_backup"
-              continue
-            fi
-            if restore_ancestor_conflict "$use_sudo" "$dest_file" \
-               || with_sudo "$use_sudo" test -L "$dest_file"; then
-              echo "${RED}Error: Restore destination path '$dest_file' or an ancestor is a symlink or not a directory. Conflict detected, skipping.${NC}" >&2
-              success=false
-              had_conflict=true
-              _rollback_aged_backups "$use_sudo" "$dest_file" "$leaf_backup" "$dir_backup_target" "$dir_backup"
-              continue
-            fi
-            if with_sudo "$use_sudo" mv "$file" "$dest_file"; then
-              if ! restore_ancestor_conflict "$use_sudo" "$dest_file"; then
-                with_sudo "$use_sudo" chown -h "$uid:$gid" -- "$dest_file" 2>/dev/null || true
+                if path_present true "$file" && path_present true "$dest_file"; then
+                  if ! _restore_cleanup_path_safe true "$dest_file"; then
+                    echo "${YELLOW}Warning: skipping cleanup of partial restore copy '$dest_file': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
+                  elif ! with_sudo true rm -f -- "$dest_file"; then
+                    echo "${YELLOW}Warning: could not remove partial restore copy '$dest_file'.${NC}" >&2
+                  fi
+                fi
+                _rollback_aged_backups true "$dest_file" "$leaf_backup" "$dir_backup_target" "$dir_backup"
               fi
             else
-              success=false
-              if path_present "$use_sudo" "$file" && path_present "$use_sudo" "$dest_file"; then
-                if ! with_sudo "$use_sudo" rm -f -- "$dest_file"; then
-                  echo "${YELLOW}Warning: could not remove partial restore copy '$dest_file'.${NC}" >&2
-                fi
+              local dest_parent check_dir="$clean_aged_orig" rel_dir part path_conflict=false
+              local -a missing_dirs=()
+              # Parameter expansion keeps a trailing line feed that $(dirname) would strip.
+              dest_parent="${dest_file%/*}"
+              if [[ "$dest_parent" != "$clean_aged_orig" ]]; then
+                rel_dir="${file_rel%/*}"
+                while [[ -n "$rel_dir" ]]; do
+                  part="${rel_dir%%/*}"
+                  check_dir="$check_dir/$part"
+                  if [[ -L "$check_dir" ]]; then
+                    echo "${RED}Error: Restore destination path '$check_dir' is a symlink. Conflict detected, skipping '$dest_file'.${NC}" >&2
+                    path_conflict=true
+                    break
+                  elif [[ -d "$check_dir" ]]; then
+                    :
+                  elif [[ -e "$check_dir" ]]; then
+                    if [[ "$BACKUP_CONFLICTS" == true ]]; then
+                      dir_backup_rc=0
+                      _backup_restore_conflict false "$check_dir" "$session_name" || dir_backup_rc=$?
+                      if [[ "$dir_backup_rc" -ne 0 ]]; then
+                        path_conflict=true
+                        break
+                      fi
+                      dir_backup="$RESTORE_BACKUP_PATH"
+                      dir_backup_target="$check_dir"
+                      if ! _restore_mkdir_components false "$check_dir"; then
+                        path_conflict=true
+                        break
+                      fi
+                      aged_new_dirs+=("$check_dir")
+                    else
+                      echo "${RED}Error: Restore destination path '$check_dir' exists and is not a directory. Conflict detected, skipping '$dest_file'.${NC}" >&2
+                      path_conflict=true
+                      break
+                    fi
+                  else
+                    missing_dirs+=("$check_dir")
+                  fi
+                  [[ "$rel_dir" == "$part" ]] && break
+                  rel_dir="${rel_dir#*/}"
+                done
               fi
-              _rollback_aged_backups "$use_sudo" "$dest_file" "$leaf_backup" "$dir_backup_target" "$dir_backup"
+              if [[ "$path_conflict" = true ]]; then
+                success=false
+                had_conflict=true
+                _rollback_aged_backups false "$dest_file" "" "$dir_backup_target" "$dir_backup"
+                continue
+              fi
+              local unpriv_mkdir_rc=0
+              _restore_mkdir_components false "$dest_parent" || unpriv_mkdir_rc=$?
+              if [[ "$unpriv_mkdir_rc" -ne 0 ]]; then
+                success=false
+                if [[ "$unpriv_mkdir_rc" -eq 2 ]]; then
+                  echo "${RED}Error: Restore destination path '$dest_parent' or an ancestor ('$RESTORE_ANCESTOR_CONFLICT') is a symlink or not a directory. Conflict detected, skipping '$dest_file'.${NC}" >&2
+                  had_conflict=true
+                fi
+                _rollback_aged_backups false "$dest_file" "" "$dir_backup_target" "$dir_backup"
+                continue
+              fi
+              [[ ${#missing_dirs[@]} -gt 0 ]] && aged_new_dirs+=("${missing_dirs[@]}")
+              if path_present false "$dest_file"; then
+                if [[ "$BACKUP_CONFLICTS" != true ]]; then
+                  echo "${RED}Error: Restore destination file '$dest_file' already exists. Conflict detected, skipping.${NC}" >&2
+                  success=false
+                  had_conflict=true
+                  _rollback_aged_backups false "$dest_file" "" "$dir_backup_target" "$dir_backup"
+                  continue
+                fi
+                if [[ -L "$dest_file" ]]; then
+                  echo "${RED}Error: Restore destination file '$dest_file' is a symlink. Conflict detected, skipping.${NC}" >&2
+                  success=false
+                  had_conflict=true
+                  _rollback_aged_backups false "$dest_file" "" "$dir_backup_target" "$dir_backup"
+                  continue
+                fi
+                leaf_backup_rc=0
+                _backup_restore_conflict false "$dest_file" "$session_name" || leaf_backup_rc=$?
+                if [[ "$leaf_backup_rc" -ne 0 ]]; then
+                  success=false
+                  [[ "$leaf_backup_rc" -eq 2 ]] && had_conflict=true
+                  _rollback_aged_backups false "$dest_file" "" "$dir_backup_target" "$dir_backup"
+                  continue
+                fi
+                leaf_backup="$RESTORE_BACKUP_PATH"
+              fi
+              if [[ "$file" != "$src_path/"?* ]] \
+                 || restore_source_conflict false "$restore_dir" "$file" true; then
+                echo "${RED}Error: Quarantined source path '$file' escapes the session or traverses a symlink ('${RESTORE_SRC_CONFLICT:-$file}'). Conflict detected, skipping '$dest_file'.${NC}" >&2
+                success=false
+                had_conflict=true
+                _rollback_aged_backups false "$dest_file" "$leaf_backup" "$dir_backup_target" "$dir_backup"
+                continue
+              fi
+              if restore_ancestor_conflict false "$dest_file" || [[ -L "$dest_file" ]]; then
+                echo "${RED}Error: Restore destination path '$dest_file' or an ancestor is a symlink or not a directory. Conflict detected, skipping.${NC}" >&2
+                success=false
+                had_conflict=true
+                _rollback_aged_backups false "$dest_file" "$leaf_backup" "$dir_backup_target" "$dir_backup"
+                continue
+              fi
+              if with_sudo false mv -T -- "$file" "$dest_file"; then
+                if ! restore_ancestor_conflict false "$dest_file"; then
+                  with_sudo false chown -h "$uid:$gid" -- "$dest_file" 2>/dev/null || true
+                fi
+              else
+                success=false
+                if path_present false "$file" && path_present false "$dest_file"; then
+                  if ! _restore_cleanup_path_safe false "$dest_file"; then
+                    echo "${YELLOW}Warning: skipping cleanup of partial restore copy '$dest_file': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
+                  elif ! with_sudo false rm -f -- "$dest_file"; then
+                    echo "${YELLOW}Warning: could not remove partial restore copy '$dest_file'.${NC}" >&2
+                  fi
+                fi
+                _rollback_aged_backups false "$dest_file" "$leaf_backup" "$dir_backup_target" "$dir_backup"
+              fi
             fi
           done < <(print0_with_status find "$src_path" -mindepth 1 \( -type f -o -type l \) -print0)
           [[ "$stream_rc" == 0 ]] || success=false
           if [[ "$success" == false && -n "$aged_root_backup" ]]; then
-            with_sudo "$use_sudo" find "$clean_aged_orig" -mindepth 1 -depth -type d -empty -delete 2>/dev/null || true
-            if with_sudo "$use_sudo" rmdir -- "$clean_aged_orig" 2>/dev/null; then
-              if with_sudo "$use_sudo" mv -T -- "$aged_root_backup" "$clean_aged_orig" 2>/dev/null; then
-                echo "Rolled back pre-restore backup '$aged_root_backup' to '$clean_aged_orig'." >&2
-              else
-                echo "${RED}Error: Failed to roll back pre-restore backup '$aged_root_backup' to '$clean_aged_orig'.${NC}" >&2
+            if ! _restore_cleanup_path_safe "$use_sudo" "$clean_aged_orig" \
+               || with_sudo "$use_sudo" test -L "$aged_root_backup"; then
+              echo "${YELLOW}Warning: skipping rollback of '$aged_root_backup' to '$clean_aged_orig': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
+            else
+              with_sudo "$use_sudo" find "$clean_aged_orig" -mindepth 1 -depth -type d -empty -delete 2>/dev/null || true
+              if [[ "$use_sudo" == true ]] \
+                 && { ! _restore_cleanup_path_safe true "$clean_aged_orig" || with_sudo true test -L "$aged_root_backup"; }; then
+                echo "${YELLOW}Warning: skipping rollback of '$aged_root_backup' to '$clean_aged_orig': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
+              elif with_sudo "$use_sudo" rmdir -- "$clean_aged_orig" 2>/dev/null; then
+                if [[ "$use_sudo" == true ]] \
+                   && { ! _restore_cleanup_path_safe true "$clean_aged_orig" || with_sudo true test -L "$aged_root_backup"; }; then
+                  echo "${YELLOW}Warning: skipping rollback of '$aged_root_backup' to '$clean_aged_orig': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
+                elif with_sudo "$use_sudo" mv -T -- "$aged_root_backup" "$clean_aged_orig" 2>/dev/null; then
+                  echo "Rolled back pre-restore backup '$aged_root_backup' to '$clean_aged_orig'." >&2
+                else
+                  echo "${RED}Error: Failed to roll back pre-restore backup '$aged_root_backup' to '$clean_aged_orig'.${NC}" >&2
+                fi
               fi
             fi
           fi

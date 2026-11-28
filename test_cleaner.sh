@@ -11857,7 +11857,9 @@ printf 'aged|0_AgedRoll|%s|true|33|33\naged|1_AgedRollMid|%s|true|33|33\n' \
   "$aged_roll_root" "$aged_roll_mid" > "$aged_roll_session/quarantine.meta"
 cat > "$TEST_ENV_DIR/bin/mv" <<'AGED_ROLL_MV'
 #!/usr/bin/env bash
-case "$1" in */failme.txt) exit 1 ;; esac
+if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */failme.txt ]]; then
+  exit 1
+fi
 exec /usr/bin/mv "$@"
 AGED_ROLL_MV
 chmod +x "$TEST_ENV_DIR/bin/mv"
@@ -11980,12 +11982,15 @@ printf 'leaf-data\n' > "$rc_session/0_AgedChown/sub/leaf.txt"
 printf 'root-only\n' > "$rc_canary/root/sub/sudoers_canary"
 printf 'aged|0_AgedChown|%s/root|true|33|33\n' "$rc_ancestor" > "$rc_session/quarantine.meta"
 rc_sudo_log="$TEST_ENV_DIR/rc_aged_sudo.log"
+rc_mv_seen="$TEST_ENV_DIR/rc_aged_mv_seen"
 rc_marker="$TEST_ENV_DIR/rc_aged_swapped"
 : > "$rc_sudo_log"
-rm -f "$rc_marker"
+rm -f "$rc_mv_seen" "$rc_marker"
 cat > "$TEST_ENV_DIR/rc_aged_hook.sh" <<'RC_AGED_HOOK'
 #!/usr/bin/env bash
-if [[ "${1:-}" == "chown" && ! -e "$RC_MARKER" ]]; then
+if [[ "${1:-}" == "mv" ]]; then
+  : > "$RC_MV_SEEN"
+elif [[ -e "$RC_MV_SEEN" && ! -e "$RC_MARKER" ]] && [[ "${1:-}" == "chown" || ( "${1:-}" == "bash" && "$*" == *"chown -h"* ) ]]; then
   : > "$RC_MARKER"
   mv -T -- "$RC_ANCESTOR" "${RC_ANCESTOR}.aside"
   ln -s -- "$RC_CANARY" "$RC_ANCESTOR"
@@ -11994,13 +11999,14 @@ RC_AGED_HOOK
 chmod +x "$TEST_ENV_DIR/rc_aged_hook.sh"
 export MOCK_SUDO_LOG="$rc_sudo_log"
 export MOCK_SUDO_BEFORE="$TEST_ENV_DIR/rc_aged_hook.sh"
+export RC_MV_SEEN="$rc_mv_seen"
 export RC_MARKER="$rc_marker"
 export RC_ANCESTOR="$rc_ancestor"
 export RC_CANARY="$rc_canary"
 rc_aged_ok=true
 run_test_case "Privileged Restore Chown Rechecks Ancestors (Aged)" 0 "rc_aged_restore.log" \
   --restore 2020-02-06_00-00-02 || rc_aged_ok=false
-unset MOCK_SUDO_LOG MOCK_SUDO_BEFORE RC_MARKER RC_ANCESTOR RC_CANARY
+unset MOCK_SUDO_LOG MOCK_SUDO_BEFORE RC_MV_SEEN RC_MARKER RC_ANCESTOR RC_CANARY
 if [[ "$rc_aged_ok" != true ]] \
    || [[ ! -e "$rc_marker" ]] \
    || [[ ! -L "$rc_ancestor" ]] \
@@ -12058,6 +12064,305 @@ if [[ "$rc_full_ok" != true ]] \
   exit 1
 fi
 echo -e "${GREEN}PASS: privileged restore chown rechecks ancestors before deferred directory chown and full-record chown -hR.${NC}"
+
+# If a user-owned ancestor of a privileged restore destination is swapped for a
+# symlink mid-restore, neither aged per-file mkdir/conflict-backup/mv nor full
+# parent mkdir may follow the symlink into a canary root tree.
+echo -e "\n${BOLD}Test Case: Privileged Aged Restore Rechecks Destination Before Mkdir And Backup${NC}"
+setup_mock_env
+ra_uid=$(id -u)
+ra_gid=$(id -g)
+# (a) Aged record with --backup-conflicts: swap the ancestor right after record-level
+# room checks pass and before the first per-file mkdir/backup/move runs.
+ra_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-02-06_00-00-10"
+ra_canary="$OUTSIDE_DIR/fake_root_a"
+ra_parent="$MOCK_HOME/swap_a_parent"
+mkdir -p "$ra_session/0_a/2_new/sub" "$ra_canary/etc" "$ra_parent/etc"
+printf 'staged-passwd\n' > "$ra_session/0_a/passwd"
+printf 'staged-nested\n' > "$ra_session/0_a/2_new/sub/x"
+printf 'staged-leaf\n' > "$ra_session/0_a/1_leaf"
+printf 'orig-passwd\n' > "$ra_parent/etc/passwd"
+printf 'root-passwd-canary\n' > "$ra_canary/etc/passwd"
+printf 'aged|0_a|%s/etc|true|%s|%s\n' "$ra_parent" "$ra_uid" "$ra_gid" > "$ra_session/quarantine.meta"
+ra_sudo_log="$TEST_ENV_DIR/ra_aged_sudo.log"
+ra_stat_seen="$TEST_ENV_DIR/ra_aged_stat_seen"
+ra_swapped="$TEST_ENV_DIR/ra_aged_swapped"
+: > "$ra_sudo_log"
+rm -f "$ra_stat_seen" "$ra_swapped"
+cat > "$TEST_ENV_DIR/ra_aged_hook.sh" <<'RA_AGED_HOOK'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "stat" && "$*" == *"/swap_a_parent/etc"* ]]; then
+  : > "$RA_STAT_SEEN"
+elif [[ -e "$RA_STAT_SEEN" && ! -e "$RA_SWAPPED" ]] && [[ "${1:-}" == "bash" || "${1:-}" == "test" ]]; then
+  : > "$RA_SWAPPED"
+  mv -T -- "$RA_PARENT" "${RA_PARENT}.aside"
+  ln -s -- "$RA_CANARY" "$RA_PARENT"
+fi
+RA_AGED_HOOK
+chmod +x "$TEST_ENV_DIR/ra_aged_hook.sh"
+export MOCK_SUDO_LOG="$ra_sudo_log"
+export MOCK_SUDO_BEFORE="$TEST_ENV_DIR/ra_aged_hook.sh"
+export RA_STAT_SEEN="$ra_stat_seen"
+export RA_SWAPPED="$ra_swapped"
+export RA_PARENT="$ra_parent"
+export RA_CANARY="$ra_canary"
+ra_aged_ok=true
+run_test_case "Privileged Aged Restore Rechecks Destination Before Mkdir And Backup (Aged)" 1 "ra_aged_restore.log" \
+  --restore 2020-02-06_00-00-10 --backup-conflicts || ra_aged_ok=false
+unset MOCK_SUDO_LOG MOCK_SUDO_BEFORE RA_STAT_SEEN RA_SWAPPED RA_PARENT RA_CANARY
+if [[ "$ra_aged_ok" != true ]] \
+   || [[ ! -e "$ra_swapped" ]] \
+   || [[ ! -L "$ra_parent" ]] \
+   || ! grep -qx 'root-passwd-canary' "$ra_canary/etc/passwd" \
+   || [[ -n "$(find "$ra_canary/etc" -maxdepth 1 -name 'passwd.pre-restore-*')" ]] \
+   || [[ -e "$ra_canary/etc/2_new" ]] \
+   || [[ -e "$ra_canary/etc/1_leaf" ]] \
+   || ! grep -qx 'staged-passwd' "$ra_session/0_a/passwd" \
+   || ! grep -qx 'staged-nested' "$ra_session/0_a/2_new/sub/x" \
+   || ! grep -qx 'staged-leaf' "$ra_session/0_a/1_leaf" \
+   || ! grep -q '^aged|0_a|' "$ra_session/quarantine.meta" \
+   || grep -q '^mv ' "$ra_sudo_log"; then
+  echo -e "${RED}FAIL: privileged aged restore created dirs or backed up/moved files through a swapped symlinked ancestor.${NC}"
+  cat "$TEST_ENV_DIR/ra_aged_restore.log" "$ra_sudo_log" 2>/dev/null || true
+  exit 1
+fi
+# (b) Full record: swap the ancestor right before parent directory creation so
+# component-by-component mkdir refuses instead of creating dirs in the canary root.
+ra_full_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-02-06_00-00-15"
+ra_full_canary="$OUTSIDE_DIR/fake_root_a_full"
+ra_full_parent="$MOCK_HOME/swap_a_full_parent"
+mkdir -p "$ra_full_session/0_Full" "$ra_full_canary" "$ra_full_parent"
+printf 'full-item\n' > "$ra_full_session/0_Full/item.txt"
+printf 'full|0_Full|%s/deep/new_parent/target|true|%s|%s\n' "$ra_full_parent" "$ra_uid" "$ra_gid" > "$ra_full_session/quarantine.meta"
+ra_full_sudo_log="$TEST_ENV_DIR/ra_full_sudo.log"
+ra_full_probe_seen="$TEST_ENV_DIR/ra_full_probe_seen"
+ra_full_swapped="$TEST_ENV_DIR/ra_full_swapped"
+: > "$ra_full_sudo_log"
+rm -f "$ra_full_probe_seen" "$ra_full_swapped"
+cat > "$TEST_ENV_DIR/ra_full_hook.sh" <<'RA_FULL_HOOK'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "test" && "${2:-}" == "-L" && "${3:-}" == *"/deep/new_parent/target" ]]; then
+  : > "$RA_FULL_PROBE_SEEN"
+elif [[ -e "$RA_FULL_PROBE_SEEN" && ! -e "$RA_FULL_SWAPPED" && "${1:-}" == "bash" ]]; then
+  : > "$RA_FULL_SWAPPED"
+  mv -T -- "$RA_FULL_PARENT" "${RA_FULL_PARENT}.aside"
+  ln -s -- "$RA_FULL_CANARY" "$RA_FULL_PARENT"
+fi
+RA_FULL_HOOK
+chmod +x "$TEST_ENV_DIR/ra_full_hook.sh"
+export MOCK_SUDO_LOG="$ra_full_sudo_log"
+export MOCK_SUDO_BEFORE="$TEST_ENV_DIR/ra_full_hook.sh"
+export RA_FULL_PROBE_SEEN="$ra_full_probe_seen"
+export RA_FULL_SWAPPED="$ra_full_swapped"
+export RA_FULL_PARENT="$ra_full_parent"
+export RA_FULL_CANARY="$ra_full_canary"
+ra_full_ok=true
+run_test_case "Privileged Aged Restore Rechecks Destination Before Mkdir And Backup (Full Parent Mkdir)" 1 "ra_full_restore.log" \
+  --restore 2020-02-06_00-00-15 || ra_full_ok=false
+unset MOCK_SUDO_LOG MOCK_SUDO_BEFORE RA_FULL_PROBE_SEEN RA_FULL_SWAPPED RA_FULL_PARENT RA_FULL_CANARY
+if [[ "$ra_full_ok" != true ]] \
+   || [[ ! -e "$ra_full_swapped" ]] \
+   || [[ ! -L "$ra_full_parent" ]] \
+   || [[ -e "$ra_full_canary/deep" ]] \
+   || ! grep -qx 'full-item' "$ra_full_session/0_Full/item.txt" \
+   || ! grep -q '^full|0_Full|' "$ra_full_session/quarantine.meta" \
+   || grep -q '^mv ' "$ra_full_sudo_log"; then
+  echo -e "${RED}FAIL: privileged full restore parent mkdir followed a swapped symlinked ancestor into the canary tree.${NC}"
+  cat "$TEST_ENV_DIR/ra_full_restore.log" "$ra_full_sudo_log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: privileged aged and full restore recheck destination ancestors before mkdir, conflict backup, and move.${NC}"
+
+# Failed-restore cleanup and rollback must verify destination ancestors and
+# non-symlink status as root before pruning empty dirs, removing partial copies,
+# or rolling back pre-restore backups.
+echo -e "\n${BOLD}Test Case: Privileged Restore Cleanup Refuses A Swapped Destination${NC}"
+setup_mock_env
+rb_uid=$(id -u)
+rb_gid=$(id -g)
+# (a) Aged root that started as a regular file (aged_root_backup set): swapping an
+# ancestor before the file loop fails the file and must not run find -empty -delete
+# or rmdir through the symlink into the canary tree.
+rb_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-02-06_00-00-11"
+rb_canary="$OUTSIDE_DIR/etc_b_canary"
+rb_parent="$MOCK_HOME/swap_b_parent"
+rb_root="$rb_parent/etc"
+mkdir -p "$rb_session/0_a" "$rb_canary/etc/empty_sub" "$rb_parent"
+printf 'staged-item\n' > "$rb_session/0_a/item.txt"
+printf 'orig-root-file\n' > "$rb_root"
+printf 'aged|0_a|%s|true|%s|%s\n' "$rb_root" "$rb_uid" "$rb_gid" > "$rb_session/quarantine.meta"
+rb_sudo_log="$TEST_ENV_DIR/rb_aged_sudo.log"
+rb_stat_seen="$TEST_ENV_DIR/rb_aged_stat_seen"
+rb_swapped="$TEST_ENV_DIR/rb_aged_swapped"
+: > "$rb_sudo_log"
+rm -f "$rb_stat_seen" "$rb_swapped"
+cat > "$TEST_ENV_DIR/rb_aged_hook.sh" <<'RB_AGED_HOOK'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "stat" && "$*" == *"/swap_b_parent/etc"* ]]; then
+  : > "$RB_STAT_SEEN"
+elif [[ -e "$RB_STAT_SEEN" && ! -e "$RB_SWAPPED" ]] && [[ "${1:-}" == "bash" || "${1:-}" == "test" ]]; then
+  : > "$RB_SWAPPED"
+  mv -T -- "$RB_PARENT" "${RB_PARENT}.aside"
+  ln -s -- "$RB_CANARY" "$RB_PARENT"
+fi
+RB_AGED_HOOK
+chmod +x "$TEST_ENV_DIR/rb_aged_hook.sh"
+export MOCK_SUDO_LOG="$rb_sudo_log"
+export MOCK_SUDO_BEFORE="$TEST_ENV_DIR/rb_aged_hook.sh"
+export RB_STAT_SEEN="$rb_stat_seen"
+export RB_SWAPPED="$rb_swapped"
+export RB_PARENT="$rb_parent"
+export RB_CANARY="$rb_canary"
+rb_aged_ok=true
+run_test_case "Privileged Restore Cleanup Refuses A Swapped Destination (Aged Root Rollback)" 1 "rb_aged_restore.log" \
+  --restore 2020-02-06_00-00-11 --backup-conflicts || rb_aged_ok=false
+unset MOCK_SUDO_LOG MOCK_SUDO_BEFORE RB_STAT_SEEN RB_SWAPPED RB_PARENT RB_CANARY
+if [[ "$rb_aged_ok" != true ]] \
+   || [[ ! -e "$rb_swapped" ]] \
+   || [[ ! -d "$rb_canary/etc/empty_sub" ]] \
+   || [[ ! -d "$rb_canary/etc" ]] \
+   || ! grep -qx 'orig-root-file' "${rb_parent}.aside/etc.pre-restore-2020-02-06_00-00-11" \
+   || ! grep -qx 'staged-item' "$rb_session/0_a/item.txt" \
+   || grep -q '^find ' "$rb_sudo_log" \
+   || grep -q '^rmdir ' "$rb_sudo_log" \
+   || ! grep -qF 'Warning: skipping rollback' "$TEST_ENV_DIR/rb_aged_restore.log"; then
+  echo -e "${RED}FAIL: aged_root_backup cleanup/rollback followed a swapped symlinked ancestor into the canary tree.${NC}"
+  cat "$TEST_ENV_DIR/rb_aged_restore.log" "$rb_sudo_log" 2>/dev/null || true
+  exit 1
+fi
+# (b) Full restore failed mv: partial-copy rm -rf and full_backup rollback must refuse
+# a swapped ancestor and keep the canary directory and backup intact.
+rb_full_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-02-06_00-00-12"
+rb_full_canary="$OUTSIDE_DIR/etc_bf_canary"
+rb_full_parent="$MOCK_HOME/swap_bf_parent"
+rb_full_target="$rb_full_parent/target"
+mkdir -p "$rb_full_session/0_Full" "$rb_full_canary/target" "$rb_full_target"
+printf 'staged-full\n' > "$rb_full_session/0_Full/canary.txt"
+printf 'orig-live\n' > "$rb_full_target/live.txt"
+printf 'must-not-delete\n' > "$rb_full_canary/target/canary.txt"
+printf 'canary-bak\n' > "$rb_full_canary/target.pre-restore-2020-02-06_00-00-12"
+printf 'full|0_Full|%s|true|%s|%s\n' "$rb_full_target" "$rb_uid" "$rb_gid" > "$rb_full_session/quarantine.meta"
+cat > "$TEST_ENV_DIR/bin/mv" <<'RB_FULL_MV'
+#!/usr/bin/env bash
+if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */0_Full ]]; then
+  mkdir -p -- "$4"
+  printf 'partial' > "$4/canary.txt"
+  /usr/bin/mv -T -- "$RB_FULL_PARENT" "${RB_FULL_PARENT}.aside"
+  ln -s -- "$RB_FULL_CANARY" "$RB_FULL_PARENT"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+RB_FULL_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+rb_full_sudo_log="$TEST_ENV_DIR/rb_full_sudo.log"
+: > "$rb_full_sudo_log"
+export MOCK_SUDO_LOG="$rb_full_sudo_log"
+export RB_FULL_PARENT="$rb_full_parent"
+export RB_FULL_CANARY="$rb_full_canary"
+rb_full_ok=true
+run_test_case "Privileged Restore Cleanup Refuses A Swapped Destination (Full Partial And Rollback)" 1 "rb_full_restore.log" \
+  --restore 2020-02-06_00-00-12 --backup-conflicts || rb_full_ok=false
+unset MOCK_SUDO_LOG RB_FULL_PARENT RB_FULL_CANARY
+rm -f "$TEST_ENV_DIR/bin/mv"
+if [[ "$rb_full_ok" != true ]] \
+   || ! grep -qx 'must-not-delete' "$rb_full_canary/target/canary.txt" \
+   || ! grep -qx 'canary-bak' "$rb_full_canary/target.pre-restore-2020-02-06_00-00-12" \
+   || ! grep -qx 'orig-live' "${rb_full_parent}.aside/target.pre-restore-2020-02-06_00-00-12/live.txt" \
+   || grep -q '^rm -rf ' "$rb_full_sudo_log" \
+   || ! grep -qF 'Warning: skipping cleanup of partial restore copy' "$TEST_ENV_DIR/rb_full_restore.log"; then
+  echo -e "${RED}FAIL: full partial-copy cleanup or backup rollback acted through a swapped symlinked ancestor.${NC}"
+  cat "$TEST_ENV_DIR/rb_full_restore.log" "$rb_full_sudo_log" 2>/dev/null || true
+  exit 1
+fi
+# (c) Aged leaf failed mv: leaf rm -f and _rollback_aged_backups must refuse a
+# swapped ancestor and keep the canary leaf file intact.
+rb_leaf_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-02-06_00-00-13"
+rb_leaf_canary="$OUTSIDE_DIR/etc_bl_canary"
+rb_leaf_parent="$MOCK_HOME/swap_bl_parent"
+rb_leaf_root="$rb_leaf_parent/root"
+mkdir -p "$rb_leaf_session/0_Leaf" "$rb_leaf_canary/root" "$rb_leaf_root"
+printf 'staged-leaf\n' > "$rb_leaf_session/0_Leaf/leaf.txt"
+printf 'orig-leaf\n' > "$rb_leaf_root/leaf.txt"
+printf 'canary-leaf\n' > "$rb_leaf_canary/root/leaf.txt"
+printf 'aged|0_Leaf|%s|true|%s|%s\n' "$rb_leaf_root" "$rb_uid" "$rb_gid" > "$rb_leaf_session/quarantine.meta"
+cat > "$TEST_ENV_DIR/bin/mv" <<'RB_LEAF_MV'
+#!/usr/bin/env bash
+if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */0_Leaf/leaf.txt ]]; then
+  printf 'partial' > "$4"
+  /usr/bin/mv -T -- "$RB_LEAF_PARENT" "${RB_LEAF_PARENT}.aside"
+  ln -s -- "$RB_LEAF_CANARY" "$RB_LEAF_PARENT"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+RB_LEAF_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+rb_leaf_sudo_log="$TEST_ENV_DIR/rb_leaf_sudo.log"
+: > "$rb_leaf_sudo_log"
+export MOCK_SUDO_LOG="$rb_leaf_sudo_log"
+export RB_LEAF_PARENT="$rb_leaf_parent"
+export RB_LEAF_CANARY="$rb_leaf_canary"
+rb_leaf_ok=true
+run_test_case "Privileged Restore Cleanup Refuses A Swapped Destination (Aged Leaf Rm And Rollback)" 1 "rb_leaf_restore.log" \
+  --restore 2020-02-06_00-00-13 --backup-conflicts || rb_leaf_ok=false
+unset MOCK_SUDO_LOG RB_LEAF_PARENT RB_LEAF_CANARY
+rm -f "$TEST_ENV_DIR/bin/mv"
+if [[ "$rb_leaf_ok" != true ]] \
+   || ! grep -qx 'canary-leaf' "$rb_leaf_canary/root/leaf.txt" \
+   || ! grep -qx 'orig-leaf' "${rb_leaf_parent}.aside/root/leaf.txt.pre-restore-2020-02-06_00-00-13" \
+   || grep -q '^rm -f ' "$rb_leaf_sudo_log" \
+   || ! grep -qF 'Warning: skipping cleanup of partial restore copy' "$TEST_ENV_DIR/rb_leaf_restore.log" \
+   || ! grep -qF 'Warning: skipping rollback' "$TEST_ENV_DIR/rb_leaf_restore.log"; then
+  echo -e "${RED}FAIL: aged leaf partial-copy rm -f or _rollback_aged_backups acted through a swapped symlinked ancestor.${NC}"
+  cat "$TEST_ENV_DIR/rb_leaf_restore.log" "$rb_leaf_sudo_log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: privileged restore cleanup and rollback refuse swapped symlinked ancestors and keep canary data intact.${NC}"
+
+# Steady-state cost budget: an aged privileged restore of 20 files at depth 1
+# (under one subdirectory) must take at most 3 sudo calls per file (1 prep/check/
+# mkdir + 1 mv -T + 1 post-move ancestor check/chown) plus a constant 20 for auth,
+# record-level probes, room check, and deferred chown of the created subdir (<= 80).
+echo -e "\n${BOLD}Test Case: Privileged Aged Restore Sudo Call Budget${NC}"
+setup_mock_env
+cost_uid=$(id -u)
+cost_gid=$(id -g)
+cost_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-02-06_00-00-14"
+cost_dest="$OUTSIDE_DIR/aged_cost_dest"
+mkdir -p "$cost_session/0_Cost/sub" "$cost_dest"
+for cost_i in $(seq -w 1 20); do
+  printf 'payload-%s\n' "$cost_i" > "$cost_session/0_Cost/sub/file_${cost_i}.txt"
+done
+printf 'aged|0_Cost|%s|true|%s|%s\n' "$cost_dest" "$cost_uid" "$cost_gid" > "$cost_session/quarantine.meta"
+cost_sudo_log="$TEST_ENV_DIR/aged_cost_sudo.log"
+: > "$cost_sudo_log"
+export MOCK_SUDO_LOG="$cost_sudo_log"
+cost_ok=true
+run_test_case "Privileged Aged Restore Sudo Call Budget" 0 "aged_cost_restore.log" \
+  --restore 2020-02-06_00-00-14 || cost_ok=false
+unset MOCK_SUDO_LOG
+# Count sudo invocations (non-indented command lines; multiline bash -c bodies from
+# record-level restore_ancestor_conflict are indented continuation lines).
+cost_sudo_calls=$(grep -c '^[^[:space:]]' "$cost_sudo_log" || true)
+cost_mv_calls=$(grep -c '^mv -T -- ' "$cost_sudo_log" || true)
+# Budget: at most 3 sudo calls per file (60) + constant 20 for auth/record checks/deferred chown = 80.
+cost_limit=$((3 * 20 + 20))
+cost_files_ok=true
+for cost_i in $(seq -w 1 20); do
+  if ! grep -qx "payload-${cost_i}" "$cost_dest/sub/file_${cost_i}.txt"; then
+    cost_files_ok=false
+    break
+  fi
+done
+if [[ "$cost_ok" != true ]] \
+   || [[ "$cost_files_ok" != true ]] \
+   || [[ -e "$cost_session" ]] \
+   || [[ "$cost_mv_calls" -ne 20 ]] \
+   || [[ "$cost_sudo_calls" -gt "$cost_limit" ]]; then
+  echo -e "${RED}FAIL: aged privileged restore of 20 depth-1 files took ${cost_sudo_calls} sudo calls (budget <= ${cost_limit}, mv -T calls=${cost_mv_calls}).${NC}"
+  cat "$TEST_ENV_DIR/aged_cost_restore.log" "$cost_sudo_log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: aged privileged restore of 20 depth-1 files completed in ${cost_sudo_calls} sudo calls (budget <= ${cost_limit}).${NC}"
 
 # A restore preview agrees with the real restore on an aged-restored checkpoint whose
 # staging still holds a file: the real restore fails it, so the preview is a conflict.
@@ -22587,9 +22892,9 @@ if [[ "$priv_ok" != true ]] \
    || ! grep -qxF -- "mv -T -- $priv_aroot ${priv_aroot}.pre-restore-2026-03-10_00-00-03" "$priv_sudo_log" \
    || ! grep -qxF -- "mv -T -- $priv_atree/sub $priv_atree/sub.pre-restore-2026-03-10_00-00-03" "$priv_sudo_log" \
    || ! grep -qxF -- "mv -T -- $priv_atree/leaf.txt $priv_atree/leaf.txt.pre-restore-2026-03-10_00-00-03" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv $priv_sess/0_AgedRoot/item.txt $priv_aroot/item.txt" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv $priv_sess/1_AgedTree/sub/item.txt $priv_atree/sub/item.txt" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv $priv_sess/1_AgedTree/leaf.txt $priv_atree/leaf.txt" "$priv_sudo_log"; then
+   || ! grep -qxF -- "mv -T -- $priv_sess/0_AgedRoot/item.txt $priv_aroot/item.txt" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -T -- $priv_sess/1_AgedTree/sub/item.txt $priv_atree/sub/item.txt" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -T -- $priv_sess/1_AgedTree/leaf.txt $priv_atree/leaf.txt" "$priv_sudo_log"; then
   echo -e "${RED}FAIL: privileged aged --backup-conflicts did not back up and restore through sudo.${NC}"
   cat "$TEST_ENV_DIR/priv_bc_aged_ok.log" "$priv_sudo_log" 2>/dev/null || true
   exit 1
@@ -22627,8 +22932,10 @@ if [[ "$priv_ok" != true ]] \
    || ! grep -qx 'qa-leaf' "$priv_sess/1_AgedInnerSym/leaf.txt" \
    || ! grep -qxF -- '-n true' "$priv_sudo_log" \
    || ! grep -qxF -- "test -L $priv_arsym" "$priv_sudo_log" \
-   || ! grep -qxF -- "test -L $priv_aisym/dir" "$priv_sudo_log" \
-   || ! grep -qxF -- "test -L $priv_aisym/leaf.txt" "$priv_sudo_log" \
+   || ! grep -qF -- "$priv_aisym/dir/a.txt" "$priv_sudo_log" \
+   || ! grep -qF -- "$priv_aisym/leaf.txt" "$priv_sudo_log" \
+   || ! grep -qF -- "Restore destination path '$priv_aisym/dir' is a symlink. Conflict detected" "$TEST_ENV_DIR/priv_bc_aged_sym.log" \
+   || ! grep -qF -- "Restore destination file '$priv_aisym/leaf.txt' is a symlink. Conflict detected" "$TEST_ENV_DIR/priv_bc_aged_sym.log" \
    || grep -q '^mv -T -- ' "$priv_sudo_log"; then
   echo -e "${RED}FAIL: privileged aged --backup-conflicts did not refuse symlink destinations through sudo.${NC}"
   cat "$TEST_ENV_DIR/priv_bc_aged_sym.log" "$priv_sudo_log" 2>/dev/null || true
@@ -22760,8 +23067,8 @@ printf 'original-aged-leaf\n' > "$pc_aged/leaf.txt"
 printf 'aged|0_AgedPartial|%s|false|%s|%s\n' "$pc_aged" "$pc_uid" "$pc_gid" > "$pc_sess/quarantine.meta"
 cat > "$TEST_ENV_DIR/bin/mv" <<'PC_AGED_LEAF_MV'
 #!/usr/bin/env bash
-if [[ $# -eq 2 && "$1" != -* && "$1" == */0_AgedPartial/leaf.txt ]]; then
-  printf 'quar' > "$2"
+if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */0_AgedPartial/leaf.txt ]]; then
+  printf 'quar' > "$4"
   exit 1
 fi
 exec /usr/bin/mv "$@"
@@ -22803,8 +23110,8 @@ printf 'original-priv-blocker\n' > "$pc_priv_aged/sub"
 printf 'aged|0_AgedPriv|%s|true|%s|%s\n' "$pc_priv_aged" "$pc_uid" "$pc_gid" > "$pc_sess/quarantine.meta"
 cat > "$TEST_ENV_DIR/bin/mv" <<'PC_AGED_PRIV_MV'
 #!/usr/bin/env bash
-if [[ $# -eq 2 && "$1" != -* && "$1" == */0_AgedPriv/sub/item.txt ]]; then
-  printf 'quar' > "$2"
+if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */0_AgedPriv/sub/item.txt ]]; then
+  printf 'quar' > "$4"
   exit 1
 fi
 exec /usr/bin/mv "$@"
