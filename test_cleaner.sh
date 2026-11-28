@@ -5917,6 +5917,104 @@ PY
 fi
 echo -e "${GREEN}PASS: --only-target on a zero-match wildcard/filter row exits 0 while unknown NAMEs still fail.${NC}"
 
+echo -e "\n${BOLD}Test Case: Zero-Match Expandable Row With Selection Filters${NC}"
+if ! python3 - "$CLEANER_SH" <<'PY'; then
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+cleaner = sys.argv[1]
+root = Path(tempfile.mkdtemp(prefix="test_zero_expandable_filters_"))
+try:
+    home = root / "home"
+    home.mkdir()
+    empty_opt = root / "opt_empty"
+    empty_opt.mkdir()
+    other_dir = root / "unrelated_tmp"
+    other_dir.mkdir()
+    non_build = root / "lit_non_build"
+    non_build.mkdir()
+    (non_build / "readme.txt").write_text("not a build dir\n", encoding="utf-8")
+    npm_dir = home / ".npm"
+    npm_dir.mkdir()
+    (npm_dir / "pkg.tgz").write_text("npm payload\n", encoding="utf-8")
+
+    cfg = root / "zero_filters.conf"
+    cfg.write_text(
+        f"safe|NPM Cache|{npm_dir}|npm|0||\n"
+        f"safe|C++ Build Dirs|{empty_opt}/**/build*|cxx builds|14||filter:cxx_build\n"
+        f"safe|Literal C++ Build|{non_build}|literal cxx build|14||filter:cxx_build\n",
+        encoding="utf-8",
+    )
+
+    env = {
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(root / ".config"),
+        "XDG_CACHE_HOME": str(root / ".cache"),
+        "XDG_STATE_HOME": str(root / "state"),
+        "PATH": os.environ["PATH"],
+        "NO_COLOR": "1",
+    }
+
+    def run_cmd(*args):
+        return subprocess.run(
+            [cleaner, "--config", str(cfg), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    for label, extra in (
+        ("skip-actions", ["--skip-actions"]),
+        ("min-age", ["--min-age", "30"]),
+        ("exclude-path-unrelated", ["--exclude-path", str(other_dir)]),
+        ("combined", ["--skip-actions", "--min-age", "30", "--exclude-path", str(other_dir)]),
+    ):
+        r = run_cmd("--only-target-exact", "C++ Build Dirs", *extra, "--dry-run", "--json")
+        assert r.returncode == 0, (label, r)
+        doc = json.loads(r.stdout)
+        assert doc["targets"] == [] and doc["would_skip"] == "nothing_to_clean", (label, doc)
+
+    # Excluding the wildcard's own literal prefix still fails selection.
+    r_excl_self = run_cmd("--only-target-exact", "C++ Build Dirs", "--exclude-path", str(empty_opt), "--dry-run")
+    assert r_excl_self.returncode == 1 and "--exclude-path" in r_excl_self.stderr, r_excl_self
+
+    r_excl_combo = run_cmd("--only-target-exact", "C++ Build Dirs", "--exclude-path", str(empty_opt), "--skip-actions", "--dry-run")
+    assert r_excl_combo.returncode == 1 and "--exclude-path" in r_excl_combo.stderr, r_excl_combo
+
+    # --only-path stays unchanged (requires an existing matching target).
+    r_only_path = run_cmd("--only-target-exact", "C++ Build Dirs", "--only-path", str(other_dir), "--dry-run")
+    assert r_only_path.returncode == 1 and "--only-path" in r_only_path.stderr, r_only_path
+
+    # --list-targets honors the same rules for --skip-actions and --exclude-path.
+    for extra in (["--skip-actions"], ["--exclude-path", str(other_dir)]):
+        r_lt = run_cmd("--only-target-exact", "C++ Build Dirs", *extra, "--list-targets", "--json")
+        assert r_lt.returncode == 0 and json.loads(r_lt.stdout)["targets"] == [], (extra, r_lt)
+    r_lt_excl = run_cmd("--only-target-exact", "C++ Build Dirs", "--exclude-path", str(empty_opt), "--list-targets")
+    assert r_lt_excl.returncode == 1 and "--exclude-path" in r_lt_excl.stderr, r_lt_excl
+
+    # Literal filter:cxx_build row dropped by the filter behaves the same way.
+    r_lit_ok = run_cmd(
+        "--only-target-exact", "Literal C++ Build",
+        "--skip-actions", "--min-age", "30", "--exclude-path", str(other_dir),
+        "--dry-run", "--json",
+    )
+    assert r_lit_ok.returncode == 0 and json.loads(r_lit_ok.stdout)["targets"] == [], r_lit_ok
+    r_lit_excl = run_cmd("--only-target-exact", "Literal C++ Build", "--exclude-path", str(non_build), "--dry-run")
+    assert r_lit_excl.returncode == 1 and "--exclude-path" in r_lit_excl.stderr, r_lit_excl
+finally:
+    shutil.rmtree(root, ignore_errors=True)
+PY
+  echo -e "${RED}FAIL: zero-match expandable row selection filter checks failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: zero-match expandable rows honor --skip-actions, --min-age, and --exclude-path while failing when excluded.${NC}"
+
 echo -e "\n${BOLD}Test Case: Only Target With Restore Rejected${NC}"
 if run_test_case "Only Target With Restore Rejected" 1 "only_target_norestore.log" \
      --restore latest --only-target NPM; then
@@ -15045,6 +15143,243 @@ if ! run_test_case "Trash Expire Accepts Positive Min Age" 0 "trash_age_ok.log" 
   exit 1
 fi
 echo -e "${GREEN}PASS: action:trash_expire expires by DeletionDate, refuses symlinks, requires MIN_AGE_DAYS > 0, and runs without sudo.${NC}"
+
+echo -e "\n${BOLD}Test Case: Trash Expire Guards (Unsearchable files/, Ownership, Timeout Reset)${NC}"
+setup_mock_env
+te_guard_old_date=$(date -d "40 days ago" '+%Y-%m-%dT%H:%M:%S')
+
+# (1) Unsearchable or unreadable files/ must be rejected (both dry-run and clean),
+# and a mid-run chmod 000 on files/ must never delete a .trashinfo whose payload cannot be checked.
+if [[ "$EUID" -ne 0 ]]; then
+  te_noexec_trash="$MOCK_HOME/.local/share/TrashNoExec"
+  mkdir -p "$te_noexec_trash/files" "$te_noexec_trash/info"
+  printf 'stranded payload\n' > "$te_noexec_trash/files/doc.txt"
+  cat > "$te_noexec_trash/info/doc.txt.trashinfo" <<EOF
+[Trash Info]
+Path=/tmp/doc.txt
+DeletionDate=${te_guard_old_date}
+EOF
+  cat > "$TEST_ENV_DIR/trash_noexec.conf" <<'EOF'
+medium|System Trash|$HOME/.local/share/TrashNoExec|Trash unsearchable files|30||action:trash_expire
+EOF
+  for te_mode in 000 400 100; do
+    chmod "$te_mode" "$te_noexec_trash/files"
+    te_ne_dry_ec=0
+    PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+      --config "$TEST_ENV_DIR/trash_noexec.conf" --risk medium --dry-run --json \
+      < /dev/null > "$TEST_ENV_DIR/trash_ne_dry_${te_mode}.json" 2>&1 || te_ne_dry_ec=$?
+    te_ne_clean_ec=0
+    PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+      --config "$TEST_ENV_DIR/trash_noexec.conf" --risk medium --clean --force \
+      < /dev/null > "$TEST_ENV_DIR/trash_ne_clean_${te_mode}.log" 2>&1 || te_ne_clean_ec=$?
+    chmod 755 "$te_noexec_trash/files"
+    if [[ "$te_ne_dry_ec" -ne 0 || "$te_ne_clean_ec" -ne 0 ]] \
+       || ! grep -qF "invalid trash directory '$te_noexec_trash/files'" "$TEST_ENV_DIR/trash_ne_clean_${te_mode}.log" \
+       || [[ ! -f "$te_noexec_trash/info/doc.txt.trashinfo" || ! -f "$te_noexec_trash/files/doc.txt" ]] \
+       || ! python3 - "$TEST_ENV_DIR/trash_ne_dry_${te_mode}.json" "$te_noexec_trash/files" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["total_reclaimable_bytes"] == 0, doc
+t = doc["targets"]
+assert len(t) == 1 and t[0]["status"] == "skipped" and "invalid trash directory" in t[0]["reason"] and sys.argv[2] in t[0]["reason"], t
+PY
+    then
+      echo -e "${RED}FAIL: action:trash_expire did not reject mode ${te_mode} files/ or stranded payload.${NC}"
+      cat "$TEST_ENV_DIR/trash_ne_dry_${te_mode}.json" "$TEST_ENV_DIR/trash_ne_clean_${te_mode}.log" 2>/dev/null || true
+      exit 1
+    fi
+  done
+
+  # Mid-run chmod 000 on files/ between entries must fail the run and preserve the second .trashinfo and payload.
+  te_race_trash="$MOCK_HOME/.local/share/TrashRace"
+  mkdir -p "$te_race_trash/files" "$te_race_trash/info"
+  printf 'first payload\n' > "$te_race_trash/files/a_first.txt"
+  printf 'second payload\n' > "$te_race_trash/files/b_second.txt"
+  cat > "$te_race_trash/info/a_first.txt.trashinfo" <<EOF
+[Trash Info]
+Path=/tmp/a_first.txt
+DeletionDate=${te_guard_old_date}
+EOF
+  cat > "$te_race_trash/info/b_second.txt.trashinfo" <<EOF
+[Trash Info]
+Path=/tmp/b_second.txt
+DeletionDate=${te_guard_old_date}
+EOF
+  cat > "$TEST_ENV_DIR/trash_race.conf" <<'EOF'
+medium|System Trash|$HOME/.local/share/TrashRace|Trash mid-run unsearchable files|30||action:trash_expire
+EOF
+  cat > "$TEST_ENV_DIR/bin/rm" <<EOF
+#!/usr/bin/env bash
+real_rm=\$(PATH="\${PATH#"$TEST_ENV_DIR/bin:"}" command -v rm)
+"\$real_rm" "\$@"
+rc=\$?
+for arg in "\$@"; do
+  if [[ "\$arg" == "$te_race_trash/files/a_first.txt" ]]; then
+    chmod 000 "$te_race_trash/files"
+  fi
+done
+exit "\$rc"
+EOF
+  chmod +x "$TEST_ENV_DIR/bin/rm"
+  te_race_ec=0
+  PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+    --config "$TEST_ENV_DIR/trash_race.conf" --risk medium --clean --force \
+    < /dev/null > "$TEST_ENV_DIR/trash_race.log" 2>&1 || te_race_ec=$?
+  rm -f "$TEST_ENV_DIR/bin/rm"
+  chmod 755 "$te_race_trash/files"
+  if [[ "$te_race_ec" -ne 1 ]] \
+     || [[ ! -f "$te_race_trash/info/b_second.txt.trashinfo" || ! -f "$te_race_trash/files/b_second.txt" ]]; then
+    echo -e "${RED}FAIL: trash_expire_run deleted .trashinfo when files/ became unsearchable mid-run (ec=$te_race_ec).${NC}"
+    cat "$TEST_ENV_DIR/trash_race.log" 2>/dev/null || true
+    exit 1
+  fi
+fi
+
+# (2) Ownership: refuse trash dir, info/, or files/ not owned by effective user (dry-run & clean consistent),
+# and skip .trashinfo files not owned by the effective user.
+if [[ -d /usr/share && ! -O /usr/share ]]; then
+  cat > "$TEST_ENV_DIR/trash_foreign_dir.conf" <<'EOF'
+medium|Foreign Trash|/usr/share|Trash dir not owned by user|30||action:trash_expire
+EOF
+  te_fd_dry_ec=0
+  PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+    --config "$TEST_ENV_DIR/trash_foreign_dir.conf" --risk medium --dry-run --json \
+    < /dev/null > "$TEST_ENV_DIR/trash_fd_dry.json" 2>&1 || te_fd_dry_ec=$?
+  if [[ "$te_fd_dry_ec" -ne 0 ]] \
+     || ! python3 - "$TEST_ENV_DIR/trash_fd_dry.json" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+t = doc["targets"]
+assert len(t) == 1 and t[0]["status"] == "skipped" and t[0]["reason"] == "invalid trash directory '/usr/share'", t
+PY
+  then
+    echo -e "${RED}FAIL: action:trash_expire did not refuse non-owned trash directory /usr/share.${NC}"
+    cat "$TEST_ENV_DIR/trash_fd_dry.json" 2>/dev/null || true
+    exit 1
+  fi
+fi
+
+if command -v fakeroot >/dev/null 2>&1; then
+  if ! fakeroot -- bash -s "$CLEANER_SH" "$TEST_ENV_DIR" "$MOCK_HOME" "$te_guard_old_date" <<'FAKEROOT_TRASH'
+set -euo pipefail
+cleaner_sh="$1"
+test_env="$2"
+mock_home="$3"
+old_date="$4"
+
+check_refused_dir() {
+  local label="$1" chown_rel="$2"
+  local tdir="$mock_home/.local/share/TrashOwn_${label}"
+  mkdir -p "$tdir/files" "$tdir/info"
+  printf 'other user payload\n' > "$tdir/files/doc.txt"
+  cat > "$tdir/info/doc.txt.trashinfo" <<EOF
+[Trash Info]
+Path=/tmp/doc.txt
+DeletionDate=${old_date}
+EOF
+  local bad_target="$tdir"
+  [[ -n "$chown_rel" ]] && bad_target="$tdir/$chown_rel"
+  chown 1000:1000 "$bad_target"
+  cat > "$test_env/trash_own_${label}.conf" <<EOF
+medium|System Trash|${tdir}|Ownership check ${label}|30||action:trash_expire
+EOF
+  PATH="$test_env/bin:$PATH" HOME="$mock_home" "$cleaner_sh" \
+    --config "$test_env/trash_own_${label}.conf" --risk medium --dry-run --json \
+    < /dev/null > "$test_env/trash_own_${label}_dry.json"
+  python3 - "$test_env/trash_own_${label}_dry.json" "$bad_target" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["total_reclaimable_bytes"] == 0, doc
+t = doc["targets"]
+assert len(t) == 1 and t[0]["status"] == "skipped" and t[0]["reason"] == f"invalid trash directory '{sys.argv[2]}'", t
+PY
+  PATH="$test_env/bin:$PATH" HOME="$mock_home" "$cleaner_sh" \
+    --config "$test_env/trash_own_${label}.conf" --risk medium --clean --force \
+    < /dev/null > "$test_env/trash_own_${label}_clean.log" 2>&1
+  grep -qF "invalid trash directory '${bad_target}'" "$test_env/trash_own_${label}_clean.log"
+  [[ -f "$tdir/files/doc.txt" && -f "$tdir/info/doc.txt.trashinfo" ]]
+}
+
+check_refused_dir root ""
+check_refused_dir info "info"
+check_refused_dir files "files"
+
+# Owned trash dir with one owned .trashinfo and one foreign .trashinfo: only the owned entry expires.
+tdir="$mock_home/.local/share/TrashOwn_entry"
+mkdir -p "$tdir/files" "$tdir/info"
+printf 'mine\n' > "$tdir/files/mine.txt"
+printf 'other\n' > "$tdir/files/other.txt"
+cat > "$tdir/info/mine.txt.trashinfo" <<EOF
+[Trash Info]
+Path=/tmp/mine.txt
+DeletionDate=${old_date}
+EOF
+cat > "$tdir/info/other.txt.trashinfo" <<EOF
+[Trash Info]
+Path=/tmp/other.txt
+DeletionDate=${old_date}
+EOF
+chown 1000:1000 "$tdir/info/other.txt.trashinfo" "$tdir/files/other.txt"
+cat > "$test_env/trash_own_entry.conf" <<EOF
+medium|System Trash|${tdir}|Ownership per-entry|30||action:trash_expire
+EOF
+PATH="$test_env/bin:$PATH" HOME="$mock_home" "$cleaner_sh" \
+  --config "$test_env/trash_own_entry.conf" --risk medium --dry-run --debug \
+  < /dev/null > "$test_env/trash_own_entry_dry.log" 2>&1
+grep -qF "1 expired" "$test_env/trash_own_entry_dry.log"
+PATH="$test_env/bin:$PATH" HOME="$mock_home" "$cleaner_sh" \
+  --config "$test_env/trash_own_entry.conf" --risk medium --clean --force \
+  < /dev/null > "$test_env/trash_own_entry_clean.log" 2>&1
+[[ ! -e "$tdir/files/mine.txt" && ! -e "$tdir/info/mine.txt.trashinfo" ]]
+[[ -f "$tdir/files/other.txt" && -f "$tdir/info/other.txt.trashinfo" ]]
+FAKEROOT_TRASH
+  then
+    echo -e "${RED}FAIL: action:trash_expire ownership checks under fakeroot failed.${NC}"
+    exit 1
+  fi
+else
+  echo -e "${YELLOW}SKIP: fakeroot is not installed; the action:trash_expire ownership checks did not run.${NC}"
+fi
+
+# (5) ACTION_TIMED_OUT must reset before each action so a failing trash_expire after an earlier timeout prints "failed", not "timed out".
+if [[ "$EUID" -ne 0 ]] && command -v timeout >/dev/null 2>&1; then
+  te_to_uv="$MOCK_HOME/.cache/uv_timeout"
+  te_to_trash="$MOCK_HOME/.local/share/TrashAfterTimeout"
+  mkdir -p "$te_to_uv" "$te_to_trash/files/locked_dir" "$te_to_trash/info"
+  printf 'uv data\n' > "$te_to_uv/data.bin"
+  printf 'locked child\n' > "$te_to_trash/files/locked_dir/child.txt"
+  cat > "$te_to_trash/info/locked_dir.trashinfo" <<EOF
+[Trash Info]
+Path=/tmp/locked_dir
+DeletionDate=${te_guard_old_date}
+EOF
+  chmod 555 "$te_to_trash/files/locked_dir"
+  cat > "$TEST_ENV_DIR/bin/uv" <<'SLOW_UV'
+#!/usr/bin/env bash
+sleep 3
+exit 0
+SLOW_UV
+  chmod +x "$TEST_ENV_DIR/bin/uv"
+  cat > "$TEST_ENV_DIR/trash_after_timeout.conf" <<'EOF'
+safe|Slow UV|$HOME/.cache/uv_timeout|Slow uv action|0||action:uv_cache_prune
+medium|System Trash|$HOME/.local/share/TrashAfterTimeout|Failing trash expire after timeout|30||action:trash_expire
+EOF
+  te_to_ec=0
+  PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+    --config "$TEST_ENV_DIR/trash_after_timeout.conf" --risk medium --action-timeout 1 --clean --force \
+    < /dev/null > "$TEST_ENV_DIR/trash_after_timeout.log" 2>&1 || te_to_ec=$?
+  chmod 755 "$te_to_trash/files/locked_dir"
+  if [[ "$te_to_ec" -ne 1 ]] \
+     || ! grep -qF "Action 'action:uv_cache_prune' for 'Slow UV' timed out after 1 seconds." "$TEST_ENV_DIR/trash_after_timeout.log" \
+     || ! grep -qF "Action 'action:trash_expire' for 'System Trash' failed." "$TEST_ENV_DIR/trash_after_timeout.log" \
+     || grep -qF "Action 'action:trash_expire' for 'System Trash' timed out" "$TEST_ENV_DIR/trash_after_timeout.log" \
+     || [[ ! -f "$te_to_trash/files/locked_dir/child.txt" || ! -f "$te_to_trash/info/locked_dir.trashinfo" ]]; then
+    echo -e "${RED}FAIL: failing action:trash_expire after an earlier action timeout misreported timeout (ec=$te_to_ec).${NC}"
+    cat "$TEST_ENV_DIR/trash_after_timeout.log" 2>/dev/null || true
+    exit 1
+  fi
+fi
+echo -e "${GREEN}PASS: action:trash_expire guards unsearchable files/, enforces ownership, and resets ACTION_TIMED_OUT.${NC}"
 
 # 6b. A package-cache action credits only what left its directory, not the planned
 # cache size: paccache -rk1 keeps the newest packages, and may remove nothing.
@@ -25447,6 +25782,118 @@ PY
   exit 1
 fi
 echo -e "${GREEN}PASS: --no-sudo and LINUX_CLEANER_NO_SUDO keep cleanup and restore unprivileged.${NC}"
+
+if [[ "$EUID" -ne 0 ]]; then
+  echo -e "\n${BOLD}Test Case: Unwritable Outside-HOME Directory Under Writable Parent Requires Sudo${NC}"
+  if ! python3 - "$CLEANER_SH" <<'PY'; then
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+cleaner = sys.argv[1]
+root = Path(tempfile.mkdtemp(prefix="test_ro_outside_dir_sudo_"))
+writable_parent = root / "writable_parent"
+ro_dir = writable_parent / "ro_build"
+active_cxx = writable_parent / "active_cxx"
+idle_cxx = writable_parent / "idle_cxx"
+try:
+    bin_dir = root / "bin"
+    bin_dir.mkdir()
+    sudo_log = root / "sudo.log"
+    sudo_shim = bin_dir / "sudo"
+    sudo_shim.write_text(
+        f"#!/usr/bin/env bash\n"
+        f"echo \"CALLED $*\" >> {str(sudo_log)!r}\n"
+        f"exit 1\n",
+        encoding="utf-8",
+    )
+    sudo_shim.chmod(0o755)
+
+    (root / "home").mkdir()
+    ro_dir.mkdir(parents=True)
+    (ro_dir / "artifact.o").write_bytes(b"x" * 4096)
+
+    for d in (active_cxx, idle_cxx):
+        (d / "CMakeFiles").mkdir(parents=True)
+        (d / "CMakeCache.txt").write_text("CMAKE_CACHE_MAJOR_VERSION:INTERNAL=3\n", encoding="utf-8")
+        (d / "CMakeFiles" / "a.o").write_bytes(b"y" * 4096)
+
+    old_ts = (1000000000, 1000000000)
+    for r, ds, fs in os.walk(idle_cxx, topdown=False):
+        for fn in fs:
+            os.utime(os.path.join(r, fn), old_ts)
+        for dn in ds:
+            os.utime(os.path.join(r, dn), old_ts)
+    os.utime(idle_cxx, old_ts)
+    os.utime(active_cxx / "CMakeCache.txt", old_ts)
+
+    for d in (ro_dir, active_cxx, idle_cxx):
+        os.chmod(d, 0o555)
+
+    cfg = root / "ro_dir.conf"
+    cfg.write_text(
+        f"safe|RO Dir|{ro_dir}|unwritable outside dir under writable parent|0||\n"
+        f"safe|Active Cxx|{active_cxx}|active unwritable cxx build under writable parent|14||filter:cxx_build\n"
+        f"safe|Idle Cxx|{idle_cxx}|idle unwritable cxx build under writable parent|14||filter:cxx_build\n",
+        encoding="utf-8",
+    )
+
+    env = {
+        "HOME": str(root / "home"),
+        "XDG_CONFIG_HOME": str(root / ".config"),
+        "XDG_CACHE_HOME": str(root / ".cache"),
+        "XDG_STATE_HOME": str(root / ".local" / "state"),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "NO_COLOR": "1",
+    }
+
+    def run_cmd(*args):
+        return subprocess.run([cleaner, "--config", str(cfg), *args], env=env, capture_output=True, text=True, check=False)
+
+    # With --no-sudo, RO Dir and Idle Cxx skip as requires root (exit 0 under --exit-code) without calling sudo.
+    for tgt in ("RO Dir", "Idle Cxx"):
+        r_ns = run_cmd("--only-target-exact", tgt, "--dry-run", "--no-sudo", "--exit-code", "--json")
+        assert r_ns.returncode == 0, (tgt, r_ns)
+        doc_ns = json.loads(r_ns.stdout)
+        assert doc_ns["total_reclaimable_bytes"] == 0 and doc_ns["would_skip"] == "nothing_to_clean", (tgt, doc_ns)
+        assert len(doc_ns["targets"]) == 1 and doc_ns["targets"][0]["status"] == "skipped" and doc_ns["targets"][0]["reason"] == "requires root", (tgt, doc_ns)
+        assert not sudo_log.exists(), (tgt, "sudo must not be invoked under --no-sudo")
+
+    # Without --no-sudo (failing sudo), RO Dir dry-run reports status=root (not found) and --clean skips it cleanly.
+    r_dry = run_cmd("--only-target-exact", "RO Dir", "--dry-run", "--exit-code", "--json")
+    assert r_dry.returncode == 2, r_dry
+    doc_dry = json.loads(r_dry.stdout)
+    assert len(doc_dry["targets"]) == 1 and doc_dry["targets"][0]["status"] == "root", doc_dry
+
+    r_clean = run_cmd("--only-target-exact", "RO Dir", "--clean", "--force")
+    assert r_clean.returncode == 0, r_clean
+    assert "Skipped (requires root): RO Dir" in r_clean.stdout, r_clean.stdout
+    assert "Permission denied" not in (r_clean.stdout + r_clean.stderr), r_clean
+    assert (ro_dir / "artifact.o").exists()
+
+    # Active readable filter:cxx_build tree still reports clean without sudo.
+    sudo_log.unlink(missing_ok=True)
+    r_act = run_cmd("--only-target-exact", "Active Cxx", "--dry-run", "--exit-code", "--json")
+    assert r_act.returncode == 0, r_act
+    doc_act = json.loads(r_act.stdout)
+    assert len(doc_act["targets"]) == 1 and doc_act["targets"][0]["status"] == "clean" and doc_act["total_reclaimable_bytes"] == 0, doc_act
+    assert not sudo_log.exists(), "active filter:cxx_build must not probe sudo"
+finally:
+    for d in (ro_dir, active_cxx, idle_cxx):
+        if d.exists():
+            os.chmod(d, stat.S_IRWXU)
+    shutil.rmtree(root, ignore_errors=True)
+PY
+    echo -e "${RED}FAIL: unwritable outside-HOME directory under writable parent sudo checks failed.${NC}"
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: unwritable outside-HOME directories under writable parents require sudo while active filter:cxx_build stays clean.${NC}"
+fi
 
 # U-185: LINUX_CLEANER_METRICS_FILE exposes quarantine total and held session counts safely.
 echo -e "\n${BOLD}Test Case: Quarantine Session Prometheus Metrics${NC}"

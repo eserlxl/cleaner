@@ -2337,10 +2337,13 @@ select_target_name() {
   name_filter_kept=true
 }
 
-# Record configured row NAME matches before glob or filter expansion can drop a
-# zero-match row, so selecting a valid configured wildcard target exits 0.
+# Record configured row NAME matches (and other selection filters for expandable
+# rows) before glob or filter expansion can drop a zero-match row, so selecting
+# a valid configured wildcard or filter:cxx_build target exits 0 while still
+# failing when the selected row is itself excluded.
 record_configured_target_names() {
-  local line pipes fields risk name
+  local line pipes fields risk name raw_path custom_clean_cmd expanded stripped excl_lit
+  local prefix tail_part depth max_depth has_globstar leaf norm_raw_path
   if [[ "${_CFG_REC_LOADED:-false}" != true || "${_CFG_REC_LOADED_CONFIG:-}" != "$CONFIG_FILE" ]]; then
     load_config_lines || return 1
   fi
@@ -2348,12 +2351,47 @@ record_configured_target_names() {
     pipes="${line//[^|]/}"
     fields=$(( ${#pipes} + 1 ))
     [[ "$fields" -lt 5 || "$fields" -gt 8 ]] && continue
-    IFS='|' read -r risk name _ <<< "$line"
+    IFS='|' read -r risk name raw_path _ _ _ custom_clean_cmd _ <<< "$line"
     trim_to risk "$risk"
     [[ -z "$risk" || "$risk" =~ ^# || "$risk" == "protect" ]] && continue
     trim_to name "$name"
     [[ -z "$name" ]] && continue
-    select_target_name "$name" || true
+    select_target_name "$name" || continue
+    trim_to raw_path "${raw_path:-}"
+    trim_to custom_clean_cmd "${custom_clean_cmd:-}"
+    [[ "$raw_path" == *[*?]* || "$custom_clean_cmd" == "filter:cxx_build" ]] || continue
+    if [[ -n "$EXCLUDE_PATH" ]]; then
+      expand_path_safe "$raw_path" expanded || continue
+      strip_trailing_slashes_to excl_lit "$EXCLUDE_PATH"
+      if [[ "$raw_path" == *[*?]* ]]; then
+        [[ "$expanded" == /* && "$expanded" != *'['* && "$expanded" != *']'* ]] || continue
+        _expand_glob_parse_pattern "$expanded"
+        [[ -n "$prefix" ]] || continue
+        if [[ "$excl_lit" == / || "$prefix" == "$excl_lit" || "$prefix" == "$excl_lit"/* ]]; then
+          continue
+        fi
+        if resolve_existing_path "$prefix" \
+           && [[ "$EXCLUDE_PATH_CANONICAL" == / || "$RESOLVED_PATH" == "$EXCLUDE_PATH_CANONICAL" || "$RESOLVED_PATH" == "$EXCLUDE_PATH_CANONICAL"/* ]]; then
+          continue
+        fi
+      else
+        strip_trailing_slashes_to stripped "$expanded"
+        if [[ "$excl_lit" == / || "$stripped" == "$excl_lit" || "$stripped" == "$excl_lit"/* || "$excl_lit" == "$stripped"/* ]]; then
+          continue
+        fi
+        if resolve_existing_path "$expanded" && path_matches_exclude_canonical "$RESOLVED_PATH"; then
+          continue
+        fi
+      fi
+      exclude_path_kept=true
+      exclude_path_kept_count=$((exclude_path_kept_count + 1))
+    fi
+    select_target_action "$custom_clean_cmd" || continue
+    if [[ -n "$MIN_AGE_OVERRIDE" ]]; then
+      [[ "$custom_clean_cmd" == action:* ]] && continue
+      age_filter_matched=true
+      age_filter_matched_count=$((age_filter_matched_count + 1))
+    fi
   done
 }
 
@@ -7695,8 +7733,9 @@ _trash_read_deletion_date_to() {
   return 1
 }
 
-# Refuse symlinked or non-directory Trash/info/files roots before inspecting or deleting.
-# Returns: 0 ok, 2 symlink refusal, 1 invalid/unreadable directory layout.
+# Refuse symlinked, non-directory, unreadable/unsearchable, or non-user-owned
+# Trash/info/files roots before inspecting or deleting (FreeDesktop Trash spec).
+# Returns: 0 ok, 2 symlink refusal, 1 invalid/unreadable/unowned directory layout.
 _trash_validate_dir() {
   local trash_dir="$1"
   local -n _tvd_bad="$2"
@@ -7706,7 +7745,7 @@ _trash_validate_dir() {
     _tvd_bad="$trash_dir"
     return 2
   fi
-  if [[ ! -d "$trash_dir" || ! -r "$trash_dir" || ! -x "$trash_dir" ]]; then
+  if [[ ! -d "$trash_dir" || ! -r "$trash_dir" || ! -x "$trash_dir" || ! -O "$trash_dir" ]]; then
     _tvd_bad="$trash_dir"
     return 1
   fi
@@ -7718,11 +7757,11 @@ _trash_validate_dir() {
     _tvd_bad="$files_dir"
     return 2
   fi
-  if [[ -e "$info_dir" ]] && { [[ ! -d "$info_dir" || ! -r "$info_dir" || ! -x "$info_dir" ]]; }; then
+  if [[ -e "$info_dir" ]] && { [[ ! -d "$info_dir" || ! -r "$info_dir" || ! -x "$info_dir" || ! -O "$info_dir" ]]; }; then
     _tvd_bad="$info_dir"
     return 1
   fi
-  if [[ -e "$files_dir" && ! -d "$files_dir" ]]; then
+  if [[ -e "$files_dir" ]] && { [[ ! -d "$files_dir" || ! -r "$files_dir" || ! -x "$files_dir" || ! -O "$files_dir" ]]; }; then
     _tvd_bad="$files_dir"
     return 1
   fi
@@ -7773,8 +7812,8 @@ _trash_collect_expired() {
 
   local info_file base entry_name del_date
   for info_file in "${_tc_candidates[@]}"; do
-    # Never follow a symlinked .trashinfo or non-regular entry.
-    [[ -L "$info_file" || ! -f "$info_file" ]] && continue
+    # Never follow a symlinked .trashinfo, non-regular entry, or another user's entry.
+    [[ -L "$info_file" || ! -f "$info_file" || ! -O "$info_file" ]] && continue
     base="${info_file##*/}"
     entry_name="${base%.trashinfo}"
     if [[ -z "$entry_name" || "$entry_name" == "." || "$entry_name" == ".." || "$entry_name" == */* ]]; then
@@ -7855,6 +7894,13 @@ trash_expire_run() {
   for i in "${!_ter_infos[@]}"; do
     info_file="${_ter_infos[$i]}"
     payload="${_ter_payloads[$i]}"
+    # Re-check the trash layout so an unsearchable or replaced files/ never
+    # makes a payload look absent and strand it without its .trashinfo.
+    if ! _trash_validate_dir "$trash_dir" bad_path; then
+      had_error=true
+      continue
+    fi
+    [[ -L "$info_file" || ! -f "$info_file" || ! -O "$info_file" ]] && continue
     if [[ -L "$payload" ]]; then
       if ! rm -f -- "$payload"; then
         had_error=true
@@ -9103,8 +9149,7 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
            { [[ "$custom_clean_cmd" != action:* && "$safety_status" -eq 2 ]] && path_present false "$path" && \
              { { { [[ ! -d "$path" ]] || { ! has_positive_age "$effective_age" && [[ "$TARGET_EXCLUDE_ACTIVE" != true ]]; }; } && \
                  [[ ! -w "$(dirname "$path" 2>/dev/null || echo /)" ]]; } || \
-               { [[ -d "$path" && ! -w "$path" ]] && \
-                 { has_positive_age "$effective_age" || [[ "$TARGET_EXCLUDE_ACTIVE" == true ]]; }; }; }; }; then
+               [[ -d "$path" && ! -w "$path" ]]; }; }; then
           requires_sudo=true
           # A readable filter:cxx_build tree with a recent non-excluded file is active
           # regardless of root visibility, so skip root elevation and [ROOT] reporting.
@@ -9804,6 +9849,7 @@ for i in "${!parsed_names[@]}"; do
       avail_before=$(get_fs_avail_bytes "$path")
     fi
     action_success=false
+    ACTION_TIMED_OUT=false
     trash_reclaimed_bytes=0
     case "$custom_clean_cmd" in
       action:paccache_keep1)
