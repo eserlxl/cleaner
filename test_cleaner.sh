@@ -11997,6 +11997,8 @@ rc_ancestor="$MOCK_HOME/swap_parent"
 mkdir -p "$rc_session/0_AgedChown/sub" "$rc_canary/root/sub" "$rc_ancestor"
 printf 'leaf-data\n' > "$rc_session/0_AgedChown/sub/leaf.txt"
 printf 'root-only\n' > "$rc_canary/root/sub/sudoers_canary"
+printf 'canary-leaf\n' > "$rc_canary/root/sub/leaf.txt"
+rc_canary_leaf_owner=$(stat -c '%u:%g' "$rc_canary/root/sub/leaf.txt")
 printf 'aged|0_AgedChown|%s/root|true|33|33\n' "$rc_ancestor" > "$rc_session/quarantine.meta"
 rc_sudo_log="$TEST_ENV_DIR/rc_aged_sudo.log"
 rc_mv_seen="$TEST_ENV_DIR/rc_aged_mv_seen"
@@ -12037,10 +12039,14 @@ if [[ "$rc_aged_ok" != true ]] \
    || [[ ! -e "$rc_marker" ]] \
    || [[ ! -L "$rc_ancestor" ]] \
    || ! grep -qx 'root-only' "$rc_canary/root/sub/sudoers_canary" \
+   || ! grep -qx 'canary-leaf' "$rc_canary/root/sub/leaf.txt" \
+   || [[ "$(stat -c '%u:%g' "$rc_canary/root/sub/leaf.txt")" != "$rc_canary_leaf_owner" ]] \
    || ! grep -qx 'leaf-data' "${rc_ancestor}.aside/root/sub/leaf.txt" \
+   || grep -qxF -- "chown -h 33:33 -- $rc_ancestor/root/sub/leaf.txt" "$rc_sudo_log" \
    || grep -qxF -- "chown -h 33:33 -- $rc_ancestor/root/sub" "$rc_sudo_log" \
-   || grep -qxF -- "chown -h 33:33 -- $rc_ancestor/root" "$rc_sudo_log"; then
-  echo -e "${RED}FAIL: deferred chown_created_dirs_deepest_first followed a symlinked ancestor into the canary tree.${NC}"
+   || grep -qxF -- "chown -h 33:33 -- $rc_ancestor/root" "$rc_sudo_log" \
+   || grep -q '^chown ' "$rc_sudo_log"; then
+  echo -e "${RED}FAIL: privileged aged restore chown followed a symlinked ancestor into the canary tree.${NC}"
   cat "$TEST_ENV_DIR/rc_aged_restore.log" "$rc_sudo_log" 2>/dev/null || true
   exit 1
 fi
@@ -26756,6 +26762,120 @@ if ! python3 -c 'import json,sys; a=json.loads(sys.argv[1]); b=json.loads(sys.ar
   exit 1
 fi
 echo -e "${GREEN}PASS: the session audit flags aged staging that --restore cannot retire.${NC}"
+
+# A record whose payload path is a symlink (full) or traverses a symlink inside
+# the session (aged or aged-restored) is refused by --restore, so every health
+# surface (--list-sessions, purge preview, --doctor, metrics) must count it.
+echo -e "\n${BOLD}Test Case: Session Health Counts A Symlinked Payload Path${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$MOCK_HOME" "$OUTSIDE_DIR" <<'PY'; then
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+cleaner = sys.argv[1]
+home = Path(sys.argv[2])
+outside = Path(sys.argv[3])
+q_base = home / ".cache" / "linux-cleaner" / "quarantine"
+cfg_dir = home / ".config" / "linux-cleaner"
+cfg_dir.mkdir(parents=True, exist_ok=True)
+cfg = cfg_dir / "cleaner.conf"
+dummy = home / "dummy_sym_payload"
+dummy.mkdir(exist_ok=True)
+cfg.write_text(f"safe|Dummy|{dummy}|dummy desc|0||\n", encoding="utf-8")
+
+env = {"HOME": str(home), "PATH": os.environ["PATH"], "NO_COLOR": "1"}
+
+def run(*args, extra_env=None):
+    e = dict(env)
+    if extra_env:
+        e.update(extra_env)
+    return subprocess.run([cleaner, *args], env=e,
+                          capture_output=True, text=True, check=False, timeout=30)
+
+# 1. full record with a non-dangling symlink leaf payload
+ext_file = outside / "sym_full_target"
+ext_file.write_text("secret\n", encoding="utf-8")
+s_full = q_base / "20260101-000001-1"
+s_full.mkdir(parents=True)
+(s_full / "0_link").symlink_to(ext_file)
+(s_full / "quarantine.meta").write_text(
+    f"full|0_link|{home / 'dst_full'}|false||\n", encoding="utf-8"
+)
+
+# 2. aged record whose payload traverses a symlink inside the session
+ext_aged = outside / "sym_aged_escape"
+(ext_aged / "dir").mkdir(parents=True)
+(ext_aged / "dir" / "f").write_text("x\n", encoding="utf-8")
+s_aged = q_base / "20260101-000001-2"
+s_aged.mkdir(parents=True)
+(s_aged / "escape").symlink_to(ext_aged)
+(s_aged / "quarantine.meta").write_text(
+    f"aged|escape/dir|{home / 'dst_aged'}|false||\n", encoding="utf-8"
+)
+
+# 3. aged-restored checkpoint whose staging traverses a symlink inside the session
+ext_restored = outside / "sym_restored_escape"
+(ext_restored / "empty").mkdir(parents=True)
+s_restored = q_base / "20260101-000001-3"
+s_restored.mkdir(parents=True)
+(s_restored / "escape").symlink_to(ext_restored)
+(s_restored / "quarantine.meta").write_text(
+    f"aged-restored|escape/empty|{home / 'dst_restored'}|false||\n", encoding="utf-8"
+)
+
+sessions = ["20260101-000001-1", "20260101-000001-2", "20260101-000001-3"]
+
+# --list-sessions (human and JSON)
+r = run("--list-sessions")
+assert r.returncode == 0, r
+assert r.stdout.count("Corrupted: 1 problem record(s)") == 3, r.stdout
+
+r = run("--list-sessions", "--json")
+assert r.returncode == 0, r
+lj = json.loads(r.stdout)
+assert lj["corrupted_count"] == 3, lj
+by_ts = {s["timestamp"]: s for s in lj["sessions"]}
+for ts in sessions:
+    assert by_ts[ts]["healthy"] is False and by_ts[ts]["problem_record_count"] == 1, by_ts[ts]
+
+# --purge-sessions --dry-run --json
+r = run("--purge-sessions", "all", "--dry-run", "--json")
+assert r.returncode == 0, r
+pj = json.loads(r.stdout)
+assert pj["corrupted_count"] == 3, pj
+p_by_ts = {s["timestamp"]: s for s in pj["sessions"]}
+for ts in sessions:
+    assert p_by_ts[ts]["healthy"] is False and p_by_ts[ts]["problem_record_count"] == 1, p_by_ts[ts]
+
+# --doctor --strict --json
+r = run("--doctor", "--strict", "--json", "--config", str(cfg))
+assert r.returncode == 1, r
+dj = json.loads(r.stdout)
+assert dj["quarantine"]["corrupted_count"] == 3, dj["quarantine"]
+
+# corrupted-sessions Prometheus metric
+metrics_file = home / "corrupted_metrics.prom"
+r = run("--force", "--config", str(cfg), extra_env={"LINUX_CLEANER_METRICS_FILE": str(metrics_file)})
+assert r.returncode == 0, r
+metrics_lines = metrics_file.read_text(encoding="utf-8").splitlines()
+assert "linux_cleaner_quarantine_corrupted_sessions 3" in metrics_lines, metrics_lines
+
+# Parity with --restore --dry-run --json and real --restore
+for ts in sessions:
+    rp = run("--restore", ts, "--dry-run", "--json")
+    assert rp.returncode == 0, (ts, rp)
+    prj = json.loads(rp.stdout)
+    assert [rec["status"] for rec in prj["records"]] == ["conflict"], (ts, prj)
+    rr = run("--restore", ts, "--force")
+    assert rr.returncode == 1, (ts, rr)
+PY
+  echo -e "${RED}FAIL: Session Health Counts A Symlinked Payload Path checks failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: session health counts symlinked and symlink-traversing payload paths across all health surfaces.${NC}"
 
 
 

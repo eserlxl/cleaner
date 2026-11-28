@@ -4009,17 +4009,24 @@ aged_staging_unretirable() {
 # without sudo, using the same record rules as --restore: unreadable metadata,
 # missing or record-less metadata while the session still holds payload (unless
 # another process holds cleaner.lock and may still be writing its first record),
-# records validate_restore_record rejects or of unknown type, and full/aged
-# records whose payload is gone. A payload-less full record whose non-symlink
-# original path exists again under real directory ancestors is the "already
-# restored" state --restore drops, and an aged-restored checkpoint has no
-# payload, so neither counts. A session holding nothing at all (an aged target
-# with nothing old) has nothing to recover and counts zero. Always prints a
-# count: an unreadable session counts as a defect, never as an error.
+# records validate_restore_record rejects or of unknown type, source paths that
+# escape the session or traverse/are a symlink, unretirable aged-restored
+# staging, and full/aged records whose payload is gone. A payload-less full
+# record whose non-symlink original path exists again under real directory
+# ancestors is the "already restored" state --restore drops, and an
+# aged-restored checkpoint whose staging is absent or empty inside the session
+# has no payload, so neither counts. A session holding nothing at all (an aged
+# target with nothing old) has nothing to recover and counts zero. Always prints
+# a count: an unreadable session counts as a defect, never as an error.
 quarantine_session_problem_count() {
   local session="$1" meta="$1/quarantine.meta" records="" meta_line payload=""
+  local canon_session="" allow_leaf=false
   local type rel_path original_path use_sudo uid gid src clean_orig count=0 active=0
-  local RESTORE_RECORD_ERROR="" RESTORE_ANCESTOR_CONFLICT=""
+  local RESTORE_RECORD_ERROR="" RESTORE_ANCESTOR_CONFLICT="" RESTORE_SRC_CONFLICT=""
+  if ! canon_session=$(canonicalize_physical "$session" 2>/dev/null); then
+    printf '1\n'
+    return 0
+  fi
   if [[ -f "$meta" ]]; then
     if ! records=$(cat -- "$meta" 2>/dev/null && printf '.'); then
       printf '1\n'
@@ -4042,19 +4049,28 @@ quarantine_session_problem_count() {
       continue
     fi
     case "$type" in
-      aged-restored)
-        # A leftover staging entry that --restore cannot retire keeps the session
-        # unrestorable.
-        aged_staging_unretirable "$session/$rel_path" && count=$((count + 1))
-        continue
-        ;;
-      full|aged) ;;
+      aged) allow_leaf=true ;;
+      full|aged-restored) allow_leaf=false ;;
       *)
         count=$((count + 1))
         continue
         ;;
     esac
-    src="$session/$rel_path"
+    src="$canon_session/$rel_path"
+    while [[ "$src" == */ || "$src" == */. ]]; do
+      src="${src%/}"
+      src="${src%/.}"
+    done
+    if restore_source_conflict false "$canon_session" "$src" "$allow_leaf"; then
+      count=$((count + 1))
+      continue
+    fi
+    if [[ "$type" == aged-restored ]]; then
+      # A leftover staging entry that --restore cannot retire keeps the session
+      # unrestorable.
+      aged_staging_unretirable "$src" && count=$((count + 1))
+      continue
+    fi
     # A dangling symlink is missing payload, as --restore treats it; an aged
     # payload is the run's own staging directory, which --restore cannot walk
     # through a symlink.
