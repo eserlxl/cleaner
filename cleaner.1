@@ -1122,13 +1122,28 @@ using the Saved and Result header values from
 or
 .B "INFO: last cleanup: none recorded"
 when absent. Symlinked reports or linux-cleaner state directories are not followed.
-Uses WARN instead of INFO when the result has failed>0 or is incomplete, an Interrupted line is
+Uses WARN instead of INFO (and sets JSON
+.B last_cleanup.status
+to
+.BR warn ,
+failing
+.BR \-\-strict )
+when the result has failed>0 or is incomplete, the report is missing a recognized Result line (for example a 0-byte, truncated, or malformed report, appending
+.B "; missing result"
+or
+.BR "; unrecognized result" ),
+an Interrupted line is
 present, a Retention failed: true line is present (appending
 .BR "; retention failed" ),
+the report's modification time is in the future (appending
+.BR "; report dated in the future" ,
+regardless of timer state),
 or the clean timer is enabled and the report's modification time is
 more than two days old. An unreadable report prints
 .BR "WARN: last cleanup: report not readable" .
-These warnings do not change the exit status.
+Without
+.BR \-\-strict ,
+these warnings do not change the exit status.
 When the clean timer is enabled, also prints
 .B "INFO: daily timer plan: risk=<value|safe> deletion=<quarantine|permanent> keep-days=<N|none> [max-size=<SIZE>] [keep-latest=<N>] [config=<path>] (<env path|no env file>)"
 from

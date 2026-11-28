@@ -28323,19 +28323,19 @@ safe|Home Wildcard|$HOME/foo*|Absolute HOME wildcard|0||
 EOF
 
 if ! (
-  cd "$rel_wd"
+  cd "$rel_wd" &&
   PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
     --config "$TEST_ENV_DIR/rel_glob.conf" --list-targets \
-    < /dev/null > "$TEST_ENV_DIR/rel_list.out" 2> "$TEST_ENV_DIR/rel_list.err"
+    < /dev/null > "$TEST_ENV_DIR/rel_list.out" 2> "$TEST_ENV_DIR/rel_list.err" &&
   PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
     --config "$TEST_ENV_DIR/rel_glob.conf" --list-targets --json \
-    < /dev/null > "$TEST_ENV_DIR/rel_list_json.out" 2> "$TEST_ENV_DIR/rel_list_json.err"
+    < /dev/null > "$TEST_ENV_DIR/rel_list_json.out" 2> "$TEST_ENV_DIR/rel_list_json.err" &&
   PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
     --config "$TEST_ENV_DIR/rel_glob.conf" --dry-run --debug \
-    < /dev/null > "$TEST_ENV_DIR/rel_dry.out" 2> "$TEST_ENV_DIR/rel_dry.err"
+    < /dev/null > "$TEST_ENV_DIR/rel_dry.out" 2> "$TEST_ENV_DIR/rel_dry.err" &&
   PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
     --config "$TEST_ENV_DIR/rel_glob.conf" --dry-run --json \
-    < /dev/null > "$TEST_ENV_DIR/rel_dry_json.out" 2> "$TEST_ENV_DIR/rel_dry_json.err"
+    < /dev/null > "$TEST_ENV_DIR/rel_dry_json.out" 2> "$TEST_ENV_DIR/rel_dry_json.err" &&
   PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
     --config "$TEST_ENV_DIR/rel_glob.conf" --clean --force \
     < /dev/null > "$TEST_ENV_DIR/rel_clean.out" 2> "$TEST_ENV_DIR/rel_clean.err"
@@ -32391,6 +32391,266 @@ Q15_RM
   fi
   echo -e "${GREEN}PASS: quarantine_privileged_aged_move exit codes 10, 11, 13, 14, and 15 are enforced and tested.${NC}"
 fi
+
+echo -e "\n${BOLD}Test Case: Backslash Escapes In Config And CLI Diagnostics Are Printed Literally${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'PY'; then
+import json
+import os
+import pathlib
+import pty
+import select
+import subprocess
+import sys
+
+cleaner = sys.argv[1]
+work = pathlib.Path(sys.argv[2]) / "backslash_diag"
+home = work / "home"
+home.mkdir(parents=True)
+
+bad_risk_cfg = work / "bad_risk.conf"
+bad_risk_cfg.write_text(
+    "bad\\crisk|Bad Risk|$HOME/cache|Unknown risk with backslash-c|0||\n",
+    encoding="utf-8",
+)
+good_cfg = work / "good\\ccfg.conf"
+good_cfg.write_text(
+    "safe|Ok Target|$HOME/cache|Valid target|0||\n",
+    encoding="utf-8",
+)
+
+env = {k: v for k, v in os.environ.items() if not k.startswith(("LINUX_CLEANER_", "XDG_"))}
+env.update(
+    HOME=str(home),
+    XDG_CONFIG_HOME=str(work / "xdg_cfg"),
+    XDG_STATE_HOME=str(work / "xdg_state"),
+    NO_COLOR="1",
+)
+
+def run_cmd(*args):
+    return subprocess.run(
+        [cleaner, *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+expected_tail = "Error: Unknown risk level 'bad\\crisk'. Valid levels are: safe, medium, danger."
+
+# 1. Config row with bad\crisk: --check-config (text and JSON) and --dry-run.
+r_chk = run_cmd("--config", str(bad_risk_cfg), "--check-config")
+assert r_chk.returncode == 1, r_chk
+assert expected_tail in r_chk.stderr and r_chk.stderr.endswith(expected_tail + "\n"), r_chk
+
+r_chk_json = run_cmd("--config", str(bad_risk_cfg), "--check-config", "--json")
+assert r_chk_json.returncode == 1, r_chk_json
+cj = json.loads(r_chk_json.stdout)
+assert cj["valid"] is False, cj
+assert expected_tail in cj["error"], cj
+
+r_dry = run_cmd("--config", str(bad_risk_cfg), "--dry-run")
+assert r_dry.returncode == 1, r_dry
+assert expected_tail in r_dry.stderr and r_dry.stderr.endswith(expected_tail + "\n"), r_dry
+
+# 2. CLI --risk 'bad\crisk' (plain and colored on a pty so NC reset and newline are verified).
+r_cli = run_cmd("--config", str(good_cfg), "--risk", "bad\\crisk", "--dry-run")
+assert r_cli.returncode == 1, r_cli
+assert r_cli.stderr == expected_tail + "\n", repr(r_cli.stderr)
+
+master_fd, slave_fd = pty.openpty()
+color_env = dict(env)
+color_env.pop("NO_COLOR", None)
+proc = subprocess.Popen(
+    [cleaner, "--config", str(good_cfg), "--risk", "bad\\crisk", "--dry-run"],
+    env=color_env,
+    stdin=slave_fd,
+    stdout=slave_fd,
+    stderr=slave_fd,
+)
+os.close(slave_fd)
+chunks = []
+while True:
+    rlist, _, _ = select.select([master_fd], [], [], 5.0)
+    if not rlist:
+        break
+    try:
+        data = os.read(master_fd, 4096)
+    except OSError:
+        break
+    if not data:
+        break
+    chunks.append(data)
+os.close(master_fd)
+proc.wait(timeout=30)
+pty_out = b"".join(chunks).decode("utf-8", errors="replace").replace("\r\n", "\n")
+assert proc.returncode == 1, (proc.returncode, pty_out)
+assert expected_tail in pty_out and "\033[0m\n" in pty_out, repr(pty_out)
+
+# 3. Other CLI diagnostics interpolating user text with \c.
+r_ie = run_cmd("--init-env", "--risk", "bad\\crisk")
+assert r_ie.returncode == 1, r_ie
+assert r_ie.stderr == expected_tail + "\n", repr(r_ie.stderr)
+
+r_opt = run_cmd("--bad\\copt")
+assert r_opt.returncode == 1, r_opt
+assert "Error: Unknown option '--bad\\copt'\n" in r_opt.stderr, repr(r_opt.stderr)
+
+r_mr = run_cmd("--config", str(good_cfg), "--min-reclaim", "bad\\csize", "--dry-run")
+assert r_mr.returncode == 1, r_mr
+assert "got 'bad\\csize'.\n" in r_mr.stderr, repr(r_mr.stderr)
+
+r_nf = run_cmd("--config", str(work / "missing\\ccfg.conf"), "--dry-run")
+assert r_nf.returncode == 1, r_nf
+assert "missing\\ccfg.conf'\n" in r_nf.stderr, repr(r_nf.stderr)
+
+r_lt = run_cmd("--config", str(good_cfg), "--list-targets")
+assert r_lt.returncode == 0, r_lt
+assert f"Config file: {good_cfg}\n" in r_lt.stdout, repr(r_lt.stdout)
+PY
+  echo -e "${RED}FAIL: Backslash Escapes In Config And CLI Diagnostics test failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: Backslash sequences in config risk rows and CLI arguments print literally without truncating diagnostics or JSON errors.${NC}"
+
+echo -e "\n${BOLD}Test Case: Doctor Warns On Malformed, Truncated, Unrecognized, Or Future-Dated Last Report${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'PY'; then
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import time
+
+cleaner = sys.argv[1]
+work = pathlib.Path(sys.argv[2]) / "doctor_report_validity"
+home = work / "home"
+state_dir = work / "state" / "linux-cleaner"
+bin_dir = work / "bin"
+home.mkdir(parents=True)
+state_dir.mkdir(parents=True)
+bin_dir.mkdir(parents=True)
+
+cfg = work / "cleaner.conf"
+cfg.write_text("safe|Ok|$HOME/cache|Ok|0||\n", encoding="utf-8")
+
+# Stub systemctl so we can control clean timer enabled/disabled deterministically.
+systemctl_stub = bin_dir / "systemctl"
+systemctl_stub.write_text(
+    "#!/usr/bin/env bash\n"
+    "if [[ \"${1:-}\" == \"--user\" && \"${2:-}\" == \"is-enabled\" ]]; then\n"
+    "  case \"${3:-}\" in\n"
+    "    linux-cleaner-clean.timer) echo \"${DOC_CLEAN_TIMER:-disabled}\"; exit 0 ;;\n"
+    "    linux-cleaner-retention.timer|linux-cleaner-monitor.timer) echo disabled; exit 1 ;;\n"
+    "  esac\n"
+    "fi\n"
+    "exit 1\n",
+    encoding="utf-8",
+)
+systemctl_stub.chmod(0o755)
+
+base_env = {k: v for k, v in os.environ.items() if not k.startswith(("LINUX_CLEANER_", "XDG_"))}
+base_env.update(
+    HOME=str(home),
+    XDG_CONFIG_HOME=str(work / "cfg"),
+    XDG_STATE_HOME=str(work / "state"),
+    NO_COLOR="1",
+    PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
+)
+
+report = state_dir / "last-report.txt"
+saved_ts = "2026-01-01T00:00:00"
+
+def run_doc(args, timer_state="disabled"):
+    env = dict(base_env, DOC_CLEAN_TIMER=timer_state)
+    return subprocess.run(
+        [cleaner, "--doctor", "--config", str(cfg), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+def last_line(stdout):
+    lines = [l for l in stdout.splitlines() if l.startswith(("INFO: last cleanup:", "WARN: last cleanup:"))]
+    assert len(lines) == 1, stdout
+    return lines[0]
+
+# 1. Malformed / truncated / unrecognized reports must WARN, fail --strict, and set JSON status="warn".
+bad_cases = [
+    ("0-byte", "", "WARN: last cleanup: missing result"),
+    ("truncated_saved_only", f"Saved: {saved_ts}\n", f"WARN: last cleanup: {saved_ts}; missing result"),
+    ("cleaned_bad", f"Saved: {saved_ts}\nResult: cleaned=bad\n", f"WARN: last cleanup: {saved_ts} cleaned=bad; unrecognized result"),
+    ("unknown_result", f"Saved: {saved_ts}\nResult: unknown\n", f"WARN: last cleanup: {saved_ts} unknown; unrecognized result"),
+    ("leading_zero", f"Saved: {saved_ts}\nResult: cleaned=01 skipped=0 failed=0 elapsed=1s\n", f"WARN: last cleanup: {saved_ts} cleaned=01 skipped=0 failed=0 elapsed=1s; unrecognized result"),
+]
+for label, body, expected_line in bad_cases:
+    report.write_text(body, encoding="utf-8")
+    r_txt = run_doc([])
+    assert r_txt.returncode == 0, (label, r_txt)
+    assert last_line(r_txt.stdout) == expected_line, (label, last_line(r_txt.stdout), expected_line)
+
+    r_strict = run_doc(["--strict"])
+    assert r_strict.returncode == 1, (label, r_strict)
+
+    r_json = run_doc(["--json"])
+    assert r_json.returncode == 0, (label, r_json)
+    dj = json.loads(r_json.stdout)
+    assert dj["last_cleanup"]["status"] == "warn", (label, dj["last_cleanup"])
+    assert any(w.startswith("last cleanup:") for w in dj["warnings"]), (label, dj["warnings"])
+
+    r_sj = run_doc(["--strict", "--json"])
+    assert r_sj.returncode == 1, (label, r_sj)
+    dsj = json.loads(r_sj.stdout)
+    assert dsj["ready"] is False and dsj["exit_code"] == 1 and dsj["last_cleanup"]["status"] == "warn", (label, dsj)
+
+# 2. Future mtime must WARN regardless of whether the clean timer is enabled or disabled.
+ok_body = f"Saved: {saved_ts}\nResult: cleaned=1 skipped=0 failed=0 elapsed=2s\n"
+future_ts = int(time.time()) + 600
+for timer_state in ("disabled", "enabled"):
+    report.write_text(ok_body, encoding="utf-8")
+    os.utime(report, (future_ts, future_ts))
+
+    r_txt = run_doc([], timer_state=timer_state)
+    assert r_txt.returncode == 0, (timer_state, r_txt)
+    assert last_line(r_txt.stdout) == f"WARN: last cleanup: {saved_ts} cleaned=1 skipped=0 failed=0 elapsed=2s; report dated in the future", (timer_state, last_line(r_txt.stdout))
+
+    r_strict = run_doc(["--strict"], timer_state=timer_state)
+    assert r_strict.returncode == 1, (timer_state, r_strict)
+
+    r_sj = run_doc(["--strict", "--json"], timer_state=timer_state)
+    assert r_sj.returncode == 1, (timer_state, r_sj)
+    dsj = json.loads(r_sj.stdout)
+    assert dsj["ready"] is False and dsj["exit_code"] == 1, (timer_state, dsj)
+    assert dsj["last_cleanup"]["status"] == "warn" and dsj["last_cleanup"]["stale"] is False, (timer_state, dsj["last_cleanup"])
+
+# 3. Recognized healthy skip-gate and nothing-to-clean reports remain INFO/ok and pass --strict.
+ok_results = [
+    "nothing to clean",
+    "skipped below --min-reclaim 1G",
+    "skipped above --max-reclaim 1G",
+    "skipped at or above --min-free 1G",
+    "cleaned=1 skipped=0 failed=0 elapsed=2s",
+]
+for res_text in ok_results:
+    report.write_text(f"Saved: {saved_ts}\nResult: {res_text}\n", encoding="utf-8")
+    r_txt = run_doc([])
+    assert r_txt.returncode == 0, (res_text, r_txt)
+    assert last_line(r_txt.stdout) == f"INFO: last cleanup: {saved_ts} {res_text}", (res_text, last_line(r_txt.stdout))
+
+    r_json = run_doc(["--json"])
+    assert r_json.returncode == 0, (res_text, r_json)
+    dj = json.loads(r_json.stdout)
+    assert dj["last_cleanup"]["status"] == "ok", (res_text, dj["last_cleanup"])
+    assert not any(w.startswith("last cleanup:") for w in dj["warnings"]), (res_text, dj["warnings"])
+PY
+  echo -e "${RED}FAIL: Doctor Malformed/Future Last Report test failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --doctor warns (and fails --strict / emits JSON status=warn) on 0-byte, truncated, unrecognized, and future-dated last-report.txt.${NC}"
 
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0

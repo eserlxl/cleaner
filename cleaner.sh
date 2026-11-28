@@ -383,7 +383,7 @@ read_systemd_env_file() {
 require_non_option_value() {
   local flag="$1" val="$2"
   if [[ "$val" =~ ^--[[:alpha:]] || "$val" == -d ]]; then
-    echo -e "${RED}Error: $flag requires a value, got option '$val'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: $flag requires a value, got option '$val'." "$NC" >&2
     exit 1
   fi
 }
@@ -399,19 +399,19 @@ load_cli_env_file() {
     exit 1
   fi
   if [[ -d "$_ef_path" ]]; then
-    echo -e "${RED}Error: --env-file path '$_ef_path' is a directory, expected a regular file.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --env-file path '$_ef_path' is a directory, expected a regular file." "$NC" >&2
     exit 1
   fi
   if [[ ! -e "$_ef_path" ]]; then
-    echo -e "${RED}Error: --env-file file '$_ef_path' does not exist.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --env-file file '$_ef_path' does not exist." "$NC" >&2
     exit 1
   fi
   if [[ ! -f "$_ef_path" ]]; then
-    echo -e "${RED}Error: --env-file path '$_ef_path' must be a regular file.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --env-file path '$_ef_path' must be a regular file." "$NC" >&2
     exit 1
   fi
   if [[ ! -r "$_ef_path" ]]; then
-    echo -e "${RED}Error: --env-file file '$_ef_path' is not readable.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --env-file file '$_ef_path' is not readable." "$NC" >&2
     exit 1
   fi
   local -A _ef_vars=() _ef_assigned=()
@@ -420,7 +420,7 @@ load_cli_env_file() {
     _ef_vars["$_ef_key"]=""
   done
   if ! read_systemd_env_file "$_ef_path" _ef_vars _ef_unknown _ef_assigned; then
-    echo -e "${RED}Error: Failed to read --env-file '$_ef_path'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: Failed to read --env-file '$_ef_path'." "$NC" >&2
     exit 1
   fi
   for _ef_key in "${CLEANER_KNOWN_ENV_KEYS[@]}"; do
@@ -1187,7 +1187,7 @@ while [[ $# -gt 0 ]]; do
       exit 0
       ;;
     *)
-      echo -e "${RED}Error: Unknown option '$1'${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: Unknown option '$1'" "$NC" >&2
       show_usage
       exit 1
       ;;
@@ -1336,10 +1336,10 @@ if [[ -n "$MIN_RECLAIM" ]]; then
   min_reclaim_rc=0
   MIN_RECLAIM_BYTES=$(parse_size_bytes "$MIN_RECLAIM") || min_reclaim_rc=$?
   if [[ "$min_reclaim_rc" -eq 1 ]]; then
-    echo -e "${RED}Error: --min-reclaim expects a size such as 500M or 2G, got '${MIN_RECLAIM}'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --min-reclaim expects a size such as 500M or 2G, got '${MIN_RECLAIM}'." "$NC" >&2
     exit 1
   elif [[ "$min_reclaim_rc" -ne 0 ]]; then
-    echo -e "${RED}Error: --min-reclaim size '${MIN_RECLAIM}' is too large.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --min-reclaim size '${MIN_RECLAIM}' is too large." "$NC" >&2
     exit 1
   fi
 fi
@@ -1348,16 +1348,16 @@ if [[ -n "$MAX_RECLAIM" ]]; then
   max_reclaim_rc=0
   MAX_RECLAIM_BYTES=$(parse_size_bytes "$MAX_RECLAIM") || max_reclaim_rc=$?
   if [[ "$max_reclaim_rc" -eq 1 ]]; then
-    echo -e "${RED}Error: --max-reclaim expects a size such as 500M or 2G, got '${MAX_RECLAIM}'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --max-reclaim expects a size such as 500M or 2G, got '${MAX_RECLAIM}'." "$NC" >&2
     exit 1
   elif [[ "$max_reclaim_rc" -ne 0 ]]; then
-    echo -e "${RED}Error: --max-reclaim size '${MAX_RECLAIM}' is too large.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --max-reclaim size '${MAX_RECLAIM}' is too large." "$NC" >&2
     exit 1
   fi
 fi
 
 if [[ -n "$MIN_RECLAIM" && -n "$MAX_RECLAIM" && "$MIN_RECLAIM_BYTES" -gt "$MAX_RECLAIM_BYTES" ]]; then
-  echo -e "${RED}Error: --min-reclaim (${MIN_RECLAIM}) cannot exceed --max-reclaim (${MAX_RECLAIM}).${NC}" >&2
+  printf '%b%s%b\n' "$RED" "Error: --min-reclaim (${MIN_RECLAIM}) cannot exceed --max-reclaim (${MAX_RECLAIM})." "$NC" >&2
   exit 1
 fi
 
@@ -1365,10 +1365,10 @@ if [[ -n "$MIN_FREE" ]]; then
   min_free_rc=0
   MIN_FREE_BYTES=$(parse_size_bytes "$MIN_FREE") || min_free_rc=$?
   if [[ "$min_free_rc" -eq 1 ]]; then
-    echo -e "${RED}Error: --min-free expects a size such as 500M or 2G, got '${MIN_FREE}'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --min-free expects a size such as 500M or 2G, got '${MIN_FREE}'." "$NC" >&2
     exit 1
   elif [[ "$min_free_rc" -ne 0 ]]; then
-    echo -e "${RED}Error: --min-free size '${MIN_FREE}' is too large.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --min-free size '${MIN_FREE}' is too large." "$NC" >&2
     exit 1
   fi
 fi
@@ -1379,14 +1379,14 @@ if [[ -n "$MIN_FREE_PATH" ]]; then
     exit 1
   fi
   if [[ "$MIN_FREE_PATH" != /* || "$MIN_FREE_PATH" == *$'\n'* || ! -e "$MIN_FREE_PATH" ]]; then
-    echo -e "${RED}Error: --min-free-path requires an absolute existing path without line feeds, got '${MIN_FREE_PATH}'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --min-free-path requires an absolute existing path without line feeds, got '${MIN_FREE_PATH}'." "$NC" >&2
     exit 1
   fi
 fi
 
 if [[ -n "$MIN_INTERVAL" ]]; then
   if ! is_valid_min_interval "$MIN_INTERVAL"; then
-    echo -e "${RED}Error: --min-interval expects an integer from 0 to 9223372036854775807 seconds, got '${MIN_INTERVAL}'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --min-interval expects an integer from 0 to 9223372036854775807 seconds, got '${MIN_INTERVAL}'." "$NC" >&2
     exit 1
   fi
   MIN_INTERVAL=${MIN_INTERVAL#"${MIN_INTERVAL%%[!0]*}"}
@@ -1395,7 +1395,7 @@ fi
 
 if [[ -n "$MIN_AGE_OVERRIDE" ]]; then
   if [[ ! "$MIN_AGE_OVERRIDE" =~ ^[[:digit:]]+$ ]]; then
-    echo -e "${RED}Error: --min-age expects a non-negative integer day count, got '${MIN_AGE_OVERRIDE}'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --min-age expects a non-negative integer day count, got '${MIN_AGE_OVERRIDE}'." "$NC" >&2
     exit 1
   fi
   MIN_AGE_OVERRIDE=${MIN_AGE_OVERRIDE#"${MIN_AGE_OVERRIDE%%[!0]*}"}
@@ -1404,7 +1404,7 @@ fi
 
 if [[ -n "$ACTION_TIMEOUT" ]]; then
   if [[ ! "$ACTION_TIMEOUT" =~ ^[[:digit:]]+$ ]]; then
-    echo -e "${RED}Error: --action-timeout expects a non-negative integer second count, got '${ACTION_TIMEOUT}'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --action-timeout expects a non-negative integer second count, got '${ACTION_TIMEOUT}'." "$NC" >&2
     exit 1
   fi
   ACTION_TIMEOUT=${ACTION_TIMEOUT#"${ACTION_TIMEOUT%%[!0]*}"}
@@ -1413,7 +1413,7 @@ fi
 
 if [[ -n "$MAX_DURATION" ]]; then
   if [[ ! "$MAX_DURATION" =~ ^[0123456789]+$ ]]; then
-    echo -e "${RED}Error: --max-duration expects a non-negative integer second count, got '${MAX_DURATION}'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --max-duration expects a non-negative integer second count, got '${MAX_DURATION}'." "$NC" >&2
     exit 1
   fi
   MAX_DURATION=${MAX_DURATION#"${MAX_DURATION%%[!0]*}"}
@@ -1422,7 +1422,7 @@ fi
 
 if [[ -n "$TRASH_KEEP_DAYS" ]]; then
   if [[ ! "$TRASH_KEEP_DAYS" =~ ^[[:digit:]]+$ ]]; then
-    echo -e "${RED}Error: --trash-keep-days expects a non-negative integer day count, got '${TRASH_KEEP_DAYS}'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --trash-keep-days expects a non-negative integer day count, got '${TRASH_KEEP_DAYS}'." "$NC" >&2
     exit 1
   fi
 fi
@@ -1431,17 +1431,17 @@ if [[ -n "$TRASH_MAX_SIZE" ]]; then
   trash_max_size_rc=0
   parse_size_bytes "$TRASH_MAX_SIZE" >/dev/null || trash_max_size_rc=$?
   if [[ "$trash_max_size_rc" -eq 1 ]]; then
-    echo -e "${RED}Error: --trash-max-size expects a size such as 500M or 10G, got '${TRASH_MAX_SIZE}'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --trash-max-size expects a size such as 500M or 10G, got '${TRASH_MAX_SIZE}'." "$NC" >&2
     exit 1
   elif [[ "$trash_max_size_rc" -ne 0 ]]; then
-    echo -e "${RED}Error: --trash-max-size '${TRASH_MAX_SIZE}' is too large.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --trash-max-size '${TRASH_MAX_SIZE}' is too large." "$NC" >&2
     exit 1
   fi
 fi
 
 if [[ -n "$TRASH_KEEP_LATEST" ]]; then
   if [[ ! "$TRASH_KEEP_LATEST" =~ ^[0123456789]+$ || -z "${TRASH_KEEP_LATEST#"${TRASH_KEEP_LATEST%%[!0]*}"}" ]]; then
-    echo -e "${RED}Error: --trash-keep-latest expects an integer count of at least 1, got '${TRASH_KEEP_LATEST}'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --trash-keep-latest expects an integer count of at least 1, got '${TRASH_KEEP_LATEST}'." "$NC" >&2
     exit 1
   fi
 fi
@@ -1454,10 +1454,10 @@ if [[ -n "$LOG_MAX_SIZE" && "$INIT_ENV" != true ]]; then
   log_max_size_rc=0
   LOG_MAX_SIZE_BYTES=$(parse_size_bytes "$LOG_MAX_SIZE") || log_max_size_rc=$?
   if [[ "$log_max_size_rc" -eq 1 ]]; then
-    echo -e "${RED}Error: --log-max-size expects a size such as 1M or 10M (0 disables rotation), got '${LOG_MAX_SIZE}'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --log-max-size expects a size such as 1M or 10M (0 disables rotation), got '${LOG_MAX_SIZE}'." "$NC" >&2
     exit 1
   elif [[ "$log_max_size_rc" -ne 0 ]]; then
-    echo -e "${RED}Error: --log-max-size '${LOG_MAX_SIZE}' is too large.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --log-max-size '${LOG_MAX_SIZE}' is too large." "$NC" >&2
     exit 1
   fi
 fi
@@ -1470,7 +1470,7 @@ if [[ -n "$LOG_FORMAT" && "$INIT_ENV" != true ]]; then
   case "$LOG_FORMAT" in
     text|json) ;;
     *)
-      echo -e "${RED}Error: --log-format expects 'text' or 'json', got '${LOG_FORMAT}'.${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: --log-format expects 'text' or 'json', got '${LOG_FORMAT}'." "$NC" >&2
       exit 1
       ;;
   esac
@@ -1825,15 +1825,15 @@ expand_path_safe() {
 _check_user_file_dest() {
   local parent="$1" dest_dir="$2" dest="$3" label="$4" init_kind="$5"
   if [[ -L "$parent" ]]; then
-    echo -e "${RED}Error: Refusing to initialize ${init_kind}; parent directory '$parent' is a symlink.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: Refusing to initialize ${init_kind}; parent directory '$parent' is a symlink." "$NC" >&2
     return 1
   fi
   if [[ -L "$dest_dir" ]]; then
-    echo -e "${RED}Error: Refusing to initialize ${init_kind}; directory '$dest_dir' is a symlink.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: Refusing to initialize ${init_kind}; directory '$dest_dir' is a symlink." "$NC" >&2
     return 1
   fi
   if [[ -e "$dest" || -L "$dest" ]]; then
-    echo -e "${RED}Error: ${label} already exists at '$dest'; refusing to overwrite.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: ${label} already exists at '$dest'; refusing to overwrite." "$NC" >&2
     return 1
   fi
 }
@@ -1842,11 +1842,11 @@ _check_user_file_dest() {
 _prepare_user_file_dir() {
   local parent="$1" dest_dir="$2" init_kind="$3"
   if ! (umask 077; mkdir -p -- "$dest_dir"); then
-    echo -e "${RED}Error: Failed to create user config directory '$dest_dir'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: Failed to create user config directory '$dest_dir'." "$NC" >&2
     return 1
   fi
   if [[ -L "$parent" || -L "$dest_dir" || ! -d "$dest_dir" ]]; then
-    echo -e "${RED}Error: Refusing to initialize ${init_kind}; '$dest_dir' is not a real directory.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: Refusing to initialize ${init_kind}; '$dest_dir' is not a real directory." "$NC" >&2
     return 1
   fi
 }
@@ -1856,22 +1856,22 @@ _publish_staged_user_file() {
   local tmp="$1" dest="$2" label="$3"
   if ! chmod 0644 "$tmp"; then
     rm -f -- "$tmp" || true
-    echo -e "${RED}Error: Failed to set permissions on '$tmp'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: Failed to set permissions on '$tmp'." "$NC" >&2
     return 1
   fi
   if [[ -e "$dest" || -L "$dest" ]]; then
     rm -f -- "$tmp" || true
-    echo -e "${RED}Error: ${label} already exists at '$dest'; refusing to overwrite.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: ${label} already exists at '$dest'; refusing to overwrite." "$NC" >&2
     return 1
   fi
   if ! mv -n -T -- "$tmp" "$dest"; then
     rm -f -- "$tmp" || true
-    echo -e "${RED}Error: Failed to move '$tmp' to '$dest'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: Failed to move '$tmp' to '$dest'." "$NC" >&2
     return 1
   fi
   if [[ -e "$tmp" || -L "$tmp" ]]; then
     rm -f -- "$tmp" || true
-    echo -e "${RED}Error: ${label} already exists at '$dest'; refusing to overwrite.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: ${label} already exists at '$dest'; refusing to overwrite." "$NC" >&2
     return 1
   fi
 }
@@ -1906,13 +1906,13 @@ init_user_config() {
     return 1
   fi
   if [[ ! -r "$src" ]]; then
-    echo -e "${RED}Error: Configuration file '$src' is not readable.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: Configuration file '$src' is not readable." "$NC" >&2
     return 1
   fi
 
   if [[ "$INIT_OVERLAY" == true ]]; then
     inc_src=$(realpath -e -- "$src" 2>/dev/null && printf '.') || {
-      echo -e "${RED}Error: Could not resolve source configuration file '$src'.${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: Could not resolve source configuration file '$src'." "$NC" >&2
       return 1
     }
     inc_src=${inc_src%.}
@@ -1920,7 +1920,7 @@ init_user_config() {
     trim_to inc_trimmed "$inc_src"
     if [[ -z "$inc_src" || "$inc_src" != /* || "$inc_src" != "$inc_trimmed" || "$inc_src" == *'|'* || "$inc_src" == *$'\n'* || "$inc_src" == *$'\r'* || "$inc_src" == *[*?\[]* ]] \
        || ! expand_path_safe "$inc_src" inc_exp || [[ "$inc_exp" != "$inc_src" ]]; then
-      echo -e "${RED}Error: Source configuration path '$src' cannot be represented safely in an include directive.${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: Source configuration path '$src' cannot be represented safely in an include directive." "$NC" >&2
       return 1
     fi
   fi
@@ -1942,13 +1942,13 @@ init_user_config() {
       "# safe|My App Cache|\$HOME/.cache/my-app|Application cache files|7||" \
       > "$tmp"; then
       rm -f -- "$tmp" || true
-      echo -e "${RED}Error: Failed to write overlay config to '$tmp'.${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: Failed to write overlay config to '$tmp'." "$NC" >&2
       return 1
     fi
   else
     if ! cp -- "$src" "$tmp"; then
       rm -f -- "$tmp" || true
-      echo -e "${RED}Error: Failed to copy '$src' to '$tmp'.${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: Failed to copy '$src' to '$tmp'." "$NC" >&2
       return 1
     fi
   fi
@@ -1980,7 +1980,7 @@ init_timer_env() {
   local risk_int=0 risk_name=""
   if [[ "$RISK_CLI" == true ]]; then
     if ! _risk_to_int_to risk_int "$MAX_RISK"; then
-      echo -e "${RED}Error: Unknown risk level '${MAX_RISK}'. Valid levels are: safe, medium, danger.${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: Unknown risk level '${MAX_RISK}'. Valid levels are: safe, medium, danger." "$NC" >&2
       return 1
     fi
     case "$risk_int" in
@@ -1993,7 +1993,7 @@ init_timer_env() {
   fi
   if [[ "$MIN_RECLAIM_CLI" == true ]]; then
     if [[ "$MIN_RECLAIM" == *[!0123456789KMGTkmgt]* ]] || ! parse_size_bytes "$MIN_RECLAIM" >/dev/null; then
-      echo -e "${RED}Error: --min-reclaim expects a size such as 500M or 2G, got '${MIN_RECLAIM}'.${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: --min-reclaim expects a size such as 500M or 2G, got '${MIN_RECLAIM}'." "$NC" >&2
       return 1
     fi
     set_keys+=(LINUX_CLEANER_MIN_RECLAIM)
@@ -2001,7 +2001,7 @@ init_timer_env() {
   fi
   if [[ "$MAX_RECLAIM_CLI" == true ]]; then
     if [[ "$MAX_RECLAIM" == *[!0123456789KMGTkmgt]* ]] || ! parse_size_bytes "$MAX_RECLAIM" >/dev/null; then
-      echo -e "${RED}Error: --max-reclaim expects a size such as 500M or 2G, got '${MAX_RECLAIM}'.${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: --max-reclaim expects a size such as 500M or 2G, got '${MAX_RECLAIM}'." "$NC" >&2
       return 1
     fi
     set_keys+=(LINUX_CLEANER_MAX_RECLAIM)
@@ -2009,7 +2009,7 @@ init_timer_env() {
   fi
   if [[ "$MIN_FREE_CLI" == true ]]; then
     if [[ "$MIN_FREE" == *[!0123456789KMGTkmgt]* ]] || ! parse_size_bytes "$MIN_FREE" >/dev/null; then
-      echo -e "${RED}Error: --min-free expects a size such as 500M or 2G, got '${MIN_FREE}'.${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: --min-free expects a size such as 500M or 2G, got '${MIN_FREE}'." "$NC" >&2
       return 1
     fi
     set_keys+=(LINUX_CLEANER_MIN_FREE)
@@ -2017,7 +2017,7 @@ init_timer_env() {
   fi
   if [[ "$MIN_INTERVAL_CLI" == true ]]; then
     if ! is_valid_min_interval "$MIN_INTERVAL"; then
-      echo -e "${RED}Error: --min-interval expects an integer from 0 to 9223372036854775807 seconds, got '${MIN_INTERVAL}'.${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: --min-interval expects an integer from 0 to 9223372036854775807 seconds, got '${MIN_INTERVAL}'." "$NC" >&2
       return 1
     fi
     set_keys+=(LINUX_CLEANER_MIN_INTERVAL)
@@ -2025,7 +2025,7 @@ init_timer_env() {
   fi
   if [[ "$MIN_AGE_CLI" == true ]]; then
     if [[ -z "$MIN_AGE_OVERRIDE" || "$MIN_AGE_OVERRIDE" == *[!0123456789]* ]]; then
-      echo -e "${RED}Error: --min-age expects a non-negative integer day count, got '${MIN_AGE_OVERRIDE}'.${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: --min-age expects a non-negative integer day count, got '${MIN_AGE_OVERRIDE}'." "$NC" >&2
       return 1
     fi
     set_keys+=(LINUX_CLEANER_MIN_AGE)
@@ -2033,7 +2033,7 @@ init_timer_env() {
   fi
   if [[ "$ACTION_TIMEOUT_CLI" == true ]]; then
     if [[ -z "$ACTION_TIMEOUT" || "$ACTION_TIMEOUT" == *[!0123456789]* ]]; then
-      echo -e "${RED}Error: --action-timeout expects a non-negative integer second count, got '${ACTION_TIMEOUT}'.${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: --action-timeout expects a non-negative integer second count, got '${ACTION_TIMEOUT}'." "$NC" >&2
       return 1
     fi
     set_keys+=(LINUX_CLEANER_ACTION_TIMEOUT)
@@ -2041,7 +2041,7 @@ init_timer_env() {
   fi
   if [[ "$MAX_DURATION_CLI" == true ]]; then
     if [[ -z "$MAX_DURATION" || "$MAX_DURATION" == *[!0123456789]* ]]; then
-      echo -e "${RED}Error: --max-duration expects a non-negative integer second count, got '${MAX_DURATION}'.${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: --max-duration expects a non-negative integer second count, got '${MAX_DURATION}'." "$NC" >&2
       return 1
     fi
     set_keys+=(LINUX_CLEANER_MAX_DURATION)
@@ -2089,7 +2089,7 @@ init_timer_env() {
   # set_keys pass rewrites that single active line instead of adding a second one.
   if [[ "$TRASH_KEEP_DAYS_CLI" == true ]]; then
     if [[ -z "$TRASH_KEEP_DAYS" || "$TRASH_KEEP_DAYS" == *[!0123456789]* ]]; then
-      echo -e "${RED}Error: --trash-keep-days expects a non-negative integer day count, got '${TRASH_KEEP_DAYS}'.${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: --trash-keep-days expects a non-negative integer day count, got '${TRASH_KEEP_DAYS}'." "$NC" >&2
       return 1
     fi
     set_keys+=(LINUX_CLEANER_TRASH_KEEP_DAYS)
@@ -2097,7 +2097,7 @@ init_timer_env() {
   fi
   if [[ "$TRASH_MAX_SIZE_CLI" == true ]]; then
     if [[ "$TRASH_MAX_SIZE" == *[!0123456789KMGTkmgt]* ]] || ! parse_size_bytes "$TRASH_MAX_SIZE" >/dev/null; then
-      echo -e "${RED}Error: --trash-max-size expects a size such as 500M or 10G, got '${TRASH_MAX_SIZE}'.${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: --trash-max-size expects a size such as 500M or 10G, got '${TRASH_MAX_SIZE}'." "$NC" >&2
       return 1
     fi
     set_keys+=(LINUX_CLEANER_TRASH_MAX_SIZE)
@@ -2105,7 +2105,7 @@ init_timer_env() {
   fi
   if [[ "$TRASH_KEEP_LATEST_CLI" == true ]]; then
     if [[ -z "$TRASH_KEEP_LATEST" || "$TRASH_KEEP_LATEST" == *[!0123456789]* || -z "${TRASH_KEEP_LATEST//0/}" ]]; then
-      echo -e "${RED}Error: --trash-keep-latest expects an integer count of at least 1, got '${TRASH_KEEP_LATEST}'.${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: --trash-keep-latest expects an integer count of at least 1, got '${TRASH_KEEP_LATEST}'." "$NC" >&2
       return 1
     fi
     set_keys+=(LINUX_CLEANER_TRASH_KEEP_LATEST)
@@ -2145,7 +2145,7 @@ init_timer_env() {
   tmp="$dest.tmp.$$"
   if ! cp -- "$src" "$tmp"; then
     rm -f -- "$tmp" || true
-    echo -e "${RED}Error: Failed to copy '$src' to '$tmp'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: Failed to copy '$src' to '$tmp'." "$NC" >&2
     return 1
   fi
 
@@ -2194,9 +2194,9 @@ init_timer_env() {
     if [[ "$rc" -ne 0 ]] || ! mv -f -- "$tmp_trash" "$tmp"; then
       rm -f -- "$tmp" "$tmp_trash" || true
       if [[ "$rc" -eq 2 ]]; then
-        echo -e "${RED}Error: Timer environment template '$src' has conflicting LINUX_CLEANER_TRASH or LINUX_CLEANER_TRASH_KEEP_DAYS settings.${NC}" >&2
+        printf '%b%s%b\n' "$RED" "Error: Timer environment template '$src' has conflicting LINUX_CLEANER_TRASH or LINUX_CLEANER_TRASH_KEEP_DAYS settings." "$NC" >&2
       else
-        echo -e "${RED}Error: Failed to enable quarantine settings in '$tmp'.${NC}" >&2
+        printf '%b%s%b\n' "$RED" "Error: Failed to enable quarantine settings in '$tmp'." "$NC" >&2
       fi
       return 1
     fi
@@ -2254,9 +2254,9 @@ init_timer_env() {
     if [[ "$set_rc" -ne 0 ]] || ! mv -f -- "$tmp_set" "$tmp"; then
       rm -f -- "$tmp" "$tmp_set" || true
       if [[ "$set_rc" -eq 2 ]]; then
-        echo -e "${RED}Error: Timer environment template '$src' has conflicting ${set_keys[*]} settings.${NC}" >&2
+        printf '%b%s%b\n' "$RED" "Error: Timer environment template '$src' has conflicting ${set_keys[*]} settings." "$NC" >&2
       else
-        echo -e "${RED}Error: Failed to apply timer settings in '$tmp'.${NC}" >&2
+        printf '%b%s%b\n' "$RED" "Error: Failed to apply timer settings in '$tmp'." "$NC" >&2
       fi
       return 1
     fi
@@ -2265,7 +2265,7 @@ init_timer_env() {
       if ! LC_ALL=C grep -qxF -- "$set_line" "$tmp" \
          || [[ "$(LC_ALL=C grep -cE "^[[:blank:]]*${set_keys[$i]}=" "$tmp")" != 1 ]]; then
         rm -f -- "$tmp" || true
-        echo -e "${RED}Error: Staged timer environment file failed verification for ${set_line}.${NC}" >&2
+        printf '%b%s%b\n' "$RED" "Error: Staged timer environment file failed verification for ${set_line}." "$NC" >&2
         return 1
       fi
       set_summary+="${set_summary:+, }$set_line"
@@ -2328,7 +2328,7 @@ if [[ -z "${RESTORE_TARGET:-}" && -z "${PURGE_TARGET:-}" && -z "$HOLD_TARGET" &&
       CHECK_CONFIG_PRE_STATUS="not_found"
       CHECK_CONFIG_PRE_ERROR="Configuration file not found at '$CONFIG_FILE'"
     else
-      echo -e "${RED}Error: Configuration file not found at '$CONFIG_FILE'${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: Configuration file not found at '$CONFIG_FILE'" "$NC" >&2
       if [[ ${#CONFIG_CANDIDATES[@]} -gt 0 ]]; then
         printf '  searched: %s\n' "${CONFIG_CANDIDATES[@]}" >&2
         echo "Run 'cleaner --doctor' to check the environment." >&2
@@ -2340,7 +2340,7 @@ if [[ -z "${RESTORE_TARGET:-}" && -z "${PURGE_TARGET:-}" && -z "$HOLD_TARGET" &&
       CHECK_CONFIG_PRE_STATUS="not_readable"
       CHECK_CONFIG_PRE_ERROR="Configuration file '$CONFIG_FILE' is not readable"
     else
-      echo -e "${RED}Error: Configuration file '$CONFIG_FILE' is not readable${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: Configuration file '$CONFIG_FILE' is not readable" "$NC" >&2
       exit 1
     fi
   fi
@@ -2377,7 +2377,7 @@ _split_name_patterns_status() {
 split_name_patterns() {
   local flag="$1" value="$2"
   if ! _split_name_patterns_status "$value" "$3"; then
-    echo -e "${RED}Error: ${flag} contains an empty pattern in '${value}'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: ${flag} contains an empty pattern in '${value}'." "$NC" >&2
     exit 1
   fi
 }
@@ -2578,25 +2578,25 @@ check_target_selection() {
     local rf_name
     for rf_name in "${RETRY_FAILED_LIST[@]}"; do
       if [[ -z "${RETRY_FAILED_MATCHED[$rf_name]+set}" ]]; then
-        echo -e "${RED}Error: No config target NAME matches '--retry-failed' entry '${rf_name}'.${NC}" >&2
+        printf '%b%s%b\n' "$RED" "Error: No config target NAME matches '--retry-failed' entry '${rf_name}'." "$NC" >&2
         return 1
       fi
     done
   fi
   if [[ -n "$ONLY_TARGET" && "$only_target_matched" != true ]]; then
-    echo -e "${RED}Error: No config target NAME matches '--only-target ${ONLY_TARGET}'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: No config target NAME matches '--only-target ${ONLY_TARGET}'." "$NC" >&2
     return 1
   fi
   if [[ -n "$ONLY_TARGET_EXACT" && "$only_target_matched" != true ]]; then
-    echo -e "${RED}Error: No config target NAME matches '--only-target-exact ${ONLY_TARGET_EXACT}'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: No config target NAME matches '--only-target-exact ${ONLY_TARGET_EXACT}'." "$NC" >&2
     return 1
   fi
   if [[ -n "$EXCLUDE_TARGET" && "$name_filter_kept" != true ]]; then
-    echo -e "${RED}Error: --exclude-target ${EXCLUDE_TARGET} left no config targets to process.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --exclude-target ${EXCLUDE_TARGET} left no config targets to process." "$NC" >&2
     return 1
   fi
   if [[ -n "$EXCLUDE_TARGET_EXACT" && "$name_filter_kept" != true ]]; then
-    echo -e "${RED}Error: --exclude-target-exact ${EXCLUDE_TARGET_EXACT} left no config targets to process.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --exclude-target-exact ${EXCLUDE_TARGET_EXACT} left no config targets to process." "$NC" >&2
     return 1
   fi
   if [[ -n "$ONLY_PATH" && "$path_filter_matched" != true ]]; then
@@ -3446,25 +3446,25 @@ load_exclude_from_file() {
     return 1
   fi
   if [[ -d "$raw_path" ]]; then
-    echo -e "${RED}Error: --exclude-from path '$raw_path' is a directory, expected a regular file.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --exclude-from path '$raw_path' is a directory, expected a regular file." "$NC" >&2
     return 1
   fi
   if [[ ! -e "$raw_path" ]]; then
-    echo -e "${RED}Error: --exclude-from file '$raw_path' does not exist.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --exclude-from file '$raw_path' does not exist." "$NC" >&2
     return 1
   fi
   if [[ ! -f "$raw_path" ]]; then
-    echo -e "${RED}Error: --exclude-from path '$raw_path' must be a regular file.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --exclude-from path '$raw_path' must be a regular file." "$NC" >&2
     return 1
   fi
   if [[ ! -r "$raw_path" ]]; then
-    echo -e "${RED}Error: --exclude-from file '$raw_path' is not readable.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --exclude-from file '$raw_path' is not readable." "$NC" >&2
     return 1
   fi
   while IFS= read -r line || [[ -n "$line" ]]; do
     line_no=$((line_no + 1))
     if [[ "$line" == *$'\r'* ]]; then
-      echo -e "${RED}Error: --exclude-from file '$raw_path' line $line_no contains a carriage return (CR).${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: --exclude-from file '$raw_path' line $line_no contains a carriage return (CR)." "$NC" >&2
       return 1
     fi
     trim_to excl_trimmed "$line"
@@ -3568,12 +3568,12 @@ log_operation() {
     return 0
   fi
   if [[ "$resolved_target" == "$resolved_home" || "$resolved_target" != "${resolved_home%/}"/* ]]; then
-    echo -e "  [${YELLOW:-}LOG${NC:-}] Refusing to write log outside \$HOME ('$target'); logging disabled." >&2
+    printf '  [%bLOG%b] %s\n' "${YELLOW:-}" "${NC:-}" "Refusing to write log outside \$HOME ('$target'); logging disabled." >&2
     LOG_ENABLED=false
     return 0
   fi
   if [[ -d "$resolved_target" ]]; then
-    echo -e "  [${YELLOW:-}LOG${NC:-}] Refusing to write log to directory '$target'; logging disabled." >&2
+    printf '  [%bLOG%b] %s\n' "${YELLOW:-}" "${NC:-}" "Refusing to write log to directory '$target'; logging disabled." >&2
     LOG_ENABLED=false
     return 0
   fi
@@ -3584,18 +3584,18 @@ log_operation() {
     # climbs through ".." components (see the append below).
     local log_bytes=0 rotated="${resolved_target}.1" resolved_rotated=""
     if [[ -L "$target" || -L "$resolved_target" ]]; then
-      echo -e "  [${YELLOW:-}LOG${NC:-}] Warning: refusing to rotate symlinked log '$target'." >&2
+      printf '  [%bLOG%b] %s\n' "${YELLOW:-}" "${NC:-}" "Warning: refusing to rotate symlinked log '$target'." >&2
     elif [[ -f "$resolved_target" ]]; then
       log_bytes=$({ wc -c < "$resolved_target"; } 2>/dev/null || printf 0)
       log_bytes=${log_bytes//[[:space:]]/}
       if [[ "$log_bytes" =~ ^[[:digit:]]+$ ]] && (( log_bytes > 0 && log_bytes >= max_bytes )); then
         if [[ -L "$rotated" || -d "$rotated" ]]; then
-          echo -e "  [${YELLOW:-}LOG${NC:-}] Warning: refusing to rotate log to unsafe backup path '$rotated'." >&2
+          printf '  [%bLOG%b] %s\n' "${YELLOW:-}" "${NC:-}" "Warning: refusing to rotate log to unsafe backup path '$rotated'." >&2
         elif ! resolved_rotated=$(canonicalize_physical "$rotated") || \
              [[ "$resolved_rotated" == "$resolved_home" || "$resolved_rotated" != "${resolved_home%/}"/* ]]; then
-          echo -e "  [${YELLOW:-}LOG${NC:-}] Warning: refusing to rotate log outside \$HOME ('$rotated')." >&2
+          printf '  [%bLOG%b] %s\n' "${YELLOW:-}" "${NC:-}" "Warning: refusing to rotate log outside \$HOME ('$rotated')." >&2
         elif ! mv -f -- "$resolved_target" "$rotated" 2>/dev/null; then
-          echo -e "  [${YELLOW:-}LOG${NC:-}] Warning: could not rotate log '$target' to '$rotated'." >&2
+          printf '  [%bLOG%b] %s\n' "${YELLOW:-}" "${NC:-}" "Warning: could not rotate log '$target' to '$rotated'." >&2
         fi
       fi
     fi
@@ -3603,7 +3603,7 @@ log_operation() {
   # Create and append through the resolved path: the literal one may climb out of
   # HOME through ".." components that only canonicalization removed.
   if ! { mkdir -p -- "${resolved_target%/*}" && printf '%s\n' "$message" >> "$resolved_target"; } 2>/dev/null; then
-    echo -e "  [${YELLOW:-}LOG${NC:-}] Warning: could not write to log '$target'." >&2
+    printf '  [%bLOG%b] %s\n' "${YELLOW:-}" "${NC:-}" "Warning: could not write to log '$target'." >&2
   fi
 }
 
@@ -3725,7 +3725,7 @@ list_config_targets() {
   fi
 
   echo -e "${BOLD}${BLUE}=== Configured Targets ===${NC}"
-  echo -e "Config file: ${YELLOW}$CONFIG_FILE${NC}"
+  printf 'Config file: %b%s%b\n' "$YELLOW" "$CONFIG_FILE" "$NC"
   echo
 
   if [[ "${_CFG_VALIDATED:-false}" == true && "${_CFG_VALIDATED_CONFIG:-}" == "$CONFIG_FILE" && "${_CFG_HAS_EXPANDABLE:-false}" != true ]]; then
@@ -3942,7 +3942,7 @@ validate_config_file() {
 validate_quarantine_session_name() {
   local target="$1"
   if [[ "$target" == */* || "$target" == *$'\n'* || "$target" == "." || "$target" == ".." ]]; then
-    echo -e "${RED}Error: Invalid session name '$target'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: Invalid session name '$target'." "$NC" >&2
     exit 1
   fi
 }
@@ -3998,7 +3998,7 @@ resolve_named_quarantine_session_dir() {
   local resolved_dir="$quarantine_base/$target"
   validate_quarantine_session_name "$target"
   if [[ -L "$resolved_dir" || ! -d "$resolved_dir" ]]; then
-    echo -e "${RED}Error: Quarantine session directory '$resolved_dir' does not exist.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: Quarantine session directory '$resolved_dir' does not exist." "$NC" >&2
     exit 1
   fi
   printf -v "$outvar" '%s' "$resolved_dir"
@@ -4010,7 +4010,7 @@ resolve_quarantine_session_dir() {
   local quarantine_base="$HOME/.cache/linux-cleaner/quarantine"
   local -a sessions=()
   if [[ ! -d "$quarantine_base" ]]; then
-    echo -e "${RED}Error: No quarantine directory exists at '$quarantine_base'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: No quarantine directory exists at '$quarantine_base'." "$NC" >&2
     exit 1
   fi
   if [[ "$target" == "latest" ]]; then
@@ -4019,7 +4019,7 @@ resolve_quarantine_session_dir() {
       exit 1
     fi
     if [[ ${#sessions[@]} -eq 0 ]]; then
-      echo -e "${RED}Error: No quarantined sessions found in '$quarantine_base'.${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: No quarantined sessions found in '$quarantine_base'." "$NC" >&2
       exit 1
     fi
     printf -v "$outvar" '%s' "${sessions[${#sessions[@]}-1]}"
@@ -4475,11 +4475,11 @@ emit_list_sessions_json() {
 refuse_symlinked_quarantine() {
   local quarantine_base="$1"
   if [[ -L "$quarantine_base" ]]; then
-    echo -e "${RED}Error: Refusing symlinked quarantine directory '$quarantine_base'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: Refusing symlinked quarantine directory '$quarantine_base'." "$NC" >&2
     return 1
   fi
   if [[ -e "$quarantine_base" && ! -d "$quarantine_base" ]]; then
-    echo -e "${RED}Error: Quarantine path '$quarantine_base' exists and is not a directory.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: Quarantine path '$quarantine_base' exists and is not a directory." "$NC" >&2
     return 1
   fi
 }
@@ -7078,15 +7078,15 @@ load_retry_failed_targets() {
   state_dir="${state_dir%.}/linux-cleaner"
   report_file="${state_dir}/last-report.txt"
   if [[ -L "$state_dir" || -L "$report_file" ]]; then
-    echo -e "${RED}Error: --retry-failed refuses symlinked cleanup report or state directory ('$report_file').${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --retry-failed refuses symlinked cleanup report or state directory ('$report_file')." "$NC" >&2
     return 1
   fi
   if [[ ! -e "$report_file" ]]; then
-    echo -e "${RED}Error: --retry-failed found no saved cleanup report at '$report_file'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --retry-failed found no saved cleanup report at '$report_file'." "$NC" >&2
     return 1
   fi
   if [[ ! -f "$report_file" || ! -r "$report_file" ]]; then
-    echo -e "${RED}Error: --retry-failed cannot read cleanup report '$report_file'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --retry-failed cannot read cleanup report '$report_file'." "$NC" >&2
     return 1
   fi
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -7111,14 +7111,14 @@ load_retry_failed_targets() {
         ;;
     esac
   done < "$report_file" || {
-    echo -e "${RED}Error: --retry-failed cannot read cleanup report '$report_file'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --retry-failed cannot read cleanup report '$report_file'." "$NC" >&2
     return 1
   }
   if [[ ${#exact_failed_targets[@]} -gt 0 ]]; then
     failed_targets=("${exact_failed_targets[@]}")
   fi
   if [[ ${#failed_targets[@]} -eq 0 ]]; then
-    echo -e "${RED}Error: --retry-failed found no failed targets in '$report_file'.${NC}" >&2
+    printf '%b%s%b\n' "$RED" "Error: --retry-failed found no failed targets in '$report_file'." "$NC" >&2
     return 1
   fi
   RETRY_FAILED_SET=()
@@ -7131,6 +7131,65 @@ load_retry_failed_targets() {
     fi
   done
   return 0
+}
+
+# Parse one "Result: ..." line from last-report.txt into canonical result kind
+# and (for completed runs) strict JSON-valid decimal counters. Shared by
+# --report/--check-health, --min-interval, and --doctor so all three agree on
+# recognized outcomes.
+_parse_report_result_line() {
+  local _line="$1" _res_var="$2" _cl_var="$3" _sk_var="$4" _fa_var="$5" _el_var="$6"
+  local _res="" _cl="null" _sk="null" _fa="null" _el="null"
+  case "$_line" in
+    "Result: nothing to clean")
+      _res="nothing_to_clean"
+      ;;
+    "Result: skipped below --min-reclaim"*)
+      _res="skipped_below_min_reclaim"
+      ;;
+    "Result: skipped above --max-reclaim"*)
+      _res="skipped_above_max_reclaim"
+      ;;
+    "Result: skipped at or above --min-free"*)
+      _res="skipped_at_or_above_min_free"
+      ;;
+    "Result: incomplete"*)
+      _res="incomplete"
+      ;;
+    "Result: cleaned="*)
+      _res="completed"
+      # Leading zeros are not valid JSON numbers: such a hand-edited line parses as malformed.
+      if [[ "$_line" =~ ^Result:\ cleaned=(0|[123456789][0123456789]*)\ skipped=(0|[123456789][0123456789]*)\ failed=(0|[123456789][0123456789]*)\ elapsed=(0|[123456789][0123456789]*)s$ ]]; then
+        _cl="${BASH_REMATCH[1]}"
+        _sk="${BASH_REMATCH[2]}"
+        _fa="${BASH_REMATCH[3]}"
+        _el="${BASH_REMATCH[4]}"
+      fi
+      ;;
+  esac
+  printf -v "$_res_var" '%s' "$_res"
+  [[ -z "$_cl_var" ]] || printf -v "$_cl_var" '%s' "$_cl"
+  [[ -z "$_sk_var" ]] || printf -v "$_sk_var" '%s' "$_sk"
+  [[ -z "$_fa_var" ]] || printf -v "$_fa_var" '%s' "$_fa"
+  [[ -z "$_el_var" ]] || printf -v "$_el_var" '%s' "$_el"
+}
+
+# True when a parsed Result: kind + failed counter represent a healthy outcome
+# (skip gates, nothing to clean, or a well-formed completed run with failed=0).
+_report_result_is_ok() {
+  local _res="$1" _fa="$2"
+  case "$_res" in
+    nothing_to_clean|skipped_below_min_reclaim|skipped_above_max_reclaim|skipped_at_or_above_min_free)
+      return 0
+      ;;
+    completed)
+      [[ "$_fa" == 0 ]]
+      return $?
+      ;;
+    *)
+      return 1
+      ;;
+  esac
 }
 
 # Read-only print of the last saved cleanup report. A symlink is not followed.
@@ -7169,30 +7228,8 @@ show_last_report() {
         "Saved: "*)
           saved="${line#Saved: }"
           ;;
-        "Result: nothing to clean")
-          result="nothing_to_clean"
-          ;;
-        "Result: skipped below --min-reclaim"*)
-          result="skipped_below_min_reclaim"
-          ;;
-        "Result: skipped above --max-reclaim"*)
-          result="skipped_above_max_reclaim"
-          ;;
-        "Result: skipped at or above --min-free"*)
-          result="skipped_at_or_above_min_free"
-          ;;
-        "Result: incomplete"*)
-          result="incomplete"
-          ;;
-        "Result: cleaned="*)
-          result="completed"
-          # Leading zeros are not valid JSON numbers: such a hand-edited line parses as malformed.
-          if [[ "$line" =~ ^Result:\ cleaned=(0|[123456789][[:digit:]]*)\ skipped=(0|[123456789][[:digit:]]*)\ failed=(0|[123456789][[:digit:]]*)\ elapsed=(0|[123456789][[:digit:]]*)s$ ]]; then
-            cleaned="${BASH_REMATCH[1]}"
-            skipped="${BASH_REMATCH[2]}"
-            failed="${BASH_REMATCH[3]}"
-            elapsed_seconds="${BASH_REMATCH[4]}"
-          fi
+        "Result: "*)
+          _parse_report_result_line "$line" result cleaned skipped failed elapsed_seconds
           ;;
         "Failed targets: "*)
           failed_raw="${line#Failed targets: }"
@@ -7302,10 +7339,9 @@ show_last_report() {
       reason="cleanup did not finish (killed or still running)"
     elif [[ "$retention_failed" == true ]]; then
       reason="Retention failed: true"
-    elif [[ "$failed" != null && ! "$failed" =~ ^0+$ ]]; then
+    elif [[ "$failed" != null && "$failed" != 0 ]]; then
       reason="cleanup failed (failed=${failed})"
-    elif [[ "$result" != nothing_to_clean && "$result" != skipped_below_min_reclaim && "$result" != skipped_above_max_reclaim && "$result" != skipped_at_or_above_min_free \
-            && ( "$result" != completed || "$failed" == null ) ]]; then
+    elif ! _report_result_is_ok "$result" "$failed"; then
       reason="cleanup report has no successful result"
     fi
     if [[ -n "$reason" ]]; then
@@ -7343,39 +7379,11 @@ min_interval_cooldown_age_to() {
   if (( age >= MIN_INTERVAL )); then
     return 1
   fi
-  local line result="" failed="" interrupted="" retention_failed="" budget_stopped=""
+  local line result="" failed="null" interrupted="" retention_failed="" budget_stopped=""
   while IFS= read -r line || [[ -n "$line" ]]; do
     case "$line" in
-      "Result: nothing to clean")
-        result="nothing_to_clean"
-        failed=""
-        ;;
-      "Result: skipped below --min-reclaim"*)
-        result="skipped_below_min_reclaim"
-        failed=""
-        ;;
-      "Result: skipped above --max-reclaim"*)
-        result="skipped_above_max_reclaim"
-        failed=""
-        ;;
-      "Result: skipped at or above --min-free"*)
-        result="skipped_at_or_above_min_free"
-        failed=""
-        ;;
-      "Result: incomplete"*)
-        result="incomplete"
-        failed=""
-        ;;
-      "Result: cleaned="*)
-        result="completed"
-        failed=""
-        if [[ "$line" =~ ^Result:\ cleaned=([0123456789]+)\ skipped=([0123456789]+)\ failed=([0123456789]+)\ elapsed=([0123456789]+)s$ ]]; then
-          failed="${BASH_REMATCH[3]}"
-        fi
-        ;;
       "Result: "*)
-        result="other"
-        failed=""
+        _parse_report_result_line "$line" result "" "" failed ""
         ;;
       Interrupted:*)
         interrupted="${line#Interrupted:}"
@@ -7390,7 +7398,7 @@ min_interval_cooldown_age_to() {
     esac
   done < "$report_file" 2>/dev/null || return 1
   # A run that --max-duration stopped early left targets unattempted: never a cooldown.
-  if [[ "$result" != completed || -z "$failed" || ! "$failed" =~ ^0+$ || -n "$interrupted" || "$retention_failed" == true || "$budget_stopped" == true ]]; then
+  if [[ "$result" != completed || "$failed" != 0 || -n "$interrupted" || "$retention_failed" == true || "$budget_stopped" == true ]]; then
     return 1
   fi
   printf -v "$_out_var" '%s' "$age"
@@ -7949,7 +7957,7 @@ risk_to_int() {
     printf '%s\n' "$_rti_val"
     return 0
   fi
-  echo -e "${RED}${2:-}Error: Unknown risk level '$1'. Valid levels are: safe, medium, danger.${NC}" >&2
+  printf '%b%s%b\n' "$RED" "${2:-}Error: Unknown risk level '$1'. Valid levels are: safe, medium, danger." "$NC" >&2
   exit 1
 }
 
@@ -8229,10 +8237,10 @@ trash_expire_run() {
   local rc=0 bad_path="" i info_file payload had_error=false
   _trash_collect_expired "$trash_dir" "$age_days" _ter_infos _ter_payloads bad_path || rc=$?
   if [[ "$rc" -eq 2 ]]; then
-    echo -e "  ${RED}Error: Refusing to expire trash: '$bad_path' is a symlink.${NC}" >&2
+    printf '  %b%s%b\n' "$RED" "Error: Refusing to expire trash: '$bad_path' is a symlink." "$NC" >&2
     return 1
   elif [[ "$rc" -ne 0 ]]; then
-    echo -e "  ${RED}Error: Refusing to expire trash: invalid trash directory '$bad_path'.${NC}" >&2
+    printf '  %b%s%b\n' "$RED" "Error: Refusing to expire trash: invalid trash directory '$bad_path'." "$NC" >&2
     return 1
   fi
   [[ ${#_ter_infos[@]} -eq 0 ]] && return 0
@@ -8737,8 +8745,9 @@ run_doctor() {
   fi
   [[ "$JSON_OUTPUT" == true ]] || printf 'INFO: timers (systemctl --user is-enabled): clean=%s retention=%s monitor=%s\n' "$clean_timer" "$retention_timer" "$monitor_timer"
 
-  local state_dir report_file report_line saved="" result="" last_level=INFO report_mtime now retention_note=""
+  local state_dir report_file report_line saved="" result="" last_level=INFO report_mtime now
   local last_status="none_recorded" last_has_fields=false last_interrupted=false last_retention_failed=false last_stale=false
+  local last_result_kind="" last_result_failed="null" last_notes="" last_summary="" last_detail=""
   state_dir=$(_xdg_dir XDG_STATE_HOME "$HOME/.local/state" && printf '.') || return 1
   state_dir="${state_dir%.}/linux-cleaner"
   report_file="${state_dir}/last-report.txt"
@@ -8754,26 +8763,54 @@ run_doctor() {
     while IFS= read -r report_line || [[ -n "$report_line" ]]; do
       case "$report_line" in
         "Saved: "*) saved="${report_line#Saved: }" ;;
-        "Result: "*) result="${report_line#Result: }" ;;
+        "Result: "*)
+          result="${report_line#Result: }"
+          _parse_report_result_line "$report_line" last_result_kind "" "" last_result_failed ""
+          ;;
         Interrupted:*) last_level=WARN; last_interrupted=true ;;
-        "Retention failed: true") last_level=WARN; last_retention_failed=true; retention_note="; retention failed" ;;
+        "Retention failed: true") last_level=WARN; last_retention_failed=true ;;
       esac
     done < "$report_file"
-    if [[ "$result" == incomplete* || "$result" =~ (^|[[:space:]])failed=0*[123456789][[:digit:]]*($|[[:space:]]) ]]; then
+    [[ "$last_retention_failed" == true ]] && last_notes+="; retention failed"
+    if ! _report_result_is_ok "$last_result_kind" "$last_result_failed"; then
       last_level=WARN
+      if [[ "$last_result_kind" != incomplete && ! ( "$last_result_kind" == completed && "$last_result_failed" != null && "$last_result_failed" != 0 ) ]]; then
+        if [[ -z "$result" ]]; then
+          last_notes+="; missing result"
+        else
+          last_notes+="; unrecognized result"
+        fi
+      fi
     fi
-    if [[ "$clean_timer" == enabled ]] \
-       && report_mtime=$(stat -c %Y "$report_file" 2>/dev/null) \
-       && now=$(date +%s) \
-       && (( now - report_mtime > 2 * 24 * 60 * 60 )); then
-      last_level=WARN
-      last_stale=true
+    if report_mtime=$(stat -c '%Y' -- "$report_file" 2>/dev/null) \
+       && now=$(date +%s 2>/dev/null) \
+       && [[ "$report_mtime" =~ ^[0123456789]+$ && "$now" =~ ^[0123456789]+$ ]]; then
+      if (( 10#$report_mtime > 10#$now )); then
+        last_level=WARN
+        last_notes+="; report dated in the future"
+      elif [[ "$clean_timer" == enabled ]] \
+           && (( 10#$now - 10#$report_mtime > 2 * 24 * 60 * 60 )); then
+        last_level=WARN
+        last_stale=true
+      fi
+    fi
+    if [[ -n "$saved" && -n "$result" ]]; then
+      last_summary="${saved} ${result}"
+    elif [[ -n "$saved" ]]; then
+      last_summary="$saved"
+    elif [[ -n "$result" ]]; then
+      last_summary="$result"
+    fi
+    if [[ -n "$last_summary" ]]; then
+      last_detail="${last_summary}${last_notes}"
+    else
+      last_detail="${last_notes#; }"
     fi
     if [[ "$last_level" == WARN ]]; then
       last_status="warn"
-      doc_warnings+=("last cleanup: ${saved} ${result}${retention_note}")
+      doc_warnings+=("last cleanup: ${last_detail}")
     fi
-    [[ "$JSON_OUTPUT" == true ]] || printf '%s: last cleanup: %s %s%s\n' "$last_level" "$saved" "$result" "$retention_note"
+    [[ "$JSON_OUTPUT" == true ]] || printf '%s: last cleanup: %s\n' "$last_level" "$last_detail"
   fi
 
   # The clean unit reads this env file; trash mode there needs a retention bound.
@@ -9140,19 +9177,19 @@ if [[ ( ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" ) && "$DRY_RUN_EXPL
     lock_dir="$HOME/.cache/linux-cleaner"
     lock_file="$lock_dir/cleaner.lock"
     if [[ -L "$lock_dir" || -L "$lock_file" ]]; then
-      echo -e "${RED}Error: Refusing to open symlinked lock path '$lock_file'.${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: Refusing to open symlinked lock path '$lock_file'." "$NC" >&2
       exit 1
     fi
     if ! (umask 077; mkdir -p -- "$lock_dir"); then
-      echo -e "${RED}Error: Failed to create lock directory '$lock_dir'.${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: Failed to create lock directory '$lock_dir'." "$NC" >&2
       exit 1
     fi
     if [[ -L "$lock_dir" || -L "$lock_file" || ! -d "$lock_dir" ]]; then
-      echo -e "${RED}Error: Refusing to open symlinked lock path '$lock_file'.${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: Refusing to open symlinked lock path '$lock_file'." "$NC" >&2
       exit 1
     fi
     if ! (umask 077; : >> "$lock_file") 2>/dev/null || [[ -L "$lock_file" ]] || ! exec 9>"$lock_file"; then
-      echo -e "${RED}Error: Failed to open lock file '$lock_file'.${NC}" >&2
+      printf '%b%s%b\n' "$RED" "Error: Failed to open lock file '$lock_file'." "$NC" >&2
       exit 1
     fi
     lock_args=(-n)
@@ -9163,7 +9200,7 @@ if [[ ( ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" ) && "$DRY_RUN_EXPL
         exit 0
       fi
       if [[ "$LOCK_WAIT" == 0 ]]; then
-        echo -e "${RED}Error: another linux-cleaner run is in progress (lock: ${lock_file}).${NC}" >&2
+        printf '%b%s%b\n' "$RED" "Error: another linux-cleaner run is in progress (lock: ${lock_file})." "$NC" >&2
       else
         echo "Error: Failed to acquire linux-cleaner lock within ${LOCK_WAIT} second(s) (lock: ${lock_file})." >&2
       fi
@@ -9834,7 +9871,7 @@ if [[ "$MIN_FREE_BYTES" -gt 0 ]]; then
   # An unreadable value stays empty so it is not mistaken for 0 free.
   home_free_bytes=$({ df -B1 --output=avail -- "${MIN_FREE_PATH:-$HOME}" 2>/dev/null || true; } | awk 'NR>1 && $1 ~ /^[0-9]+$/ {v=$1} END {print v}')
   if [[ -z "$home_free_bytes" ]]; then
-    echo -e "${YELLOW}Warning: cannot read free space on the filesystem holding ${MIN_FREE_PATH:-HOME}; --min-free ${MIN_FREE} is ignored this run.${NC}" >&2
+    printf '%b%s%b\n' "$YELLOW" "Warning: cannot read free space on the filesystem holding ${MIN_FREE_PATH:-HOME}; --min-free ${MIN_FREE} is ignored this run." "$NC" >&2
     home_free_bytes=0
   fi
 fi
@@ -10398,7 +10435,7 @@ for i in "${!parsed_names[@]}"; do
           session_suffix=$((session_suffix + 1))
           continue
         fi
-        echo -e "${RED}Error: Failed to create quarantine session '$QUARANTINE_DIR'.${NC}" >&2
+        printf '%b%s%b\n' "$RED" "Error: Failed to create quarantine session '$QUARANTINE_DIR'." "$NC" >&2
         exit 1
       done
       status_echo "Quarantine directory: ${YELLOW}$QUARANTINE_DIR${NC}"
