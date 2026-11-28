@@ -2293,7 +2293,9 @@ path_filter_matched_count=0
 exclude_path_kept=false
 exclude_path_kept_count=0
 age_filter_matched=false
+age_filter_matched_count=0
 action_filter_kept=false
+action_filter_kept_count=0
 SELECTED_TARGET_PATH=""
 
 target_name_included() {
@@ -2345,6 +2347,17 @@ resolve_existing_path() {
   RESOLVED_PATH="$resolved"
 }
 
+# Give back one row's contribution to a selection flag and its counter.
+_undo_selection_count() {
+  local -n _usc_flag="$1" _usc_count="$2"
+  if (( _usc_count <= 1 )); then
+    _usc_count=0
+    _usc_flag=false
+  else
+    _usc_count=$((_usc_count - 1))
+  fi
+}
+
 path_matches_only_canonical() {
   local target="$1"
   [[ "$ONLY_PATH_CANONICAL" == / || "$target" == "$ONLY_PATH_CANONICAL" || "$target" == "$ONLY_PATH_CANONICAL"/* ]]
@@ -2392,6 +2405,7 @@ select_target_action() {
   if [[ "$SKIP_ACTIONS" == true ]]; then
     [[ "$1" == action:* ]] && return 1
     action_filter_kept=true
+    action_filter_kept_count=$((action_filter_kept_count + 1))
   fi
   return 0
 }
@@ -4866,41 +4880,10 @@ quarantine_new_dest_safe() {
   quarantine_dir_safe false "$parent" && ! path_present false "$dest"
 }
 
-# Verify the staging root and create each missing component from BASE_DIR to
-# DEST_DIR without mkdir -p, refusing any symlink or non-directory component.
-quarantine_ensure_staging_dir() {
-  local use_sudo="$1" base_dir="" dest_dir="" rel_dir="" cur="" rest="" comp=""
-  strip_trailing_slashes_to base_dir "$2"
-  strip_trailing_slashes_to dest_dir "$3"
-  quarantine_dir_safe "$use_sudo" "$base_dir" || return 1
-  [[ "$dest_dir" == "$base_dir" ]] && return 0
-  [[ "$dest_dir" == "$base_dir"/* ]] || return 1
-  rel_dir="${dest_dir#"$base_dir"/}"
-  cur="$base_dir"
-  rest="$rel_dir"
-  while [[ -n "$rest" ]]; do
-    if [[ "$rest" == */* ]]; then
-      comp="${rest%%/*}"
-      rest="${rest#*/}"
-    else
-      comp="$rest"
-      rest=""
-    fi
-    [[ -n "$comp" && "$comp" != "." ]] || continue
-    [[ "$comp" != ".." ]] || return 1
-    cur="$cur/$comp"
-    if path_present "$use_sudo" "$cur"; then
-      path_is_real_dir "$use_sudo" "$cur" || return 1
-    else
-      with_sudo "$use_sudo" mkdir -- "$cur" || return 1
-    fi
-  done
-  return 0
-}
-
 # Canonicalize a target whose unprivileged lookup was blocked, in one root call.
-# Prints the resolved path and returns 0; returns 3 if PROBE itself is a symlink;
-# returns 1 on resolution error or a line feed in the resolved path.
+# Prints the resolved path and returns 0 when the target exists as root, or 2
+# when it does not exist; returns 3 if PROBE itself is a symlink; returns 1 on
+# resolution error or a line feed in the resolved path.
 canonicalize_physical_privileged() {
   local target="$1" probe="$2" out="" rc=0 script=""
   if [[ "$target" != /* ]]; then
@@ -4915,15 +4898,17 @@ canonicalize_physical_privileged() {
     script='target=$1; probe=$2; if [[ -L "$probe" ]]; then exit 3; fi; printf -v nl "\n"; '
     script+='resolved=$(realpath -m -- "$target" 2>/dev/null && printf ".") || exit 1; '
     script+='resolved=${resolved%.}; resolved=${resolved%"$nl"}; '
-    script+='[[ "$resolved" == /* && "$resolved" != *"$nl"* ]] || exit 1; printf "%s." "$resolved"'
+    script+='[[ "$resolved" == /* && "$resolved" != *"$nl"* ]] || exit 1; printf "%s." "$resolved"; '
+    script+='[[ -e "$target" ]] && exit 0; exit 2'
   }
   out=$(with_sudo true bash -c "$script" _ "$target" "$probe") || rc=$?
-  if [[ "$rc" -ne 0 ]]; then
+  if [[ "$rc" -ne 0 && "$rc" -ne 2 ]]; then
     return "$rc"
   fi
   out=${out%.}
   [[ "$out" == /* && "$out" != *$'\n'* ]] || return 1
   printf '%s' "$out"
+  return "$rc"
 }
 
 # Check whether a privileged target still resolves as root to its planned
@@ -5051,6 +5036,8 @@ quarantine_move_full() {
          && { [[ "$use_sudo" != true ]] || ! restore_ancestor_conflict true "$dest"; }; then
         if ! partial_copy_still_in_source "$use_sudo" "$dest" "$src"; then
           echo "${YELLOW}Warning: kept partial quarantine copy '$dest': it holds files no longer present in '$src'.${NC}" >&2
+        elif [[ "$use_sudo" == true ]] && ! _restore_cleanup_path_safe true "$dest"; then
+          echo "${YELLOW}Warning: skipping cleanup of partial quarantine copy '$dest': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
         elif ! with_sudo "$use_sudo" rm -rf -- "$dest"; then
           echo "${YELLOW}Warning: could not remove partial quarantine copy '$dest'.${NC}" >&2
         fi
@@ -8678,6 +8665,7 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
   if [[ -n "$MIN_AGE_OVERRIDE" ]]; then
     [[ "$custom_clean_cmd" == action:* ]] && continue
     age_filter_matched=true
+    age_filter_matched_count=$((age_filter_matched_count + 1))
   fi
 
   # Map risk levels
@@ -8890,38 +8878,35 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
             target_status=symlink
             status_echo "  [${RED}SYMLINK${NC}] $name: Refusing to delete symlink target '$path'. Skipping."
             safety_status=1
-          elif [[ "$root_resolve_rc" -ne 0 || -z "$root_resolved" ]]; then
+          elif [[ ( "$root_resolve_rc" -ne 0 && "$root_resolve_rc" -ne 2 ) || -z "$root_resolved" ]]; then
             target_status=skipped
             target_reason="could not resolve target path as root"
             status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: $target_reason."
             safety_status=1
           else
             path="$root_resolved"
-            # Re-apply path filters now that root resolved symlinks under the
-            # blocked ancestor, and keep check_target_selection counts accurate.
-            if [[ -n "$ONLY_PATH" ]] && ! path_matches_only_canonical "$path"; then
-              if (( path_filter_matched_count <= 1 )); then
-                path_filter_matched_count=0
-                path_filter_matched=false
-              else
-                path_filter_matched_count=$((path_filter_matched_count - 1))
-              fi
-              if [[ -n "$EXCLUDE_PATH" ]]; then
-                if (( exclude_path_kept_count <= 1 )); then
-                  exclude_path_kept_count=0
-                  exclude_path_kept=false
-                else
-                  exclude_path_kept_count=$((exclude_path_kept_count - 1))
+            # Re-apply path filters only when the target exists as root, matching
+            # unprivileged select_target_path (realpath -e); a dropped row gives
+            # back what it added to the check_target_selection counts.
+            root_filter_drop=false
+            if [[ "$root_resolve_rc" -eq 0 ]]; then
+              if [[ -n "$ONLY_PATH" ]] && ! path_matches_only_canonical "$path"; then
+                _undo_selection_count path_filter_matched path_filter_matched_count
+                if [[ -n "$EXCLUDE_PATH" ]]; then
+                  _undo_selection_count exclude_path_kept exclude_path_kept_count
                 fi
+                root_filter_drop=true
+              elif [[ -n "$EXCLUDE_PATH" ]] && path_matches_exclude_canonical "$path"; then
+                _undo_selection_count exclude_path_kept exclude_path_kept_count
+                root_filter_drop=true
               fi
-              continue
             fi
-            if [[ -n "$EXCLUDE_PATH" ]] && path_matches_exclude_canonical "$path"; then
-              if (( exclude_path_kept_count <= 1 )); then
-                exclude_path_kept_count=0
-                exclude_path_kept=false
-              else
-                exclude_path_kept_count=$((exclude_path_kept_count - 1))
+            if [[ "$root_filter_drop" == true ]]; then
+              if [[ "$SKIP_ACTIONS" == true ]]; then
+                _undo_selection_count action_filter_kept action_filter_kept_count
+              fi
+              if [[ -n "$MIN_AGE_OVERRIDE" ]]; then
+                _undo_selection_count age_filter_matched age_filter_matched_count
               fi
               continue
             fi

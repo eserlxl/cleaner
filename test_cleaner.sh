@@ -21790,6 +21790,67 @@ EOF
 fi
 
 if [[ "$EUID" -ne 0 ]]; then
+  echo -e "\n${BOLD}Test Case: Privileged Quarantine Partial Copy Cleanup Rechecks Session${NC}"
+  setup_mock_env
+  pqp_canary="$OUTSIDE_DIR/etc_canary_qpartial"
+  pqp_src="$MOCK_HOME/.cache/priv_q_partial"
+  mkdir -p "$pqp_canary/0_Priv_Quarantine_Partial" "$pqp_src"
+  printf 'canary-must-survive\n' > "$pqp_canary/0_Priv_Quarantine_Partial/payload.txt"
+  printf 'root-canary\n' > "$pqp_canary/passwd"
+  printf 'keep-source\n' > "$pqp_src/payload.txt"
+  chmod 000 "$pqp_src"
+  cat > "$TEST_ENV_DIR/priv_q_partial.conf" <<'EOF'
+safe|Priv Quarantine Partial|$HOME/.cache/priv_q_partial|Privileged partial copy cleanup race|0||
+EOF
+  cat > "$TEST_ENV_DIR/bin/mv" <<'PQP_MV'
+#!/usr/bin/env bash
+if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */.cache/priv_q_partial && "$4" == */.cache/linux-cleaner/quarantine/*/* ]]; then
+  cp -a -- "$3" "$4"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+PQP_MV
+  chmod +x "$TEST_ENV_DIR/bin/mv"
+  pqp_marker="$TEST_ENV_DIR/q_partial_swapped"
+  pqp_log="$TEST_ENV_DIR/q_partial.sudo"
+  : > "$pqp_log"
+  cat > "$TEST_ENV_DIR/hook_q_partial.sh" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "du" ]]; then
+  chmod 755 "$pqp_src" 2>/dev/null || true
+fi
+if [[ ! -f "$pqp_marker" && "\${1:-}" == "find" && "\${2:-}" == "$MOCK_HOME/.cache/linux-cleaner/quarantine/"* ]]; then
+  sess=\$(dirname "\$2")
+  if [[ -d "\$sess" && ! -L "\$sess" ]]; then
+    : > "$pqp_marker"
+    /usr/bin/mv -T -- "\$sess" "\$sess.aside"
+    ln -s -- "$pqp_canary" "\$sess"
+  fi
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_q_partial.sh"
+  pqp_ok=true
+  MOCK_SUDO_LOG="$pqp_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_q_partial.sh" \
+    run_test_case "Privileged Quarantine Partial Copy Cleanup Rechecks Session" 1 "priv_q_partial.log" \
+      --config "$TEST_ENV_DIR/priv_q_partial.conf" --clean --trash --force || pqp_ok=false
+  rm -f "$TEST_ENV_DIR/bin/mv"
+  chmod 755 "$pqp_src" 2>/dev/null || true
+  if [[ "$pqp_ok" != true ]] \
+     || [[ ! -f "$pqp_marker" ]] \
+     || ! grep -qx 'keep-source' "$pqp_src/payload.txt" \
+     || ! grep -qx 'canary-must-survive' "$pqp_canary/0_Priv_Quarantine_Partial/payload.txt" \
+     || ! grep -qx 'root-canary' "$pqp_canary/passwd" \
+     || ! grep -qF "Warning: skipping cleanup of partial quarantine copy" "$TEST_ENV_DIR/priv_q_partial.log" \
+     || grep -qE '^rm ' "$pqp_log" \
+     || grep -qF "$pqp_canary" "$pqp_log"; then
+    echo -e "${RED}FAIL: privileged quarantine partial-copy cleanup deleted through a swapped session symlink.${NC}"
+    cat "$TEST_ENV_DIR/priv_q_partial.log" "$pqp_log" 2>/dev/null || true
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: privileged quarantine partial-copy cleanup rechecks the session before rm -rf and leaves canary and source intact.${NC}"
+fi
+
+if [[ "$EUID" -ne 0 ]]; then
   echo -e "\n${BOLD}Test Case: Privileged Delete Rechecks The Path After Confirmation${NC}"
   setup_mock_env
   pd_canary_full="$OUTSIDE_DIR/etc_canary_del_full"
@@ -22112,6 +22173,13 @@ EOF
   cat > "$TEST_ENV_DIR/priv_excl_one.conf" <<EOF
 safe|Blocked Excluded|$be_priv/current/cache|Only target resolves under excluded path|0||
 EOF
+  cat > "$TEST_ENV_DIR/priv_excl_missing.conf" <<EOF
+safe|Blocked Missing|$be_priv/current/missing|Missing target behind blocked symlink|0||
+EOF
+  cat > "$TEST_ENV_DIR/priv_excl_action.conf" <<EOF
+safe|Action Row|\$HOME/.cache/uv|Skipped action row|0||action:uv_cache_prune
+safe|Blocked Excluded|$be_priv/current/cache|Only non-action row resolves under excluded path|0||
+EOF
   be_marker="$TEST_ENV_DIR/excl_unlocked"
   be_log="$TEST_ENV_DIR/excl.sudo"
   cat > "$TEST_ENV_DIR/hook_excl.sh" <<EOF
@@ -22143,25 +22211,59 @@ EOF
   MOCK_SUDO_LOG="$be_one_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_excl.sh" \
     run_test_case "Privileged Blocked Lookup Exclude Path Leaves No Targets" 1 "priv_excl_empty.log" \
       --config "$TEST_ENV_DIR/priv_excl_one.conf" --exclude-path "$be_keep" --clean --force || be_empty_ok=false
+  chmod 000 "$be_priv" 2>/dev/null || true
+  be_miss_log="$TEST_ENV_DIR/excl_miss.sudo"
+  : > "$be_miss_log"
+  rm -f "$be_marker"
+  be_miss_ok=true
+  MOCK_SUDO_LOG="$be_miss_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_excl.sh" \
+    run_test_case "Privileged Blocked Lookup Missing Target Kept Under Exclude Path" 0 "priv_excl_missing.log" \
+      --config "$TEST_ENV_DIR/priv_excl_missing.conf" --exclude-path "$be_keep" --dry-run --json || be_miss_ok=false
+  chmod 000 "$be_priv" 2>/dev/null || true
+  be_skip_log="$TEST_ENV_DIR/excl_skip.sudo"
+  : > "$be_skip_log"
+  rm -f "$be_marker"
+  be_skip_ok=true
+  MOCK_SUDO_LOG="$be_skip_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_excl.sh" \
+    run_test_case "Privileged Blocked Lookup Exclude Path With Skip Actions" 1 "priv_excl_skip_actions.log" \
+      --config "$TEST_ENV_DIR/priv_excl_action.conf" --exclude-path "$be_keep" --skip-actions --clean --force || be_skip_ok=false
+  chmod 000 "$be_priv" 2>/dev/null || true
+  be_age_log="$TEST_ENV_DIR/excl_age.sudo"
+  : > "$be_age_log"
+  rm -f "$be_marker"
+  be_age_ok=true
+  MOCK_SUDO_LOG="$be_age_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_excl.sh" \
+    run_test_case "Privileged Blocked Lookup Exclude Path With Min Age" 1 "priv_excl_min_age.log" \
+      --config "$TEST_ENV_DIR/priv_excl_action.conf" --exclude-path "$be_keep" --min-age 7 --clean --force || be_age_ok=false
   chmod 700 "$be_priv" 2>/dev/null || true
   if [[ "$be_json_ok" != true ]] \
      || [[ "$be_clean_ok" != true ]] \
      || [[ "$be_empty_ok" != true ]] \
-     || ! python3 - "$TEST_ENV_DIR/priv_excl_json.log" <<'BE_JSON_PY' \
+     || [[ "$be_miss_ok" != true ]] \
+     || [[ "$be_skip_ok" != true ]] \
+     || [[ "$be_age_ok" != true ]] \
+     || ! python3 - "$TEST_ENV_DIR/priv_excl_json.log" "$TEST_ENV_DIR/priv_excl_missing.log" <<'BE_JSON_PY' \
      || ! grep -qx 'keep-excluded' "$be_keep/v1/cache/keep.txt" \
      || [[ -e "$be_other" ]] \
      || ! grep -qF "Error: --exclude-path $be_keep left no config targets to process." "$TEST_ENV_DIR/priv_excl_empty.log" \
-     || grep -qE '^rm ' "$be_one_log"; then
+     || ! grep -qF "Error: --skip-actions left no config targets to process." "$TEST_ENV_DIR/priv_excl_skip_actions.log" \
+     || ! grep -qF "Error: No eligible config target remains for '--min-age 7' (action:* rows are skipped)." "$TEST_ENV_DIR/priv_excl_min_age.log" \
+     || grep -qE '^rm ' "$be_one_log" \
+     || grep -qE '^rm ' "$be_skip_log" \
+     || grep -qE '^rm ' "$be_age_log"; then
 import json, sys
 data = json.load(open(sys.argv[1], encoding="utf-8"))
 names = [t["name"] for t in data["targets"]]
 assert names == ["Other Cleanable"], names
+miss = json.load(open(sys.argv[2], encoding="utf-8"))
+rows = [(t["name"], t["status"]) for t in miss["targets"]]
+assert rows == [("Blocked Missing", "missing")], rows
 BE_JSON_PY
-    echo -e "${RED}FAIL: root-resolved blocked target did not honour --exclude-path or failed to exit 1 when no target remained.${NC}"
-    cat "$TEST_ENV_DIR/priv_excl_json.log" "$TEST_ENV_DIR/priv_excl_clean.log" "$TEST_ENV_DIR/priv_excl_empty.log" "$be_log" "$be_one_log" 2>/dev/null || true
+    echo -e "${RED}FAIL: root-resolved blocked target did not honour --exclude-path, missing-target handling, or filter counter rollbacks.${NC}"
+    cat "$TEST_ENV_DIR/priv_excl_json.log" "$TEST_ENV_DIR/priv_excl_clean.log" "$TEST_ENV_DIR/priv_excl_empty.log" "$TEST_ENV_DIR/priv_excl_missing.log" "$TEST_ENV_DIR/priv_excl_skip_actions.log" "$TEST_ENV_DIR/priv_excl_min_age.log" "$be_log" "$be_one_log" "$be_skip_log" "$be_age_log" 2>/dev/null || true
     exit 1
   fi
-  echo -e "${GREEN}PASS: privileged blocked-lookup targets honour --exclude-path after root resolution and exit 1 when none remain.${NC}"
+  echo -e "${GREEN}PASS: privileged blocked-lookup targets honour --exclude-path only when present as root and roll back filter counters when none remain.${NC}"
 fi
 
 if [[ "$EUID" -ne 0 ]]; then
