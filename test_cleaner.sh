@@ -3760,12 +3760,12 @@ setup_mock_env
 help_out="$TEST_ENV_DIR/help_flags.txt"
 HOME="$MOCK_HOME" PATH="$TEST_ENV_DIR/bin:$PATH" "$CLEANER_SH" --help > "$help_out" 2>&1
 man_stripped="$TEST_ENV_DIR/man_stripped.txt"
-sed 's/\\//g' "$SCRIPT_DIR/cleaner.1" > "$man_stripped"   # drop roff backslash escapes
+sed 's/\\-/-/g' "$SCRIPT_DIR/cleaner.1" > "$man_stripped"   # unescape roff hyphens
 missing_flags=""
 while IFS= read -r flag; do
   [[ -z "$flag" ]] && continue
-  grep -q -- "$flag" "$man_stripped" || missing_flags="$missing_flags $flag"
-done < <(grep -oE -- '--[a-z][a-z-]*' "$help_out" | sort -u)
+  grep -qE -- "(^|[^[:alnum:]-])${flag}(\$|[^[:alnum:]-])" "$man_stripped" || missing_flags="$missing_flags $flag"
+done < <(grep -oE -- '--[[:lower:]][[:lower:]-]*' "$help_out" | sort -u)
 echo -e "\n${BOLD}Test Case: Man Page Option Consistency${NC}"
 if [[ -z "$missing_flags" ]]; then
   echo -e "${GREEN}PASS: The man page documents every --help long option.${NC}"
@@ -3779,10 +3779,10 @@ echo -e "\n${BOLD}Test Case: Man Page Env Var Parity${NC}"
 missing_env_vars=""
 while IFS= read -r env_name; do
   [[ -z "$env_name" ]] && continue
-  if ! grep -q "\\.B $env_name" "$SCRIPT_DIR/cleaner.1"; then
+  if ! grep -qxF ".B $env_name" "$SCRIPT_DIR/cleaner.1"; then
     missing_env_vars+=" $env_name"
   fi
-done < <(grep -ohE 'LINUX_CLEANER_[A-Z_]+' "$SCRIPT_DIR/README.md" "$SCRIPT_DIR/docs/cli-reference.md" | sort -u)
+done < <(grep -ohE 'LINUX_CLEANER_[[:upper:]_]+' "$SCRIPT_DIR/README.md" "$SCRIPT_DIR/docs/cli-reference.md" | sort -u)
 if [[ -z "$missing_env_vars" ]]; then
   echo -e "${GREEN}PASS: cleaner.1 documents every LINUX_CLEANER_* env var in README.md and docs/cli-reference.md.${NC}"
 else
@@ -3790,21 +3790,31 @@ else
   exit 1
 fi
 
-# Value-taking options named by require_non_option_value, cleaner.1, and docs/cli-reference.md.
+# Value-taking options named by show_usage, require_non_option_value, cleaner.1, and docs/cli-reference.md.
 echo -e "\n${BOLD}Test Case: Value-taking Options Doc Parity${NC}"
-vt_expected=$(printf '%s\n' \
-  --config --env-file --risk --exclude --exclude-from --restore --only --only-exact --only-target \
-  --only-target-exact --exclude-target --exclude-target-exact --only-path \
-  --exclude-path --lock-wait --check-health --min-reclaim --max-reclaim \
-  --min-free --min-free-path --min-interval --min-age --action-timeout --max-duration --trash-keep-days --trash-max-size --trash-keep-latest --log-max-size --log-format --purge-sessions \
-  --hold-session --release-session | sort)
+vt_expected=$(awk '
+  /^show_usage\(\)/ { in_usage = 1; next }
+  in_usage && /^EOF$/ { exit }
+  in_usage {
+    line = $0
+    if (line ~ /^  (-[[:alpha:]], )?--[[:lower:]][[:lower:][:digit:]-]* [[:upper:]]/) {
+      sub(/^  /, "", line)
+      if (line ~ /^-[[:alpha:]], /) {
+        print substr(line, 1, 2)
+        sub(/^-[[:alpha:]], /, "", line)
+      }
+      sub(/ .*/, "", line)
+      print line
+    }
+  }
+' "$CLEANER_SH" | sort -u)
 vt_parser=$(awk '
   function emit(    n, i, p) {
     if (lab == "") return
     n = split(lab, p, "|")
-    for (i = 1; i <= n; i++) if (p[i] ~ /^--/) print p[i]
+    for (i = 1; i <= n; i++) if (p[i] ~ /^-/) print p[i]
   }
-  /^[[:space:]]*(--?[A-Za-z0-9-]+(\|--?[A-Za-z0-9-]+)*)\)[[:space:]]*$/ {
+  /^[[:space:]]*(--?[[:alnum:]-]+(\|--?[[:alnum:]-]+)*)\)[[:space:]]*$/ {
     lab = $0
     sub(/^[[:space:]]+/, "", lab)
     sub(/\)[[:space:]]*$/, "", lab)
@@ -3815,18 +3825,43 @@ vt_parser=$(awk '
     lab = ""
     hit = 0
   }
-' "$SCRIPT_DIR/cleaner.sh" | sort -u)
+' "$CLEANER_SH" | sort -u)
 vt_man=$(awk '
   $0 == "Value-taking options" { p = 1 }
   p && /^\.SH / { exit }
   p { print }
 ' "$SCRIPT_DIR/cleaner.1" | sed 's/\\-/-/g')
 vt_man=${vt_man%%refuse*}
-vt_man_flags=$(printf '%s\n' "$vt_man" | grep -oE -- '--[a-z][a-z0-9-]*' | sort -u || true)
+vt_man_flags=$(printf '%s\n' "$vt_man" | awk '
+  {
+    s = $0
+    while (match(s, /(^|[^[:alnum:]-])(--[[:lower:]][[:lower:][:digit:]-]*|-[[:alpha:]])($|[^[:alnum:]-])/)) {
+      tok = substr(s, RSTART, RLENGTH)
+      sub(/^[^-]+/, "", tok)
+      sub(/[^[:alnum:]-]+$/, "", tok)
+      print tok
+      s = substr(s, RSTART + RLENGTH - 1)
+    }
+  }
+' | sort -u || true)
 vt_doc=$(grep -m1 '^Value-taking options' "$SCRIPT_DIR/docs/cli-reference.md" || true)
 vt_doc=${vt_doc%%refuse*}
-vt_doc_flags=$(printf '%s\n' "$vt_doc" | grep -oE -- '--[a-z][a-z0-9-]*' | sort -u || true)
+vt_doc_flags=$(printf '%s\n' "$vt_doc" | awk '
+  {
+    s = $0
+    while (match(s, /(^|[^[:alnum:]-])(--[[:lower:]][[:lower:][:digit:]-]*|-[[:alpha:]])($|[^[:alnum:]-])/)) {
+      tok = substr(s, RSTART, RLENGTH)
+      sub(/^[^-]+/, "", tok)
+      sub(/[^[:alnum:]-]+$/, "", tok)
+      print tok
+      s = substr(s, RSTART + RLENGTH - 1)
+    }
+  }
+' | sort -u || true)
 vt_fail=""
+if [[ -z "$vt_expected" ]] || [[ $(printf '%s\n' "$vt_expected" | wc -l) -le 20 ]]; then
+  vt_fail+=" show_usage"
+fi
 if [[ "$vt_parser" != "$vt_expected" ]]; then
   vt_fail+=" require_non_option_value"
 fi
@@ -3847,7 +3882,7 @@ fi
 # Prometheus gauge names (# TYPE lines in write_cleanup_metrics) match cleaner.1,
 # docs/cli-reference.md, and docs/env-automation-contract.md.
 echo -e "\n${BOLD}Test Case: Dry-Run Next Options And Cleanup Metrics Doc Parity${NC}"
-if contract_drift=$(python3 - "$SCRIPT_DIR/cleaner.sh" "$SCRIPT_DIR/cleaner.1" "$SCRIPT_DIR/docs/cli-reference.md" "$SCRIPT_DIR/docs/env-automation-contract.md" <<'CONTRACT_PY'
+if contract_drift=$(python3 - "$CLEANER_SH" "$SCRIPT_DIR/cleaner.1" "$SCRIPT_DIR/docs/cli-reference.md" "$SCRIPT_DIR/docs/env-automation-contract.md" <<'CONTRACT_PY'
 import re, sys
 
 cleaner_p, man_p, cli_p, env_p = sys.argv[1:]
@@ -6485,6 +6520,20 @@ if [[ "$next_carry_ok" == true ]] \
    && grep -qxF "  cleaner --clean --min-reclaim 1" "$TEST_ENV_DIR/next_min_reclaim.log" \
    && XDG_CONFIG_HOME="$TEST_ENV_DIR/next-xdg" run_test_case "Dry Run Next Max Reclaim" 0 "next_max_reclaim.log" --max-reclaim 1G --dry-run \
    && grep -qxF "  cleaner --clean --max-reclaim 1G" "$TEST_ENV_DIR/next_max_reclaim.log" \
+   && XDG_CONFIG_HOME="$TEST_ENV_DIR/next-xdg" run_test_case "Dry Run Next Notify" 0 "next_notify.log" --notify --dry-run \
+   && grep -qxF "  cleaner --clean --notify" "$TEST_ENV_DIR/next_notify.log" \
+   && LINUX_CLEANER_NOTIFY=1 XDG_CONFIG_HOME="$TEST_ENV_DIR/next-xdg" run_test_case "Dry Run Next Env Notify" 0 "next_env_notify.log" --dry-run \
+   && grep -qxF "  cleaner --clean --notify" "$TEST_ENV_DIR/next_env_notify.log" \
+   && XDG_CONFIG_HOME="$TEST_ENV_DIR/next-xdg" run_test_case "Dry Run Next Lock Wait" 0 "next_lock_wait.log" --lock-wait 30 --dry-run \
+   && grep -qxF "  cleaner --clean --lock-wait 30" "$TEST_ENV_DIR/next_lock_wait.log" \
+   && LINUX_CLEANER_LOCK_WAIT=30 XDG_CONFIG_HOME="$TEST_ENV_DIR/next-xdg" run_test_case "Dry Run Next Env Lock Wait" 0 "next_env_lock_wait.log" --dry-run \
+   && grep -qxF "  cleaner --clean --lock-wait 30" "$TEST_ENV_DIR/next_env_lock_wait.log" \
+   && LINUX_CLEANER_LOCK_WAIT=30 XDG_CONFIG_HOME="$TEST_ENV_DIR/next-xdg" run_test_case "Dry Run Next Explicit Zero Lock Wait" 0 "next_zero_lock_wait.log" --lock-wait 0 --dry-run \
+   && grep -qxF "  cleaner --clean --lock-wait 0" "$TEST_ENV_DIR/next_zero_lock_wait.log" \
+   && XDG_CONFIG_HOME="$TEST_ENV_DIR/next-xdg" run_test_case "Dry Run Next Skip If Locked" 0 "next_skip_if_locked.log" --skip-if-locked --dry-run \
+   && grep -qxF "  cleaner --clean --skip-if-locked" "$TEST_ENV_DIR/next_skip_if_locked.log" \
+   && LINUX_CLEANER_SKIP_IF_LOCKED=1 XDG_CONFIG_HOME="$TEST_ENV_DIR/next-xdg" run_test_case "Dry Run Next Env Skip If Locked" 0 "next_env_skip_if_locked.log" --dry-run \
+   && grep -qxF "  cleaner --clean --skip-if-locked" "$TEST_ENV_DIR/next_env_skip_if_locked.log" \
    && run_test_case "Dry Run Next Carries Filters JSON" 0 "next_carry_json.log" \
      --config "$TEST_ENV_DIR/next carry.conf" --risk medium --json --dry-run \
    && ! grep -qF "Next:" "$TEST_ENV_DIR/next_carry_json.log"; then
@@ -22961,17 +23010,19 @@ import re, sys
 src = open(sys.argv[1], encoding="utf-8").read()
 help_opts = set()
 for line in src.splitlines():
-    m = re.match(r"^  (?:-[a-z], )?(--[a-z-]+) [A-Z]", line)
+    m = re.match(r"^  (?:(-[A-Za-z]), )?(--[a-z-]+) [A-Z]", line)
     if m:
-        help_opts.add(m.group(1))
+        if m.group(1):
+            help_opts.add(m.group(1))
+        help_opts.add(m.group(2))
 help_opts.discard("--env-file")
 assert len(help_opts) > 20, help_opts
 start = src.index('_pre_args=("$@")')
 end = src.index('load_cli_env_file "$ENV_FILE"', start)
 block = src[start:end]
-m = re.search(r"\n\s+(-c\|--config\|[^)]*)\)\n\s+_pre_i=\$\(\(_pre_i \+ 2\)\)", block)
+m = re.search(r"\n\s+([^)\n]*--config[^)\n]*)\)\n\s+_pre_i=\$\(\(_pre_i \+ 2\)\)", block)
 assert m, "pre-scan value-option case arm not found"
-prescan = {o for o in m.group(1).split("|") if o.startswith("--")}
+prescan = {o for o in m.group(1).split("|") if o.startswith("-")}
 missing = sorted(help_opts - prescan)
 assert not missing, missing
 # No LINUX_CLEANER_* mirror may be read before the env file is loaded.

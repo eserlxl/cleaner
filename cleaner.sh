@@ -9862,9 +9862,13 @@ if [[ "$DRY_RUN" = true ]]; then
     [[ -n "$TRASH_KEEP_DAYS" ]] && next_args+=(--trash-keep-days "$TRASH_KEEP_DAYS")
     [[ -n "$TRASH_MAX_SIZE" ]] && next_args+=(--trash-max-size "$TRASH_MAX_SIZE")
     [[ -n "$TRASH_KEEP_LATEST" ]] && next_args+=(--trash-keep-latest "$TRASH_KEEP_LATEST")
+    [[ "$NOTIFY" == true ]] && next_args+=(--notify)
     [[ "$FAIL_FAST" == true ]] && next_args+=(--fail-fast)
     [[ "$SKIP_ACTIONS" == true ]] && next_args+=(--skip-actions)
     [[ "$NO_SUDO" == true ]] && next_args+=(--no-sudo)
+    # An explicit 0 must survive replay over an inherited LINUX_CLEANER_LOCK_WAIT.
+    [[ "$LOCK_WAIT_CLI" == true || -n "${LINUX_CLEANER_LOCK_WAIT:-}" ]] && next_args+=(--lock-wait "$LOCK_WAIT")
+    [[ "$SKIP_IF_LOCKED" == true ]] && next_args+=(--skip-if-locked)
     # An explicit 0 must survive replay over an inherited LINUX_CLEANER_ACTION_TIMEOUT.
     [[ -n "$ACTION_TIMEOUT" ]] && next_args+=(--action-timeout "$ACTION_TIMEOUT")
     # An explicit 0 must survive replay over an inherited LINUX_CLEANER_MAX_DURATION.
