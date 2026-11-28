@@ -11924,22 +11924,84 @@ else
   exit 1
 fi
 
-# The pattern appearing in our own invocation must never block: that would make the
-# guard fire forever against nothing, which is how pgrep -f guards usually break.
+# The pattern appearing in our own invocation, our invoking shell, or a live
+# child spawned during the run must never block: pgrep -f matches all three,
+# so _cmdline_match must filter the ancestry chain and _is_own_descendant while
+# still blocking on an unrelated live sibling PID.
 cat > "$TEST_ENV_DIR/cmdline_self.conf" <<'CMDSELF'
 safe|mock_cmdline_proc|$HOME/guarded|Pattern appears in our own argv|0|cmdline:mock_cmdline_proc|
 CMDSELF
-rm -f "$TEST_ENV_DIR/mock_cmdline_pid"
-if run_test_case "Cmdline Guard Ignores Self" 0 "cmdline_self.log" --debug \
-     --config "$TEST_ENV_DIR/cmdline_self.conf" --only-target mock_cmdline_proc; then
-  if grep -q "FOUND.*mock_cmdline_proc" "$TEST_ENV_DIR/cmdline_self.log"; then
-    echo -e "${GREEN}PASS: a pattern present only in our own command line does not block.${NC}"
-  else
-    echo -e "${RED}FAIL: the guard matched the cleaner's own invocation.${NC}"
-    cat "$TEST_ENV_DIR/cmdline_self.log"
-    exit 1
+cp "$TEST_ENV_DIR/bin/pgrep" "$TEST_ENV_DIR/pgrep.cmdline_self.bak"
+cat > "$TEST_ENV_DIR/bin/pgrep" <<'PGREP_SELF'
+#!/usr/bin/env bash
+if [[ "$1" == "-f" ]]; then
+  shift
+  [[ "$1" == "--" ]] && shift
+  if [[ "$1" == *mock_cmdline_proc* ]]; then
+    parent_pid=$(cat "${TEST_ENV_DIR}/cmdline_self_parent_pid" 2>/dev/null || true)
+    p=$$
+    chain=()
+    while [[ -n "$p" && "$p" != 0 ]]; do
+      chain+=("$p")
+      [[ "$p" == "$parent_pid" ]] && break
+      p=$(awk '/^PPid:/{print $2}' "/proc/$p/status" 2>/dev/null)
+    done
+    n=${#chain[@]}
+    # Walk from pgrep up to the test runner: is_process_running sits between
+    # cleaner ($$) and _cmdline_match ($BASHPID), so it is a live child of
+    # cleaner not covered by ancestry.
+    if (( n < 5 )) || [[ "${chain[$((n - 1))]}" != "$parent_pid" ]]; then
+      exit 2
+    fi
+    cleaner_pid="${chain[$((n - 2))]}"
+    child_pid="${chain[$((n - 3))]}"
+    printf '%s %s %s\n' "$cleaner_pid" "$parent_pid" "$child_pid" > "${TEST_ENV_DIR}/cmdline_self_emitted"
+    printf '%s\n%s\n%s\n' "$cleaner_pid" "$parent_pid" "$child_pid"
+    if [[ -r "${TEST_ENV_DIR}/mock_cmdline_pid" ]]; then
+      cat "${TEST_ENV_DIR}/mock_cmdline_pid"
+    fi
+    exit 0
   fi
+fi
+exit 1
+PGREP_SELF
+chmod +x "$TEST_ENV_DIR/bin/pgrep"
+rm -f "$TEST_ENV_DIR/mock_cmdline_pid" "$TEST_ENV_DIR/cmdline_self_emitted"
+printf '%s\n' "$BASHPID" > "$TEST_ENV_DIR/cmdline_self_parent_pid"
+cmdline_self_ok=true
+if ! run_test_case "Cmdline Guard Ignores Self" 0 "cmdline_self.log" --debug \
+     --config "$TEST_ENV_DIR/cmdline_self.conf" --only-target mock_cmdline_proc \
+   || ! [[ -r "$TEST_ENV_DIR/cmdline_self_emitted" ]] \
+   || ! read -r _cs_self _cs_parent _cs_child < "$TEST_ENV_DIR/cmdline_self_emitted" \
+   || [[ ! "$_cs_self" =~ ^[[:digit:]]+$ || ! "$_cs_parent" =~ ^[[:digit:]]+$ || ! "$_cs_child" =~ ^[[:digit:]]+$ ]] \
+   || [[ "$_cs_parent" != "$BASHPID" || "$_cs_self" == "$_cs_parent" || "$_cs_self" == "$_cs_child" || "$_cs_parent" == "$_cs_child" ]] \
+   || ! grep -q "FOUND.*mock_cmdline_proc" "$TEST_ENV_DIR/cmdline_self.log" \
+   || grep -q "BLOCKED.*mock_cmdline_proc" "$TEST_ENV_DIR/cmdline_self.log"; then
+  cmdline_self_ok=false
+fi
+sleep 60 &
+cmdline_ctrl_pid=$!
+printf '%s\n' "$cmdline_ctrl_pid" > "$TEST_ENV_DIR/mock_cmdline_pid"
+printf '%s\n' "$BASHPID" > "$TEST_ENV_DIR/cmdline_self_parent_pid"
+if [[ "$cmdline_self_ok" == true ]]; then
+  if ! run_test_case "Cmdline Guard Self Filter Control" 0 "cmdline_self_ctrl.log" --debug \
+       --config "$TEST_ENV_DIR/cmdline_self.conf" --only-target mock_cmdline_proc \
+     || ! grep -q "BLOCKED.*mock_cmdline_proc.*'cmdline:mock_cmdline_proc'.* (pid $cmdline_ctrl_pid)$" "$TEST_ENV_DIR/cmdline_self_ctrl.log" \
+     || grep -q "FOUND.*mock_cmdline_proc" "$TEST_ENV_DIR/cmdline_self_ctrl.log" \
+     || [[ ! -f "$MOCK_HOME/guarded/data.txt" ]]; then
+    cmdline_self_ok=false
+  fi
+fi
+kill "$cmdline_ctrl_pid" 2>/dev/null || true
+wait "$cmdline_ctrl_pid" 2>/dev/null || true
+mv "$TEST_ENV_DIR/pgrep.cmdline_self.bak" "$TEST_ENV_DIR/bin/pgrep"
+rm -f "$TEST_ENV_DIR/mock_cmdline_pid" "$TEST_ENV_DIR/cmdline_self_parent_pid" "$TEST_ENV_DIR/cmdline_self_emitted"
+if [[ "$cmdline_self_ok" == true ]]; then
+  echo -e "${GREEN}PASS: cmdline guard ignores cleaner, its parent and its live child while blocking on an unrelated live PID.${NC}"
 else
+  echo -e "${RED}FAIL: cmdline guard self/ancestry/descendant filter or unrelated-PID control failed.${NC}"
+  cat "$TEST_ENV_DIR/cmdline_self.log" 2>/dev/null || true
+  cat "$TEST_ENV_DIR/cmdline_self_ctrl.log" 2>/dev/null || true
   exit 1
 fi
 
@@ -27353,6 +27415,109 @@ try:
     assert "skipping 'RootPriv'" in r_clean.stderr and "skipping 'AptClean'" in r_clean.stderr, r_clean.stderr
     assert "requires root privileges" in r_clean.stderr, r_clean.stderr
     assert "Skipped (requires root): RootPriv, AptClean" in r_clean.stdout, r_clean.stdout
+
+    # 3a. --restore --dry-run [--no-sudo] [--json] reports requires root / requires_root
+    #     for non-already-restored use_sudo=true records only when --no-sudo is set.
+    q_root = root / "home" / ".cache" / "linux-cleaner" / "quarantine"
+    prev_sess = q_root / "20990101_000001"
+    prev_sess.mkdir()
+    (prev_sess / "0_user_full").mkdir()
+    (prev_sess / "0_user_full" / "u.txt").write_text("u\n", encoding="utf-8")
+    (prev_sess / "1_root_full").mkdir()
+    (prev_sess / "1_root_full" / "r.txt").write_text("r\n", encoding="utf-8")
+    (prev_sess / "2_root_aged").mkdir()
+    (prev_sess / "2_root_aged" / "a.tmp").write_text("a\n", encoding="utf-8")
+    (prev_sess / "4_root_aged_done").mkdir()
+    (prev_sess / "5_root_collide").mkdir()
+    (prev_sess / "5_root_collide" / "c.txt").write_text("c\n", encoding="utf-8")
+
+    p_user_full = root / "home" / "prev_user_full"
+    p_root_full = root / "home" / "prev_root_full"
+    p_root_aged = root / "home" / "prev_root_aged"
+    p_root_done = root / "home" / "prev_root_done"
+    p_root_done.mkdir()
+    p_root_aged_done = root / "home" / "prev_root_aged_done"
+    p_root_collide = root / "home" / "prev_root_collide"
+    p_root_collide.write_text("existing\n", encoding="utf-8")
+
+    (prev_sess / "quarantine.meta").write_text(
+        f"full|0_user_full|{p_user_full}|false|1000|1000\n"
+        f"full|1_root_full|{p_root_full}|true|0|0\n"
+        f"aged|2_root_aged|{p_root_aged}|true|0|0\n"
+        f"full|3_root_done|{p_root_done}|true|0|0\n"
+        f"aged-restored|4_root_aged_done|{p_root_aged_done}|true|0|0\n"
+        f"full|5_root_collide|{p_root_collide}|true|0|0\n",
+        encoding="utf-8",
+    )
+    prev_mtime_before = prev_sess.stat().st_mtime_ns
+
+    # Baseline without --no-sudo: byte-identical schema (no no_sudo / requires_root keys).
+    r_prev_base_txt = run_cmd("--restore", prev_sess.name, "--dry-run")
+    assert r_prev_base_txt.returncode == 0, r_prev_base_txt
+    assert f"would restore  {p_user_full}" in r_prev_base_txt.stdout, r_prev_base_txt.stdout
+    assert f"would restore  {p_root_full}" in r_prev_base_txt.stdout, r_prev_base_txt.stdout
+    assert f"would restore  {p_root_aged}" in r_prev_base_txt.stdout, r_prev_base_txt.stdout
+    assert f"already restored  {p_root_done}" in r_prev_base_txt.stdout, r_prev_base_txt.stdout
+    assert f"already restored  {p_root_aged_done}" in r_prev_base_txt.stdout, r_prev_base_txt.stdout
+    assert f"conflict  {p_root_collide}" in r_prev_base_txt.stdout, r_prev_base_txt.stdout
+    assert "requires root" not in r_prev_base_txt.stdout, r_prev_base_txt.stdout
+
+    r_prev_base_json = run_cmd("--restore", prev_sess.name, "--dry-run", "--json")
+    assert r_prev_base_json.returncode == 0, r_prev_base_json
+    dj_base = json.loads(r_prev_base_json.stdout)
+    assert "no_sudo" not in dj_base, dj_base
+    assert set(dj_base["counts"].keys()) == {
+        "would_restore", "already_restored", "missing", "unknown_type", "conflict", "invalid_record"
+    }, dj_base
+    assert [r["status"] for r in dj_base["records"]] == [
+        "would_restore", "would_restore", "would_restore", "already_restored", "already_restored", "conflict"
+    ], dj_base
+
+    # With CLI --no-sudo and env LINUX_CLEANER_NO_SUDO=1: non-already-restored use_sudo=true records report requires root / requires_root.
+    for ns_label, ns_args, ns_env in (
+        ("cli", ["--restore", prev_sess.name, "--dry-run", "--no-sudo"], None),
+        ("env", ["--restore", prev_sess.name, "--dry-run"], {"LINUX_CLEANER_NO_SUDO": "1"}),
+    ):
+        r_ns_txt = run_cmd(*ns_args, extra_env=ns_env)
+        assert r_ns_txt.returncode == 0, (ns_label, r_ns_txt)
+        assert f"would restore  {p_user_full}" in r_ns_txt.stdout, (ns_label, r_ns_txt.stdout)
+        assert f"requires root  {p_root_full}" in r_ns_txt.stdout, (ns_label, r_ns_txt.stdout)
+        assert f"requires root  {p_root_aged}" in r_ns_txt.stdout, (ns_label, r_ns_txt.stdout)
+        assert f"already restored  {p_root_done}" in r_ns_txt.stdout, (ns_label, r_ns_txt.stdout)
+        assert f"already restored  {p_root_aged_done}" in r_ns_txt.stdout, (ns_label, r_ns_txt.stdout)
+        assert f"requires root  {p_root_collide}" in r_ns_txt.stdout, (ns_label, r_ns_txt.stdout)
+
+        r_ns_json = run_cmd(*(ns_args + ["--json"]), extra_env=ns_env)
+        assert r_ns_json.returncode == 0, (ns_label, r_ns_json)
+        dj_ns = json.loads(r_ns_json.stdout)
+        assert dj_ns.get("no_sudo") is True, (ns_label, dj_ns)
+        assert dj_ns["counts"].get("requires_root") == 3, (ns_label, dj_ns)
+        assert dj_ns["counts"]["would_restore"] == 1, (ns_label, dj_ns)
+        assert dj_ns["counts"]["already_restored"] == 2, (ns_label, dj_ns)
+        assert dj_ns["counts"]["conflict"] == 0, (ns_label, dj_ns)
+        assert [r["status"] for r in dj_ns["records"]] == [
+            "would_restore", "requires_root", "requires_root", "already_restored", "already_restored", "requires_root"
+        ], (ns_label, dj_ns)
+
+    # User-only selection under --no-sudo still emits no_sudo=true and requires_root=0.
+    r_ns_only = run_cmd("--restore", prev_sess.name, "--only-exact", str(p_user_full), "--dry-run", "--no-sudo", "--json")
+    assert r_ns_only.returncode == 0, r_ns_only
+    dj_only = json.loads(r_ns_only.stdout)
+    assert dj_only.get("no_sudo") is True and dj_only["counts"].get("requires_root") == 0, dj_only
+    assert dj_only["counts"]["would_restore"] == 1 and dj_only["records"][0]["status"] == "would_restore", dj_only
+
+    # Combining --backup-conflicts and --no-sudo emits both additive fields and keeps privileged collisions requires_root.
+    r_ns_bc = run_cmd("--restore", prev_sess.name, "--dry-run", "--backup-conflicts", "--no-sudo", "--json")
+    assert r_ns_bc.returncode == 0, r_ns_bc
+    dj_bc = json.loads(r_ns_bc.stdout)
+    assert dj_bc.get("backup_conflicts") is True and dj_bc.get("no_sudo") is True, dj_bc
+    assert dj_bc["counts"].get("would_backup_and_restore") == 0 and dj_bc["counts"].get("requires_root") == 3, dj_bc
+    assert dj_bc["records"][-1]["status"] == "requires_root", dj_bc
+    assert not sudo_log.exists(), "sudo must not be invoked during --restore --dry-run --no-sudo"
+    assert prev_sess.stat().st_mtime_ns == prev_mtime_before, "dry-run must not change session mtime"
+    shutil.rmtree(prev_sess)
+    shutil.rmtree(p_root_done)
+    p_root_collide.unlink()
 
     # 3. --restore with both use_sudo=false and use_sudo=true records: restores user record, skips root record without calling sudo.
     q_root = root / "home" / ".cache" / "linux-cleaner" / "quarantine"

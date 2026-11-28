@@ -17,6 +17,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ### Added
 
+- `--restore SESSION --dry-run --no-sudo` (and `LINUX_CLEANER_NO_SUDO=1`) now reports `requires root` (`"requires_root"` in `--json`) for non-already-restored `use_sudo=true` records instead of `would restore`, adding top-level `"no_sudo": true` and `counts.requires_root` to `--json` output only when `--no-sudo` is active while leaving previews without `--no-sudo` byte-identical.
 - `--doctor` (`last cleanup`, text and `--json`) now shares `Result:` recognition with `--report --check-health` and `--min-interval` and reports `WARN` (`"status": "warn"` in `--json`, failing `--doctor --strict`) when `last-report.txt` has a missing or unrecognized `Result:` line (such as a 0-byte, truncated, or malformed `Result: cleaned=...` report) or a future modification time (regardless of timer state).
 - `--env-file` now warns on stderr (`Warning: --env-file '<path>': ignoring invalid boolean value for '<KEY>'.`) for any assigned boolean `LINUX_CLEANER_*` key whose non-empty value is outside `0|false|FALSE|no|NO|1|true|TRUE|yes|YES`, matching `--doctor`'s env audit so typos such as `LINUX_CLEANER_TRASH=on` no longer silently fall back to off.
 - Human `--restore SESSION --dry-run` previews now include `date=<mtime>` and `held` (when held) in the session header, matching `--restore --dry-run --json`, `--list-sessions`, and `--purge-sessions`.

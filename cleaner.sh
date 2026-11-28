@@ -5646,7 +5646,7 @@ restore_quarantine() {
   local matched_any=false
   local cnt_would_restore=0 cnt_already_restored=0 cnt_missing=0
   local cnt_unknown_type=0 cnt_conflict=0 cnt_invalid_record=0
-  local cnt_would_backup_and_restore=0
+  local cnt_would_backup_and_restore=0 cnt_requires_root=0
   local -a json_rec_types=() json_rec_origs=() json_rec_rels=() json_rec_sudos=() json_rec_statuses=()
   # rel_paths actually moved back out of quarantine. Under --only, the metadata is
   # rewritten from this so every remaining record still points at a file that is
@@ -5749,6 +5749,9 @@ restore_quarantine() {
       elif [[ "$type" != full && "$type" != aged ]]; then
         # The real restore skips this record as failed.
         preview_status="unknown type"
+      elif [[ "$NO_SUDO" == true && "$use_sudo" == true ]]; then
+        # Real --restore --no-sudo refuses privileged records before probing destinations.
+        preview_status="requires root"
       elif restore_ancestor_conflict false "$original_path"; then
         preview_status="conflict"
       elif [[ "$type" == full ]]; then
@@ -5822,6 +5825,10 @@ restore_quarantine() {
           "would backup and restore")
             json_status="would_backup_and_restore"
             cnt_would_backup_and_restore=$((cnt_would_backup_and_restore + 1))
+            ;;
+          "requires root")
+            json_status="requires_root"
+            cnt_requires_root=$((cnt_requires_root + 1))
             ;;
           "already restored")
             json_status="already_restored"
@@ -6463,6 +6470,9 @@ restore_quarantine() {
       if [[ "$BACKUP_CONFLICTS" == true ]]; then
         printf ',"backup_conflicts":true'
       fi
+      if [[ "$NO_SUDO" == true ]]; then
+        printf ',"no_sudo":true'
+      fi
       printf ',"records":['
       for rec_idx in "${!json_rec_statuses[@]}"; do
         [[ "$rec_idx" -eq 0 ]] || printf ','
@@ -6477,6 +6487,9 @@ restore_quarantine() {
         "$cnt_would_restore" "$cnt_already_restored" "$cnt_missing" "$cnt_unknown_type" "$cnt_conflict" "$cnt_invalid_record"
       if [[ "$BACKUP_CONFLICTS" == true ]]; then
         printf ',"would_backup_and_restore":%d' "$cnt_would_backup_and_restore"
+      fi
+      if [[ "$NO_SUDO" == true ]]; then
+        printf ',"requires_root":%d' "$cnt_requires_root"
       fi
       printf '}}\n'
     else

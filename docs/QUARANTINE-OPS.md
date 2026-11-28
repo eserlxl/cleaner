@@ -82,7 +82,7 @@ Message on no match includes: `No quarantine sessions older than`
 
 Full restore: `--list-sessions` → `--restore latest|TIMESTAMP`. Restore does not use `--force` for overwrite; conflicts skip unless `--backup-conflicts` is given to atomically rename colliding non-symlink destinations aside to `<path>.pre-restore-<session>` (suffixing `.1`, `.2`, ... without overwriting, and rolling back if the restore move fails; symlink conflicts are still refused).
 
-Preview first with `cleaner --restore latest --dry-run`, optionally adding `--only`, `--only-exact`, or `--backup-conflicts`. Each selected record prints `would restore`, `would backup and restore` (with `--backup-conflicts` on non-symlink collisions), `conflict`,
+Preview first with `cleaner --restore latest --dry-run`, optionally adding `--only`, `--only-exact`, `--backup-conflicts`, or `--no-sudo`. Each selected record prints `would restore`, `would backup and restore` (with `--backup-conflicts` on non-symlink collisions), `requires root` (with `--no-sudo` on non-already-restored `use_sudo=true` records), `conflict`,
 `already restored`, `missing`, `unknown type`, or `invalid record` (the last two are
 records the real restore skips as failed), followed by two spaces and its original path.
 An aged record reports `conflict` if any destination file or symlinked parent
@@ -92,7 +92,7 @@ session holds unrecorded payload entries (which prevent a real `--restore` from
 retiring the session) or when the session integrity audit finds problem records
 (missing payload, malformed records, unknown types, or unretirable staging), and
 `--dry-run --json` includes `"unrecorded_entry_count"`, `"problem_record_count"`,
-and `"healthy"` at the top level.
+and `"healthy"` at the top level (plus `"backup_conflicts": true` and `counts.would_backup_and_restore` when `--backup-conflicts` is active, and `"no_sudo": true` and `counts.requires_root` with record status `"requires_root"` when `--no-sudo` is active; omitted otherwise).
 The preview ends with `Dry-run: nothing restored.` and exits `0` even when records
 conflict, payload is missing, problem records exist, or unrecorded entries remain. An unmatched selector still exits `1`.
 It does not invoke sudo, move files, write logs or metadata, reset session mtime,

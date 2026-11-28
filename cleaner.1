@@ -645,7 +645,20 @@ and an active explicit
 emit a machine-readable JSON restore preview
 .RB ( session ", " session_mtime ", " held ", " unrecorded_entry_count ", " problem_record_count ", " healthy ", " selector ", " selector_mode ", " records ,
 and
-.BR counts )
+.BR counts ,
+plus
+.B backup_conflicts
+and
+.B counts.would_backup_and_restore
+when
+.B \-\-backup\-conflicts
+is active, and
+.B no_sudo
+and
+.B counts.requires_root
+when
+.B \-\-no\-sudo
+is active)
 instead of plain text; mutating restores (including
 .BR "\-\-restore SESSION \-\-dry\-run \-\-force" )
 still reject
@@ -1626,7 +1639,19 @@ even when cached credentials or a controlling terminal exist. Root-privileged ta
 .RB ( use_sudo=true )
 quarantine records in
 .B \-\-restore
-fail cleanly without altering unprivileged sibling restores. Repeatable; overrides non-truthy environment values and is set by a truthy
+fail cleanly without altering unprivileged sibling restores (and in
+.B "\-\-restore SESSION \-\-dry\-run"
+report
+.B "requires root"
+for non-already-restored privileged records, or
+.B requires_root
+plus
+.B no_sudo
+and
+.B counts.requires_root
+in
+.BR \-\-json ).
+Repeatable; overrides non-truthy environment values and is set by a truthy
 .BR LINUX_CLEANER_NO_SUDO .
 Replayed in dry-run
 .B Next:
@@ -2135,7 +2160,14 @@ Restore files from a quarantine session (latest or a timestamp).
 Add an explicit
 .B \-\-dry\-run
 to print one outcome per selected original path:
-\(lqwould restore\(rq, \(lqconflict\(rq, \(lqalready restored\(rq, \(lqmissing\(rq,
+\(lqwould restore\(rq, \(lqwould backup and restore\(rq (with
+.BR \-\-backup\-conflicts ),
+\(lqrequires root\(rq (with
+.B \-\-no\-sudo
+on non-already-restored
+.B use_sudo=true
+records),
+\(lqconflict\(rq, \(lqalready restored\(rq, \(lqmissing\(rq,
 \(lqunknown type\(rq, or \(lqinvalid record\(rq (the last two are records the real restore skips as failed),
 followed by two spaces and the path.
 The preview honours
@@ -2152,7 +2184,20 @@ With both an active explicit
 and
 .BR \-\-json ,
 emits one JSON preview object
-.RB ( session ", " session_mtime ", " held ", " unrecorded_entry_count ", " problem_record_count ", " healthy ", " selector ", " selector_mode ", " records ", and " counts )
+.RB ( session ", " session_mtime ", " held ", " unrecorded_entry_count ", " problem_record_count ", " healthy ", " selector ", " selector_mode ", " records ", and " counts ,
+plus
+.B backup_conflicts
+and
+.B counts.would_backup_and_restore
+when
+.B \-\-backup\-conflicts
+is active, and
+.B no_sudo
+and
+.B counts.requires_root
+when
+.B \-\-no\-sudo
+is active)
 while mutating restores (without an active
 .BR \-\-dry\-run ,
 such as
