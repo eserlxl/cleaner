@@ -6,7 +6,7 @@ Sessions under `~/.cache/linux-cleaner/quarantine/<timestamp>/` with `quarantine
 
 Per-artifact default paths, overrides, `$HOME` confinement, runtime permissions, and failure behavior are summarized in [Artifact locations](reports-and-logs.md#artifact-locations).
 
-Restore trusts this metadata for source and destination paths, privilege use, and ownership within a private `0700` quarantine tree owned by the user. Before probing paths or invoking `sudo`, `--restore` (and `--restore ... --dry-run`) structurally validates each selected record and refuses it when `RELATIVE_PATH` is empty, starts with `/`, or contains a `..` path component (`..`, `../...`, `.../..`, or `.../../...`); `ORIGINAL_PATH` does not start with `/` or contains a `..` path component; `USE_SUDO` is neither `true` nor `false`; or a non-empty `UID` or `GID` is not all ASCII digits (a real restore logs `outcome=failed`, keeps the payload and `quarantine.meta` entry, and exits `1`; a preview prints `invalid record`). Keep the quarantine tree private and restore only sessions you trust; metadata is not authenticated or tamper-proof. Which operations may use `sudo`, and what an unattended restore does without it, is in the [privilege matrix](safety.md#privilege-matrix).
+Restore trusts this metadata for source and destination paths, privilege use, and ownership within a private `0700` quarantine tree owned by the user. Before probing paths or invoking `sudo`, `--restore` (and `--restore ... --dry-run`) structurally validates each selected record and refuses it when `RELATIVE_PATH` is empty, starts with `/`, or contains a `.` or `..` path component (`.`, `./...`, `.../.`, `..././...`, `..`, `../...`, `.../..`, or `.../../...`); `ORIGINAL_PATH` does not start with `/` or contains a `..` path component; `USE_SUDO` is neither `true` nor `false`; or a non-empty `UID` or `GID` is not all ASCII digits (a real restore logs `outcome=failed`, keeps the payload and `quarantine.meta` entry, and exits `1`; a preview prints `invalid record`). Keep the quarantine tree private and restore only sessions you trust; metadata is not authenticated or tamper-proof. Which operations may use `sudo`, and what an unattended restore does without it, is in the [privilege matrix](safety.md#privilege-matrix).
 
 An aged record whose files have finished moving back is atomically changed to
 `aged-restored` before empty staging directories are removed, retaining the same
@@ -153,14 +153,19 @@ one problem:
   holds payload (any entry other than `quarantine.meta` and `.hold`);
 - a record fails the structural record check (relative path, original path,
   `use_sudo`, uid/gid) or has a type other than `full`, `aged`, or `aged-restored`;
-- a `full` or `aged` record whose payload is missing from the session.
+- a record's source path escapes the session, traverses a symlink or non-directory,
+  or is itself a symlink;
+- a `full` or `aged` record whose payload is missing from the session;
+- an `aged-restored` checkpoint whose staging entry cannot be retired (a symlink,
+  a non-directory, or a directory still holding files).
 
 These do not count: a payload-less `full` record whose original path exists again
-(the "already restored" state a retried `--restore` drops), an `aged-restored`
-checkpoint (it carries no payload), and a session holding nothing at all (an aged
-target with nothing old leaves one; it has nothing to recover). The original path
-is probed without `sudo`, so a restored root-owned path the user cannot see still
-counts.
+and is neither a symlink nor under a symlinked or non-directory ancestor (the
+"already restored" state a retried `--restore` drops), an `aged-restored`
+checkpoint whose staging is absent or empty inside the session, and a session
+holding nothing at all (an aged target with nothing old leaves one; it has
+nothing to recover). The original path is probed without `sudo`, so a restored
+root-owned path the user cannot see still counts.
 
 ```
 cleaner --list-sessions          # a corrupted session's line ends with "corrupted" and prints "Corrupted: <N> problem record(s) ..."

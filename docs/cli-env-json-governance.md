@@ -53,14 +53,19 @@ Session JSON adds integer `problem_record_count` and boolean `healthy` (MINOR,
 additive), and the `--list-sessions --json` object adds top-level integer
 `corrupted_count`, the number of sessions whose `healthy` is `false`. The read-only
 audit counts unreadable metadata, missing or record-less metadata beside payload,
-records that fail the `--restore` record check or have an unknown type, and
-`full`/`aged` records whose payload is missing; an already-restored `full` record,
-an `aged-restored` checkpoint, and an empty session count zero. Unlike
+records that fail the `--restore` record check or have an unknown type, source
+paths that escape the session or traverse/are a symlink, `full`/`aged` records
+whose payload is missing, and `aged-restored` checkpoints whose staging cannot be
+retired (symlink, non-directory, or still holding files); an already-restored
+`full` record whose original path is neither a symlink nor under a symlinked or
+non-directory ancestor, an `aged-restored` checkpoint whose staging is absent or
+empty inside the session, and an empty session count zero. Unlike
 `unrecorded_entry_count`, it never fails the inventory: an unreadable session
 counts as a problem. `--doctor --json` adds `quarantine.corrupted_count` (MINOR,
 additive; `null` when the quarantine directory is symlinked or unreadable), and a
 positive count adds a `quarantine:` entry to `warnings`, so `--doctor --strict`
-exits `1`. The purge preview JSON is unchanged.
+exits `1`. `--purge-sessions SELECTOR --dry-run --json` emits the same per-session
+`problem_record_count` and `healthy` fields and top-level `corrupted_count`.
 
 Target JSON adds string `id` (MINOR, additive) to every object in the
 `--list-targets --json` and `--dry-run --json` `targets` arrays, and the
@@ -73,10 +78,12 @@ trailing `_` trimmed, and `target` when nothing is left. Ids are unique per outp
 later duplicates get `_2`, `_3`, ... in output order (config order for targets,
 report order for failures). `name` and `failed_targets` are unchanged.
 
-Report JSON (`--report --json` and `--json` cleanup runs) adds nullable boolean
-`budget_stopped` (MINOR, additive): `true` when cleanup stopped early between
-targets after reaching `--max-duration` (`Budget stopped: true`), and `null`
-when absent.
+Report JSON (`--report --json` and `--json` cleanup runs) adds nullable booleans
+`budget_stopped` and `fail_fast_stopped` (MINOR, additive): `budget_stopped` is
+`true` when cleanup stopped early between targets after reaching `--max-duration`
+(`Budget stopped: true`), and `fail_fast_stopped` is `true` when `--fail-fast`
+stopped cleanup after a failed target (`Stopped early: --fail-fast ...`); each is
+`null` when absent.
 
 ## 4. Mutex flags
 

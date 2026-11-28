@@ -746,15 +746,21 @@ set to true in JSON (false otherwise).
 Each session is also audited read-only, without sudo, with the record rules of
 .BR \-\-restore :
 unreadable metadata, a missing or record-less quarantine.meta while the session
-still holds payload, a record that fails validation or has an unknown type, and a
+still holds payload, a record that fails validation or has an unknown type, a
+source path that escapes the session or traverses/is a symlink, a
 .B full
 or
 .B aged
-record whose payload is missing each count as one problem. A payload-less
+record whose payload is missing, and an
+.B aged-restored
+checkpoint whose staging cannot be retired (symlink, non-directory, or still
+holding files) each count as one problem. A payload-less
 .B full
 record whose original path exists again (and is neither a symlink nor under a
-symlinked or non-directory ancestor) is already restored, an aged-restored
-checkpoint carries no payload, and a session holding nothing has nothing to
+symlinked or non-directory ancestor) is already restored, an
+.B aged-restored
+checkpoint whose staging is absent or empty inside the session carries no
+payload, and a session holding nothing has nothing to
 recover, so none of these count. A session with payload and no record yet is not
 counted while another
 .B linux\-cleaner
