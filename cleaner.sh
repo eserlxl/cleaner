@@ -2437,7 +2437,7 @@ record_configured_target_names() {
         if [[ "$excl_lit" == / || "$prefix" == "$excl_lit" || "$prefix" == "$excl_lit"/* ]]; then
           continue
         fi
-        if resolve_existing_path "$prefix" \
+        if resolve_existing_target_path "$prefix" \
            && [[ "$EXCLUDE_PATH_CANONICAL" == / || "$RESOLVED_PATH" == "$EXCLUDE_PATH_CANONICAL" || "$RESOLVED_PATH" == "$EXCLUDE_PATH_CANONICAL"/* ]]; then
           continue
         fi
@@ -2446,7 +2446,7 @@ record_configured_target_names() {
         if [[ "$excl_lit" == / || "$stripped" == "$excl_lit" || "$stripped" == "$excl_lit"/* || "$excl_lit" == "$stripped"/* ]]; then
           continue
         fi
-        if resolve_existing_path "$expanded" && path_matches_exclude_canonical "$RESOLVED_PATH"; then
+        if resolve_existing_target_path "$expanded" && path_matches_exclude_canonical "$RESOLVED_PATH"; then
           continue
         fi
       fi
@@ -2469,6 +2469,21 @@ resolve_existing_path() {
   resolved=${resolved%.}
   resolved=${resolved%$'\n'}
   [[ "$resolved" == /* && "$resolved" != *$'\n'* ]] || return 1
+  RESOLVED_PATH="$resolved"
+}
+
+resolve_existing_target_path() {
+  if resolve_existing_path "$1"; then
+    return 0
+  fi
+  # realpath -e fails with ENOENT on missing-dir '..' segments (e.g.
+  # $HOME/absent/../keep) that canonicalize_physical collapses to an existing
+  # path; fall back only when the raw path itself does not exist so realpath -e
+  # errors on existing paths still fail closed.
+  [[ ! -e "$1" ]] || return 1
+  local resolved
+  resolved=$(canonicalize_physical "$1") || return 1
+  [[ "$resolved" == /* && "$resolved" != *$'\n'* && -e "$resolved" ]] || return 1
   RESOLVED_PATH="$resolved"
 }
 
@@ -2498,7 +2513,7 @@ select_target_path() {
   if [[ -n "$ONLY_PATH" ]]; then
     [[ "$2" == action:* ]] && return 1
     expanded=$(expand_path_safe "$1") || return 1
-    resolve_existing_path "$expanded" || return 1
+    resolve_existing_target_path "$expanded" || return 1
     SELECTED_TARGET_PATH="$RESOLVED_PATH"
     if path_matches_only_canonical "$SELECTED_TARGET_PATH"; then
       path_filter_matched=true
@@ -2514,7 +2529,7 @@ select_target_path() {
       if [[ "$excl_lit" == / || "$stripped" == "$excl_lit" || "$stripped" == "$excl_lit"/* || "$excl_lit" == "$stripped"/* ]]; then
         return 1
       fi
-      if resolve_existing_path "$expanded"; then
+      if resolve_existing_target_path "$expanded"; then
         if path_matches_exclude_canonical "$RESOLVED_PATH"; then
           return 1
         fi
@@ -3993,7 +4008,7 @@ session_is_held() {
 quarantine_unrecorded_entry_count() {
   local session="$1" meta="$1/quarantine.meta" records="" entry mtype rel top_rel count=0
   local -A ref_seen=()
-  if [[ -f "$meta" ]]; then
+  if [[ ! -L "$meta" && -f "$meta" ]]; then
     if ! records=$(cat -- "$meta" && printf '.'); then
       echo "Error: Failed to read quarantine metadata '$meta'." >&2
       return 1
@@ -4261,7 +4276,7 @@ print_session_contents() {
     printf '      %sCorrupted: %s problem record(s) — missing metadata or payload, or malformed records; this session cannot be fully restored.%s\n' "$YELLOW" "$problems" "$NC"
   fi
 
-  if [[ ! -f "$meta" ]]; then
+  if [[ -L "$meta" || ! -f "$meta" ]]; then
     echo -e "      ${YELLOW}(no metadata)${NC}"
     return 0
   fi
@@ -4291,7 +4306,7 @@ quarantine_size_bytes() {
 
 _emit_session_targets_json() {
   local meta="$1" mtype morig jmtype jmorig tgt_first=true
-  [[ -f "$meta" ]] || return 0
+  [[ ! -L "$meta" && -f "$meta" ]] || return 0
   while IFS='|' read -r mtype _ morig _ || [[ -n "$mtype" ]]; do
     trim_to mtype "$mtype"
     [[ "$mtype" == aged-restored ]] && mtype=aged
@@ -5113,7 +5128,7 @@ canonicalize_physical_privileged() {
     script+='[[ -d "$resolved" ]] || cannot_descend=true; '
     script+='else resolved="$next"; fi; fi; done; '
     script+='[[ "$resolved" == /* && "$resolved" != *"$nl"* ]] || exit 1; printf "%s." "$resolved"; '
-    script+='[[ -e "$target" ]] && exit 0; exit 2'
+    script+='[[ -e "$resolved" ]] && exit 0; exit 2'
   }
   out=$(with_sudo true bash -c "$script" _ "$target" "$probe") || rc=$?
   if [[ "$rc" -ne 0 && "$rc" -ne 2 ]]; then
@@ -5551,6 +5566,14 @@ restore_quarantine() {
   session_mtime=$(stat -c %Y "$restore_dir" 2>/dev/null) || session_mtime=""
 
   local meta_file="$restore_dir/quarantine.meta"
+  if [[ -L "$meta_file" ]]; then
+    echo "${RED}Error: Refusing symlinked metadata file 'quarantine.meta' in '$restore_dir'.${NC}" >&2
+    exit 1
+  fi
+  if [[ -e "$meta_file" && ! -f "$meta_file" ]]; then
+    echo "${RED}Error: Metadata file 'quarantine.meta' in '$restore_dir' is not a regular file.${NC}" >&2
+    exit 1
+  fi
   if [[ ! -f "$meta_file" ]]; then
     echo "${RED}Error: Metadata file 'quarantine.meta' not found in '$restore_dir'.${NC}" >&2
     exit 1

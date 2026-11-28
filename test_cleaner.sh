@@ -28848,9 +28848,11 @@ s_dang.mkdir(parents=True)
 
 # 3. quarantine.meta is a symlink to an existing regular file
 ext_meta = outside / "real_meta_file"
-ext_meta.write_text("# empty\n", encoding="utf-8")
+ext_target = home / "ext_meta_target"
+ext_meta.write_text(f"full|0_ext|{ext_target}|false||\n", encoding="utf-8")
 s_sym = q_base / "20260101-000002-3"
 s_sym.mkdir(parents=True)
+(s_sym / "0_ext").write_text("payload\n", encoding="utf-8")
 (s_sym / "quarantine.meta").symlink_to(ext_meta)
 
 sessions = ["20260101-000002-1", "20260101-000002-2", "20260101-000002-3"]
@@ -28858,6 +28860,8 @@ sessions = ["20260101-000002-1", "20260101-000002-2", "20260101-000002-3"]
 r = run("--list-sessions")
 assert r.returncode == 0, r
 assert r.stdout.count("Corrupted: 1 problem record(s)") == 3, r.stdout
+assert r.stdout.count("(no metadata)") == 3, r.stdout
+assert str(ext_target) not in r.stdout, r.stdout
 
 r = run("--list-sessions", "--json")
 assert r.returncode == 0, r
@@ -28866,6 +28870,8 @@ assert lj["corrupted_count"] == 3, lj
 by_ts = {s["timestamp"]: s for s in lj["sessions"]}
 for ts in sessions:
     assert by_ts[ts]["healthy"] is False and by_ts[ts]["problem_record_count"] == 1, by_ts[ts]
+assert by_ts["20260101-000002-3"]["targets"] == [], by_ts["20260101-000002-3"]
+assert by_ts["20260101-000002-3"]["unrecorded_entry_count"] == 1, by_ts["20260101-000002-3"]
 
 r = run("--purge-sessions", "all", "--dry-run", "--json")
 assert r.returncode == 0, r
@@ -28874,15 +28880,28 @@ assert pj["corrupted_count"] == 3, pj
 p_by_ts = {s["timestamp"]: s for s in pj["sessions"]}
 for ts in sessions:
     assert p_by_ts[ts]["healthy"] is False and p_by_ts[ts]["problem_record_count"] == 1, p_by_ts[ts]
+assert p_by_ts["20260101-000002-3"]["targets"] == [], p_by_ts["20260101-000002-3"]
+assert p_by_ts["20260101-000002-3"]["unrecorded_entry_count"] == 1, p_by_ts["20260101-000002-3"]
 
 r = run("--doctor", "--strict", "--json", "--config", str(cfg))
 assert r.returncode == 1, r
 dj = json.loads(r.stdout)
 assert dj["quarantine"]["corrupted_count"] == 3, dj["quarantine"]
 
-for ts in ("20260101-000002-1", "20260101-000002-2"):
-    rr = run("--restore", ts, "--force")
-    assert rr.returncode == 1 and "Metadata file 'quarantine.meta' not found" in rr.stderr, (ts, rr)
+expected_err = {
+    "20260101-000002-1": "is not a regular file",
+    "20260101-000002-2": "Refusing symlinked metadata file 'quarantine.meta'",
+    "20260101-000002-3": "Refusing symlinked metadata file 'quarantine.meta'",
+}
+for ts in sessions:
+    for mode_args in (("--force",), ("--dry-run",), ("--dry-run", "--json")):
+        rr = run("--restore", ts, *mode_args)
+        assert rr.returncode == 1 and expected_err[ts] in rr.stderr, (ts, mode_args, rr)
+        assert "Restoration complete" not in rr.stdout, (ts, mode_args, rr)
+        if "--json" in mode_args:
+            assert rr.stdout == "", (ts, mode_args, rr)
+        assert (q_base / ts).is_dir(), (ts, mode_args)
+assert (s_sym / "0_ext").is_file() and not ext_target.exists()
 PY
   echo -e "${RED}FAIL: Session Health Counts Directory And Symlinked quarantine.meta checks failed.${NC}"
   exit 1
@@ -30291,6 +30310,444 @@ if [[ "$budget_cool_ec" -ne 0 ]] || [[ -e "$MOCK_HOME/.cache/budget_cool_t/f" ]]
   exit 1
 fi
 echo -e "${GREEN}PASS: a budget-stopped run does not start a --min-interval cooldown.${NC}"
+
+# --exclude-path and --only-path must resolve missing-dir '..' targets the same
+# way cleanup does (both unprivileged and root-resolved blocked lookups).
+echo -e "\n${BOLD}Test Case: Path Filters Match Collapsed Missing-Parent DotDot Targets${NC}"
+setup_mock_env
+mkdir -p "$MOCK_HOME/keep" "$MOCK_HOME/other"
+printf 'keep-me\n' > "$MOCK_HOME/keep/secret.txt"
+printf 'drop-me\n' > "$MOCK_HOME/other/drop.txt"
+cat > "$TEST_ENV_DIR/dotdot_filter_two.conf" <<'EOF'
+safe|DotDot Keep|$HOME/absent/../keep|missing parent dotdot|0||
+safe|Other|$HOME/other|ordinary target|0||
+EOF
+cat > "$TEST_ENV_DIR/dotdot_filter_one.conf" <<'EOF'
+safe|DotDot Keep|$HOME/absent/../keep|missing parent dotdot|0||
+EOF
+cat > "$TEST_ENV_DIR/dotdot_filter_cxx.conf" <<'EOF'
+safe|DotDot Cxx|$HOME/absent/../keep|zero-match filter:cxx_build dotdot|0||filter:cxx_build
+EOF
+dd_lt_excl_ec=0
+dd_lt_excl=$(PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$TEST_ENV_DIR/dotdot_filter_two.conf" --exclude-path "$MOCK_HOME/keep" --list-targets --json </dev/null 2>&1) || dd_lt_excl_ec=$?
+dd_lt_only_ec=0
+dd_lt_only=$(PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$TEST_ENV_DIR/dotdot_filter_two.conf" --only-path "$MOCK_HOME/keep" --list-targets --json </dev/null 2>&1) || dd_lt_only_ec=$?
+if [[ "$dd_lt_excl_ec" -ne 0 || "$dd_lt_only_ec" -ne 0 ]] \
+   || ! python3 - "$dd_lt_excl" "$dd_lt_only" <<'PY'
+import json, sys
+excl = [t["name"] for t in json.loads(sys.argv[1])["targets"]]
+only = [t["name"] for t in json.loads(sys.argv[2])["targets"]]
+assert excl == ["Other"], excl
+assert only == ["DotDot Keep"], only
+PY
+then
+  echo -e "${RED}FAIL: --list-targets did not filter missing-parent '..' target consistently.${NC}"
+  printf 'excl=%s\nonly=%s\n' "$dd_lt_excl" "$dd_lt_only"
+  exit 1
+fi
+if ! run_test_case "Exclude Path Collapsed DotDot Clean" 0 "dd_excl_clean.log" \
+       --config "$TEST_ENV_DIR/dotdot_filter_two.conf" --exclude-path "$MOCK_HOME/keep" --clean --force \
+   || ! grep -qx 'keep-me' "$MOCK_HOME/keep/secret.txt" \
+   || [[ -e "$MOCK_HOME/other" ]]; then
+  echo -e "${RED}FAIL: --exclude-path failed to protect collapsed missing-parent '..' target.${NC}"
+  cat "$TEST_ENV_DIR/dd_excl_clean.log" 2>/dev/null || true
+  exit 1
+fi
+if ! run_test_case "Exclude Path Collapsed DotDot Leaves None" 1 "dd_excl_one.log" \
+       --config "$TEST_ENV_DIR/dotdot_filter_one.conf" --exclude-path "$MOCK_HOME/keep" --clean --force \
+   || ! grep -qF "Error: --exclude-path $MOCK_HOME/keep left no config targets to process." "$TEST_ENV_DIR/dd_excl_one.log" \
+   || ! grep -qx 'keep-me' "$MOCK_HOME/keep/secret.txt"; then
+  echo -e "${RED}FAIL: single excluded missing-parent '..' target did not fail selection or deleted target.${NC}"
+  cat "$TEST_ENV_DIR/dd_excl_one.log" 2>/dev/null || true
+  exit 1
+fi
+if ! run_test_case "Exclude Path Collapsed DotDot Zero-Match Cxx" 1 "dd_excl_cxx.log" \
+       --config "$TEST_ENV_DIR/dotdot_filter_cxx.conf" --exclude-path "$MOCK_HOME/keep" --dry-run \
+   || ! grep -qF "Error: --exclude-path $MOCK_HOME/keep left no config targets to process." "$TEST_ENV_DIR/dd_excl_cxx.log"; then
+  echo -e "${RED}FAIL: zero-match filter:cxx_build missing-parent '..' target was not excluded.${NC}"
+  cat "$TEST_ENV_DIR/dd_excl_cxx.log" 2>/dev/null || true
+  exit 1
+fi
+mkdir -p "$MOCK_HOME/other"
+printf 'keep-other\n' > "$MOCK_HOME/other/keep.txt"
+if ! run_test_case "Only Path Collapsed DotDot Clean" 0 "dd_only_clean.log" \
+       --config "$TEST_ENV_DIR/dotdot_filter_two.conf" --only-path "$MOCK_HOME/keep" --clean --force \
+   || [[ -e "$MOCK_HOME/keep" ]] \
+   || ! grep -qx 'keep-other' "$MOCK_HOME/other/keep.txt"; then
+  echo -e "${RED}FAIL: --only-path did not clean collapsed missing-parent '..' target cleanly.${NC}"
+  cat "$TEST_ENV_DIR/dd_only_clean.log" 2>/dev/null || true
+  exit 1
+fi
+if [[ "$EUID" -ne 0 ]]; then
+  setup_mock_env
+  dd_priv="$OUTSIDE_DIR/priv_dd_root"
+  dd_keep="$OUTSIDE_DIR/priv_dd_keep"
+  dd_other="$MOCK_HOME/.cache/priv_dd_other"
+  mkdir -p "$dd_priv" "$dd_keep/sub" "$dd_other"
+  printf 'keep-priv-dotdot\n' > "$dd_keep/sub/keep.txt"
+  printf 'drop-priv-other\n' > "$dd_other/drop.txt"
+  ln -s "$dd_keep" "$dd_priv/link"
+  chmod 000 "$dd_priv"
+  cat > "$TEST_ENV_DIR/priv_dd_two.conf" <<EOF
+safe|Blocked DotDot|$dd_priv/absent/../link/sub|missing parent dotdot behind blocked root|0||
+safe|Other|$dd_other|ordinary target|0||
+EOF
+  cat > "$TEST_ENV_DIR/priv_dd_one.conf" <<EOF
+safe|Blocked DotDot|$dd_priv/absent/../link/sub|missing parent dotdot behind blocked root|0||
+EOF
+  dd_priv_marker="$TEST_ENV_DIR/priv_dd_unlocked"
+  dd_priv_log="$TEST_ENV_DIR/priv_dd.sudo"
+  cat > "$TEST_ENV_DIR/hook_priv_dd.sh" <<EOF
+#!/usr/bin/env bash
+if [[ ! -f "$dd_priv_marker" ]]; then
+  : > "$dd_priv_marker"
+  chmod 700 "$dd_priv"
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_priv_dd.sh"
+  : > "$dd_priv_log"
+  rm -f "$dd_priv_marker"
+  dd_priv_two_ok=true
+  MOCK_SUDO_LOG="$dd_priv_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_priv_dd.sh" \
+    run_test_case "Privileged Blocked DotDot Exclude Path Clean" 0 "priv_dd_clean.log" \
+      --config "$TEST_ENV_DIR/priv_dd_two.conf" --exclude-path "$dd_keep" --clean --force || dd_priv_two_ok=false
+  chmod 000 "$dd_priv" 2>/dev/null || true
+  dd_priv_one_log="$TEST_ENV_DIR/priv_dd_one.sudo"
+  : > "$dd_priv_one_log"
+  rm -f "$dd_priv_marker"
+  dd_priv_one_ok=true
+  MOCK_SUDO_LOG="$dd_priv_one_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_priv_dd.sh" \
+    run_test_case "Privileged Blocked DotDot Exclude Path Leaves None" 1 "priv_dd_one.log" \
+      --config "$TEST_ENV_DIR/priv_dd_one.conf" --exclude-path "$dd_keep" --clean --force || dd_priv_one_ok=false
+  chmod 700 "$dd_priv" 2>/dev/null || true
+  if [[ "$dd_priv_two_ok" != true || "$dd_priv_one_ok" != true ]] \
+     || ! grep -qx 'keep-priv-dotdot' "$dd_keep/sub/keep.txt" \
+     || [[ -e "$dd_other" ]] \
+     || ! grep -qF "Error: --exclude-path $dd_keep left no config targets to process." "$TEST_ENV_DIR/priv_dd_one.log" \
+     || grep -qE '^rm ' "$dd_priv_one_log"; then
+    echo -e "${RED}FAIL: privileged blocked missing-parent '..' target bypassed --exclude-path.${NC}"
+    cat "$TEST_ENV_DIR/priv_dd_clean.log" "$TEST_ENV_DIR/priv_dd_one.log" "$dd_priv_one_log" 2>/dev/null || true
+    exit 1
+  fi
+fi
+echo -e "${GREEN}PASS: --exclude-path and --only-path match collapsed missing-parent '..' targets unprivileged and as root.${NC}"
+
+# Cross-filesystem quarantine_has_room must refuse a symlinked quarantine base
+# before checking df free space.
+echo -e "\n${BOLD}Test Case: Trash Cross Filesystem Symlinked Quarantine Base Refusal${NC}"
+setup_mock_env
+xfs_sym_target="$OUTSIDE_DIR/xfs_sym_build"
+xfs_sym_dest="$OUTSIDE_DIR/xfs_sym_qdest"
+xfs_sym_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+mkdir -p "$xfs_sym_target" "$xfs_sym_dest" "$(dirname "$xfs_sym_qbase")"
+printf 'cross-fs-sym-payload\n' > "$xfs_sym_target/artifact.bin"
+ln -s "$xfs_sym_dest" "$xfs_sym_qbase"
+cat > "$TEST_ENV_DIR/xfs_sym_trash.conf" <<EOF
+safe|XFS Sym Build|$xfs_sym_target|Cross-filesystem symlinked quarantine test|0||
+EOF
+cat > "$TEST_ENV_DIR/bin/stat" <<'MOCK_XFS_SYM_STAT'
+#!/usr/bin/env bash
+real_stat=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v stat)
+if [[ "${1:-}" == "-c" && ( "${2:-}" == "%d" || "${2:-}" == "%d %m" ) ]]; then
+  case "${3:-}" in
+    *xfs_sym_build*)
+      if [[ "${2:-}" == "%d %m" ]]; then echo "999991 /mnt/xfs"; else echo 999991; fi
+      exit 0
+      ;;
+    */.cache/linux-cleaner/quarantine*)
+      if [[ "${2:-}" == "%d %m" ]]; then echo "999992 /home"; else echo 999992; fi
+      exit 0
+      ;;
+  esac
+fi
+exec "$real_stat" "$@"
+MOCK_XFS_SYM_STAT
+chmod +x "$TEST_ENV_DIR/bin/stat"
+cat > "$TEST_ENV_DIR/bin/df" <<'MOCK_XFS_SYM_DF'
+#!/usr/bin/env bash
+real_df=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v df)
+for arg in "$@"; do
+  case "$arg" in
+    */.cache/linux-cleaner/quarantine*)
+      "$real_df" "$@" > /dev/null 2>&1 || exit 1
+      printf 'Avail\n1\n'
+      exit 0
+      ;;
+  esac
+done
+exec "$real_df" "$@"
+MOCK_XFS_SYM_DF
+chmod +x "$TEST_ENV_DIR/bin/df"
+xfs_sym_ok=true
+run_test_case "Trash Cross Filesystem Symlinked Quarantine Base" 1 "xfs_sym_q.log" \
+  --config "$TEST_ENV_DIR/xfs_sym_trash.conf" --clean --trash --force || xfs_sym_ok=false
+rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df"
+if [[ "$xfs_sym_ok" != true ]] \
+   || ! grep -qF "Refusing symlinked quarantine directory" "$TEST_ENV_DIR/xfs_sym_q.log" \
+   || grep -qF "Not enough free space" "$TEST_ENV_DIR/xfs_sym_q.log" \
+   || ! grep -qx 'cross-fs-sym-payload' "$xfs_sym_target/artifact.bin" \
+   || [[ -n "$(find "$xfs_sym_dest" -mindepth 1 -print -quit 2>/dev/null)" ]]; then
+  echo -e "${RED}FAIL: cross-filesystem symlinked quarantine base was not refused before df space check.${NC}"
+  cat "$TEST_ENV_DIR/xfs_sym_q.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: cross-filesystem quarantine_has_room refuses a symlinked quarantine base before reporting free space.${NC}"
+
+# Inner privileged_target_path_unchanged re-checks in quarantine_move_full,
+# delete_path_full, and aged find -delete must still refuse swaps occurring
+# after the outer execution-loop pre-check passes.
+if [[ "$EUID" -ne 0 ]]; then
+  echo -e "\n${BOLD}Test Case: Inner Privileged Path Rechecks Refuse Post-Outer-Check Swaps${NC}"
+
+  # (a) quarantine_move_full: swap on the owner stat -c '%u|%g' after outer check.
+  setup_mock_env
+  in_q_canary="$OUTSIDE_DIR/etc_canary_inner_qfull"
+  in_q_src="$MOCK_HOME/.cache/priv_inner_qfull"
+  in_q_saved="$TEST_ENV_DIR/saved_cache_inner_qfull"
+  mkdir -p "$in_q_canary/priv_inner_qfull" "$in_q_src"
+  printf 'must-survive-inner-qfull\n' > "$in_q_canary/priv_inner_qfull/secret.txt"
+  printf 'cache-inner-qfull\n' > "$in_q_src/payload.txt"
+  chmod 000 "$in_q_src"
+  cat > "$TEST_ENV_DIR/priv_inner_qfull.conf" <<'EOF'
+safe|Priv Inner QFull|$HOME/.cache/priv_inner_qfull|Inner quarantine_move_full race|0||
+EOF
+  in_q_marker="$TEST_ENV_DIR/inner_qfull_swapped"
+  in_q_log="$TEST_ENV_DIR/inner_qfull.sudo"
+  : > "$in_q_log"
+  cat > "$TEST_ENV_DIR/hook_inner_qfull.sh" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "du" ]]; then
+  chmod 755 "$in_q_src" 2>/dev/null || true
+fi
+if [[ ! -f "$in_q_marker" && "\${1:-}" == "stat" && "\${2:-}" == "-c" && "\${3:-}" == "%u|%g" ]]; then
+  : > "$in_q_marker"
+  mv "$MOCK_HOME/.cache" "$in_q_saved"
+  ln -s "$in_q_canary" "$MOCK_HOME/.cache"
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_inner_qfull.sh"
+  in_q_ok=true
+  MOCK_SUDO_LOG="$in_q_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_inner_qfull.sh" \
+    run_test_case "Inner quarantine_move_full Path Recheck" 1 "priv_inner_qfull.log" \
+      --config "$TEST_ENV_DIR/priv_inner_qfull.conf" --clean --trash --force || in_q_ok=false
+  chmod 755 "$in_q_saved/priv_inner_qfull" "$in_q_src" 2>/dev/null || true
+  if [[ "$in_q_ok" != true ]] \
+     || [[ ! -f "$in_q_marker" ]] \
+     || ! grep -qx 'must-survive-inner-qfull' "$in_q_canary/priv_inner_qfull/secret.txt" \
+     || ! grep -qx 'cache-inner-qfull' "$in_q_saved/priv_inner_qfull/payload.txt" \
+     || ! grep -qF "changed since analysis; refusing to move to quarantine." "$TEST_ENV_DIR/priv_inner_qfull.log" \
+     || grep -qF "Error: Skipping 'Priv Inner QFull'" "$TEST_ENV_DIR/priv_inner_qfull.log" \
+     || grep -qE '^mv ' "$in_q_log"; then
+    echo -e "${RED}FAIL: inner quarantine_move_full path recheck did not refuse post-outer-check swap.${NC}"
+    cat "$TEST_ENV_DIR/priv_inner_qfull.log" "$in_q_log" 2>/dev/null || true
+    exit 1
+  fi
+
+  # (b) delete_path_full: let the outer check pass, then swap on the next sudo call.
+  setup_mock_env
+  in_df_canary="$OUTSIDE_DIR/etc_canary_inner_dfull"
+  in_df_src="$MOCK_HOME/.cache/priv_inner_dfull"
+  in_df_saved="$TEST_ENV_DIR/saved_cache_inner_dfull"
+  mkdir -p "$in_df_canary/priv_inner_dfull" "$in_df_src"
+  printf 'must-survive-inner-dfull\n' > "$in_df_canary/priv_inner_dfull/secret.txt"
+  printf 'cache-inner-dfull\n' > "$in_df_src/cache.txt"
+  chmod 000 "$in_df_src"
+  cat > "$TEST_ENV_DIR/priv_inner_dfull.conf" <<'EOF'
+safe|Priv Inner DFull|$HOME/.cache/priv_inner_dfull|Inner delete_path_full race|0||
+EOF
+  in_df_seen="$TEST_ENV_DIR/inner_dfull_seen_outer"
+  in_df_marker="$TEST_ENV_DIR/inner_dfull_swapped"
+  in_df_log="$TEST_ENV_DIR/inner_dfull.sudo"
+  in_df_report="${XDG_STATE_HOME:-$MOCK_HOME/.local/state}/linux-cleaner/last-report.txt"
+  : > "$in_df_log"
+  cat > "$TEST_ENV_DIR/hook_inner_dfull.sh" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "du" ]]; then
+  chmod 755 "$in_df_src" 2>/dev/null || true
+fi
+if [[ -f "$in_df_report" ]]; then
+  if [[ ! -f "$in_df_seen" && "\${1:-}" == "bash" && "\${2:-}" == "-c" ]]; then
+    : > "$in_df_seen"
+  elif [[ -f "$in_df_seen" && ! -f "$in_df_marker" ]]; then
+    : > "$in_df_marker"
+    mv "$MOCK_HOME/.cache" "$in_df_saved"
+    ln -s "$in_df_canary" "$MOCK_HOME/.cache"
+  fi
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_inner_dfull.sh"
+  in_df_ok=true
+  MOCK_SUDO_LOG="$in_df_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_inner_dfull.sh" \
+    run_test_case "Inner delete_path_full Path Recheck" 1 "priv_inner_dfull.log" \
+      --config "$TEST_ENV_DIR/priv_inner_dfull.conf" --clean --force || in_df_ok=false
+  chmod 755 "$in_df_saved/priv_inner_dfull" "$in_df_src" 2>/dev/null || true
+  if [[ "$in_df_ok" != true ]] \
+     || [[ ! -f "$in_df_marker" ]] \
+     || ! grep -qx 'must-survive-inner-dfull' "$in_df_canary/priv_inner_dfull/secret.txt" \
+     || ! grep -qx 'cache-inner-dfull' "$in_df_saved/priv_inner_dfull/cache.txt" \
+     || ! grep -qF "Refusing to delete '$in_df_src' with sudo: path changed since analysis." "$TEST_ENV_DIR/priv_inner_dfull.log" \
+     || grep -qF "Error: Skipping 'Priv Inner DFull'" "$TEST_ENV_DIR/priv_inner_dfull.log" \
+     || grep -qE '^rm ' "$in_df_log"; then
+    echo -e "${RED}FAIL: inner delete_path_full path recheck did not refuse post-outer-check swap.${NC}"
+    cat "$TEST_ENV_DIR/priv_inner_dfull.log" "$in_df_log" 2>/dev/null || true
+    exit 1
+  fi
+
+  # (c) aged find -delete: let the outer check pass, then swap on test -d before find -delete.
+  setup_mock_env
+  in_da_canary="$OUTSIDE_DIR/etc_canary_inner_daged"
+  in_da_src="$MOCK_HOME/.cache/priv_inner_daged"
+  in_da_saved="$TEST_ENV_DIR/saved_cache_inner_daged"
+  mkdir -p "$in_da_canary/priv_inner_daged" "$in_da_src"
+  printf 'must-survive-inner-daged\n' > "$in_da_canary/priv_inner_daged/secret_old.txt"
+  printf 'old-inner-daged\n' > "$in_da_src/old.txt"
+  touch -d '10 days ago' "$in_da_canary/priv_inner_daged/secret_old.txt" "$in_da_src/old.txt"
+  chmod 000 "$in_da_src"
+  cat > "$TEST_ENV_DIR/priv_inner_daged.conf" <<'EOF'
+safe|Priv Inner DAged|$HOME/.cache/priv_inner_daged|Inner aged find -delete race|7||
+EOF
+  in_da_seen="$TEST_ENV_DIR/inner_daged_seen_outer"
+  in_da_marker="$TEST_ENV_DIR/inner_daged_swapped"
+  in_da_log="$TEST_ENV_DIR/inner_daged.sudo"
+  in_da_report="${XDG_STATE_HOME:-$MOCK_HOME/.local/state}/linux-cleaner/last-report.txt"
+  : > "$in_da_log"
+  cat > "$TEST_ENV_DIR/hook_inner_daged.sh" <<EOF
+#!/usr/bin/env bash
+if [[ -f "$in_da_report" ]]; then
+  if [[ ! -f "$in_da_seen" && "\${1:-}" == "bash" && "\${2:-}" == "-c" ]]; then
+    : > "$in_da_seen"
+  elif [[ -f "$in_da_seen" && ! -f "$in_da_marker" && "\${1:-}" == "test" && "\${2:-}" == "-d" ]]; then
+    : > "$in_da_marker"
+    mv "$MOCK_HOME/.cache" "$in_da_saved"
+    ln -s "$in_da_canary" "$MOCK_HOME/.cache"
+  fi
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_inner_daged.sh"
+  in_da_ok=true
+  MOCK_SUDO_UNLOCK_PATH="$in_da_src" MOCK_SUDO_LOG="$in_da_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_inner_daged.sh" \
+    run_test_case "Inner Aged Delete Path Recheck" 1 "priv_inner_daged.log" \
+      --config "$TEST_ENV_DIR/priv_inner_daged.conf" --clean --force || in_da_ok=false
+  chmod 755 "$in_da_saved/priv_inner_daged" "$in_da_src" 2>/dev/null || true
+  if [[ "$in_da_ok" != true ]] \
+     || [[ ! -f "$in_da_marker" ]] \
+     || ! grep -qx 'must-survive-inner-daged' "$in_da_canary/priv_inner_daged/secret_old.txt" \
+     || ! grep -qx 'old-inner-daged' "$in_da_saved/priv_inner_daged/old.txt" \
+     || ! grep -qF "Refusing to clean '$in_da_src' with sudo: path changed since analysis." "$TEST_ENV_DIR/priv_inner_daged.log" \
+     || grep -qF "Error: Skipping 'Priv Inner DAged'" "$TEST_ENV_DIR/priv_inner_daged.log" \
+     || grep -qE '^rm | -delete' "$in_da_log"; then
+    echo -e "${RED}FAIL: inner aged find -delete path recheck did not refuse post-outer-check swap.${NC}"
+    cat "$TEST_ENV_DIR/priv_inner_daged.log" "$in_da_log" 2>/dev/null || true
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: inner privileged_target_path_unchanged rechecks in quarantine_move_full, delete_path_full, and aged find -delete refuse post-outer-check swaps.${NC}"
+fi
+
+# cleaner_lock_held_by_other must not follow a symlinked cleaner.lock (or
+# symlinked ~/.cache/linux-cleaner dir) pointing at an unrelated held flock:
+# a record-less payload session must still count corrupted.
+echo -e "\n${BOLD}Test Case: Symlinked cleaner.lock Does Not Suppress Corrupted Session${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$MOCK_HOME" "$OUTSIDE_DIR" <<'PY'; then
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+cleaner = sys.argv[1]
+home = Path(sys.argv[2])
+outside = Path(sys.argv[3])
+base_env = {"HOME": str(home), "PATH": os.environ["PATH"], "NO_COLOR": "1"}
+
+cfg_dir = home / ".config" / "linux-cleaner"
+cfg_dir.mkdir(parents=True, exist_ok=True)
+cfg = cfg_dir / "cleaner.conf"
+dummy = home / "dummy_symlock"
+dummy.mkdir(exist_ok=True)
+cfg.write_text(f"safe|Dummy|{dummy}|dummy desc|0||\n", encoding="utf-8")
+
+def start_holder(path):
+    proc = subprocess.Popen(
+        [sys.executable, "-c",
+         "import fcntl, sys, time; f = open(sys.argv[1], 'w'); "
+         "fcntl.flock(f, fcntl.LOCK_EX); sys.stdout.write('ok\\n'); sys.stdout.flush(); time.sleep(30)",
+         str(path)],
+        start_new_session=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    assert proc.stdout.readline().strip() == "ok", "flock holder did not lock"
+    return proc
+
+def stop_holder(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    proc.wait(timeout=10)
+
+# Control: a real held cleaner.lock suppresses the record-less payload defect.
+q_base = home / ".cache" / "linux-cleaner" / "quarantine"
+sess = q_base / "20260101-000003-1"
+sess.mkdir(parents=True)
+(sess / "in_flight_payload").write_text("moving\n", encoding="utf-8")
+lock_file = home / ".cache" / "linux-cleaner" / "cleaner.lock"
+holder = start_holder(lock_file)
+try:
+    r = subprocess.run([cleaner, "--list-sessions", "--json"], env=base_env,
+                       capture_output=True, text=True, check=False, timeout=30)
+    assert r.returncode == 0, r
+    assert json.loads(r.stdout)["corrupted_count"] == 0, r.stdout
+finally:
+    stop_holder(holder)
+
+# 1. Symlinked cleaner.lock pointing at an unrelated held flock.
+other_lock = outside / "unrelated_held.lock"
+lock_file.unlink()
+lock_file.symlink_to(other_lock)
+holder = start_holder(other_lock)
+try:
+    r = subprocess.run([cleaner, "--list-sessions", "--json"], env=base_env,
+                       capture_output=True, text=True, check=False, timeout=30)
+    assert r.returncode == 0, r
+    lj = json.loads(r.stdout)
+    assert lj["corrupted_count"] == 1 and lj["sessions"][0]["healthy"] is False, lj
+    r = subprocess.run([cleaner, "--doctor", "--strict", "--json", "--config", str(cfg)],
+                       env=base_env, capture_output=True, text=True, check=False, timeout=30)
+    assert r.returncode == 1, r
+    assert json.loads(r.stdout)["quarantine"]["corrupted_count"] == 1, r.stdout
+finally:
+    stop_holder(holder)
+
+# 2. Symlinked ~/.cache/linux-cleaner directory containing a held cleaner.lock.
+sym_home = home / "sym_probe_dir_home"
+real_cache = outside / "real_probe_cache"
+(real_cache / "quarantine" / "20260101-000003-2").mkdir(parents=True)
+(real_cache / "quarantine" / "20260101-000003-2" / "in_flight_payload").write_text("moving\n", encoding="utf-8")
+(sym_home / ".cache").mkdir(parents=True)
+(sym_home / ".cache" / "linux-cleaner").symlink_to(real_cache)
+holder = start_holder(real_cache / "cleaner.lock")
+try:
+    env_sym = dict(base_env, HOME=str(sym_home))
+    r = subprocess.run([cleaner, "--list-sessions", "--json"], env=env_sym,
+                       capture_output=True, text=True, check=False, timeout=30)
+    assert r.returncode == 0, r
+    lj = json.loads(r.stdout)
+    assert lj["corrupted_count"] == 1 and lj["sessions"][0]["healthy"] is False, lj
+finally:
+    stop_holder(holder)
+PY
+  echo -e "${RED}FAIL: Symlinked cleaner.lock Does Not Suppress Corrupted Session checks failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: cleaner_lock_held_by_other ignores symlinked cleaner.lock and symlinked cache directories.${NC}"
 
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0
