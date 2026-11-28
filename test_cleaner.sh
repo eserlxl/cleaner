@@ -14450,6 +14450,8 @@ else
     "$MOCK_HOME/.cache/mb_fc_cmd" \
     "$MOCK_HOME/.cache/mb_fc_ascii" \
     "$MOCK_HOME/.cache/mb_fc_empty" \
+    "$MOCK_HOME/.cache/mb_fc_sibling" \
+    "$MOCK_HOME/.cache/mb_fc_tab" \
     "$MOCK_HOME/.cache/mb_fc_bad_plain" \
     "$MOCK_HOME/.cache/mb_fc_bad_iso" \
     "$MOCK_HOME/.cache/mb_fc_bad_cmd"
@@ -14457,6 +14459,8 @@ else
   printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_cmd/f"
   printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_ascii/f"
   printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_empty/f"
+  printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_sibling/f"
+  printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_tab/f"
   printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_bad_plain/f"
   printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_bad_iso/f"
   printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_bad_cmd/f"
@@ -14472,6 +14476,12 @@ else
   mb_fc_c_out=$(LC_ALL=C PATH=/usr/bin:/bin HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/mb_fc_c.conf" --clean --force </dev/null 2>&1) || true
   printf 'safe|MB Empty Locale|%s/.cache/mb_fc_empty|non-ASCII under empty locale|0|%s|\n' "$MOCK_HOME" "$mb_fc_name" > "$TEST_ENV_DIR/mb_fc_empty.conf"
   mb_fc_empty_out=$(env -i PATH=/usr/bin:/bin HOME="$MOCK_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/mb_fc_empty.conf" --clean --force </dev/null 2>&1) || true
+  mb_fc_bad_time="zz_ZZ.UTF-8"
+  for mb_bad_try in zz_ZZ.UTF-8 fr_FR.UTF-8 xx_XX.UTF-8; do
+    if ! locale -a 2>/dev/null | grep -qix -- "${mb_bad_try/UTF-8/utf8}"; then mb_fc_bad_time="$mb_bad_try"; break; fi
+  done
+  printf 'safe|MB Sibling Locale|%s/.cache/mb_fc_sibling|non-ASCII under uninstalled LC_TIME|0|%s|\n' "$MOCK_HOME" "$mb_fc_name" > "$TEST_ENV_DIR/mb_fc_sibling.conf"
+  mb_fc_sibling_out=$(env -i PATH=/usr/bin:/bin HOME="$MOCK_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" LANG="$mb_fc_locale" LC_TIME="$mb_fc_bad_time" "$CLEANER_SH" --config "$TEST_ENV_DIR/mb_fc_sibling.conf" --clean --force </dev/null 2>&1) || true
   kill "$mb_fc_pid" 2>/dev/null || true
   wait "$mb_fc_pid" 2>/dev/null || true
   if [[ ! -f "$MOCK_HOME/.cache/mb_fc_plain/f" ]] || ! grep -q 'SKIP.*MB C Plain.*process check failed' <<< "$mb_fc_c_out"; then
@@ -14492,6 +14502,24 @@ else
   if [[ ! -f "$MOCK_HOME/.cache/mb_fc_empty/f" ]] || ! grep -q 'SKIP.*MB Empty Locale.*process check failed' <<< "$mb_fc_empty_out"; then
     echo -e "${RED}FAIL: non-ASCII plain token under empty locale did not fail closed and keep its target.${NC}"
     printf '%s\n' "$mb_fc_empty_out"
+    exit 1
+  fi
+  if [[ ! -f "$MOCK_HOME/.cache/mb_fc_sibling/f" ]] || ! grep -q 'BLOCKED.*MB Sibling Locale' <<< "$mb_fc_sibling_out"; then
+    echo -e "${RED}FAIL: running multibyte process did not block its target under LANG=$mb_fc_locale LC_TIME=$mb_fc_bad_time.${NC}"
+    printf '%s\n' "$mb_fc_sibling_out"
+    exit 1
+  fi
+  mb_fc_tab_arg="/opt/${mb_fc_name}"$'\t'"dir/app"
+  python3 -c 'import time; time.sleep(30)' "$mb_fc_tab_arg" &
+  mb_fc_tab_pid=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -r "/proc/$mb_fc_tab_pid/cmdline" ]] && break; sleep 0.1; done
+  printf 'safe|MB Tab Cmdline|%s/.cache/mb_fc_tab|non-ASCII tab in cmdline|0|cmdline:%s|\n' "$MOCK_HOME" "$mb_fc_tab_arg" > "$TEST_ENV_DIR/mb_fc_tab.conf"
+  mb_fc_tab_out=$(LC_ALL="$mb_fc_locale" PATH=/usr/bin:/bin HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/mb_fc_tab.conf" --clean --force </dev/null 2>&1) || true
+  kill "$mb_fc_tab_pid" 2>/dev/null || true
+  wait "$mb_fc_tab_pid" 2>/dev/null || true
+  if [[ ! -f "$MOCK_HOME/.cache/mb_fc_tab/f" ]] || ! grep -q 'SKIP.*MB Tab Cmdline.*process check failed' <<< "$mb_fc_tab_out"; then
+    echo -e "${RED}FAIL: non-ASCII cmdline token containing a tab did not fail closed and keep its target.${NC}"
+    printf '%s\n' "$mb_fc_tab_out"
     exit 1
   fi
   {
@@ -26186,6 +26214,125 @@ PY
     exit 1
   fi
   echo -e "${GREEN}PASS: unwritable outside-HOME directories under writable parents require sudo while active filter:cxx_build stays clean.${NC}"
+fi
+
+if [[ "$EUID" -ne 0 ]]; then
+  echo -e "\n${BOLD}Test Case: Foreign Target In Sticky Outside-HOME Directory Requires Sudo${NC}"
+  setup_mock_env
+  if ! python3 - "$CLEANER_SH" "$OUTSIDE_DIR" "$TEST_ENV_DIR" "$MOCK_HOME" <<'PY'; then
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+cleaner, outside_arg, test_env_arg, mock_home_arg = sys.argv[1:5]
+outside = Path(outside_arg)
+test_env = Path(test_env_arg)
+mock_home = Path(mock_home_arg)
+sticky_foreign = outside / "sticky_foreign"
+sticky_mine = outside / "sticky_mine"
+nonsticky_foreign = outside / "nonsticky_foreign"
+for d, mode in ((sticky_foreign, 0o1777), (sticky_mine, 0o1777), (nonsticky_foreign, 0o777)):
+    d.mkdir(parents=True, exist_ok=True)
+    os.chmod(d, mode)
+
+foreign_in_sticky = sticky_foreign / "foreign.cache"
+mine_in_sticky = sticky_foreign / "mine.cache"
+foreign_in_mine = sticky_mine / "foreign_in_mine.cache"
+foreign_in_plain = nonsticky_foreign / "foreign_plain.cache"
+for f in (foreign_in_sticky, mine_in_sticky, foreign_in_mine, foreign_in_plain):
+    f.write_bytes(b"z" * 4096)
+    os.chmod(f, 0o644)
+
+real_stat = shutil.which("stat")
+assert real_stat, "stat binary not found"
+bin_dir = test_env / "sticky_bin"
+bin_dir.mkdir(parents=True, exist_ok=True)
+sudo_log = test_env / "sticky_sudo.log"
+sudo_shim = bin_dir / "sudo"
+sudo_shim.write_text(
+    f"#!/usr/bin/env bash\necho \"CALLED $*\" >> {str(sudo_log)!r}\nexit 1\n",
+    encoding="utf-8",
+)
+sudo_shim.chmod(0o755)
+
+foreign_paths = {
+    os.path.realpath(p)
+    for p in (sticky_foreign, foreign_in_sticky, foreign_in_mine, nonsticky_foreign, foreign_in_plain)
+}
+# Unprivileged tests cannot chown files under $OUTSIDE_DIR to another UID; stub
+# stat -c %u for the designated foreign paths so the real sticky-dir decision runs.
+case_arms = "|".join(f'"{p}"' for p in sorted(foreign_paths))
+stat_shim = bin_dir / "stat"
+stat_shim.write_text(
+    "#!/usr/bin/env bash\n"
+    "if [[ \"${1:-}\" == \"-c\" && \"${2:-}\" == \"%u\" ]]; then\n"
+    "  p=\"${3:-}\"\n"
+    "  [[ \"$p\" == \"--\" ]] && p=\"${4:-}\"\n"
+    f"  case \"$p\" in {case_arms}) printf '0\\n'; exit 0 ;; esac\n"
+    "fi\n"
+    f"exec {real_stat!r} \"$@\"\n",
+    encoding="utf-8",
+)
+stat_shim.chmod(0o755)
+
+cfg = test_env / "sticky_sudo.conf"
+cfg.write_text(
+    f"safe|Sticky Foreign|{foreign_in_sticky}|foreign file in foreign sticky dir|0||\n"
+    f"safe|Sticky Own File|{mine_in_sticky}|user-owned file in foreign sticky dir|0||\n"
+    f"safe|Own Sticky Foreign File|{foreign_in_mine}|foreign file in user-owned sticky dir|0||\n"
+    f"safe|Non-Sticky Foreign|{foreign_in_plain}|foreign file in non-sticky writable dir|0||\n",
+    encoding="utf-8",
+)
+
+env = {
+    "HOME": str(mock_home),
+    "XDG_CONFIG_HOME": str(test_env / ".config"),
+    "XDG_CACHE_HOME": str(test_env / ".cache"),
+    "XDG_STATE_HOME": str(test_env / "xdg-state"),
+    "PATH": f"{bin_dir}:{os.environ['PATH']}",
+    "NO_COLOR": "1",
+}
+
+def run_cmd(*args):
+    return subprocess.run([cleaner, "--config", str(cfg), *args], env=env, capture_output=True, text=True, check=False)
+
+# Foreign file inside a foreign sticky directory must require sudo:
+# --dry-run --no-sudo --exit-code skips with exit 0 and no sudo invocation.
+r_ns = run_cmd("--only-target-exact", "Sticky Foreign", "--dry-run", "--no-sudo", "--exit-code", "--json")
+assert r_ns.returncode == 0, r_ns
+doc_ns = json.loads(r_ns.stdout)
+assert doc_ns["total_reclaimable_bytes"] == 0 and doc_ns["would_skip"] == "nothing_to_clean", doc_ns
+assert len(doc_ns["targets"]) == 1 and doc_ns["targets"][0]["status"] == "skipped" and doc_ns["targets"][0]["reason"] == "requires root", doc_ns
+assert not sudo_log.exists(), "sudo must not be invoked under --no-sudo"
+
+# Without --no-sudo (failing sudo), dry-run reports status=root and --clean skips cleanly.
+r_dry = run_cmd("--only-target-exact", "Sticky Foreign", "--dry-run", "--exit-code", "--json")
+assert r_dry.returncode == 2, r_dry
+doc_dry = json.loads(r_dry.stdout)
+assert len(doc_dry["targets"]) == 1 and doc_dry["targets"][0]["status"] == "root", doc_dry
+
+r_clean = run_cmd("--only-target-exact", "Sticky Foreign", "--clean", "--force")
+assert r_clean.returncode == 0, r_clean
+assert "Skipped (requires root): Sticky Foreign" in r_clean.stdout, r_clean.stdout
+assert "Operation not permitted" not in (r_clean.stdout + r_clean.stderr), r_clean
+assert foreign_in_sticky.exists()
+
+# User owns the file, or owns the sticky parent, or parent is non-sticky: no sudo needed.
+sudo_log.unlink(missing_ok=True)
+for tgt in ("Sticky Own File", "Own Sticky Foreign File", "Non-Sticky Foreign"):
+    r_ok = run_cmd("--only-target-exact", tgt, "--dry-run", "--no-sudo", "--exit-code", "--json")
+    assert r_ok.returncode == 2, (tgt, r_ok)
+    doc_ok = json.loads(r_ok.stdout)
+    assert len(doc_ok["targets"]) == 1 and doc_ok["targets"][0]["status"] == "found" and doc_ok["total_reclaimable_bytes"] > 0, (tgt, doc_ok)
+assert not sudo_log.exists()
+PY
+    echo -e "${RED}FAIL: sticky outside-HOME directory sudo checks failed.${NC}"
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: foreign targets in sticky outside-HOME directories require sudo while owned/non-sticky siblings stay unprivileged.${NC}"
 fi
 
 # U-185: LINUX_CLEANER_METRICS_FILE exposes quarantine total and held session counts safely.

@@ -4724,6 +4724,27 @@ path_lookup_blocked() {
   return 1
 }
 
+# True when unlinking PATH from its parent requires root: either the parent is
+# not writable, or it is sticky and neither parent nor PATH is owned by EUID.
+_parent_blocks_unlink() {
+  local path="$1" parent p_uid t_uid
+  parent=$(dirname -- "$path" 2>/dev/null || echo /)
+  if [[ ! -w "$parent" ]]; then
+    return 0
+  fi
+  if [[ "$EUID" -ne 0 && -k "$parent" ]]; then
+    if p_uid=$(stat -c '%u' -- "$parent" 2>/dev/null) \
+       && t_uid=$(stat -c '%u' -- "$path" 2>/dev/null) \
+       && [[ "$p_uid" =~ ^[0123456789]+$ && "$t_uid" =~ ^[0123456789]+$ ]]; then
+      [[ "$p_uid" -ne "$EUID" && "$t_uid" -ne "$EUID" ]]
+      return
+    fi
+    [[ ! -O "$parent" && ! -O "$path" ]]
+    return
+  fi
+  return 1
+}
+
 # True when any existing ancestor of PATH (above PATH itself up to /) is a
 # symlink or not a directory. Recorded original paths are canonical physical
 # paths, so a symlinked or non-directory ancestor indicates the hierarchy above
@@ -7579,27 +7600,68 @@ _ctype_is_utf8() {
 
 # True when a CHECK_PROCESSES token can be matched faithfully in the active
 # locale. Pure ASCII tokens pass untouched; non-ASCII tokens require UTF-8
-# LC_CTYPE and valid printable text so invalid bytes never read as idle.
+# LC_CTYPE and valid printable text (space is in [:print:], tab is not because
+# procps rewrites tabs in /proc to '?') so undecodable bytes never read as idle.
 _process_token_decodable() {
   local token="$1"
   _has_non_ascii_bytes "$token" || return 0
-  _ctype_is_utf8 && [[ "$token" =~ ^[[:print:][:blank:]]+$ ]]
+  _ctype_is_utf8 && [[ "$token" =~ ^[[:print:]]+$ ]]
 }
 
 # pgrep -x pattern for a name the kernel cut at 15 bytes: the longest prefix of
 # whole characters that fits, plus ".*" only when that prefix is shorter than 15
 # bytes, for the partial character the kernel kept after it.
 _process_comm_pattern_to() {
-  local prefix="$2" bytes
+  local prefix="$2"
   while _process_name_over_comm_limit "$prefix"; do
     prefix="${prefix%?}"
   done
-  bytes=$(LC_ALL=C; printf '%s' "${#prefix}")
-  if (( bytes < 15 )); then
+  local LC_ALL=C
+  if (( ${#prefix} < 15 )); then
     printf -v "$1" '%s.*' "$prefix"
   else
     printf -v "$1" '%s' "$prefix"
   fi
+}
+
+# Query one CHECK_PROCESSES token; prints matching PID(s) and returns 0/1/2.
+_query_process_token() {
+  local proc="$1" cmdline_pat comm
+  if [[ "$proc" == cmdline:* ]]; then
+    # A tool launched through a shared runtime (Electron, node) has a comm that is
+    # not its own name, so exact-comm matching silently never fires. Match the full
+    # command line instead -- but pgrep -f also matches THIS script whenever the
+    # pattern appears in our own argv (a config path, or --only-target naming the
+    # tool), which would block every target forever. Drop our own PIDs first and
+    # treat an otherwise-empty result as "not running".
+    # Whitespace after the colon is not part of the pattern: "cmdline: /path"
+    # and "cmdline:/path" name the same command line. A blank remainder is
+    # already rejected by validate_config_file.
+    trim_to cmdline_pat "${proc#cmdline:}"
+    _cmdline_match "$cmdline_pat"
+  else
+    # The kernel keeps only the first 15 BYTES of a process name, and pgrep -x
+    # refuses a longer plain name outright, so compare such a name on what the
+    # kernel kept. Count bytes, not characters: a multibyte name
+    # (İndirici_servisi) counted in characters stays over the limit and reads as
+    # idle. A plain name may contain '.' (python3.13-debug). Regex-bearing tokens
+    # are the user's own and pass unchanged.
+    comm="$proc"
+    if [[ "$comm" =~ ^[[:alnum:]._-]+$ ]] && _process_name_over_comm_limit "$comm"; then
+      _process_comm_pattern_to comm "$comm"
+    fi
+    pgrep -x -- "$comm" 2>/dev/null
+  fi
+}
+
+# Run decodability check, comm pattern build, and pgrep under one exported LC_ALL
+# equal to the effective LC_CTYPE: pgrep calls setlocale(LC_ALL, "") all-or-nothing,
+# so an uninstalled sibling category (e.g. LC_TIME) would drop pgrep back to C.
+_query_non_ascii_process_token() {
+  local proc="$1" eff_ctype="${LC_ALL:-${LC_CTYPE:-${LANG:-C}}}"
+  local -x LC_ALL="$eff_ctype" 2>/dev/null
+  _process_token_decodable "$proc" || return 2
+  _query_process_token "$proc"
 }
 
 is_process_running() {
@@ -7611,38 +7673,16 @@ is_process_running() {
   # Split with read, not an unquoted expansion: word splitting would also
   # pathname-expand each token against the current directory, so a pattern such
   # as "app*" could turn into a stray file name and silently miss the process.
-  local proc cmdline_pat pid query_status
+  local proc pid query_status
   local -a proc_list
   IFS=',' read -r -a proc_list <<< "$procs"
   for proc in "${proc_list[@]}"; do
     trim_to proc "$proc"
     query_status=0
-    if ! _process_token_decodable "$proc"; then
-      query_status=2
-    elif [[ "$proc" == cmdline:* ]]; then
-      # A tool launched through a shared runtime (Electron, node) has a comm that is
-      # not its own name, so exact-comm matching silently never fires. Match the full
-      # command line instead -- but pgrep -f also matches THIS script whenever the
-      # pattern appears in our own argv (a config path, or --only-target naming the
-      # tool), which would block every target forever. Drop our own PIDs first and
-      # treat an otherwise-empty result as "not running".
-      # Whitespace after the colon is not part of the pattern: "cmdline: /path"
-      # and "cmdline:/path" name the same command line. A blank remainder is
-      # already rejected by validate_config_file.
-      trim_to cmdline_pat "${proc#cmdline:}"
-      pid=$(_cmdline_match "$cmdline_pat") || query_status=$?
+    if _has_non_ascii_bytes "$proc"; then
+      pid=$(_query_non_ascii_process_token "$proc") || query_status=$?
     else
-      # The kernel keeps only the first 15 BYTES of a process name, and pgrep -x
-      # refuses a longer plain name outright, so compare such a name on what the
-      # kernel kept. Count bytes, not characters: a multibyte name
-      # (İndirici_servisi) counted in characters stays over the limit and reads as
-      # idle. A plain name may contain '.' (python3.13-debug). Regex-bearing tokens
-      # are the user's own and pass unchanged.
-      local comm="$proc"
-      if [[ "$comm" =~ ^[[:alnum:]._-]+$ ]] && _process_name_over_comm_limit "$comm"; then
-        _process_comm_pattern_to comm "$comm"
-      fi
-      pid=$(pgrep -x -- "$comm" 2>/dev/null) || query_status=$?
+      pid=$(_query_process_token "$proc") || query_status=$?
     fi
     case "$query_status" in
       0) printf '%s\n' "$proc" "${pid%%$'\n'*}"; return 0 ;;
@@ -9223,7 +9263,7 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
            [[ "$lookup_was_blocked" == true ]] || \
            { [[ "$custom_clean_cmd" != action:* && "$safety_status" -eq 2 ]] && path_present false "$path" && \
              { { { [[ ! -d "$path" ]] || { ! has_positive_age "$effective_age" && [[ "$TARGET_EXCLUDE_ACTIVE" != true ]]; }; } && \
-                 [[ ! -w "$(dirname "$path" 2>/dev/null || echo /)" ]]; } || \
+                 _parent_blocks_unlink "$path"; } || \
                [[ -d "$path" && ! -w "$path" ]]; }; }; then
           requires_sudo=true
           # A readable filter:cxx_build tree with a recent non-excluded file is active

@@ -2811,6 +2811,33 @@ tool launched through a shared runtime (Electron or node), where the process doe
 run under its own name. Prefer an installation path over a bare word. The cleaner's own
 process ancestry, its descendants, and already-exited PIDs are excluded, so a pattern
 appearing in its own invocation never blocks a target.
+Because the kernel stores only the first 15 bytes of a process name, a plain name
+(letters, digits,
+.BR . ,
+.BR _ ,
+and
+.BR \- )
+longer than 15 bytes is compared on its longest whole-character prefix within 15 bytes
+(with
+.B .*
+appended when a multibyte character straddles byte 15); any other token is passed to
+.B pgrep \-x
+unchanged.
+Because
+.BR pgrep (1)
+rewrites bytes it cannot decode in the current locale to
+.BR ? ,
+any token (plain or
+.BR cmdline: )
+containing non-ASCII bytes is checked and queried under
+.B LC_ALL
+set to the effective
+.B LC_CTYPE
+locale and fails closed (skipping the target with a process-check failure reason)
+outside a UTF-8
+.B LC_CTYPE
+locale or when it is not valid printable text (including embedded tabs); pure ASCII
+tokens are unaffected.
 Targets with CHECK_PROCESSES require
 .BR pgrep (1)
 (usually from procps or procps-ng). A missing or failed query, including an invalid
