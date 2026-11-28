@@ -26283,7 +26283,9 @@ cfg.write_text(
     f"safe|Sticky Foreign|{foreign_in_sticky}|foreign file in foreign sticky dir|0||\n"
     f"safe|Sticky Own File|{mine_in_sticky}|user-owned file in foreign sticky dir|0||\n"
     f"safe|Own Sticky Foreign File|{foreign_in_mine}|foreign file in user-owned sticky dir|0||\n"
-    f"safe|Non-Sticky Foreign|{foreign_in_plain}|foreign file in non-sticky writable dir|0||\n",
+    f"safe|Non-Sticky Foreign|{foreign_in_plain}|foreign file in non-sticky writable dir|0||\n"
+    f"safe|Foreign Sticky Dir|{sticky_foreign}|the foreign sticky directory itself|0||\n"
+    f"safe|Own Sticky Dir|{sticky_mine}|a user-owned sticky directory|0||\n",
     encoding="utf-8",
 )
 
@@ -26320,9 +26322,16 @@ assert "Skipped (requires root): Sticky Foreign" in r_clean.stdout, r_clean.stdo
 assert "Operation not permitted" not in (r_clean.stdout + r_clean.stderr), r_clean
 assert foreign_in_sticky.exists()
 
-# User owns the file, or owns the sticky parent, or parent is non-sticky: no sudo needed.
+# A foreign sticky directory as the target itself: -w reads true on 1777, but the
+# user may only remove their own entries there, so it requires sudo too.
+r_dir = run_cmd("--only-target-exact", "Foreign Sticky Dir", "--dry-run", "--no-sudo", "--exit-code", "--json")
+assert r_dir.returncode == 0, r_dir
+doc_dir = json.loads(r_dir.stdout)
+assert doc_dir["targets"][0]["status"] == "skipped" and doc_dir["targets"][0]["reason"] == "requires root", doc_dir
+
+# User owns the file, or owns the sticky parent or directory, or parent is non-sticky: no sudo needed.
 sudo_log.unlink(missing_ok=True)
-for tgt in ("Sticky Own File", "Own Sticky Foreign File", "Non-Sticky Foreign"):
+for tgt in ("Sticky Own File", "Own Sticky Foreign File", "Non-Sticky Foreign", "Own Sticky Dir"):
     r_ok = run_cmd("--only-target-exact", tgt, "--dry-run", "--no-sudo", "--exit-code", "--json")
     assert r_ok.returncode == 2, (tgt, r_ok)
     doc_ok = json.loads(r_ok.stdout)

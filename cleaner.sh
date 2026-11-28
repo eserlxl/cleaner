@@ -4745,6 +4745,19 @@ _parent_blocks_unlink() {
   return 1
 }
 
+# True when PATH is a sticky directory the user does not own: the user may only
+# remove their own entries there (-w alone reads true on a 1777 directory), so
+# cleaning it needs root. The owner of a sticky directory may remove anything in it.
+_sticky_dir_target_needs_root() {
+  local path="$1" d_uid
+  [[ "$EUID" -ne 0 && -d "$path" && -k "$path" ]] || return 1
+  if d_uid=$(stat -c '%u' -- "$path" 2>/dev/null) && [[ "$d_uid" =~ ^[0123456789]+$ ]]; then
+    [[ "$d_uid" -ne "$EUID" ]]
+    return
+  fi
+  [[ ! -O "$path" ]]
+}
+
 # True when any existing ancestor of PATH (above PATH itself up to /) is a
 # symlink or not a directory. Recorded original paths are canonical physical
 # paths, so a symlinked or non-directory ancestor indicates the hierarchy above
@@ -9264,7 +9277,8 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
            { [[ "$custom_clean_cmd" != action:* && "$safety_status" -eq 2 ]] && path_present false "$path" && \
              { { { [[ ! -d "$path" ]] || { ! has_positive_age "$effective_age" && [[ "$TARGET_EXCLUDE_ACTIVE" != true ]]; }; } && \
                  _parent_blocks_unlink "$path"; } || \
-               [[ -d "$path" && ! -w "$path" ]]; }; }; then
+               [[ -d "$path" && ! -w "$path" ]] || \
+               _sticky_dir_target_needs_root "$path"; }; }; then
           requires_sudo=true
           # A readable filter:cxx_build tree with a recent non-excluded file is active
           # regardless of root visibility, so skip root elevation and [ROOT] reporting.
