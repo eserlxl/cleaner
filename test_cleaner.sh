@@ -5823,6 +5823,100 @@ else
   exit 1
 fi
 
+echo -e "\n${BOLD}Test Case: Only Target Of A Wildcard Row With No Matches Exits 0${NC}"
+if ! python3 - "$CLEANER_SH" <<'PY'; then
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+cleaner = sys.argv[1]
+root = Path(tempfile.mkdtemp(prefix="test_only_target_zero_glob_"))
+try:
+    home = root / "home"
+    home.mkdir()
+    empty_opt = root / "opt_empty"
+    empty_opt.mkdir()
+    npm_dir = home / ".npm"
+    npm_dir.mkdir()
+    (npm_dir / "pkg.tgz").write_text("npm payload\n", encoding="utf-8")
+
+    cfg = root / "zero_glob.conf"
+    cfg.write_text(
+        f"safe|NPM Cache|{npm_dir}|npm|0||\n"
+        f"medium|C++ Build|{empty_opt}/**/build*|cxx builds|0||filter:cxx_build\n",
+        encoding="utf-8",
+    )
+
+    state_dir = root / "state" / "linux-cleaner"
+    state_dir.mkdir(parents=True)
+    (state_dir / "last-report.txt").write_text(
+        "Saved: 2026-01-01T00:00:00\n"
+        "Result: cleaned=0 skipped=0 failed=1\n"
+        "Failed target: C++ Build\n",
+        encoding="utf-8",
+    )
+
+    env = {
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(root / ".config"),
+        "XDG_CACHE_HOME": str(root / ".cache"),
+        "XDG_STATE_HOME": str(root / "state"),
+        "PATH": os.environ["PATH"],
+        "NO_COLOR": "1",
+    }
+
+    def run_cmd(*args):
+        return subprocess.run(
+            [cleaner, "--config", str(cfg), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    r_dry = run_cmd("--dry-run", "--risk", "medium", "--only-target", "C++ Build")
+    assert r_dry.returncode == 0, r_dry
+    assert "No config target NAME matches" not in r_dry.stderr, r_dry.stderr
+
+    r_dry_json = run_cmd("--dry-run", "--risk", "medium", "--only-target", "C++ Build", "--json")
+    assert r_dry_json.returncode == 0, r_dry_json
+    doc = json.loads(r_dry_json.stdout)
+    assert doc["targets"] == [] and doc["total_reclaimable_bytes"] == 0 and doc["would_skip"] == "nothing_to_clean", doc
+
+    r_exact = run_cmd("--dry-run", "--risk", "medium", "--only-target-exact", "C++ Build")
+    assert r_exact.returncode == 0, r_exact
+
+    r_excl = run_cmd("--dry-run", "--risk", "medium", "--exclude-target", "NPM")
+    assert r_excl.returncode == 0, r_excl
+
+    r_retry = run_cmd("--dry-run", "--risk", "medium", "--retry-failed")
+    assert r_retry.returncode == 0, r_retry
+
+    r_list = run_cmd("--list-targets", "--only-target", "C++ Build")
+    assert r_list.returncode == 0, r_list
+
+    r_list_json = run_cmd("--list-targets", "--only-target", "C++ Build", "--json")
+    assert r_list_json.returncode == 0, r_list_json
+    assert json.loads(r_list_json.stdout)["targets"] == [], r_list_json.stdout
+
+    r_clean = run_cmd("--clean", "--force", "--risk", "medium", "--only-target", "C++ Build")
+    assert r_clean.returncode == 0, r_clean
+    assert (npm_dir / "pkg.tgz").exists(), "unselected NPM Cache must remain untouched"
+
+    r_bad = run_cmd("--dry-run", "--only-target", "No Such Target")
+    assert r_bad.returncode == 1 and "No config target NAME matches '--only-target No Such Target'" in r_bad.stderr, r_bad
+finally:
+    shutil.rmtree(root, ignore_errors=True)
+PY
+  echo -e "${RED}FAIL: zero-match wildcard --only-target checks failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --only-target on a zero-match wildcard/filter row exits 0 while unknown NAMEs still fail.${NC}"
+
 echo -e "\n${BOLD}Test Case: Only Target With Restore Rejected${NC}"
 if run_test_case "Only Target With Restore Rejected" 1 "only_target_norestore.log" \
      --restore latest --only-target NPM; then
@@ -25163,6 +25257,7 @@ echo -e "${GREEN}PASS: --doctor --strict fails closed on diagnostic warnings whi
 
 echo -e "\n${BOLD}Test Case: No Sudo Mode (--no-sudo / LINUX_CLEANER_NO_SUDO)${NC}"
 if ! python3 - "$CLEANER_SH" <<'PY'; then
+import json
 import os
 import shutil
 import stat
@@ -25180,7 +25275,13 @@ try:
     apt_log = root / "apt.log"
 
     sudo_shim = bin_dir / "sudo"
-    sudo_shim.write_text(f"#!/usr/bin/env bash\necho \"CALLED $*\" >> {str(sudo_log)!r}\nexit 0\n", encoding="utf-8")
+    sudo_shim.write_text(
+        f"#!/usr/bin/env bash\n"
+        f"echo \"CALLED $*\" >> {str(sudo_log)!r}\n"
+        f"if [[ \"${{1:-}}\" == -n || \"${{1:-}}\" == -v ]]; then exit 0; fi\n"
+        f"\"$@\"\n",
+        encoding="utf-8",
+    )
     sudo_shim.chmod(0o755)
 
     apt_shim = bin_dir / "apt-get"
@@ -25190,6 +25291,7 @@ try:
     user_cache = root / "home" / "user_cache"
     user_cache.mkdir(parents=True)
     (user_cache / "item.tmp").write_text("user payload\n", encoding="utf-8")
+    user_cache_bytes = int(subprocess.check_output(["du", "-sb", str(user_cache)], text=True).split()[0])
 
     ro_parent = root / "ro_parent"
     root_priv = ro_parent / "priv"
@@ -25198,11 +25300,15 @@ try:
     os.chmod(root_priv, 0o000)
     os.chmod(ro_parent, 0o555)
 
+    apt_cache = root / "apt_cache"
+    apt_cache.mkdir()
+    (apt_cache / "pkg.deb").write_bytes(b"a" * 8192)
+
     cfg = root / "c.conf"
     cfg.write_text(
         f"safe|UserCache|{user_cache}|user|0||\n"
         f"safe|RootPriv|{root_priv}|root|0||\n"
-        f"safe|AptClean|/var/cache/apt/archives|root|0|action:apt_clean|\n",
+        f"safe|AptClean|{apt_cache}|root|0||action:apt_clean\n",
         encoding="utf-8",
     )
 
@@ -25221,7 +25327,9 @@ try:
             env.update(extra_env)
         return subprocess.run([cleaner, *args], env=env, capture_output=True, text=True, check=False)
 
-    # 1. Dry-run with CLI --no-sudo and env LINUX_CLEANER_NO_SUDO=1 never probes sudo and replays --no-sudo in Next:
+    # 1. Dry-run with CLI --no-sudo and env LINUX_CLEANER_NO_SUDO=1 never probes sudo,
+    #    reports root targets skipped ("requires root"), keeps their bytes out of totals,
+    #    and replays --no-sudo in Next: when a user target is cleanable.
     for label, args, xenv in (
         ("cli", ["--config", str(cfg), "--dry-run", "--no-sudo"], None),
         ("env", ["--config", str(cfg), "--dry-run"], {"LINUX_CLEANER_NO_SUDO": "1"}),
@@ -25229,16 +25337,52 @@ try:
         r_dry = run_cmd(*args, extra_env=xenv)
         assert r_dry.returncode == 0, (label, r_dry)
         assert not sudo_log.exists(), (label, sudo_log.read_text() if sudo_log.exists() else "")
+        assert not apt_log.exists(), (label, apt_log.read_text() if apt_log.exists() else "")
         assert "--no-sudo" in r_dry.stdout, (label, r_dry.stdout)
-        assert "[ROOT]" in r_dry.stdout, (label, r_dry.stdout)
+        assert "[ROOT]" not in r_dry.stdout, (label, r_dry.stdout)
+        assert "[SKIP] RootPriv: skipped: requires root." in r_dry.stdout, (label, r_dry.stdout)
+        assert "[SKIP] AptClean: skipped: requires root." in r_dry.stdout, (label, r_dry.stdout)
 
-    # 2. Live --clean --trash --force --no-sudo quarantines user cache, skips root target and root action, never invokes sudo.
+        r_json = run_cmd(*args, "--json", extra_env=xenv)
+        assert r_json.returncode == 0, (label, r_json)
+        doc = json.loads(r_json.stdout)
+        by_name = {t["name"]: t for t in doc["targets"]}
+        assert by_name["UserCache"]["status"] == "found" and by_name["UserCache"]["bytes"] == user_cache_bytes, (label, doc)
+        for rname in ("RootPriv", "AptClean"):
+            assert by_name[rname]["status"] == "skipped", (label, rname, by_name[rname])
+            assert by_name[rname]["reason"] == "requires root", (label, rname, by_name[rname])
+            assert by_name[rname]["bytes"] == 0, (label, rname, by_name[rname])
+        assert doc["total_reclaimable_bytes"] == user_cache_bytes, (label, doc)
+        assert doc["would_skip"] is None, (label, doc)
+
+    # Root-only dry-run under --no-sudo skips with nothing_to_clean, exits 0 under --exit-code,
+    # and prints no Next: suggestion; root bytes also cannot satisfy --min-reclaim.
+    r_root_only_txt = run_cmd("--config", str(cfg), "--dry-run", "--no-sudo", "--only-target", "AptClean", "--exit-code")
+    assert r_root_only_txt.returncode == 0, r_root_only_txt
+    assert "[ROOT]" not in r_root_only_txt.stdout and "Next:" not in r_root_only_txt.stdout, r_root_only_txt.stdout
+    assert "[SKIP] AptClean: skipped: requires root." in r_root_only_txt.stdout, r_root_only_txt.stdout
+
+    r_root_only_json = run_cmd("--config", str(cfg), "--dry-run", "--no-sudo", "--only-target", "AptClean", "--exit-code", "--json")
+    assert r_root_only_json.returncode == 0, r_root_only_json
+    doc_ro = json.loads(r_root_only_json.stdout)
+    assert doc_ro["total_reclaimable_bytes"] == 0 and doc_ro["would_skip"] == "nothing_to_clean", doc_ro
+    assert len(doc_ro["targets"]) == 1 and doc_ro["targets"][0]["status"] == "skipped" and doc_ro["targets"][0]["reason"] == "requires root" and doc_ro["targets"][0]["bytes"] == 0, doc_ro
+
+    r_min = run_cmd("--config", str(cfg), "--dry-run", "--no-sudo", "--min-reclaim", "6K", "--exit-code", "--json")
+    assert r_min.returncode == 0, r_min
+    doc_min = json.loads(r_min.stdout)
+    assert doc_min["total_reclaimable_bytes"] == user_cache_bytes and doc_min["would_skip"] == "skipped_below_min_reclaim", doc_min
+    assert not sudo_log.exists() and not apt_log.exists()
+
+    # 2. Live --clean --trash --force --no-sudo quarantines user cache, skips root target and root action, never invokes sudo or apt-get.
     r_clean = run_cmd("--config", str(cfg), "--clean", "--trash", "--force", "--no-sudo")
     assert r_clean.returncode == 0, r_clean
     assert not user_cache.exists(), "user_cache should have been quarantined"
     assert not sudo_log.exists(), "sudo must never be called under --no-sudo"
     assert not apt_log.exists(), "apt-get action must not run under --no-sudo"
+    assert "skipping 'RootPriv'" in r_clean.stderr and "skipping 'AptClean'" in r_clean.stderr, r_clean.stderr
     assert "requires root privileges" in r_clean.stderr, r_clean.stderr
+    assert "Skipped (requires root): RootPriv, AptClean" in r_clean.stdout, r_clean.stdout
 
     # 3. --restore with both use_sudo=false and use_sudo=true records: restores user record, skips root record without calling sudo.
     q_root = root / "home" / ".cache" / "linux-cleaner" / "quarantine"

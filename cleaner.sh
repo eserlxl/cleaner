@@ -2337,6 +2337,26 @@ select_target_name() {
   name_filter_kept=true
 }
 
+# Record configured row NAME matches before glob or filter expansion can drop a
+# zero-match row, so selecting a valid configured wildcard target exits 0.
+record_configured_target_names() {
+  local line pipes fields risk name
+  if [[ "${_CFG_REC_LOADED:-false}" != true || "${_CFG_REC_LOADED_CONFIG:-}" != "$CONFIG_FILE" ]]; then
+    load_config_lines || return 1
+  fi
+  for line in "${CFG_REC_LINES[@]}"; do
+    pipes="${line//[^|]/}"
+    fields=$(( ${#pipes} + 1 ))
+    [[ "$fields" -lt 5 || "$fields" -gt 8 ]] && continue
+    IFS='|' read -r risk name _ <<< "$line"
+    trim_to risk "$risk"
+    [[ -z "$risk" || "$risk" =~ ^# || "$risk" == "protect" ]] && continue
+    trim_to name "$name"
+    [[ -z "$name" ]] && continue
+    select_target_name "$name" || true
+  done
+}
+
 resolve_existing_path() {
   local resolved
   # Preserve trailing line feeds until they can be rejected, not silently stripped.
@@ -2620,9 +2640,7 @@ emit_list_targets_json() {
       lt_policies+=("${CFG_TGT_POLICIES[$i]:-inherit}")
     done
   else
-    if [[ "${_CFG_REC_LOADED:-false}" != true || "${_CFG_REC_LOADED_CONFIG:-}" != "$CONFIG_FILE" ]]; then
-      load_config_lines || return 1
-    fi
+    record_configured_target_names || return 1
     while IFS= read -r -d '' _ && IFS= read -r -d '' _ && IFS= read -r -d '' config_line; do
       # validate_config_file already rejected malformed records before this runs.
       IFS='|' read -r risk name raw_path desc min_age check_procs custom_clean_cmd trash_policy <<< "$config_line"
@@ -3559,9 +3577,7 @@ list_config_targets() {
       printf '%s\t%s\t%s\t%s\n' "$name" "${CFG_TGT_RISKS[$i]}" "$raw_path" "${CFG_TGT_DESCS[$i]}"
     done
   else
-    if [[ "${_CFG_REC_LOADED:-false}" != true || "${_CFG_REC_LOADED_CONFIG:-}" != "$CONFIG_FILE" ]]; then
-      load_config_lines || return 1
-    fi
+    record_configured_target_names || return 1
     while IFS= read -r -d '' _ && IFS= read -r -d '' _ && IFS= read -r -d '' config_line; do
       # validate_config_file already rejected malformed records before this runs.
       # The trailing _ keeps an optional TRASH_POLICY (field 8) out of CUSTOM_ACTION.
@@ -8891,6 +8907,7 @@ collect_protected_paths || exit 1
 status_echo "${BOLD}Analyzing targets...${NC}"
 
 # Read configuration file line by line
+record_configured_target_names || exit 1
 config_src_file="$CONFIG_FILE"
 config_lineno=0
 while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && IFS= read -r -d '' config_line; do
@@ -9116,7 +9133,13 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
                 target_reason="requires root"
                 warn_root_skip "$name" "$path" "$risk" "$trash_policy"
               fi
-            elif [[ "${NO_SUDO:-false}" != true ]] && sudo -n true 2>/dev/null; then
+            elif [[ "${NO_SUDO:-false}" == true ]]; then
+              root_unavailable=true
+              use_sudo=false
+              target_status=skipped
+              target_reason="requires root"
+              status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: $target_reason."
+            elif sudo -n true 2>/dev/null; then
               use_sudo=true
             else
               use_sudo=false

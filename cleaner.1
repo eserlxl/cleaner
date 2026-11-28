@@ -1555,7 +1555,7 @@ never prompt for a
 .B sudo
 password, and never run commands through
 .BR sudo ,
-even when cached credentials or a controlling terminal exist. Root-privileged targets (system package-cache actions, unreadable targets, or outside-\fB$HOME\fR targets with unwritable parents) are skipped cleanly as requiring root while user-owned targets proceed normally, and privileged
+even when cached credentials or a controlling terminal exist. Root-privileged targets (system package-cache actions, unreadable targets, or outside-\fB$HOME\fR targets with unwritable parents) are skipped cleanly as requiring root in both \fB\-\-dry\-run\fR (reported \fBskipped\fR with 0 reclaimable bytes and excluded from \fBtotal_reclaimable_bytes\fR, \fB\-\-exit\-code\fR, \fB\-\-min\-reclaim\fR, and \fBNext:\fR) and cleanup runs while user-owned targets proceed normally, and privileged
 .RB ( use_sudo=true )
 quarantine records in
 .B \-\-restore
