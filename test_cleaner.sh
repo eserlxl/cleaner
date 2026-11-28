@@ -11793,11 +11793,20 @@ printf 'aged|0_AgedExisting|%s|true|33|33\naged|1_AgedMissing|%s|true|33|33\n' \
   "$aged_own_existing" "$aged_own_missing" > "$aged_own_session/quarantine.meta"
 aged_own_sudo_log="$TEST_ENV_DIR/aged_own_sudo.log"
 : > "$aged_own_sudo_log"
+cat > "$TEST_ENV_DIR/bin/chown" <<'AGED_OWN_CHOWN'
+#!/usr/bin/env bash
+if [[ -n "${MOCK_SUDO_LOG:-}" ]]; then
+  printf 'chown %s\n' "$*" >> "$MOCK_SUDO_LOG"
+fi
+exec /usr/bin/chown "$@"
+AGED_OWN_CHOWN
+chmod +x "$TEST_ENV_DIR/bin/chown"
 export MOCK_SUDO_LOG="$aged_own_sudo_log"
 aged_own_ok=true
 run_test_case "Privileged Aged Restore Owns Recreated Directories" 0 "aged_own_restore.log" \
   --restore 2020-02-03_00-00-00 --backup-conflicts || aged_own_ok=false
 unset MOCK_SUDO_LOG
+rm -f "$TEST_ENV_DIR/bin/chown"
 if [[ "$aged_own_ok" != true ]] \
    || ! grep -qx 'leaf1' "$aged_own_existing/kept/new_sub/deep/leaf1.txt" \
    || ! grep -qx 'leaf2' "$aged_own_existing/blocked/nested/leaf2.txt" \
@@ -11865,12 +11874,20 @@ AGED_ROLL_MV
 chmod +x "$TEST_ENV_DIR/bin/mv"
 aged_roll_log="$TEST_ENV_DIR/aged_roll_sudo.log"
 : > "$aged_roll_log"
+cat > "$TEST_ENV_DIR/bin/chown" <<'AGED_ROLL_CHOWN'
+#!/usr/bin/env bash
+if [[ -n "${MOCK_SUDO_LOG:-}" ]]; then
+  printf 'chown %s\n' "$*" >> "$MOCK_SUDO_LOG"
+fi
+exec /usr/bin/chown "$@"
+AGED_ROLL_CHOWN
+chmod +x "$TEST_ENV_DIR/bin/chown"
 export MOCK_SUDO_LOG="$aged_roll_log"
 aged_roll_ok=true
 run_test_case "Privileged Aged Restore Rollback Keeps Original Ownership" 1 "aged_roll_restore.log" \
   --restore 2020-02-05_00-00-00 --backup-conflicts || aged_roll_ok=false
 unset MOCK_SUDO_LOG
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/chown"
 if [[ "$aged_roll_ok" != true ]] \
    || ! grep -qx 'root original' "$aged_roll_root" \
    || ! grep -qx 'mid original' "$aged_roll_mid/blk" \
@@ -11997,6 +12014,14 @@ elif [[ -e "$RC_MV_SEEN" && ! -e "$RC_MARKER" ]] && [[ "${1:-}" == "chown" || ( 
 fi
 RC_AGED_HOOK
 chmod +x "$TEST_ENV_DIR/rc_aged_hook.sh"
+cat > "$TEST_ENV_DIR/bin/chown" <<'RC_AGED_CHOWN'
+#!/usr/bin/env bash
+if [[ -n "${MOCK_SUDO_LOG:-}" ]]; then
+  printf 'chown %s\n' "$*" >> "$MOCK_SUDO_LOG"
+fi
+exec /usr/bin/chown "$@"
+RC_AGED_CHOWN
+chmod +x "$TEST_ENV_DIR/bin/chown"
 export MOCK_SUDO_LOG="$rc_sudo_log"
 export MOCK_SUDO_BEFORE="$TEST_ENV_DIR/rc_aged_hook.sh"
 export RC_MV_SEEN="$rc_mv_seen"
@@ -12007,6 +12032,7 @@ rc_aged_ok=true
 run_test_case "Privileged Restore Chown Rechecks Ancestors (Aged)" 0 "rc_aged_restore.log" \
   --restore 2020-02-06_00-00-02 || rc_aged_ok=false
 unset MOCK_SUDO_LOG MOCK_SUDO_BEFORE RC_MV_SEEN RC_MARKER RC_ANCESTOR RC_CANARY
+rm -f "$TEST_ENV_DIR/bin/chown"
 if [[ "$rc_aged_ok" != true ]] \
    || [[ ! -e "$rc_marker" ]] \
    || [[ ! -L "$rc_ancestor" ]] \
@@ -12064,6 +12090,68 @@ if [[ "$rc_full_ok" != true ]] \
   exit 1
 fi
 echo -e "${GREEN}PASS: privileged restore chown rechecks ancestors before deferred directory chown and full-record chown -hR.${NC}"
+
+# Deferred directory chown for a privileged aged restore must batch all created
+# directories into one root call (deepest first) instead of 4 sudo calls per dir.
+echo -e "\n${BOLD}Test Case: Privileged Restore Chown Batch Stays Within Budget${NC}"
+setup_mock_env
+cb_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-02-06_00-00-04"
+cb_dest="$OUTSIDE_DIR/cb_dest"
+mkdir -p "$cb_dest"
+for cb_i in $(seq -w 1 20); do
+  mkdir -p "$cb_session/0_Batch/d${cb_i}/sub"
+  printf 'payload-%s\n' "$cb_i" > "$cb_session/0_Batch/d${cb_i}/sub/f.txt"
+done
+printf 'aged|0_Batch|%s|true|33|33\n' "$cb_dest" > "$cb_session/quarantine.meta"
+cb_sudo_log="$TEST_ENV_DIR/cb_sudo.log"
+cb_chown_log="$TEST_ENV_DIR/cb_chown.log"
+: > "$cb_sudo_log"
+: > "$cb_chown_log"
+cat > "$TEST_ENV_DIR/bin/chown" <<'CB_CHOWN'
+#!/usr/bin/env bash
+if [[ -n "${CB_CHOWN_LOG:-}" ]]; then
+  printf 'chown %s\n' "$*" >> "$CB_CHOWN_LOG"
+fi
+exec /usr/bin/chown "$@"
+CB_CHOWN
+chmod +x "$TEST_ENV_DIR/bin/chown"
+export MOCK_SUDO_LOG="$cb_sudo_log"
+export CB_CHOWN_LOG="$cb_chown_log"
+cb_ok=true
+run_test_case "Privileged Restore Chown Batch Stays Within Budget" 0 "cb_restore.log" \
+  --restore 2020-02-06_00-00-04 || cb_ok=false
+unset MOCK_SUDO_LOG CB_CHOWN_LOG
+rm -f "$TEST_ENV_DIR/bin/chown"
+# Count sudo invocations (non-indented command lines; multiline bash -c bodies from
+# record-level restore_ancestor_conflict are indented continuation lines).
+cb_sudo_calls=$(grep -c '^[^[:space:]]' "$cb_sudo_log" || true)
+cb_sudo_budget=$((20 * 3 + 20))
+cb_restored_files=0
+for cb_i in $(seq -w 1 20); do
+  if grep -qx "payload-${cb_i}" "$cb_dest/d${cb_i}/sub/f.txt" 2>/dev/null; then
+    cb_restored_files=$((cb_restored_files + 1))
+  fi
+done
+if [[ "$cb_ok" != true ]] \
+   || [[ "$cb_restored_files" -ne 20 ]] \
+   || [[ -e "$cb_session" ]] \
+   || [[ "$cb_sudo_calls" -gt "$cb_sudo_budget" ]] \
+   || ! python3 - "$cb_chown_log" "$cb_dest" <<'CB_ORDER_PY'; then
+import sys
+log, dest = sys.argv[1], sys.argv[2]
+lines = open(log, encoding="utf-8").read().splitlines()
+for i in range(1, 21):
+    tag = f"d{i:02d}"
+    parent = f"chown -h 33:33 -- {dest}/{tag}"
+    child = f"chown -h 33:33 -- {dest}/{tag}/sub"
+    assert child in lines and parent in lines, (tag, len(lines))
+    assert lines.index(child) < lines.index(parent), (tag, lines.index(child), lines.index(parent))
+CB_ORDER_PY
+  echo -e "${RED}FAIL: privileged aged restore chown batch used $cb_sudo_calls sudo calls (budget $cb_sudo_budget), restored $cb_restored_files/20 files, or misordered dir chowns.${NC}"
+  cat "$TEST_ENV_DIR/cb_restore.log" "$cb_sudo_log" "$cb_chown_log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: privileged aged restore batches 40 created directory chowns deepest-first within budget ($cb_sudo_calls sudo calls for 20 files).${NC}"
 
 # If a user-owned ancestor of a privileged restore destination is swapped for a
 # symlink mid-restore, neither aged per-file mkdir/conflict-backup/mv nor full
@@ -21956,6 +22044,124 @@ EOF
     exit 1
   fi
   echo -e "${GREEN}PASS: privileged blocked-lookup targets resolve once as root and re-run safety checks before cleanup.${NC}"
+fi
+
+if [[ "$EUID" -ne 0 ]]; then
+  echo -e "\n${BOLD}Test Case: Privileged Blocked Dot-Dot Target Resolves As Root${NC}"
+  setup_mock_env
+  bd_priv="$OUTSIDE_DIR/priv_dotdot_root"
+  bd_canary="$OUTSIDE_DIR/priv_dotdot_canary"
+  bd_prot="$OUTSIDE_DIR/priv_dotdot_prot"
+  mkdir -p "$bd_priv" "$bd_canary/sub" "$bd_prot/nested/sub"
+  printf 'keep-priv-root\n' > "$bd_priv/keep.txt"
+  printf 'keep-canary\n' > "$bd_canary/secret.txt"
+  printf 'keep-prot\n' > "$bd_prot/keep.txt"
+  ln -s "$bd_canary/sub" "$bd_priv/link"
+  ln -s "$bd_prot/nested" "$bd_priv/to_prot"
+  chmod 000 "$bd_priv"
+  cat > "$TEST_ENV_DIR/priv_dotdot.conf" <<EOF
+protect|$bd_prot
+safe|Blocked Link DotDot|$bd_priv/link/..|Symlink followed by .. inside blocked dir|0||
+safe|Blocked Prot DotDot|$bd_priv/to_prot/sub/../..|Symlink followed by ../.. resolving to protected dir|0||
+EOF
+  bd_marker="$TEST_ENV_DIR/dotdot_unlocked"
+  bd_log="$TEST_ENV_DIR/dotdot.sudo"
+  : > "$bd_log"
+  cat > "$TEST_ENV_DIR/hook_dotdot.sh" <<EOF
+#!/usr/bin/env bash
+if [[ ! -f "$bd_marker" ]]; then
+  : > "$bd_marker"
+  chmod 700 "$bd_priv"
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_dotdot.sh"
+  bd_ok=true
+  MOCK_SUDO_LOG="$bd_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_dotdot.sh" \
+    run_test_case "Privileged Blocked Dot-Dot Target Resolves As Root" 0 "priv_dotdot.log" \
+      --config "$TEST_ENV_DIR/priv_dotdot.conf" --clean --force || bd_ok=false
+  chmod 700 "$bd_priv" 2>/dev/null || true
+  if [[ "$bd_ok" != true ]] \
+     || [[ ! -f "$bd_marker" ]] \
+     || ! grep -qx 'keep-priv-root' "$bd_priv/keep.txt" \
+     || ! grep -qx 'keep-canary' "$bd_canary/secret.txt" \
+     || ! grep -qx 'keep-prot' "$bd_prot/keep.txt" \
+     || ! grep -qF "Refusing to delete symlink target" "$TEST_ENV_DIR/priv_dotdot.log" \
+     || grep -qE '^rm ' "$bd_log"; then
+    echo -e "${RED}FAIL: privileged blocked '..' target bypassed root resolution or deleted the blocked parent/protected dir.${NC}"
+    cat "$TEST_ENV_DIR/priv_dotdot.log" "$bd_log" 2>/dev/null || true
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: privileged blocked '..' targets resolve as root, refuse symlink probes, and re-run safety gates.${NC}"
+fi
+
+if [[ "$EUID" -ne 0 ]]; then
+  echo -e "\n${BOLD}Test Case: Privileged Blocked Lookup Honours Exclude Path${NC}"
+  setup_mock_env
+  be_priv="$OUTSIDE_DIR/priv_excl_root"
+  be_keep="$OUTSIDE_DIR/priv_excl_keep"
+  be_other="$MOCK_HOME/.cache/priv_excl_other"
+  mkdir -p "$be_priv" "$be_keep/v1/cache" "$be_other"
+  printf 'keep-excluded\n' > "$be_keep/v1/cache/keep.txt"
+  printf 'drop-other\n' > "$be_other/drop.txt"
+  ln -s "$be_keep/v1" "$be_priv/current"
+  chmod 000 "$be_priv"
+  cat > "$TEST_ENV_DIR/priv_excl_two.conf" <<EOF
+safe|Blocked Excluded|$be_priv/current/cache|Resolves under excluded path|0||
+safe|Other Cleanable|$be_other|Ordinary target not excluded|0||
+EOF
+  cat > "$TEST_ENV_DIR/priv_excl_one.conf" <<EOF
+safe|Blocked Excluded|$be_priv/current/cache|Only target resolves under excluded path|0||
+EOF
+  be_marker="$TEST_ENV_DIR/excl_unlocked"
+  be_log="$TEST_ENV_DIR/excl.sudo"
+  cat > "$TEST_ENV_DIR/hook_excl.sh" <<EOF
+#!/usr/bin/env bash
+if [[ ! -f "$be_marker" ]]; then
+  : > "$be_marker"
+  chmod 700 "$be_priv"
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_excl.sh"
+  : > "$be_log"
+  rm -f "$be_marker"
+  be_json_ok=true
+  MOCK_SUDO_LOG="$be_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_excl.sh" \
+    run_test_case "Privileged Blocked Lookup Exclude Path JSON" 0 "priv_excl_json.log" \
+      --config "$TEST_ENV_DIR/priv_excl_two.conf" --exclude-path "$be_keep" --dry-run --json || be_json_ok=false
+  chmod 000 "$be_priv" 2>/dev/null || true
+  : > "$be_log"
+  rm -f "$be_marker"
+  be_clean_ok=true
+  MOCK_SUDO_LOG="$be_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_excl.sh" \
+    run_test_case "Privileged Blocked Lookup Exclude Path Clean" 0 "priv_excl_clean.log" \
+      --config "$TEST_ENV_DIR/priv_excl_two.conf" --exclude-path "$be_keep" --clean --force || be_clean_ok=false
+  chmod 000 "$be_priv" 2>/dev/null || true
+  be_one_log="$TEST_ENV_DIR/excl_one.sudo"
+  : > "$be_one_log"
+  rm -f "$be_marker"
+  be_empty_ok=true
+  MOCK_SUDO_LOG="$be_one_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_excl.sh" \
+    run_test_case "Privileged Blocked Lookup Exclude Path Leaves No Targets" 1 "priv_excl_empty.log" \
+      --config "$TEST_ENV_DIR/priv_excl_one.conf" --exclude-path "$be_keep" --clean --force || be_empty_ok=false
+  chmod 700 "$be_priv" 2>/dev/null || true
+  if [[ "$be_json_ok" != true ]] \
+     || [[ "$be_clean_ok" != true ]] \
+     || [[ "$be_empty_ok" != true ]] \
+     || ! python3 - "$TEST_ENV_DIR/priv_excl_json.log" <<'BE_JSON_PY' \
+     || ! grep -qx 'keep-excluded' "$be_keep/v1/cache/keep.txt" \
+     || [[ -e "$be_other" ]] \
+     || ! grep -qF "Error: --exclude-path $be_keep left no config targets to process." "$TEST_ENV_DIR/priv_excl_empty.log" \
+     || grep -qE '^rm ' "$be_one_log"; then
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+names = [t["name"] for t in data["targets"]]
+assert names == ["Other Cleanable"], names
+BE_JSON_PY
+    echo -e "${RED}FAIL: root-resolved blocked target did not honour --exclude-path or failed to exit 1 when no target remained.${NC}"
+    cat "$TEST_ENV_DIR/priv_excl_json.log" "$TEST_ENV_DIR/priv_excl_clean.log" "$TEST_ENV_DIR/priv_excl_empty.log" "$be_log" "$be_one_log" 2>/dev/null || true
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: privileged blocked-lookup targets honour --exclude-path after root resolution and exit 1 when none remain.${NC}"
 fi
 
 if [[ "$EUID" -ne 0 ]]; then

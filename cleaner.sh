@@ -2289,7 +2289,9 @@ split_name_patterns --exclude-target "$EXCLUDE_TARGET" EXCLUDE_TARGET_PATTERNS
 only_target_matched=false
 name_filter_kept=false
 path_filter_matched=false
+path_filter_matched_count=0
 exclude_path_kept=false
+exclude_path_kept_count=0
 age_filter_matched=false
 action_filter_kept=false
 SELECTED_TARGET_PATH=""
@@ -2343,6 +2345,16 @@ resolve_existing_path() {
   RESOLVED_PATH="$resolved"
 }
 
+path_matches_only_canonical() {
+  local target="$1"
+  [[ "$ONLY_PATH_CANONICAL" == / || "$target" == "$ONLY_PATH_CANONICAL" || "$target" == "$ONLY_PATH_CANONICAL"/* ]]
+}
+
+path_matches_exclude_canonical() {
+  local target="$1"
+  [[ "$EXCLUDE_PATH_CANONICAL" == / || "$target" == "$EXCLUDE_PATH_CANONICAL" || "$target" == "$EXCLUDE_PATH_CANONICAL"/* || "$EXCLUDE_PATH_CANONICAL" == "$target"/* ]]
+}
+
 select_target_path() {
   local expanded stripped excl_lit
   if [[ -n "$ONLY_PATH" ]]; then
@@ -2350,8 +2362,9 @@ select_target_path() {
     expanded=$(expand_path_safe "$1") || return 1
     resolve_existing_path "$expanded" || return 1
     SELECTED_TARGET_PATH="$RESOLVED_PATH"
-    if [[ "$ONLY_PATH_CANONICAL" == / || "$SELECTED_TARGET_PATH" == "$ONLY_PATH_CANONICAL" || "$SELECTED_TARGET_PATH" == "$ONLY_PATH_CANONICAL"/* ]]; then
+    if path_matches_only_canonical "$SELECTED_TARGET_PATH"; then
       path_filter_matched=true
+      path_filter_matched_count=$((path_filter_matched_count + 1))
     else
       return 1
     fi
@@ -2364,12 +2377,13 @@ select_target_path() {
         return 1
       fi
       if resolve_existing_path "$expanded"; then
-        if [[ "$EXCLUDE_PATH_CANONICAL" == / || "$RESOLVED_PATH" == "$EXCLUDE_PATH_CANONICAL" || "$RESOLVED_PATH" == "$EXCLUDE_PATH_CANONICAL"/* || "$EXCLUDE_PATH_CANONICAL" == "$RESOLVED_PATH"/* ]]; then
+        if path_matches_exclude_canonical "$RESOLVED_PATH"; then
           return 1
         fi
       fi
     fi
     exclude_path_kept=true
+    exclude_path_kept_count=$((exclude_path_kept_count + 1))
   fi
   return 0
 }
@@ -3914,10 +3928,11 @@ cleaner_lock_held_by_other() {
 # symlink while root is still writing through it. Ancestors stay root-owned until
 # their children are done, so no path component can be replaced mid-pass.
 chown_created_dirs_deepest_first() {
-  local _cd_sudo="$1" _cd_owner="$2" _cd_dir _cd_slashes _cd_level _cd_max=0 _cd_i
+  local _cd_sudo="$1" _cd_owner="$2" _cd_dir _cd_slashes _cd_level _cd_max=0 _cd_i _cd_script=""
   local RESTORE_ANCESTOR_CONFLICT=""
   shift 2
-  local -a _cd_dirs=("$@") _cd_depths=()
+  local -a _cd_dirs=("$@") _cd_depths=() _cd_sorted=()
+  [[ ${#_cd_dirs[@]} -gt 0 ]] || return 0
   for _cd_dir in "${_cd_dirs[@]}"; do
     _cd_slashes="${_cd_dir//[!\/]/}"
     _cd_depths+=("${#_cd_slashes}")
@@ -3925,16 +3940,39 @@ chown_created_dirs_deepest_first() {
   done
   for (( _cd_level = _cd_max; _cd_level >= 0; _cd_level-- )); do
     for _cd_i in "${!_cd_dirs[@]}"; do
-      # A rollback may have put the original back at a created path; backups are
-      # only ever taken of non-directories, so a non-directory here is not ours.
-      # Re-check ancestors too so a user-owned parent swapped for a symlink
-      # mid-restore cannot redirect chown -h outside the destination.
-      if (( _cd_depths[_cd_i] == _cd_level )) \
-         && ! restore_ancestor_conflict "$_cd_sudo" "${_cd_dirs[_cd_i]}" \
-         && path_is_real_dir "$_cd_sudo" "${_cd_dirs[_cd_i]}"; then
-        with_sudo "$_cd_sudo" chown -h "$_cd_owner" -- "${_cd_dirs[_cd_i]}" 2>/dev/null || true
+      if (( _cd_depths[_cd_i] == _cd_level )); then
+        _cd_sorted+=("${_cd_dirs[_cd_i]}")
       fi
     done
+  done
+  if [[ "$_cd_sudo" == true ]]; then
+    # One root pass over every created dir so each ancestor/type check stays
+    # right next to chown -h and costs a single sudo invocation for the batch.
+    # shellcheck disable=SC2016
+    {
+      _cd_script='owner=$1; shift; for d in "$@"; do '
+      _cd_script+='while [[ "$d" == ?*/ ]]; do d=${d%/}; done; '
+      _cd_script+='[[ -n "$d" && -d "$d" && ! -L "$d" ]] || continue; '
+      _cd_script+='cur=$d; bad=0; '
+      _cd_script+='while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
+      _cd_script+='if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then bad=1; break; fi; done; '
+      _cd_script+='if (( bad )); then continue; fi; '
+      _cd_script+='[[ -d "$d" && ! -L "$d" ]] || continue; '
+      _cd_script+='chown -h "$owner" -- "$d" 2>/dev/null || true; '
+      _cd_script+='done'
+    }
+    with_sudo true bash -c "$_cd_script" _ "$_cd_owner" "${_cd_sorted[@]}" 2>/dev/null || true
+    return 0
+  fi
+  for _cd_dir in "${_cd_sorted[@]}"; do
+    # A rollback may have put the original back at a created path; backups are
+    # only ever taken of non-directories, so a non-directory here is not ours.
+    # Re-check ancestors too so a user-owned parent swapped for a symlink
+    # mid-restore cannot redirect chown -h outside the destination.
+    if ! restore_ancestor_conflict false "$_cd_dir" \
+       && path_is_real_dir false "$_cd_dir"; then
+      with_sudo false chown -h "$_cd_owner" -- "$_cd_dir" 2>/dev/null || true
+    fi
   done
 }
 
@@ -8792,7 +8830,10 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
         requires_sudo=false
         root_unavailable=false
         lookup_was_blocked=false
-        if [[ "$custom_clean_cmd" != action:* ]] && path_lookup_blocked "$path"; then
+        # Check both resolved and configured paths: unprivileged '..' collapse
+        # can hide an unsearchable parent (e.g. /srv/priv/link/.. -> /srv/priv).
+        if [[ "$custom_clean_cmd" != action:* ]] \
+           && { path_lookup_blocked "$path" || path_lookup_blocked "$stripped_path"; }; then
           lookup_was_blocked=true
         fi
         if { [[ "$custom_clean_cmd" == action:* ]] && ! action_is_user_level "$custom_clean_cmd"; } || \
@@ -8856,6 +8897,34 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
             safety_status=1
           else
             path="$root_resolved"
+            # Re-apply path filters now that root resolved symlinks under the
+            # blocked ancestor, and keep check_target_selection counts accurate.
+            if [[ -n "$ONLY_PATH" ]] && ! path_matches_only_canonical "$path"; then
+              if (( path_filter_matched_count <= 1 )); then
+                path_filter_matched_count=0
+                path_filter_matched=false
+              else
+                path_filter_matched_count=$((path_filter_matched_count - 1))
+              fi
+              if [[ -n "$EXCLUDE_PATH" ]]; then
+                if (( exclude_path_kept_count <= 1 )); then
+                  exclude_path_kept_count=0
+                  exclude_path_kept=false
+                else
+                  exclude_path_kept_count=$((exclude_path_kept_count - 1))
+                fi
+              fi
+              continue
+            fi
+            if [[ -n "$EXCLUDE_PATH" ]] && path_matches_exclude_canonical "$path"; then
+              if (( exclude_path_kept_count <= 1 )); then
+                exclude_path_kept_count=0
+                exclude_path_kept=false
+              else
+                exclude_path_kept_count=$((exclude_path_kept_count - 1))
+              fi
+              continue
+            fi
             safety_status=0
             if [[ "$path" == *'|'* ]]; then
               safety_status=4
