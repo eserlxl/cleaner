@@ -10342,7 +10342,8 @@ with tempfile.TemporaryDirectory(prefix="cleaner-canonical-path-", dir="/tmp") a
         print("PASS: Canonical Path " + label, flush=True)
         return result
     probe_run("raw LF rejected", ["canonicalize_physical", str(physical)], 1, "")
-    probe_run("relative path", ["canonicalize_physical", "good/missing/../tail"], 0, str(good / "tail"), cwd=home)
+    probe_run("relative path", ["canonicalize_physical", "good/../project/tail"], 0, str(normal / "tail"), cwd=home)
+    probe_run("relative missing dotdot rejected", ["canonicalize_physical", "good/missing/../tail"], 1, "", cwd=home)
     probe_run("relative LF PWD rejected", ["canonicalize_physical", "sub"], 1, "", cwd=physical)
     probe_run("target safety failure", ["check_path_safety", str(good)], 1, "", {"CANON_REALPATH_FAIL": str(good)})
     probe_run("HOME safety failure", ["check_path_safety", str(good)], 1, "", {"HOME": str(alias)})
@@ -10366,6 +10367,8 @@ with tempfile.TemporaryDirectory(prefix="cleaner-canonical-path-", dir="/tmp") a
     dangling.symlink_to(home / "absent_target")
     file_link = home / "flink"
     file_link.symlink_to(reg_file)
+    dir_link = home / "link_to_keep"
+    dir_link.symlink_to(keep_dir, target_is_directory=True)
     for label, bad_path in (
         ("file dotdot sibling", str(reg_file) + "/../keep"),
         ("file child", str(reg_file) + "/sub"),
@@ -10373,6 +10376,8 @@ with tempfile.TemporaryDirectory(prefix="cleaner-canonical-path-", dir="/tmp") a
         ("file-symlink dotdot sibling", str(file_link) + "/../keep"),
         ("dangling-symlink dotdot sibling", str(dangling) + "/../keep"),
         ("dangling-symlink child", str(dangling) + "/sub"),
+        ("missing dotdot sibling", str(home / "absent/../keep")),
+        ("missing dotdot symlink", str(home / "absent/../link_to_keep")),
     ):
         probe_run("reject " + label, ["canonicalize_physical", bad_path], 1, "")
         run(label + " dry run", [row(bad_path)], ["--dry-run", "--json"], 1, "could not resolve target PATH")
@@ -10385,9 +10390,17 @@ with tempfile.TemporaryDirectory(prefix="cleaner-canonical-path-", dir="/tmp") a
         assert json.loads(res.stdout)["targets"][0]["status"] == "symlink", res.stdout
     # Existing leaf regular file still canonicalizes, and protect/log callers fail closed on stepped-through paths.
     probe_run("regular file leaf resolves", ["canonicalize_physical", str(reg_file)], 0, str(reg_file))
-    for label, bad_path in (("file dotdot protect", str(reg_file) + "/../keep"), ("dangling dotdot protect", str(dangling) + "/../keep")):
+    for label, bad_path in (
+        ("file dotdot protect", str(reg_file) + "/../keep"),
+        ("dangling dotdot protect", str(dangling) + "/../keep"),
+        ("missing dotdot protect", str(home / "absent/../keep")),
+    ):
         run(label, [row(good), "protect|" + bad_path], ["--dry-run", "--json"], 1, "could not resolve protect PATH")
-    for label, bad_log in (("file dotdot log", str(reg_file) + "/../keep/ops.log"), ("dangling dotdot log", str(dangling) + "/../keep/ops.log")):
+    for label, bad_log in (
+        ("file dotdot log", str(reg_file) + "/../keep/ops.log"),
+        ("dangling dotdot log", str(dangling) + "/../keep/ops.log"),
+        ("missing dotdot log", str(home / "absent/../keep/ops.log")),
+    ):
         result = probe_run(label + " writes nothing", ["log_operation", "must not append"], 0, "",
                            {"LOG_ENABLED": "true", "LOG_FILE": bad_log})
         assert "logging disabled" in result.stderr, result
@@ -13817,6 +13830,40 @@ then
   echo -e "${RED}FAIL: report health probe regression.${NC}"
   exit 1
 fi
+
+echo -e "\n${BOLD}Test Case: Unreadable Cleanup Report Fails Cleanly${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$MOCK_HOME" "$XDG_STATE_HOME" <<'UNREADABLE_REPORT_PY'
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+cleaner, home, state = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+report_dir = state / "linux-cleaner"
+report_dir.mkdir(parents=True, exist_ok=True)
+report = report_dir / "last-report.txt"
+report.write_text("Saved: 2026-01-01T00:00:00\nPlan: mode=clean\n\nResult: cleaned=1 skipped=0 failed=0 elapsed=1s\n", encoding="utf-8")
+report.chmod(0o000)
+env = {"HOME": str(home), "XDG_STATE_HOME": str(state), "PATH": os.environ["PATH"], "NO_COLOR": "1"}
+try:
+    if not os.access(report, os.R_OK):
+        for args in (["--report"], ["--report", "--json"]):
+            res = subprocess.run([cleaner, *args], env=env, capture_output=True, text=True, check=False, timeout=20)
+            assert res.returncode == 1, (args, res)
+            assert res.stdout == "", (args, res)
+            assert "Error:" in res.stderr, (args, res)
+            assert "Permission denied" not in res.stderr, (args, res)
+            assert len(res.stderr.splitlines()) == 1, (args, res)
+finally:
+    report.chmod(0o600)
+    report.unlink(missing_ok=True)
+print("PASS: unreadable last-report.txt fails cleanly with Error: and no raw bash/cat error")
+UNREADABLE_REPORT_PY
+then
+  echo -e "${RED}FAIL: unreadable cleanup report did not fail cleanly.${NC}"
+  exit 1
+fi
 setup_mock_env
 
 # Last cleanup report: written only after a real cleanup, printed by --report.
@@ -15112,26 +15159,38 @@ if [[ ! -f "$sdc/victim/sub/f" ]] || [[ "$(grep -c '\[SYMLINK\]' "$TEST_ENV_DIR/
 fi
 echo -e "${GREEN}PASS: link/. and link/.. are refused like the symlink itself.${NC}"
 
-# The operation log is created and written through its resolved path, so a ".."
-# in the literal path cannot create a directory outside HOME.
+# A "--log" path whose ".." follows a missing directory fails resolution, warns,
+# creates nothing outside HOME, and writes no log; a resolvable ".." path still
+# writes and rotates through its resolved path inside HOME.
 echo -e "\n${BOLD}Test Case: Log Path Creates Nothing Outside HOME${NC}"
 setup_mock_env
 mkdir -p "$MOCK_HOME/.cache/logp_t"
 printf 'x\n' > "$MOCK_HOME/.cache/logp_t/f"
 printf 'safe|LogP|%s/.cache/logp_t|log path|0||\n' "$MOCK_HOME" > "$TEST_ENV_DIR/logp.conf"
 logp_out="$TEST_ENV_DIR/logp_outside"
+logp_missing_out=$(PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/logp.conf" --force \
+  --log "$logp_out/../mock_home/logp.log" </dev/null 2>&1) || true
+if [[ -e "$logp_out" || -e "$MOCK_HOME/logp.log" ]] \
+   || ! grep -qF "Warning: could not resolve log path; logging disabled." <<< "$logp_missing_out"; then
+  echo -e "${RED}FAIL: --log through a missing directory did not disable logging cleanly or created files.${NC}"
+  printf '%s\n' "$logp_missing_out"
+  exit 1
+fi
+# A resolvable path with ".." through an existing directory still writes and rotates inside HOME.
+logp_existing="$TEST_ENV_DIR/logp_existing"
+mkdir -p "$logp_existing" "$MOCK_HOME/.cache/logp_t"
+printf 'x\n' > "$MOCK_HOME/.cache/logp_t/f"
 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/logp.conf" --force \
-  --log "$logp_out/../mock_home/logp.log" </dev/null >/dev/null 2>&1 || true
-# Rotation must find that resolved file too, though the literal path does not exist.
+  --log "$logp_existing/../mock_home/logp_rot.log" </dev/null >/dev/null 2>&1 || true
 mkdir -p "$MOCK_HOME/.cache/logp_t"
 printf 'x\n' > "$MOCK_HOME/.cache/logp_t/f"
 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/logp.conf" --force \
-  --log "$logp_out/../mock_home/logp.log" --log-max-size 1 </dev/null >/dev/null 2>&1 || true
-if [[ -e "$logp_out" || ! -s "$MOCK_HOME/logp.log" || ! -s "$MOCK_HOME/logp.log.1" ]]; then
-  echo -e "${RED}FAIL: --log created a directory outside HOME, wrote no log, or never rotated it.${NC}"
+  --log "$logp_existing/../mock_home/logp_rot.log" --log-max-size 1 </dev/null >/dev/null 2>&1 || true
+if [[ ! -s "$MOCK_HOME/logp_rot.log" || ! -s "$MOCK_HOME/logp_rot.log.1" ]]; then
+  echo -e "${RED}FAIL: resolvable --log with '..' did not write and rotate inside HOME.${NC}"
   exit 1
 fi
-echo -e "${GREEN}PASS: --log creates nothing outside HOME and writes and rotates the resolved log.${NC}"
+echo -e "${GREEN}PASS: --log through missing '..' warns and creates nothing; resolvable '..' writes and rotates inside HOME.${NC}"
 
 
 
@@ -23825,7 +23884,11 @@ if [[ "$EUID" -ne 0 ]]; then
   mkdir -p "$bd_priv_dl/keep"
   printf 'keep-dangling-sibling\n' > "$bd_priv_dl/keep/canary.txt"
   ln -s "$OUTSIDE_DIR/priv_dotdot_missing" "$bd_priv_dl/dlink"
-  chmod 000 "$bd_priv" "$bd_priv_loop" "$bd_priv_reg" "$bd_priv_dl"
+  bd_priv_abs="$OUTSIDE_DIR/priv_dotdot_absent"
+  mkdir -p "$bd_priv_abs/keep"
+  printf 'keep-absent-link-sibling\n' > "$bd_priv_abs/keep/canary.txt"
+  ln -s "$bd_priv_abs/keep" "$bd_priv_abs/link"
+  chmod 000 "$bd_priv" "$bd_priv_loop" "$bd_priv_reg" "$bd_priv_dl" "$bd_priv_abs"
   cat > "$TEST_ENV_DIR/priv_dotdot.conf" <<EOF
 protect|$bd_prot
 safe|Blocked Link DotDot|$bd_priv/link/..|Symlink followed by .. inside blocked dir|0||
@@ -23833,6 +23896,7 @@ safe|Blocked Prot DotDot|$bd_priv/to_prot/sub/../..|Symlink followed by ../.. re
 safe|Blocked Loop Sub|$bd_priv_loop/loop/sub|Symlink loop inside blocked dir|0||
 safe|Blocked Regfile DotDot|$bd_priv_reg/regfile/../keep|Regular file followed by .. inside blocked dir|0||
 safe|Blocked Dangling DotDot|$bd_priv_dl/dlink/../keep|Dangling symlink followed by .. inside blocked dir|0||
+safe|Blocked Absent Link DotDot|$bd_priv_abs/absent/../link|Missing dir before .. to symlink inside blocked dir|0||
 EOF
   bd_marker="$TEST_ENV_DIR/dotdot_unlocked"
   bd_log="$TEST_ENV_DIR/dotdot.sudo"
@@ -23843,6 +23907,7 @@ case "\$*" in
   *"$bd_priv_loop"*) : > "$bd_marker"; chmod 700 "$bd_priv_loop" ;;
   *"$bd_priv_reg"*) : > "$bd_marker"; chmod 700 "$bd_priv_reg" ;;
   *"$bd_priv_dl"*) : > "$bd_marker"; chmod 700 "$bd_priv_dl" ;;
+  *"$bd_priv_abs"*) : > "$bd_marker"; chmod 700 "$bd_priv_abs" ;;
 esac
 EOF
   chmod +x "$TEST_ENV_DIR/hook_dotdot.sh"
@@ -23851,20 +23916,20 @@ EOF
   MOCK_SUDO_LOG="$bd_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_dotdot.sh" \
     run_test_case "Privileged Blocked Dot-Dot Target Resolves As Root JSON" 0 "priv_dotdot_json.log" \
       --config "$TEST_ENV_DIR/priv_dotdot.conf" --dry-run --json || bd_json_ok=false
-  chmod 000 "$bd_priv" "$bd_priv_loop" "$bd_priv_reg" "$bd_priv_dl" 2>/dev/null || true
+  chmod 000 "$bd_priv" "$bd_priv_loop" "$bd_priv_reg" "$bd_priv_dl" "$bd_priv_abs" 2>/dev/null || true
   rm -f "$bd_marker"
   : > "$bd_log"
   bd_ok=true
   MOCK_SUDO_LOG="$bd_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_dotdot.sh" \
     run_test_case "Privileged Blocked Dot-Dot Target Resolves As Root" 0 "priv_dotdot.log" \
       --config "$TEST_ENV_DIR/priv_dotdot.conf" --clean --force || bd_ok=false
-  chmod 700 "$bd_priv" "$bd_priv_loop" "$bd_priv_reg" "$bd_priv_dl" 2>/dev/null || true
+  chmod 700 "$bd_priv" "$bd_priv_loop" "$bd_priv_reg" "$bd_priv_dl" "$bd_priv_abs" 2>/dev/null || true
   bd_json_check=true
   python3 - "$TEST_ENV_DIR/priv_dotdot_json.log" <<'PY' || bd_json_check=false
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 by_name = {t["name"]: t for t in d["targets"]}
-for name in ("Blocked Loop Sub", "Blocked Regfile DotDot", "Blocked Dangling DotDot"):
+for name in ("Blocked Loop Sub", "Blocked Regfile DotDot", "Blocked Dangling DotDot", "Blocked Absent Link DotDot"):
     t = by_name[name]
     assert t["status"] == "skipped" and t["reason"] == "could not resolve target path as root", t
 PY
@@ -23875,10 +23940,12 @@ PY
      || ! grep -qx 'keep-prot' "$bd_prot/keep.txt" \
      || ! grep -qx 'keep-reg-sibling' "$bd_priv_reg/keep/canary.txt" \
      || ! grep -qx 'keep-dangling-sibling' "$bd_priv_dl/keep/canary.txt" \
+     || ! grep -qx 'keep-absent-link-sibling' "$bd_priv_abs/keep/canary.txt" \
      || ! grep -qF "Refusing to delete symlink target" "$TEST_ENV_DIR/priv_dotdot.log" \
      || ! grep -qF "Blocked Loop Sub: skipped: could not resolve target path as root." "$TEST_ENV_DIR/priv_dotdot.log" \
      || ! grep -qF "Blocked Regfile DotDot: skipped: could not resolve target path as root." "$TEST_ENV_DIR/priv_dotdot.log" \
      || ! grep -qF "Blocked Dangling DotDot: skipped: could not resolve target path as root." "$TEST_ENV_DIR/priv_dotdot.log" \
+     || ! grep -qF "Blocked Absent Link DotDot: skipped: could not resolve target path as root." "$TEST_ENV_DIR/priv_dotdot.log" \
      || grep -qE '^rm ' "$bd_log"; then
     echo -e "${RED}FAIL: privileged blocked '..' target bypassed root resolution or deleted the blocked parent/protected/sibling dir.${NC}"
     cat "$TEST_ENV_DIR/priv_dotdot_json.log" "$TEST_ENV_DIR/priv_dotdot.log" "$bd_log" 2>/dev/null || true
@@ -29013,6 +29080,45 @@ PY
 fi
 echo -e "${GREEN}PASS: session health counts directory and symlinked quarantine.meta across all health surfaces.${NC}"
 
+if [[ "$EUID" -ne 0 ]]; then
+  echo -e "\n${BOLD}Test Case: Unreadable quarantine.meta Fails Cleanly Before Restore Banner${NC}"
+  setup_mock_env
+  if ! python3 - "$CLEANER_SH" "$MOCK_HOME" <<'UNREADABLE_META_PY'; then
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+cleaner, home = sys.argv[1], Path(sys.argv[2])
+q_base = home / ".cache" / "linux-cleaner" / "quarantine"
+sess = q_base / "2026-01-02_00-00-00"
+sess.mkdir(parents=True)
+orig = home / "unreadable_meta_orig"
+(sess / "0_item").write_text("payload\n", encoding="utf-8")
+meta = sess / "quarantine.meta"
+meta.write_text(f"full|0_item|{orig}|false||\n", encoding="utf-8")
+meta.chmod(0o000)
+env = {"HOME": str(home), "PATH": os.environ["PATH"], "NO_COLOR": "1"}
+try:
+    if not os.access(meta, os.R_OK):
+        for mode_args in ((), ("--dry-run",), ("--dry-run", "--json")):
+            res = subprocess.run([cleaner, "--restore", "latest", *mode_args], env=env,
+                                 capture_output=True, text=True, check=False, timeout=20)
+            assert res.returncode == 1, (mode_args, res)
+            assert res.stdout == "", (mode_args, res)
+            assert "=== Restoring from Quarantine Session" not in res.stdout, (mode_args, res)
+            assert "Error:" in res.stderr and "not readable" in res.stderr, (mode_args, res)
+            assert "Permission denied" not in res.stderr, (mode_args, res)
+            assert sess.is_dir() and (sess / "0_item").is_file() and not orig.exists(), (mode_args, res)
+finally:
+    meta.chmod(0o600)
+UNREADABLE_META_PY
+    echo -e "${RED}FAIL: unreadable quarantine.meta leaked banner or raw Permission denied.${NC}"
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: unreadable quarantine.meta fails cleanly with Error: before any stdout banner.${NC}"
+fi
+
 
 
 # --doctor warns when the enabled clean timer's config quarantines rows via field 8
@@ -30416,128 +30522,96 @@ if [[ "$budget_cool_ec" -ne 0 ]] || [[ -e "$MOCK_HOME/.cache/budget_cool_t/f" ]]
 fi
 echo -e "${GREEN}PASS: a budget-stopped run does not start a --min-interval cooldown.${NC}"
 
-# --exclude-path and --only-path must resolve missing-dir '..' targets the same
-# way cleanup does (both unprivileged and root-resolved blocked lookups).
-echo -e "\n${BOLD}Test Case: Path Filters Match Collapsed Missing-Parent DotDot Targets${NC}"
+# A '..' after a nonexistent directory component must fail resolution (matching
+# kernel ENOENT) instead of collapsing lexically into a sibling or symlink, both
+# unprivileged and behind a blocked root-only ancestor.
+echo -e "\n${BOLD}Test Case: Missing-Parent DotDot Targets Are Refused Across Filters And Symlinks${NC}"
 setup_mock_env
 mkdir -p "$MOCK_HOME/keep" "$MOCK_HOME/other"
 printf 'keep-me\n' > "$MOCK_HOME/keep/secret.txt"
 printf 'drop-me\n' > "$MOCK_HOME/other/drop.txt"
+ln -s "$MOCK_HOME/keep" "$MOCK_HOME/link"
 cat > "$TEST_ENV_DIR/dotdot_filter_two.conf" <<'EOF'
 safe|DotDot Keep|$HOME/absent/../keep|missing parent dotdot|0||
 safe|Other|$HOME/other|ordinary target|0||
 EOF
-cat > "$TEST_ENV_DIR/dotdot_filter_one.conf" <<'EOF'
-safe|DotDot Keep|$HOME/absent/../keep|missing parent dotdot|0||
+cat > "$TEST_ENV_DIR/dotdot_link.conf" <<'EOF'
+safe|Linked|$HOME/absent/../link|missing parent dotdot symlink|0||
 EOF
-cat > "$TEST_ENV_DIR/dotdot_filter_cxx.conf" <<'EOF'
-safe|DotDot Cxx|$HOME/absent/../keep|zero-match filter:cxx_build dotdot|0||filter:cxx_build
-EOF
-dd_lt_excl_ec=0
-dd_lt_excl=$(PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
-  --config "$TEST_ENV_DIR/dotdot_filter_two.conf" --exclude-path "$MOCK_HOME/keep" --list-targets --json </dev/null 2>&1) || dd_lt_excl_ec=$?
-dd_lt_only_ec=0
-dd_lt_only=$(PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
-  --config "$TEST_ENV_DIR/dotdot_filter_two.conf" --only-path "$MOCK_HOME/keep" --list-targets --json </dev/null 2>&1) || dd_lt_only_ec=$?
-if [[ "$dd_lt_excl_ec" -ne 0 || "$dd_lt_only_ec" -ne 0 ]] \
-   || ! python3 - "$dd_lt_excl" "$dd_lt_only" <<'PY'
-import json, sys
-excl = [t["name"] for t in json.loads(sys.argv[1])["targets"]]
-only = [t["name"] for t in json.loads(sys.argv[2])["targets"]]
-assert excl == ["Other"], excl
-assert only == ["DotDot Keep"], only
-PY
-then
-  echo -e "${RED}FAIL: --list-targets did not filter missing-parent '..' target consistently.${NC}"
-  printf 'excl=%s\nonly=%s\n' "$dd_lt_excl" "$dd_lt_only"
+if ! run_test_case "Unprivileged Absent DotDot Symlink Refused" 1 "dd_link_clean.log" \
+       --config "$TEST_ENV_DIR/dotdot_link.conf" --clean --force \
+   || ! grep -qF "could not resolve target PATH" "$TEST_ENV_DIR/dd_link_clean.log" \
+   || ! grep -qx 'keep-me' "$MOCK_HOME/keep/secret.txt" \
+   || [[ ! -L "$MOCK_HOME/link" ]]; then
+  echo -e "${RED}FAIL: unprivileged absent/../link was not refused or deleted symlink target.${NC}"
+  cat "$TEST_ENV_DIR/dd_link_clean.log" 2>/dev/null || true
   exit 1
 fi
-if ! run_test_case "Exclude Path Collapsed DotDot Clean" 0 "dd_excl_clean.log" \
+if ! run_test_case "Exclude Path Absent DotDot Aborts Cleanly" 1 "dd_excl_clean.log" \
        --config "$TEST_ENV_DIR/dotdot_filter_two.conf" --exclude-path "$MOCK_HOME/keep" --clean --force \
+   || ! grep -qF "could not resolve target PATH" "$TEST_ENV_DIR/dd_excl_clean.log" \
    || ! grep -qx 'keep-me' "$MOCK_HOME/keep/secret.txt" \
-   || [[ -e "$MOCK_HOME/other" ]]; then
-  echo -e "${RED}FAIL: --exclude-path failed to protect collapsed missing-parent '..' target.${NC}"
+   || ! grep -qx 'drop-me' "$MOCK_HOME/other/drop.txt"; then
+  echo -e "${RED}FAIL: --exclude-path with missing-parent '..' target did not abort cleanly or mutated files.${NC}"
   cat "$TEST_ENV_DIR/dd_excl_clean.log" 2>/dev/null || true
   exit 1
 fi
-if ! run_test_case "Exclude Path Collapsed DotDot Leaves None" 1 "dd_excl_one.log" \
-       --config "$TEST_ENV_DIR/dotdot_filter_one.conf" --exclude-path "$MOCK_HOME/keep" --clean --force \
-   || ! grep -qF "Error: --exclude-path $MOCK_HOME/keep left no config targets to process." "$TEST_ENV_DIR/dd_excl_one.log" \
-   || ! grep -qx 'keep-me' "$MOCK_HOME/keep/secret.txt"; then
-  echo -e "${RED}FAIL: single excluded missing-parent '..' target did not fail selection or deleted target.${NC}"
-  cat "$TEST_ENV_DIR/dd_excl_one.log" 2>/dev/null || true
-  exit 1
-fi
-if ! run_test_case "Exclude Path Collapsed DotDot Zero-Match Cxx" 1 "dd_excl_cxx.log" \
-       --config "$TEST_ENV_DIR/dotdot_filter_cxx.conf" --exclude-path "$MOCK_HOME/keep" --dry-run \
-   || ! grep -qF "Error: --exclude-path $MOCK_HOME/keep left no config targets to process." "$TEST_ENV_DIR/dd_excl_cxx.log"; then
-  echo -e "${RED}FAIL: zero-match filter:cxx_build missing-parent '..' target was not excluded.${NC}"
-  cat "$TEST_ENV_DIR/dd_excl_cxx.log" 2>/dev/null || true
-  exit 1
-fi
-mkdir -p "$MOCK_HOME/other"
-printf 'keep-other\n' > "$MOCK_HOME/other/keep.txt"
-if ! run_test_case "Only Path Collapsed DotDot Clean" 0 "dd_only_clean.log" \
+if ! run_test_case "Only Path Does Not Match Absent DotDot" 1 "dd_only_clean.log" \
        --config "$TEST_ENV_DIR/dotdot_filter_two.conf" --only-path "$MOCK_HOME/keep" --clean --force \
-   || [[ -e "$MOCK_HOME/keep" ]] \
-   || ! grep -qx 'keep-other' "$MOCK_HOME/other/keep.txt"; then
-  echo -e "${RED}FAIL: --only-path did not clean collapsed missing-parent '..' target cleanly.${NC}"
+   || ! grep -qF "No eligible config target resolves at or below '--only-path $MOCK_HOME/keep'." "$TEST_ENV_DIR/dd_only_clean.log" \
+   || ! grep -qx 'keep-me' "$MOCK_HOME/keep/secret.txt" \
+   || ! grep -qx 'drop-me' "$MOCK_HOME/other/drop.txt"; then
+  echo -e "${RED}FAIL: --only-path matched missing-parent '..' target or mutated files.${NC}"
   cat "$TEST_ENV_DIR/dd_only_clean.log" 2>/dev/null || true
   exit 1
 fi
 if [[ "$EUID" -ne 0 ]]; then
   setup_mock_env
   dd_priv="$OUTSIDE_DIR/priv_dd_root"
+  dd_priv_link="$OUTSIDE_DIR/priv_dd_link"
   dd_keep="$OUTSIDE_DIR/priv_dd_keep"
   dd_other="$MOCK_HOME/.cache/priv_dd_other"
-  mkdir -p "$dd_priv" "$dd_keep/sub" "$dd_other"
+  mkdir -p "$dd_priv" "$dd_priv_link" "$dd_keep/sub" "$dd_other"
   printf 'keep-priv-dotdot\n' > "$dd_keep/sub/keep.txt"
   printf 'drop-priv-other\n' > "$dd_other/drop.txt"
   ln -s "$dd_keep" "$dd_priv/link"
-  chmod 000 "$dd_priv"
+  ln -s "$dd_keep" "$dd_priv_link/link"
+  chmod 000 "$dd_priv" "$dd_priv_link"
   cat > "$TEST_ENV_DIR/priv_dd_two.conf" <<EOF
 safe|Blocked DotDot|$dd_priv/absent/../link/sub|missing parent dotdot behind blocked root|0||
+safe|Blocked Absent Link|$dd_priv_link/absent/../link|missing parent dotdot symlink behind blocked root|0||
 safe|Other|$dd_other|ordinary target|0||
-EOF
-  cat > "$TEST_ENV_DIR/priv_dd_one.conf" <<EOF
-safe|Blocked DotDot|$dd_priv/absent/../link/sub|missing parent dotdot behind blocked root|0||
 EOF
   dd_priv_marker="$TEST_ENV_DIR/priv_dd_unlocked"
   dd_priv_log="$TEST_ENV_DIR/priv_dd.sudo"
   cat > "$TEST_ENV_DIR/hook_priv_dd.sh" <<EOF
 #!/usr/bin/env bash
-if [[ ! -f "$dd_priv_marker" ]]; then
-  : > "$dd_priv_marker"
-  chmod 700 "$dd_priv"
-fi
+case "\$*" in
+  *"$dd_priv"*) : > "$dd_priv_marker"; chmod 700 "$dd_priv" ;;
+  *"$dd_priv_link"*) : > "$dd_priv_marker"; chmod 700 "$dd_priv_link" ;;
+esac
 EOF
   chmod +x "$TEST_ENV_DIR/hook_priv_dd.sh"
   : > "$dd_priv_log"
   rm -f "$dd_priv_marker"
   dd_priv_two_ok=true
   MOCK_SUDO_LOG="$dd_priv_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_priv_dd.sh" \
-    run_test_case "Privileged Blocked DotDot Exclude Path Clean" 0 "priv_dd_clean.log" \
-      --config "$TEST_ENV_DIR/priv_dd_two.conf" --exclude-path "$dd_keep" --clean --force || dd_priv_two_ok=false
-  chmod 000 "$dd_priv" 2>/dev/null || true
-  dd_priv_one_log="$TEST_ENV_DIR/priv_dd_one.sudo"
-  : > "$dd_priv_one_log"
-  rm -f "$dd_priv_marker"
-  dd_priv_one_ok=true
-  MOCK_SUDO_LOG="$dd_priv_one_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_priv_dd.sh" \
-    run_test_case "Privileged Blocked DotDot Exclude Path Leaves None" 1 "priv_dd_one.log" \
-      --config "$TEST_ENV_DIR/priv_dd_one.conf" --exclude-path "$dd_keep" --clean --force || dd_priv_one_ok=false
-  chmod 700 "$dd_priv" 2>/dev/null || true
-  if [[ "$dd_priv_two_ok" != true || "$dd_priv_one_ok" != true ]] \
+    run_test_case "Privileged Blocked Absent DotDot Skipped" 0 "priv_dd_clean.log" \
+      --config "$TEST_ENV_DIR/priv_dd_two.conf" --clean --force || dd_priv_two_ok=false
+  chmod 700 "$dd_priv" "$dd_priv_link" 2>/dev/null || true
+  if [[ "$dd_priv_two_ok" != true ]] \
      || ! grep -qx 'keep-priv-dotdot' "$dd_keep/sub/keep.txt" \
+     || [[ ! -L "$dd_priv/link" || ! -L "$dd_priv_link/link" ]] \
      || [[ -e "$dd_other" ]] \
-     || ! grep -qF "Error: --exclude-path $dd_keep left no config targets to process." "$TEST_ENV_DIR/priv_dd_one.log" \
-     || grep -qE '^rm ' "$dd_priv_one_log"; then
-    echo -e "${RED}FAIL: privileged blocked missing-parent '..' target bypassed --exclude-path.${NC}"
-    cat "$TEST_ENV_DIR/priv_dd_clean.log" "$TEST_ENV_DIR/priv_dd_one.log" "$dd_priv_one_log" 2>/dev/null || true
+     || ! grep -qF "Blocked DotDot: skipped: could not resolve target path as root." "$TEST_ENV_DIR/priv_dd_clean.log" \
+     || ! grep -qF "Blocked Absent Link: skipped: could not resolve target path as root." "$TEST_ENV_DIR/priv_dd_clean.log" \
+     || grep -qE '^rm ' "$dd_priv_log"; then
+    echo -e "${RED}FAIL: privileged blocked missing-parent '..' target was not skipped or deleted sibling/symlink target.${NC}"
+    cat "$TEST_ENV_DIR/priv_dd_clean.log" "$dd_priv_log" 2>/dev/null || true
     exit 1
   fi
 fi
-echo -e "${GREEN}PASS: --exclude-path and --only-path match collapsed missing-parent '..' targets unprivileged and as root.${NC}"
+echo -e "${GREEN}PASS: missing-parent '..' targets are refused unprivileged and skipped as root without touching siblings or symlink targets.${NC}"
 
 # Cross-filesystem quarantine_has_room must refuse a symlinked quarantine base
 # before checking df free space.

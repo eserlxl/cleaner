@@ -2449,7 +2449,7 @@ record_configured_target_names() {
         if [[ "$excl_lit" == / || "$prefix" == "$excl_lit" || "$prefix" == "$excl_lit"/* ]]; then
           continue
         fi
-        if resolve_existing_target_path "$prefix" \
+        if resolve_existing_path "$prefix" \
            && [[ "$EXCLUDE_PATH_CANONICAL" == / || "$RESOLVED_PATH" == "$EXCLUDE_PATH_CANONICAL" || "$RESOLVED_PATH" == "$EXCLUDE_PATH_CANONICAL"/* ]]; then
           continue
         fi
@@ -2458,7 +2458,7 @@ record_configured_target_names() {
         if [[ "$excl_lit" == / || "$stripped" == "$excl_lit" || "$stripped" == "$excl_lit"/* || "$excl_lit" == "$stripped"/* ]]; then
           continue
         fi
-        if resolve_existing_target_path "$expanded" && path_matches_exclude_canonical "$RESOLVED_PATH"; then
+        if resolve_existing_path "$expanded" && path_matches_exclude_canonical "$RESOLVED_PATH"; then
           continue
         fi
       fi
@@ -2481,21 +2481,6 @@ resolve_existing_path() {
   resolved=${resolved%.}
   resolved=${resolved%$'\n'}
   [[ "$resolved" == /* && "$resolved" != *$'\n'* ]] || return 1
-  RESOLVED_PATH="$resolved"
-}
-
-resolve_existing_target_path() {
-  if resolve_existing_path "$1"; then
-    return 0
-  fi
-  # realpath -e fails with ENOENT on missing-dir '..' segments (e.g.
-  # $HOME/absent/../keep) that canonicalize_physical collapses to an existing
-  # path; fall back only when the raw path itself does not exist so realpath -e
-  # errors on existing paths still fail closed.
-  [[ ! -e "$1" ]] || return 1
-  local resolved
-  resolved=$(canonicalize_physical "$1") || return 1
-  [[ "$resolved" == /* && "$resolved" != *$'\n'* && -e "$resolved" ]] || return 1
   RESOLVED_PATH="$resolved"
 }
 
@@ -2525,7 +2510,7 @@ select_target_path() {
   if [[ -n "$ONLY_PATH" ]]; then
     [[ "$2" == action:* ]] && return 1
     expanded=$(expand_path_safe "$1") || return 1
-    resolve_existing_target_path "$expanded" || return 1
+    resolve_existing_path "$expanded" || return 1
     SELECTED_TARGET_PATH="$RESOLVED_PATH"
     if path_matches_only_canonical "$SELECTED_TARGET_PATH"; then
       path_filter_matched=true
@@ -2541,7 +2526,7 @@ select_target_path() {
       if [[ "$excl_lit" == / || "$stripped" == "$excl_lit" || "$stripped" == "$excl_lit"/* || "$excl_lit" == "$stripped"/* ]]; then
         return 1
       fi
-      if resolve_existing_target_path "$expanded"; then
+      if resolve_existing_path "$expanded"; then
         if path_matches_exclude_canonical "$RESOLVED_PATH"; then
           return 1
         fi
@@ -3393,13 +3378,14 @@ canonicalize_physical() {
       continue
     fi
     if [[ "$comp" == ".." ]]; then
-      if [[ -e "$resolved" || -L "$resolved" ]]; then
-        resolved=$(realpath -- "$resolved" 2>/dev/null && printf '.') || return 1
-        resolved=${resolved%.}
-        resolved=${resolved%$'\n'}
-        [[ "$resolved" == /* && "$resolved" != *$'\n'* ]] || return 1
-        [[ -d "$resolved" ]] || return 1
-      fi
+      # The kernel refuses '..' after a nonexistent component (ENOENT) as well as
+      # after a non-directory or dangling symlink (ENOTDIR/ENOENT).
+      [[ -e "$resolved" || -L "$resolved" ]] || return 1
+      resolved=$(realpath -- "$resolved" 2>/dev/null && printf '.') || return 1
+      resolved=${resolved%.}
+      resolved=${resolved%$'\n'}
+      [[ "$resolved" == /* && "$resolved" != *$'\n'* ]] || return 1
+      [[ -d "$resolved" ]] || return 1
       resolved=$(dirname -- "$resolved") || return 1
     else
       local next
@@ -5110,8 +5096,8 @@ quarantine_new_dest_safe() {
 # Canonicalize a target whose unprivileged lookup was blocked, in one root call.
 # Prints the resolved path and returns 0 when the target exists as root, or 2
 # when it does not exist; returns 3 if PROBE itself is a symlink; returns 1 on
-# resolution error, stepping past a non-directory or dangling symlink, or a
-# line feed in the resolved path.
+# resolution error, stepping past a non-directory, dangling symlink, or
+# nonexistent component before '..', or a line feed in the resolved path.
 canonicalize_physical_privileged() {
   local target="$1" probe="$2" out="" rc=0 script=""
   if [[ "$target" != /* ]]; then
@@ -5128,10 +5114,10 @@ canonicalize_physical_privileged() {
     script+='for comp in "${parts[@]}"; do [[ -z "$comp" ]] && continue; '
     script+='[[ "$cannot_descend" == true ]] && exit 1; [[ "$comp" == "." ]] && continue; '
     script+='if [[ "$comp" == ".." ]]; then '
-    script+='if [[ -e "$resolved" || -L "$resolved" ]]; then '
+    script+='[[ -e "$resolved" || -L "$resolved" ]] || exit 1; '
     script+='resolved=$(realpath -- "$resolved" 2>/dev/null && printf ".") || exit 1; '
     script+='resolved=${resolved%.}; resolved=${resolved%"$nl"}; '
-    script+='[[ "$resolved" == /* && "$resolved" != *"$nl"* && -d "$resolved" ]] || exit 1; fi; '
+    script+='[[ "$resolved" == /* && "$resolved" != *"$nl"* && -d "$resolved" ]] || exit 1; '
     script+='resolved=$(dirname -- "$resolved") || exit 1; '
     script+='else if [[ "$resolved" == "/" ]]; then next="/$comp"; else next="$resolved/$comp"; fi; '
     script+='if [[ -e "$next" || -L "$next" ]]; then '
@@ -5589,6 +5575,10 @@ restore_quarantine() {
   fi
   if [[ ! -f "$meta_file" ]]; then
     echo "${RED}Error: Metadata file 'quarantine.meta' not found in '$restore_dir'.${NC}" >&2
+    exit 1
+  fi
+  if [[ ! -r "$meta_file" ]]; then
+    echo "${RED}Error: Metadata file 'quarantine.meta' in '$restore_dir' is not readable.${NC}" >&2
     exit 1
   fi
   
@@ -7100,6 +7090,10 @@ show_last_report() {
   if [[ -L "$state_dir" || -L "$report_file" || ! -f "$report_file" ]]; then
     echo "No cleanup report yet." >&2
     exit 1
+  fi
+  if [[ ! -r "$report_file" ]]; then
+    echo "Error: Cannot read cleanup report '$report_file'." >&2
+    return 1
   fi
   if [[ "$JSON_OUTPUT" == true || -n "$CHECK_HEALTH" ]]; then
     local line saved="" result="" cleaned="null" skipped="null" failed="null" elapsed_seconds="null"
@@ -9336,12 +9330,18 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
   
   # Resolve to canonical; a failed final symlink stays display-only and refused.
   safety_status=0
+  defer_blocked_resolve=false
   if [[ -n "$ONLY_PATH" ]]; then
     path="$SELECTED_TARGET_PATH"
   elif ! path=$(canonicalize_physical "$stripped_path"); then
     if [[ -L "$symlink_probe" ]]; then
       path="$stripped_path"
       safety_status=3
+    elif [[ "$custom_clean_cmd" != action:* ]] && path_lookup_blocked "$stripped_path"; then
+      # An unsearchable ancestor blocked unprivileged stat before '..'; defer
+      # resolution and safety checks until root access is evaluated below.
+      path="$stripped_path"
+      defer_blocked_resolve=true
     else
       printf 'Error: %s:%s: could not resolve target PATH\n' "$config_src_file" "$config_lineno" >&2
       exit 1
@@ -9350,12 +9350,12 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
 
   # Quarantine records split on '|', so a resolved path holding one would restore
   # to a truncated path. (A resolved newline already aborts in canonicalize_physical.)
-  if [[ "$path" == *'|'* ]]; then
+  if [[ "$defer_blocked_resolve" != true && "$path" == *'|'* ]]; then
     safety_status=4
   fi
 
   # Keep a failed-resolution symlink refused even if the leaf changes afterward.
-  if [[ "$safety_status" -eq 0 ]]; then
+  if [[ "$defer_blocked_resolve" != true && "$safety_status" -eq 0 ]]; then
     if [[ -L "$symlink_probe" ]]; then
       safety_status=3
     else
@@ -9383,12 +9383,12 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
     target_reason="resolved path contains '|'"
     status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: $target_reason."
     safety_status=1
-  elif is_path_protected "$path"; then
+  elif [[ "$defer_blocked_resolve" != true ]] && is_path_protected "$path"; then
     target_status=protected
     target_reason="protected by config"
     debug_echo "  [PROTECTED] $name: '$path' is protected by the config. Skipping."
     safety_status=1 # Treat as unsafe to skip deletion later
-  elif [[ "$custom_clean_cmd" != action:* && "/${path%/}/" == */.git/* ]] \
+  elif [[ "$defer_blocked_resolve" != true && "$custom_clean_cmd" != action:* && "/${path%/}/" == */.git/* ]] \
        && { path_present false "$path" || path_lookup_blocked "$path"; }; then
     # Refused by name before any sudo probe or prompt: the answer cannot change
     # with privileges, even when the .git or its parent is unreadable.
