@@ -1210,6 +1210,51 @@ if ! run_test_case "Doctor Symlinked Quarantine Warning" 0 "doctor_symlink_q.log
 fi
 echo -e "${GREEN}PASS: a symlinked quarantine directory is refused by trash, list, restore and purge, and --doctor warns.${NC}"
 
+# A regular file at the quarantine base must be refused across every reader,
+# retention selector, and mutator instead of reporting zero sessions.
+setup_mock_env
+mkdir -p "$MOCK_HOME/.cache/linux-cleaner"
+non_dir_q_base="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+printf 'not-a-dir\n' > "$non_dir_q_base"
+non_dir_q_msg="Error: Quarantine path '$non_dir_q_base' exists and is not a directory."
+if ! run_test_case "List Sessions Refuses Non-Directory Quarantine Base" 1 "list_nondir_q.log" \
+     --list-sessions \
+   || ! grep -qF "$non_dir_q_msg" "$TEST_ENV_DIR/list_nondir_q.log" \
+   || grep -q "No quarantine sessions found" "$TEST_ENV_DIR/list_nondir_q.log" \
+   || ! run_test_case "List Sessions JSON Refuses Non-Directory Quarantine Base" 1 "list_nondir_q_json.log" \
+     --list-sessions --json \
+   || ! grep -qF "$non_dir_q_msg" "$TEST_ENV_DIR/list_nondir_q_json.log" \
+   || grep -q '"sessions"' "$TEST_ENV_DIR/list_nondir_q_json.log" \
+   || ! run_test_case "Purge Older-Than Refuses Non-Directory Quarantine Base" 1 "purge_old_nondir_q.log" \
+     --purge-sessions older-than:30 --force \
+   || ! grep -qF "$non_dir_q_msg" "$TEST_ENV_DIR/purge_old_nondir_q.log" \
+   || ! run_test_case "Purge Older-Than JSON Preview Refuses Non-Directory Quarantine Base" 1 "purge_old_nondir_q_json.log" \
+     --purge-sessions older-than:30 --dry-run --json \
+   || ! grep -qF "$non_dir_q_msg" "$TEST_ENV_DIR/purge_old_nondir_q_json.log" \
+   || grep -q '"selector"' "$TEST_ENV_DIR/purge_old_nondir_q_json.log" \
+   || ! run_test_case "Purge Max-Size Refuses Non-Directory Quarantine Base" 1 "purge_size_nondir_q.log" \
+     --purge-sessions max-size:1G --force \
+   || ! grep -qF "$non_dir_q_msg" "$TEST_ENV_DIR/purge_size_nondir_q.log" \
+   || ! run_test_case "Purge Keep-Latest Refuses Non-Directory Quarantine Base" 1 "purge_latest_nondir_q.log" \
+     --purge-sessions keep-latest:1 --force \
+   || ! grep -qF "$non_dir_q_msg" "$TEST_ENV_DIR/purge_latest_nondir_q.log" \
+   || ! run_test_case "Inline Retention Refuses Non-Directory Quarantine Base" 1 "inline_nondir_q.log" \
+     --config "$TEST_ENV_DIR/test_cleaner.conf" --clean --force --trash-keep-days 30 \
+   || ! grep -qF "$non_dir_q_msg" "$TEST_ENV_DIR/inline_nondir_q.log" \
+   || ! grep -q '^Retention failed: true$' "$XDG_STATE_HOME/linux-cleaner/last-report.txt" \
+   || ! run_test_case "Restore Refuses Non-Directory Quarantine Base" 1 "restore_nondir_q.log" \
+     --restore latest \
+   || ! grep -qF "$non_dir_q_msg" "$TEST_ENV_DIR/restore_nondir_q.log" \
+   || ! run_test_case "Hold Refuses Non-Directory Quarantine Base" 1 "hold_nondir_q.log" \
+     --hold-session latest \
+   || ! grep -qF "$non_dir_q_msg" "$TEST_ENV_DIR/hold_nondir_q.log" \
+   || [[ ! -f "$non_dir_q_base" || "$(cat "$non_dir_q_base")" != "not-a-dir" ]]; then
+  echo -e "${RED}FAIL: non-directory quarantine base was not refused consistently.${NC}"
+  cat "$TEST_ENV_DIR/list_nondir_q.log" "$TEST_ENV_DIR/purge_old_nondir_q.log" "$TEST_ENV_DIR/inline_nondir_q.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: a regular file at the quarantine base is refused by list, purge, inline retention, restore, and hold.${NC}"
+
 # 6b. Test Case: same-second trash runs allocate distinct, chronologically sortable sessions
 setup_mock_env
 cat << 'EOF' > "$TEST_ENV_DIR/bin/date"
@@ -10019,6 +10064,42 @@ with tempfile.TemporaryDirectory(prefix="cleaner-canonical-path-", dir="/tmp") a
     result = probe_run("partial log resolution writes nothing", ["log_operation", "must not append"], 0, "",
                        {"LOG_ENABLED": "true", "LOG_FILE": str(normal / "log"), "CANON_REALPATH_FAIL": str(normal)})
     assert "logging disabled" in result.stderr, result
+    # Stepping through an existing non-directory or dangling symlink (via .., ., or a child)
+    # must fail closed instead of resolving lexically into a sibling directory.
+    keep_dir = home / "keep"
+    keep_dir.mkdir()
+    (keep_dir / "precious").write_text("must survive dotdot traversal\n")
+    reg_file = home / "regfile"
+    reg_file.write_text("regular file sentinel\n")
+    dangling = home / "dlink"
+    dangling.symlink_to(home / "absent_target")
+    file_link = home / "flink"
+    file_link.symlink_to(reg_file)
+    for label, bad_path in (
+        ("file dotdot sibling", str(reg_file) + "/../keep"),
+        ("file child", str(reg_file) + "/sub"),
+        ("file dot", str(reg_file) + "/."),
+        ("file-symlink dotdot sibling", str(file_link) + "/../keep"),
+        ("dangling-symlink dotdot sibling", str(dangling) + "/../keep"),
+        ("dangling-symlink child", str(dangling) + "/sub"),
+    ):
+        probe_run("reject " + label, ["canonicalize_physical", bad_path], 1, "")
+        run(label + " dry run", [row(bad_path)], ["--dry-run", "--json"], 1, "could not resolve target PATH")
+        if os.environ.get("CANONICAL_PREVIEW_ONLY") != "1":
+            run(label + " aborts cleanup", [row(good), row(bad_path)], ["--clean", "--force"], 1, "could not resolve target PATH")
+    # Trailing /. or /.. on a dangling symlink fails canonicalize_physical and stays refused as symlink.
+    for label, bad_path in (("dangling-symlink dot", str(dangling) + "/."), ("dangling-symlink dotdot", str(dangling) + "/..")):
+        probe_run("reject " + label, ["canonicalize_physical", bad_path], 1, "")
+        res = run(label + " refused as symlink", [row(bad_path)], ["--dry-run", "--json"])
+        assert json.loads(res.stdout)["targets"][0]["status"] == "symlink", res.stdout
+    # Existing leaf regular file still canonicalizes, and protect/log callers fail closed on stepped-through paths.
+    probe_run("regular file leaf resolves", ["canonicalize_physical", str(reg_file)], 0, str(reg_file))
+    for label, bad_path in (("file dotdot protect", str(reg_file) + "/../keep"), ("dangling dotdot protect", str(dangling) + "/../keep")):
+        run(label, [row(good), "protect|" + bad_path], ["--dry-run", "--json"], 1, "could not resolve protect PATH")
+    for label, bad_log in (("file dotdot log", str(reg_file) + "/../keep/ops.log"), ("dangling dotdot log", str(dangling) + "/../keep/ops.log")):
+        result = probe_run(label + " writes nothing", ["log_operation", "must not append"], 0, "",
+                           {"LOG_ENABLED": "true", "LOG_FILE": bad_log})
+        assert "logging disabled" in result.stderr, result
 CANONICAL_PATH_PY
 
 # XDG storage paths may contain LF; preserve their identity instead of trimming it.
@@ -14911,6 +14992,70 @@ else
   exit 1
 fi
 
+# A non-trash_expire action:* row blocked at runtime must report 0 in-use bytes (matching
+# blocked_in_use_bytes), while action:trash_expire blocked at runtime still reports expired bytes.
+setup_mock_env
+mkdir -p "$OUTSIDE_DIR/late_paccache"
+truncate -s 2M "$OUTSIDE_DIR/late_paccache/pkg.tar.zst"
+late_te_old=$(date -d "40 days ago" '+%Y-%m-%dT%H:%M:%S')
+late_te_dir="$MOCK_HOME/.local/share/LateTrashBlocked"
+mkdir -p "$late_te_dir/files" "$late_te_dir/info"
+truncate -s 2M "$late_te_dir/files/old.bin"
+cat > "$late_te_dir/info/old.bin.trashinfo" <<EOF
+[Trash Info]
+Path=/tmp/old.bin
+DeletionDate=${late_te_old}
+EOF
+cat > "$TEST_ENV_DIR/late_action_in_use.conf" <<EOF
+medium|Late Paccache|$OUTSIDE_DIR/late_paccache|pacman cache|0|late_act_proc|action:paccache_keep1
+EOF
+cat > "$TEST_ENV_DIR/late_trash_in_use.conf" <<'EOF'
+medium|Late Trash|$HOME/.local/share/LateTrashBlocked|trash expire|30|late_trash_proc|action:trash_expire
+EOF
+cat > "$TEST_ENV_DIR/bin/pgrep" <<'EOF'
+#!/usr/bin/env bash
+count_file="$TEST_ENV_DIR/pgrep_late_action_calls"
+count=0
+if [[ -f "$count_file" ]]; then
+  count=$(cat "$count_file")
+fi
+count=$((count + 1))
+printf '%s\n' "$count" > "$count_file"
+if [[ "$count" -eq 1 ]]; then
+  exit 1
+fi
+exit 0
+EOF
+chmod +x "$TEST_ENV_DIR/bin/pgrep"
+rm -f "$TEST_ENV_DIR/pgrep_late_action_calls"
+if ! run_test_case "Late Process Action In-Use Size Is Zero" 0 "late_action_in_use.log" \
+       --config "$TEST_ENV_DIR/late_action_in_use.conf" --risk medium --clean --force \
+   || ! grep -qF "Late Paccache: Skip cleanup because process 'late_act_proc' is active." "$TEST_ENV_DIR/late_action_in_use.log" \
+   || grep -q "would be reclaimable otherwise" "$TEST_ENV_DIR/late_action_in_use.log" \
+   || ! awk '
+        /^Reclaimed:/ { seen=1 }
+        seen && /^In use: blocked=1 would_reclaim=0 B$/ { found=1 }
+        END { exit !found }
+      ' "$TEST_ENV_DIR/late_action_in_use.log"; then
+  echo -e "${RED}FAIL: runtime-blocked non-trash_expire action:* reported non-zero in-use bytes.${NC}"
+  cat "$TEST_ENV_DIR/late_action_in_use.log" 2>/dev/null || true
+  exit 1
+fi
+rm -f "$TEST_ENV_DIR/pgrep_late_action_calls"
+if ! run_test_case "Late Process Trash Expire In-Use Size Retained" 0 "late_trash_in_use.log" \
+       --config "$TEST_ENV_DIR/late_trash_in_use.conf" --risk medium --clean --force \
+   || ! grep -qF "Late Trash: Skip cleanup because process 'late_trash_proc' is active; 2 MB would be reclaimable otherwise." "$TEST_ENV_DIR/late_trash_in_use.log" \
+   || ! awk '
+        /^Reclaimed:/ { seen=1 }
+        seen && /^In use: blocked=1 would_reclaim=2 MB$/ { found=1 }
+        END { exit !found }
+      ' "$TEST_ENV_DIR/late_trash_in_use.log"; then
+  echo -e "${RED}FAIL: runtime-blocked action:trash_expire lost its expired in-use bytes.${NC}"
+  cat "$TEST_ENV_DIR/late_trash_in_use.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: runtime-blocked non-trash_expire action:* reports 0 in-use bytes while action:trash_expire keeps its expired size.${NC}"
+
 # 3a. Shipped commented Nix Store row, once uncommented, is not blocked when nix-daemon is running, runs, and still blocks during nix-store/nix-build.
 setup_mock_env
 shipped_nix_row=$(sed -n 's/^[[:space:]]*#[[:space:]]*\(safe|Nix Store|.*\)$/\1/p' "$SCRIPT_DIR/cleaner.conf")
@@ -17262,6 +17407,68 @@ if ! run_test_case "Hold Before Restore" 0 "hold_restore_set.log" --hold-session
   hold_fail "a complete restore of a held session did not retire it." "$TEST_ENV_DIR/hold_restore_set.log" "$TEST_ENV_DIR/hold_restore.log"
 fi
 echo -e "${GREEN}PASS: a complete restore removes the hold marker and retires the session.${NC}"
+
+# --hold-session and --release-session record mode=hold / mode=release events
+# in text and --log-format json operation logs on success and failure.
+setup_mock_env
+hold_make_session 2020-01-06_00-00-00
+hold_text_log="$MOCK_HOME/.cache/linux-cleaner/hold_ops.log"
+hold_json_log="$MOCK_HOME/.cache/linux-cleaner/hold_ops.jsonl"
+if ! run_test_case "Hold Session Writes Text Operation Log" 0 "hold_log_set.log" \
+       --hold-session 2020-01-06_00-00-00 --log "$hold_text_log" \
+   || ! run_test_case "Hold Session Again Does Not Duplicate Log" 0 "hold_log_again.log" \
+       --hold-session 2020-01-06_00-00-00 --log "$hold_text_log" \
+   || ! run_test_case "Release Session Writes Text Operation Log" 0 "hold_log_rel.log" \
+       --release-session 2020-01-06_00-00-00 --log "$hold_text_log" \
+   || ! run_test_case "Release Session Again Does Not Duplicate Log" 0 "hold_log_rel_again.log" \
+       --release-session 2020-01-06_00-00-00 --log "$hold_text_log" \
+   || ! mkdir "$hold_qbase/2020-01-06_00-00-00/.hold" \
+   || ! run_test_case "Release Failure Writes Text Operation Log" 1 "hold_log_rel_fail.log" \
+       --release-session 2020-01-06_00-00-00 --log "$hold_text_log" \
+   || ! rmdir "$hold_qbase/2020-01-06_00-00-00/.hold" \
+   || [[ "$(grep -c " mode=hold session='2020-01-06_00-00-00' outcome=success$" "$hold_text_log" 2>/dev/null)" -ne 1 ]] \
+   || [[ "$(grep -c " mode=release session='2020-01-06_00-00-00' outcome=success$" "$hold_text_log" 2>/dev/null)" -ne 1 ]] \
+   || [[ "$(grep -c " mode=release session='2020-01-06_00-00-00' outcome=failed$" "$hold_text_log" 2>/dev/null)" -ne 1 ]]; then
+  hold_fail "--hold-session / --release-session did not write expected text operation-log records." \
+    "$TEST_ENV_DIR/hold_log_set.log" "$TEST_ENV_DIR/hold_log_rel.log" "$TEST_ENV_DIR/hold_log_rel_fail.log" "$hold_text_log"
+fi
+if [[ "$EUID" -ne 0 ]]; then
+  chmod 0500 "$hold_qbase/2020-01-06_00-00-00"
+  hold_fail_rc=0
+  run_test_case "Hold Failure Writes Text Operation Log" 1 "hold_log_set_fail.log" \
+    --hold-session 2020-01-06_00-00-00 --log "$hold_text_log" || hold_fail_rc=$?
+  chmod 0700 "$hold_qbase/2020-01-06_00-00-00"
+  if [[ "$hold_fail_rc" -ne 0 ]] \
+     || [[ "$(grep -c " mode=hold session='2020-01-06_00-00-00' outcome=failed$" "$hold_text_log" 2>/dev/null)" -ne 1 ]]; then
+    hold_fail "failed --hold-session did not write mode=hold outcome=failed to text operation log." \
+      "$TEST_ENV_DIR/hold_log_set_fail.log" "$hold_text_log"
+  fi
+fi
+if ! run_test_case "Hold Session Writes JSON Operation Log" 0 "hold_jlog_set.log" \
+       --hold-session 2020-01-06_00-00-00 --log "$hold_json_log" --log-format json \
+   || ! run_test_case "Release Session Writes JSON Operation Log" 0 "hold_jlog_rel.log" \
+       --release-session 2020-01-06_00-00-00 --log "$hold_json_log" --log-format json \
+   || ! mkdir "$hold_qbase/2020-01-06_00-00-00/.hold" \
+   || ! run_test_case "Release Failure Writes JSON Operation Log" 1 "hold_jlog_rel_fail.log" \
+       --release-session 2020-01-06_00-00-00 --log "$hold_json_log" --log-format json \
+   || ! rmdir "$hold_qbase/2020-01-06_00-00-00/.hold" \
+   || ! python3 - "$hold_json_log" <<'HOLD_LOG_JSON'
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+assert [(r["mode"], r["action"], r["session"], r["outcome"]) for r in rows] == [
+    ("hold", "hold", "2020-01-06_00-00-00", "success"),
+    ("release", "release", "2020-01-06_00-00-00", "success"),
+    ("release", "release", "2020-01-06_00-00-00", "failed"),
+], rows
+for r in rows:
+    assert r["target"] is None and r["id"] is None and r["path"] is None and r["bytes"] is None, r
+    assert r["timestamp"] and r["ts"] == r["timestamp"], r
+HOLD_LOG_JSON
+then
+  hold_fail "--hold-session / --release-session did not write expected NDJSON operation-log records." \
+    "$TEST_ENV_DIR/hold_jlog_set.log" "$TEST_ENV_DIR/hold_jlog_rel.log" "$TEST_ENV_DIR/hold_jlog_rel_fail.log" "$hold_json_log"
+fi
+echo -e "${GREEN}PASS: --hold-session and --release-session record mode=hold/release in text and NDJSON operation logs.${NC}"
 unset -f hold_make_session hold_fail
 
 # --report --json: emit machine-readable JSON for the saved cleanup report

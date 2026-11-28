@@ -3291,9 +3291,16 @@ canonicalize_physical() {
   read -r -a parts <<< "$target"
   
   local resolved="/"
+  local cannot_descend=false
   local comp
   for comp in "${parts[@]}"; do
-    if [[ -z "$comp" || "$comp" == "." ]]; then
+    if [[ -z "$comp" ]]; then
+      continue
+    fi
+    if [[ "$cannot_descend" == true ]]; then
+      return 1
+    fi
+    if [[ "$comp" == "." ]]; then
       continue
     fi
     if [[ "$comp" == ".." ]]; then
@@ -3302,6 +3309,7 @@ canonicalize_physical() {
         resolved=${resolved%.}
         resolved=${resolved%$'\n'}
         [[ "$resolved" == /* && "$resolved" != *$'\n'* ]] || return 1
+        [[ -d "$resolved" ]] || return 1
       fi
       resolved=$(dirname -- "$resolved") || return 1
     else
@@ -3316,6 +3324,8 @@ canonicalize_physical() {
         resolved=${resolved%.}
         resolved=${resolved%$'\n'}
         [[ "$resolved" == /* && "$resolved" != *$'\n'* ]] || return 1
+        # Stepping past a non-directory or dangling symlink fails in the kernel (ENOTDIR/ENOENT).
+        [[ -d "$resolved" ]] || cannot_descend=true
       else
         resolved="$next"
       fi
@@ -3521,7 +3531,7 @@ log_operation_event() {
   if [[ "${LOG_FORMAT:-text}" != "json" ]]; then
     local text_line="${ev_ts} mode=${ev_mode}"
     case "$ev_mode" in
-      purge)
+      purge|hold|release)
         text_line+=" session='${ev_session}' outcome=${ev_outcome}"
         ;;
       restore)
@@ -4340,12 +4350,17 @@ emit_list_sessions_json() {
 }
 
 # find does not descend a symlinked start point, so a link at the quarantine
-# base hides every session written through it. Refuse before any move or any
-# "no sessions" report. A missing base is not a symlink and stays a normal empty result.
+# base hides every session written through it, and an existing non-directory
+# blocks quarantine. Refuse before any move or any "no sessions" report. A
+# missing base is neither and stays a normal empty result.
 refuse_symlinked_quarantine() {
   local quarantine_base="$1"
   if [[ -L "$quarantine_base" ]]; then
     echo -e "${RED}Error: Refusing symlinked quarantine directory '$quarantine_base'.${NC}" >&2
+    return 1
+  fi
+  if [[ -e "$quarantine_base" && ! -d "$quarantine_base" ]]; then
+    echo -e "${RED}Error: Quarantine path '$quarantine_base' exists and is not a directory.${NC}" >&2
     return 1
   fi
 }
@@ -5286,6 +5301,7 @@ set_session_hold() {
   name=$(basename "$dir")
   if ! session_mtime=$(stat -c %Y "$dir" 2>/dev/null); then
     echo "${RED}Error: Failed to read the age of quarantine session '$dir'.${NC}" >&2
+    log_operation_event --mode "$action" --session "$name" --outcome failed
     exit 1
   fi
 
@@ -5297,9 +5313,11 @@ set_session_hold() {
     # noclobber opens with O_EXCL, so a racing symlink is never followed.
     if ! (umask 077; set -C; : > "$marker") 2>/dev/null; then
       echo "${RED}Error: Failed to create hold marker '$marker'.${NC}" >&2
+      log_operation_event --mode hold --session "$name" --outcome failed
       exit 1
     fi
     reset_session_mtime "$dir" "$session_mtime"
+    log_operation_event --mode hold --session "$name" --outcome success
     echo "${GREEN}Held session $name; purges, --trash-keep-days, --trash-max-size, and --trash-keep-latest retention skip it until --release-session $name.${NC}"
     return 0
   fi
@@ -5310,9 +5328,11 @@ set_session_hold() {
   fi
   if [[ -d "$marker" && ! -L "$marker" ]] || ! rm -f -- "$marker"; then
     echo "${RED}Error: Failed to remove hold marker '$marker'; the session is still held.${NC}" >&2
+    log_operation_event --mode release --session "$name" --outcome failed
     exit 1
   fi
   reset_session_mtime "$dir" "$session_mtime"
+  log_operation_event --mode release --session "$name" --outcome success
   echo "${GREEN}Released session $name; normal purge and retention apply again.${NC}"
 }
 
@@ -9933,10 +9953,15 @@ for i in "${!parsed_names[@]}"; do
       continue
     elif [[ "$process_status" -eq 0 ]]; then
       runtime_blocked_count=$((runtime_blocked_count + 1))
-      runtime_blocked_bytes=$((runtime_blocked_bytes + size))
+      # Only action:trash_expire has an exact reclaimable size; other actions keep part of the directory.
+      runtime_blocked_size="$size"
+      if [[ "${parsed_cmds[$i]:-}" == action:* && "${parsed_cmds[$i]:-}" != "action:trash_expire" ]]; then
+        runtime_blocked_size=0
+      fi
+      runtime_blocked_bytes=$((runtime_blocked_bytes + runtime_blocked_size))
       runtime_note=""
-      if [[ "$size" -gt 0 ]]; then
-        runtime_note="; $(format_bytes "$size") would be reclaimable otherwise"
+      if [[ "$runtime_blocked_size" -gt 0 ]]; then
+        runtime_note="; $(format_bytes "$runtime_blocked_size") would be reclaimable otherwise"
       fi
       status_echo "  [${YELLOW}BLOCKED${NC}] $name: Skip cleanup because process '$running_proc' is active${runtime_note}.${running_pid:+ (pid $running_pid)}"
       result_skipped=$((result_skipped + 1))
