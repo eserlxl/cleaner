@@ -8165,13 +8165,20 @@ for args, extra in (
     assert [x["timestamp"] for x in da["sessions"]] == ["2026-01-02_00-00-00", "2026-01-03_00-00-00"], da
     exp_s2 = int(subprocess.check_output(["du", "-sb", str(s2)], text=True).split()[0])
     exp_s3 = int(subprocess.check_output(["du", "-sb", str(s3)], text=True).split()[0])
+    exp_date_s2 = subprocess.check_output(["stat", "-c", "%y", str(s2)], text=True).split(".", 1)[0]
+    exp_date_s3 = subprocess.check_output(["stat", "-c", "%y", str(s3)], text=True).split(".", 1)[0]
+    r_list = run_p(["--list-sessions", "--json"])
+    assert r_list.returncode == 0 and r_list.stderr == "", r_list
+    list_by_ts = {x["timestamp"]: x for x in json.loads(r_list.stdout)["sessions"]}
     assert da["sessions"][0]["size_bytes"] == exp_s2 and da["sessions"][0]["unrecorded_entry_count"] == 1, da["sessions"][0]
+    assert da["sessions"][0]["date"] == exp_date_s2 and da["sessions"][0]["date"] == list_by_ts["2026-01-02_00-00-00"]["date"] and da["sessions"][0]["date"], da["sessions"][0]
     assert da["sessions"][0]["problem_record_count"] == 0 and da["sessions"][0]["healthy"] is True, da["sessions"][0]
     assert da["sessions"][0]["targets"] == [
         {"type": "full", "path": "/tmp/p_b"},
         {"type": "aged", "path": "/tmp/p_ag"},
     ], da["sessions"][0]
     assert da["sessions"][1]["size_bytes"] == exp_s3 and da["sessions"][1]["unrecorded_entry_count"] == 0, da["sessions"][1]
+    assert da["sessions"][1]["date"] == exp_date_s3 and da["sessions"][1]["date"] == list_by_ts["2026-01-03_00-00-00"]["date"] and da["sessions"][1]["date"], da["sessions"][1]
     assert da["sessions"][1]["problem_record_count"] == 0 and da["sessions"][1]["healthy"] is True, da["sessions"][1]
     assert da["corrupted_count"] == 0, da
     assert da["total_reclaimable_bytes"] == exp_s2 + exp_s3 and da["total_reclaimable_human"], da
@@ -9239,6 +9246,66 @@ try:
         assert r_aeg1.returncode == 0, (amb_label, r_aeg1)
         aeg1_lines = (aeg_one_home / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines()
         assert {"LINUX_CLEANER_MIN_AGE=7", "# LINUX_CLEANER_ACTION_TIMEOUT=1800", "# LINUX_CLEANER_FAIL_FAST=1"} <= set(aeg1_lines), (amb_label, aeg1_lines)
+
+    # 9g. -q/--quiet and --debug scaffold LINUX_CLEANER_QUIET=1 / LINUX_CLEANER_DEBUG=1
+    #     through the same writer and ignore ambient mirrors.
+    qd_home = root / "qd-home"
+    qd_home.mkdir()
+    r_qd = run_env([cleaner_sh, "--init-env", "--quiet", "--debug"], qd_home, xdg=other_xdg)
+    dest_qd = qd_home / ".config/linux-cleaner/env"
+    assert r_qd.returncode == 0, r_qd
+    assert not (other_xdg / "linux-cleaner/env").exists(), "should ignore XDG_CONFIG_HOME with quiet/debug flags"
+    qd_lines = dest_qd.read_text(encoding="utf-8").splitlines()
+    qd_map = {
+        "# LINUX_CLEANER_QUIET=1": "LINUX_CLEANER_QUIET=1",
+        "# LINUX_CLEANER_DEBUG=1": "LINUX_CLEANER_DEBUG=1",
+    }
+    assert all(k in tpl_lines for k in qd_map), "template lost a commented quiet/debug example"
+    assert qd_lines == [qd_map.get(l, l) for l in tpl_lines], qd_lines
+    for key in ("LINUX_CLEANER_QUIET", "LINUX_CLEANER_DEBUG"):
+        assert sum(1 for l in qd_lines if l.lstrip(" \t").startswith(key + "=")) == 1, (key, qd_lines)
+    assert stat.S_IMODE(dest_qd.stat().st_mode) == 0o644, oct(dest_qd.stat().st_mode)
+    for needle in ("Created ", "LINUX_CLEANER_QUIET=1", "LINUX_CLEANER_DEBUG=1", "cleaner --doctor"):
+        assert needle in r_qd.stdout, (needle, r_qd.stdout)
+    r_qd_doc = run_env(
+        [cleaner_sh, "--doctor", "--json", "--config", str(doc_cfg)], qd_home,
+        extra_env={"PATH": f"{doc_bin}:{test_dir}/bin:" + os.environ.get("PATH", "")},
+    )
+    assert r_qd_doc.returncode == 0, r_qd_doc
+    assert json.loads(r_qd_doc.stdout)["daily_timer_plan"]["problems"] == [], r_qd_doc.stdout
+
+    q_short_home = root / "q-short-home"
+    q_short_home.mkdir()
+    r_q_short = run_env([cleaner_sh, "-q", "--init-env"], q_short_home)
+    assert r_q_short.returncode == 0, r_q_short
+    q_short_lines = (q_short_home / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines()
+    assert q_short_lines == [{"# LINUX_CLEANER_QUIET=1": "LINUX_CLEANER_QUIET=1"}.get(l, l) for l in tpl_lines], q_short_lines
+    assert "Created " in r_q_short.stdout and "LINUX_CLEANER_QUIET=1" in r_q_short.stdout, r_q_short.stdout
+
+    qd_min_home = root / "qd-min-home"
+    qd_min_home.mkdir()
+    r_qd_min = run_env([str(copied_cleaner), "--init-env", "--quiet", "--debug"], qd_min_home)
+    assert r_qd_min.returncode == 0, r_qd_min
+    assert (qd_min_home / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines() == [
+        "# staged share template", "LINUX_CLEANER_RISK=safe",
+        "LINUX_CLEANER_QUIET=1", "LINUX_CLEANER_DEBUG=1",
+    ]
+
+    for amb_label, amb_qd in (
+        ("truthy", {"LINUX_CLEANER_QUIET": "1", "LINUX_CLEANER_DEBUG": "1"}),
+        ("yes", {"LINUX_CLEANER_QUIET": "yes", "LINUX_CLEANER_DEBUG": "TRUE"}),
+    ):
+        aqd_home = root / f"ambient-qd-{amb_label}"
+        aqd_home.mkdir()
+        r_aqd = run_env([cleaner_sh, "--init-env"], aqd_home, extra_env=amb_qd)
+        assert r_aqd.returncode == 0, (amb_label, r_aqd)
+        assert (aqd_home / ".config/linux-cleaner/env").read_bytes() == template_bytes, amb_label
+        aqd_one_home = root / f"ambient-qd-one-{amb_label}"
+        aqd_one_home.mkdir()
+        r_aqd1 = run_env([cleaner_sh, "--init-env", "--debug"], aqd_one_home, extra_env=amb_qd)
+        assert r_aqd1.returncode == 0, (amb_label, r_aqd1)
+        aqd1_lines = (aqd_one_home / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines()
+        assert {"LINUX_CLEANER_DEBUG=1", "# LINUX_CLEANER_QUIET=1"} <= set(aqd1_lines), (amb_label, aqd1_lines)
 
     # 10. CLI -c/--config, -e/--exclude, --lock-wait, --skip-if-locked, --log, --log-max-size, and --log-format are refused
     #     with exit 1 and create nothing (instead of being silently dropped), while the same
@@ -10983,9 +11050,9 @@ for mx_s in "${mx_subjects[@]}"; do
   done
   echo "$mx_s$mx_refused" >> "$TEST_ENV_DIR/mx_refused.txt"
 done
-if mx_drift=$(python3 - "$TEST_ENV_DIR/mx_refused.txt" "$SCRIPT_DIR/docs/cli-reference.md" "$SCRIPT_DIR/cleaner.1" "${mx_flags[@]}" << 'MXPY'
+if mx_drift=$(python3 - "$TEST_ENV_DIR/mx_refused.txt" "$SCRIPT_DIR/docs/cli-reference.md" "$SCRIPT_DIR/cleaner.1" "$SCRIPT_DIR/docs/cli-env-json-governance.md" "${mx_flags[@]}" << 'MXPY'
 import re, sys
-refused_file, readme, man, *universe = sys.argv[1:]
+refused_file, readme, man, gov, *universe = sys.argv[1:]
 universe = set(universe)
 init_env_only = {'--env-file', '--config', '--exclude', '--lock-wait', '--skip-if-locked', '--log', '--log-max-size', '--log-format'}
 refused = {}
@@ -10994,6 +11061,20 @@ for line in open(refused_file):
     refused[subj] = set(parts)
 readme_text = open(readme).read()
 man_lines = open(man).read().splitlines()
+gov_bullets = {}
+for line in open(gov).read().splitlines():
+    if not line.startswith('- ') or ' vs ' not in line:
+        continue
+    lhs, rhs = line[2:].split(' vs ', 1)
+    # Strip trailing/inline parenthetical notes listing compatible partners or examples.
+    while True:
+        new_rhs = re.sub(r'\([^()]*\)', '', rhs)
+        if new_rhs == rhs:
+            break
+        rhs = new_rhs
+    rhs_flags = set(re.findall(r'`(--[a-z-]+)`', rhs))
+    for lhs_flag in re.findall(r'`(--[a-z-]+)`', lhs):
+        gov_bullets[lhs_flag] = rhs_flags
 # A mode flag's own list must name every refused mode; it may also name the cleanup
 # filters (each filter documents its own restriction), but never a partner that works.
 modes = {'--restore', '--purge-sessions', '--list-sessions', '--hold-session', '--release-session', '--list-targets',
@@ -11033,11 +11114,15 @@ for subj, want in refused.items():
             break
     if not ok(subj, got, want):
         drift.append(f"cleaner.1 {subj}: documents {sorted(got) if got is not None else 'nothing'}, refuses {sorted(want)}")
+    if subj not in {'--check-health', '--show-matches'}:
+        gov_got = (gov_bullets[subj] & subj_universe) if subj in gov_bullets else None
+        if not ok(subj, gov_got, want):
+            drift.append(f"docs/cli-env-json-governance.md {subj}: documents {sorted(gov_got) if gov_got is not None else 'nothing'}, refuses {sorted(want)}")
 print("\n".join(drift))
 sys.exit(1 if drift else 0)
 MXPY
 ); then
-  echo -e "${GREEN}PASS: docs/cli-reference.md and cleaner.1 list only and all of the refused combinations for ${#mx_subjects[@]} mode flags.${NC}"
+  echo -e "${GREEN}PASS: docs/cli-reference.md, cleaner.1, and docs/cli-env-json-governance.md list only and all of the refused combinations for ${#mx_subjects[@]} mode flags.${NC}"
 else
   echo -e "${RED}FAIL: documented mode-flag exclusions drifted from cleaner.sh:${NC}"
   echo "$mx_drift"
@@ -28634,7 +28719,27 @@ if ! python3 -c 'import json,sys; d=json.loads(sys.argv[1]); s=d["sessions"][0];
   printf '%s\n' "$dang_json"
   exit 1
 fi
-echo -e "${GREEN}PASS: a dangling-symlink payload makes the session unhealthy, matching --restore.${NC}"
+# Also exercise an absent non-symlink full payload (neither payload nor original present)
+# so quarantine_session_problem_count's missing-payload branch is reached past restore_source_conflict.
+setup_mock_env
+miss_q="$MOCK_HOME/.cache/linux-cleaner/quarantine/20260101-000000-2"
+mkdir -p "$miss_q"
+printf 'full|0_missing|%s/missing_orig|false|||\n' "$MOCK_HOME" > "$miss_q/quarantine.meta"
+miss_list_json=$(HOME="$MOCK_HOME" "$CLEANER_SH" --list-sessions --json </dev/null 2>/dev/null) || true
+miss_prev_json=$(HOME="$MOCK_HOME" "$CLEANER_SH" --restore latest --dry-run --json </dev/null 2>/dev/null) || true
+miss_restore_ec=0
+HOME="$MOCK_HOME" "$CLEANER_SH" --restore latest --force </dev/null >/dev/null 2>&1 || miss_restore_ec=$?
+if ! python3 -c 'import json,sys
+d=json.loads(sys.argv[1]); s=d["sessions"][0]
+p=json.loads(sys.argv[2])
+assert s["healthy"] is False and s["problem_record_count"]==1 and d["corrupted_count"]==1, d
+assert p["healthy"] is False and p["problem_record_count"]==1 and [r["status"] for r in p["records"]]==["missing"] and p["counts"]["missing"]==1, p' "$miss_list_json" "$miss_prev_json" \
+   || [[ "$miss_restore_ec" -ne 1 ]]; then
+  echo -e "${RED}FAIL: an absent non-symlink full payload was not counted unhealthy or previewed as missing (restore ec=$miss_restore_ec).${NC}"
+  printf '%s\n%s\n' "$miss_list_json" "$miss_prev_json"
+  exit 1
+fi
+echo -e "${GREEN}PASS: dangling-symlink and absent non-symlink payloads make the session unhealthy, matching --restore.${NC}"
 
 # An aged record's payload is the run's own staging directory; --restore cannot
 # walk it through a symlink, so the health check must not call it healthy.

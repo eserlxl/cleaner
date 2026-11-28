@@ -61,7 +61,7 @@ Options:
   --check-config             Validate the configuration file (supports --json) and exit (no disk analysis).
   --init-config              Copy the active config to your user config path (never overwrites).
   --overlay                  With --init-config: write a minimal include| overlay layered over the active config.
-  --init-env                 Copy the shipped systemd timer env template to ~/.config/linux-cleaner/env (add --trash for 30d quarantine, --risk, --min-reclaim, --max-reclaim, --min-free, --min-interval, --min-age, --action-timeout, --max-duration, --no-sudo, --notify, --fail-fast, --skip-actions, --trash-keep-days, --trash-max-size, --trash-keep-latest to set those keys; never overwrites).
+  --init-env                 Copy the shipped systemd timer env template to ~/.config/linux-cleaner/env (add --trash for 30d quarantine, --risk, --min-reclaim, --max-reclaim, --min-free, --min-interval, --min-age, --action-timeout, --max-duration, --no-sudo, --notify, --fail-fast, --quiet, --debug, --skip-actions, --trash-keep-days, --trash-max-size, --trash-keep-latest to set those keys; never overwrites).
   --doctor                   Check the runtime environment a cleanup depends on (read-only; supports --json) and exit.
   --strict                   With --doctor: exit 1 if any diagnostic warning is present.
   --restore SESSION          Restore files from quarantine session (latest or timestamp); --dry-run previews.
@@ -122,7 +122,9 @@ FORCE=false
 FORCE_CLI=false
 YES_DANGER=false
 QUIET=false
+QUIET_CLI=false
 DEBUG=false
+DEBUG_CLI=false
 SHOW_MATCHES=false
 EXIT_CODE=false
 NOTIFY=false
@@ -720,10 +722,12 @@ while [[ $# -gt 0 ]]; do
       ;;
     -q|--quiet)
       QUIET=true
+      QUIET_CLI=true
       shift
       ;;
     --debug)
       DEBUG=true
+      DEBUG_CLI=true
       shift
       ;;
     --show-matches)
@@ -1181,11 +1185,11 @@ done
 
 # --init-env scaffolds only what its own flags ask for: an inherited LINUX_CLEANER_RISK,
 # _MIN_RECLAIM, _MAX_RECLAIM, _MIN_FREE, _MIN_FREE_PATH, _MIN_INTERVAL, _MIN_AGE,
-# _ACTION_TIMEOUT, _MAX_DURATION, _NO_SUDO, _NOTIFY, _FAIL_FAST, _SKIP_ACTIONS or
-# _TRASH_* mirror neither changes the written file nor fails the scaffold (other
-# cleanup-only mirrors keep the documented mode mutex).
-# (An inherited LINUX_CLEANER_RISK, _NO_SUDO, _NOTIFY, _FAIL_FAST, or _SKIP_ACTIONS
-# needs no reset: init_timer_env reads them only under their *_CLI flags.)
+# _ACTION_TIMEOUT, _MAX_DURATION, _NO_SUDO, _NOTIFY, _FAIL_FAST, _QUIET, _DEBUG,
+# _SKIP_ACTIONS or _TRASH_* mirror neither changes the written file nor fails the
+# scaffold (other cleanup-only mirrors keep the documented mode mutex).
+# (An inherited LINUX_CLEANER_RISK, _NO_SUDO, _NOTIFY, _FAIL_FAST, _QUIET, _DEBUG, or
+# _SKIP_ACTIONS needs no reset: init_timer_env reads them only under their *_CLI flags.)
 if [[ "$INIT_ENV" == true ]]; then
   [[ "$MIN_RECLAIM_CLI" == true ]] || MIN_RECLAIM=""
   [[ "$MAX_RECLAIM_CLI" == true ]] || MAX_RECLAIM=""
@@ -1955,9 +1959,9 @@ init_timer_env() {
   local dest_parent dest_dir dest src="" candidate tmp
   # KEY=value settings requested by --risk, --min-reclaim, --max-reclaim, --min-free,
   # --min-interval, --min-age, --action-timeout, --max-duration, --no-sudo, --notify,
-  # --fail-fast, --skip-actions, --trash-keep-days, --trash-max-size, and
-  # --trash-keep-latest, validated before anything is created; values are plain tokens
-  # (no blanks or quotes) by construction.
+  # --fail-fast, -q/--quiet, --debug, --skip-actions, --trash-keep-days,
+  # --trash-max-size, and --trash-keep-latest, validated before anything is created;
+  # values are plain tokens (no blanks or quotes) by construction.
   local -a set_keys=() set_vals=()
   local risk_int=0 risk_name=""
   if [[ "$RISK_CLI" == true ]]; then
@@ -2039,6 +2043,14 @@ init_timer_env() {
   fi
   if [[ "$FAIL_FAST_CLI" == true ]]; then
     set_keys+=(LINUX_CLEANER_FAIL_FAST)
+    set_vals+=(1)
+  fi
+  if [[ "$QUIET_CLI" == true ]]; then
+    set_keys+=(LINUX_CLEANER_QUIET)
+    set_vals+=(1)
+  fi
+  if [[ "$DEBUG_CLI" == true ]]; then
+    set_keys+=(LINUX_CLEANER_DEBUG)
     set_vals+=(1)
   fi
   if [[ "$SKIP_ACTIONS_CLI" == true ]]; then
@@ -4327,7 +4339,7 @@ _emit_purge_preview_json() {
   local selector="$1" target_cnt="$2"
   shift 2
   local -a sessions=() held_list=() sess_sizes=() sess_unrec=() sess_problems=()
-  local i=0 s ts sb sh ur pr healthy="" corrupted_count=0 total_bytes=0 total_human="" first=true esc=""
+  local i=0 s ts sb sh mdate ur pr healthy="" corrupted_count=0 total_bytes=0 total_human="" first=true esc=""
   while (( i < target_cnt )); do
     sessions+=("$1")
     shift
@@ -4356,11 +4368,12 @@ _emit_purge_preview_json() {
     ts=$(basename "$s")
     sb="${sess_sizes[$i]}"
     sh=$(format_bytes "$sb")
+    mdate=$(stat -c '%y' "$s" 2>/dev/null | cut -d'.' -f1)
     healthy=true
     (( sess_problems[i] == 0 )) || healthy=false
     [[ "$i" -eq 0 ]] || printf ','
-    printf '{"timestamp":"%s","size_bytes":%s,"size_human":"%s","unrecorded_entry_count":%s,"problem_record_count":%s,"healthy":%s,"targets":[' \
-      "$(json_escape "$ts")" "$sb" "$(json_escape "$sh")" "${sess_unrec[$i]}" "${sess_problems[$i]}" "$healthy"
+    printf '{"timestamp":"%s","size_bytes":%s,"size_human":"%s","date":"%s","unrecorded_entry_count":%s,"problem_record_count":%s,"healthy":%s,"targets":[' \
+      "$(json_escape "$ts")" "$sb" "$(json_escape "$sh")" "$(json_escape "${mdate:-}")" "${sess_unrec[$i]}" "${sess_problems[$i]}" "$healthy"
     _emit_session_targets_json "$s/quarantine.meta"
     printf ']}'
   done

@@ -27,6 +27,8 @@ Cross-walk of `README.md`, `docs/cli-reference.md`, `cleaner.sh --help` (`cleane
 
 **Mismatches (prose contradicts help/man):** none. Short flags, surface ownership (`README.md` vs `docs/cli-reference.md` vs `cleaner.sh --help` vs `cleaner.1`), `--only-target` exclusions, all eight `--json` modes and refusals, warning formats, and exit statuses `0`, `1`, `2`, `130`, `143` align across surfaces on `HEAD`.
 
+> **Post-baseline note (2026-11-28, `[Unreleased]`):** `--json` now supports a ninth mode — mutating cleanup runs with `--clean` or `--force` emit the saved run's `--report --json` object on stdout (redirecting all other run output to stderr), while `--interactive`, mutating `--restore`/`--purge-sessions`, `--init-config`, `--overlay`, and `--init-env` remain refused.
+
 ## Historical provenance (v1.3.0)
 
 Initial contract baseline audit markers recorded on 2026-07-15 for `v1.3.0` on `main` (superseded as active status by the `1.9.1` + `[Unreleased]` sections above; retained for historical audit traceability):

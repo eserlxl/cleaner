@@ -313,11 +313,20 @@ when applicable). Case-sensitive; exits 1 without logging enabled or on invalid 
 .TP
 .BR \-q ", " \-\-quiet
 Suppress per-target status lines and the decorative header; errors, total
-savings, and the final summary still print.
+savings, and the final summary still print. With
+.BR \-\-init\-env ,
+writes
+.B LINUX_CLEANER_QUIET=1
+into the created timer env file instead.
 .TP
 .B \-\-debug
 Show per-target FOUND, CLEAN and PROTECTED lines (suppressed by default; overridden by
 .BR \-\-quiet ).
+With
+.BR \-\-init\-env ,
+writes
+.B LINUX_CLEANER_DEBUG=1
+into the created timer env file instead.
 .TP
 .B \-\-show\-matches
 In a text dry run, show per-target status lines and indent eligible paths below
@@ -634,6 +643,7 @@ with
 .BR timestamp ,
 .BR size_bytes ,
 .BR size_human ,
+.BR date ,
 .BR unrecorded_entry_count ,
 .BR problem_record_count ,
 .BR healthy ,
@@ -951,8 +961,10 @@ With
 .BI \-\-max\-duration " " SECONDS ,
 .BR \-\-no\-sudo ,
 .BR \-\-notify ,
-and
 .BR \-\-fail\-fast ,
+.BR \-q / \-\-quiet ,
+and
+.BR \-\-debug ,
 also sets
 .BI LINUX_CLEANER_RISK= LEVEL
 (normalized to safe, medium, or danger),
@@ -965,8 +977,10 @@ also sets
 .BI LINUX_CLEANER_MAX_DURATION= SECONDS ,
 .BR LINUX_CLEANER_NO_SUDO=1 ,
 .BR LINUX_CLEANER_NOTIFY=1 ,
+.BR LINUX_CLEANER_FAIL_FAST=1 ,
+.BR LINUX_CLEANER_QUIET=1 ,
 and
-.B LINUX_CLEANER_FAIL_FAST=1
+.B LINUX_CLEANER_DEBUG=1
 in the same staged file: the one active line for each key is replaced, otherwise
 its first commented example is uncommented, otherwise the line is appended; two
 active lines for a requested key fail closed with exit 1 and nothing is written.
@@ -1013,6 +1027,8 @@ written (caller
 .BR LINUX_CLEANER_NO_SUDO ,
 .BR LINUX_CLEANER_NOTIFY ,
 .BR LINUX_CLEANER_FAIL_FAST ,
+.BR LINUX_CLEANER_QUIET ,
+.BR LINUX_CLEANER_DEBUG ,
 .BR LINUX_CLEANER_SKIP_ACTIONS ,
 .BR LINUX_CLEANER_TRASH_KEEP_DAYS ,
 .BR LINUX_CLEANER_TRASH_MAX_SIZE ,
@@ -2180,6 +2196,7 @@ with
 .BR timestamp ,
 .BR size_bytes ,
 .BR size_human ,
+.BR date ,
 .BR unrecorded_entry_count ,
 .BR problem_record_count ,
 .BR healthy ,
