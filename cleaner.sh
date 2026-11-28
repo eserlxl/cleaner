@@ -4049,7 +4049,7 @@ quarantine_unrecorded_entry_count() {
       break
     fi
     [[ -n "${ref_seen[$entry]+set}" ]] || count=$((count + 1))
-  done < <(print0_with_status find "$session" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! -name .hold -printf '%f\0' 2>/dev/null)
+  done < <(print0_with_status find "$session" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) -printf '%f\0' 2>/dev/null)
   if [[ "$stream_rc" != 0 ]]; then
     echo "Error: Failed to enumerate quarantine entries in '$session'." >&2
     return 1
@@ -4268,7 +4268,7 @@ quarantine_session_problem_count() {
     count=$((count + 1))
   done <<< "$records"
   if (( active == 0 )) && ! cleaner_lock_held_by_other; then
-    if ! payload=$(find "$session" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! -name .hold -print -quit 2>/dev/null) \
+    if ! payload=$(find "$session" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) -print -quit 2>/dev/null) \
        || [[ -n "$payload" ]]; then
       count=$((count + 1))
     fi
@@ -4381,7 +4381,7 @@ _emit_purge_preview_json() {
     ts=$(basename "$s")
     sb="${sess_sizes[$i]}"
     sh=$(format_bytes "$sb")
-    mdate=$(stat -c '%y' "$s" 2>/dev/null | cut -d'.' -f1)
+    mdate=$({ stat -c '%y' "$s" 2>/dev/null || true; } | cut -d'.' -f1)
     healthy=true
     (( sess_problems[i] == 0 )) || healthy=false
     [[ "$i" -eq 0 ]] || printf ','
@@ -4444,7 +4444,7 @@ emit_list_sessions_json() {
     fi
     ts=$(basename "$session")
     size_human=$(format_bytes "$size_bytes")
-    mdate=$(stat -c '%y' "$session" 2>/dev/null | cut -d'.' -f1)
+    mdate=$({ stat -c '%y' "$session" 2>/dev/null || true; } | cut -d'.' -f1)
     held=false
     session_is_held "$session" && held=true
     healthy=true
@@ -4499,7 +4499,7 @@ list_quarantine_sessions() {
   for session in "${sessions[@]}"; do
     ts=$(basename "$session")
     size=$({ du -sh "$session" 2>/dev/null || true; } | awk '{print $1}')
-    mdate=$(stat -c '%y' "$session" 2>/dev/null | cut -d'.' -f1)
+    mdate=$({ stat -c '%y' "$session" 2>/dev/null || true; } | cut -d'.' -f1)
     held=""
     session_is_held "$session" && held="  held"
     problems=$(quarantine_session_problem_count "$session")
@@ -4736,7 +4736,7 @@ purge_quarantine_sessions() {
   for d in "${targets[@]}"; do
     ts=$(basename "$d")
     size=$({ du -sh "$d" 2>/dev/null || true; } | awk '{print $1}')
-    mdate=$(stat -c '%y' "$d" 2>/dev/null | cut -d'.' -f1)
+    mdate=$({ stat -c '%y' "$d" 2>/dev/null || true; } | cut -d'.' -f1)
     problems=$(quarantine_session_problem_count "$d")
     corrupted=""
     (( problems == 0 )) || corrupted="  corrupted"
@@ -5618,7 +5618,7 @@ restore_quarantine() {
   session_name=$(basename "$restore_dir")
   if [[ "$DRY_RUN_EXPLICIT" == true && "$JSON_OUTPUT" != true ]]; then
     local mdate="" held=""
-    mdate=$(stat -c '%y' "$restore_dir" 2>/dev/null | cut -d'.' -f1)
+    mdate=$({ stat -c '%y' "$restore_dir" 2>/dev/null || true; } | cut -d'.' -f1)
     session_is_held "$restore_dir" && held="  held"
     echo "${BOLD}${BLUE}=== Restoring from Quarantine Session: ${session_name}  date=${mdate:-?}${held} ===${NC}"
   elif [[ "$DRY_RUN_EXPLICIT" != true ]]; then
@@ -6376,13 +6376,16 @@ restore_quarantine() {
     
     if [[ "$success" == true && "$type" == aged ]]; then
       local -a checkpoint=()
-      local checkpoint_line checkpoint_rel
+      local checkpoint_line checkpoint_trimmed="" checkpoint_rel
       # Earlier checkpoints replaced the inode still read by the outer loop.
       while IFS= read -r checkpoint_line || [[ -n "$checkpoint_line" ]]; do
-        IFS='|' read -r _ checkpoint_rel _ <<< "$checkpoint_line"
-        trim_to checkpoint_rel "$checkpoint_rel"
-        if [[ "$checkpoint_rel" == "$rel_path" ]]; then
-          checkpoint_line="aged-restored|${checkpoint_line#*|}"
+        trim_to checkpoint_trimmed "$checkpoint_line"
+        if [[ -n "$checkpoint_trimmed" && "$checkpoint_trimmed" != \#* ]]; then
+          IFS='|' read -r _ checkpoint_rel _ <<< "$checkpoint_line"
+          trim_to checkpoint_rel "$checkpoint_rel"
+          if [[ "$checkpoint_rel" == "$rel_path" ]]; then
+            checkpoint_line="aged-restored|${checkpoint_line#*|}"
+          fi
         fi
         checkpoint+=("$checkpoint_line")
       done < "$meta_file"
@@ -6474,7 +6477,7 @@ restore_quarantine() {
   local -a retained=()
   if [[ ( "$overall_success" != true || -n "${RESTORE_ONLY:-}" ) && ${#restored_rels[@]} -gt 0 ]]; then
     local -A restored_seen=()
-    local restored_empty=false line rp r
+    local restored_empty=false line reconcile_trimmed="" rp r
     for r in "${restored_rels[@]}"; do
       if [[ -z "$r" ]]; then
         restored_empty=true
@@ -6483,7 +6486,8 @@ restore_quarantine() {
       fi
     done
     while IFS= read -r line || [[ -n "$line" ]]; do
-      [[ -z "$line" ]] && continue
+      trim_to reconcile_trimmed "$line"
+      [[ -z "$reconcile_trimmed" || "$reconcile_trimmed" == \#* ]] && continue
       IFS='|' read -r _ rp _ <<< "$line"
       trim_to rp "$rp"
       if [[ ( -z "$rp" && "$restored_empty" == true ) || ( -n "$rp" && -n "${restored_seen[$rp]+set}" ) ]]; then

@@ -31407,5 +31407,271 @@ PY
 fi
 echo -e "${GREEN}PASS: --log ~ and existing directory log paths warn once and disable logging without EISDIR spam or beside-HOME rotation.${NC}"
 
+# restore_quarantine metadata writers must skip trimmed blank and #-comment lines:
+# selective --only reconciliation must retire the session once the last real record
+# is restored (and never count comments as targets), and aged checkpoint rewrites
+# must leave # lines untouched verbatim.
+echo -e "\n${BOLD}Test Case: Quarantine Metadata Writers Skip Blank And Comment Lines${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'PY'; then
+import os, subprocess, sys
+from pathlib import Path
+
+cleaner = sys.argv[1]
+work = Path(sys.argv[2]) / "meta_writers_comments"
+home = work / "home"
+qbase = home / ".cache" / "linux-cleaner" / "quarantine"
+qbase.mkdir(parents=True)
+uid, gid = os.getuid(), os.getgid()
+
+base_env = {k: v for k, v in os.environ.items() if not k.startswith(("LINUX_CLEANER_", "XDG_"))}
+base_env.update(HOME=str(home), XDG_STATE_HOME=str(work / "state"), NO_COLOR="1")
+
+def run_cleaner(*args):
+    return subprocess.run(
+        [cleaner, *args],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+# 1. Selective --restore S --only ok with indented comment and whitespace-only lines retires S.
+s1 = qbase / "2026-01-01_00-00-01"
+(s1 / "0_Ok").mkdir(parents=True)
+(s1 / "0_Ok" / "a.txt").write_text("ok\n", encoding="utf-8")
+ok_orig = home / "restore_ok_only"
+(s1 / "quarantine.meta").write_text(
+    f"  # leading comment\n   \t  \nfull|0_Ok|{ok_orig}|false|{uid}|{gid}\n# trailing\n",
+    encoding="utf-8",
+)
+r1 = run_cleaner("--restore", s1.name, "--only", "restore_ok_only")
+assert r1.returncode == 0, r1
+assert not s1.exists(), f"session should be retired, stdout={r1.stdout!r} stderr={r1.stderr!r}"
+assert "kept:" not in r1.stdout, r1.stdout
+assert (ok_orig / "a.txt").read_text(encoding="utf-8") == "ok\n"
+
+# 2. Selective --restore S --only ok with a sibling real record counts only real targets.
+s2 = qbase / "2026-01-01_00-00-02"
+(s2 / "0_Ok").mkdir(parents=True)
+(s2 / "0_Ok" / "b.txt").write_text("b\n", encoding="utf-8")
+(s2 / "1_Keep").mkdir(parents=True)
+(s2 / "1_Keep" / "c.txt").write_text("c\n", encoding="utf-8")
+ok2 = home / "restore_ok_two"
+keep2 = home / "restore_keep_two"
+(s2 / "quarantine.meta").write_text(
+    f"  # comment\n   \nfull|0_Ok|{ok2}|false|{uid}|{gid}\nfull|1_Keep|{keep2}|false|{uid}|{gid}\n",
+    encoding="utf-8",
+)
+r2 = run_cleaner("--restore", s2.name, "--only", "restore_ok_two")
+assert r2.returncode == 0, r2
+assert s2.exists(), r2
+assert "kept: 1 target(s) still quarantined." in r2.stdout, r2.stdout
+assert (s2 / "quarantine.meta").read_text(encoding="utf-8") == f"full|1_Keep|{keep2}|false|{uid}|{gid}\n"
+
+# 3. Aged checkpoint rewrite must leave # lines matching |<rel>| untouched verbatim.
+s3 = qbase / "2026-01-01_00-00-03"
+(s3 / "0_Aged").mkdir(parents=True)
+(s3 / "0_Aged" / "old.txt").write_text("aged\n", encoding="utf-8")
+# Extra unrecorded file prevents session retirement without triggering reconciliation,
+# leaving the checkpointed quarantine.meta on disk for inspection.
+(s3 / "unrecorded.txt").write_text("keep-session\n", encoding="utf-8")
+aged_orig = home / "restore_aged_target"
+(s3 / "quarantine.meta").write_text(
+    f"# note|0_Aged|/x\n  # indent|0_Aged|/y\naged|0_Aged|{aged_orig}|false|{uid}|{gid}\n",
+    encoding="utf-8",
+)
+r3 = run_cleaner("--restore", s3.name)
+assert r3.returncode == 1, r3
+assert "Unrecorded quarantine payload remains" in r3.stderr, r3.stderr
+assert (aged_orig / "old.txt").read_text(encoding="utf-8") == "aged\n"
+meta3 = (s3 / "quarantine.meta").read_text(encoding="utf-8").splitlines()
+assert meta3 == [
+    "# note|0_Aged|/x",
+    "  # indent|0_Aged|/y",
+    f"aged-restored|0_Aged|{aged_orig}|false|{uid}|{gid}",
+], meta3
+PY
+  echo -e "${RED}FAIL: Quarantine Metadata Writers Skip Blank And Comment Lines test failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: Quarantine metadata writers skip blank and comment lines without retaining or rewriting them.${NC}"
+
+# Non-regular .hold entries (directories or symlinks) must count as unrecorded entries
+# and as session problems when no active records exist, matching restore_quarantine.
+echo -e "\n${BOLD}Test Case: Non-Regular Hold Marker Counts As Unrecorded And Corrupted${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'PY'; then
+import json, os, subprocess, sys
+from pathlib import Path
+
+cleaner = sys.argv[1]
+work = Path(sys.argv[2]) / "nonregular_hold"
+home = work / "home"
+qbase = home / ".cache" / "linux-cleaner" / "quarantine"
+qbase.mkdir(parents=True)
+uid, gid = os.getuid(), os.getgid()
+
+base_env = {k: v for k, v in os.environ.items() if not k.startswith(("LINUX_CLEANER_", "XDG_"))}
+base_env.update(HOME=str(home), XDG_STATE_HOME=str(work / "state"), NO_COLOR="1")
+
+def run_json(*args):
+    r = subprocess.run(
+        [cleaner, *args],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert r.returncode == 0, (args, r.returncode, r.stdout, r.stderr)
+    return json.loads(r.stdout)
+
+# 1. Directory .hold alongside a recorded target: unrecorded_entry_count == 1 in restore preview.
+s_dir_rec = qbase / "2026-01-02_00-00-01"
+(s_dir_rec / "0_Item").mkdir(parents=True)
+(s_dir_rec / "0_Item" / "f.txt").write_text("data\n", encoding="utf-8")
+(s_dir_rec / ".hold").mkdir()
+(s_dir_rec / "quarantine.meta").write_text(
+    f"full|0_Item|{home / 'orig1'}|false|{uid}|{gid}\n",
+    encoding="utf-8",
+)
+d1 = run_json("--restore", s_dir_rec.name, "--dry-run", "--json")
+assert d1["unrecorded_entry_count"] == 1, d1
+
+# 2. Directory .hold in a record-less session: unrecorded == 1, problem == 1, healthy == False.
+s_dir_empty = qbase / "2026-01-02_00-00-02"
+s_dir_empty.mkdir(parents=True)
+(s_dir_empty / ".hold").mkdir()
+(s_dir_empty / "quarantine.meta").write_text("", encoding="utf-8")
+d2 = run_json("--restore", s_dir_empty.name, "--dry-run", "--json")
+assert d2["unrecorded_entry_count"] == 1, d2
+assert d2["problem_record_count"] == 1, d2
+assert d2["healthy"] is False, d2
+
+# 3. Symlink .hold (pointing to a regular file) in a record-less session: unrecorded == 1, problem == 1, healthy == False.
+s_link = qbase / "2026-01-02_00-00-03"
+s_link.mkdir(parents=True)
+outside_file = work / "hold_target.txt"
+outside_file.write_text("x\n", encoding="utf-8")
+(s_link / ".hold").symlink_to(outside_file)
+(s_link / "quarantine.meta").write_text("", encoding="utf-8")
+d3 = run_json("--restore", s_link.name, "--dry-run", "--json")
+assert d3["unrecorded_entry_count"] == 1, d3
+assert d3["problem_record_count"] == 1, d3
+assert d3["healthy"] is False, d3
+
+# 4. Control: regular-file .hold stays excluded (unrecorded == 0, problem == 0, healthy == True).
+s_reg = qbase / "2026-01-02_00-00-04"
+s_reg.mkdir(parents=True)
+(s_reg / ".hold").write_text("", encoding="utf-8")
+(s_reg / "quarantine.meta").write_text("", encoding="utf-8")
+d4 = run_json("--restore", s_reg.name, "--dry-run", "--json")
+assert d4["unrecorded_entry_count"] == 0, d4
+assert d4["problem_record_count"] == 0, d4
+assert d4["healthy"] is True, d4
+assert d4["held"] is True, d4
+
+# 5. --list-sessions --json agrees across all four sessions.
+ls_data = run_json("--list-sessions", "--json")
+by_ts = {s["timestamp"]: s for s in ls_data["sessions"]}
+assert by_ts[s_dir_rec.name]["unrecorded_entry_count"] == 1, by_ts[s_dir_rec.name]
+assert by_ts[s_dir_empty.name]["unrecorded_entry_count"] == 1, by_ts[s_dir_empty.name]
+assert by_ts[s_dir_empty.name]["problem_record_count"] == 1, by_ts[s_dir_empty.name]
+assert by_ts[s_dir_empty.name]["healthy"] is False, by_ts[s_dir_empty.name]
+assert by_ts[s_link.name]["unrecorded_entry_count"] == 1, by_ts[s_link.name]
+assert by_ts[s_link.name]["problem_record_count"] == 1, by_ts[s_link.name]
+assert by_ts[s_link.name]["healthy"] is False, by_ts[s_link.name]
+assert by_ts[s_reg.name]["unrecorded_entry_count"] == 0, by_ts[s_reg.name]
+assert by_ts[s_reg.name]["problem_record_count"] == 0, by_ts[s_reg.name]
+assert by_ts[s_reg.name]["healthy"] is True, by_ts[s_reg.name]
+PY
+  echo -e "${RED}FAIL: Non-Regular Hold Marker Counts As Unrecorded And Corrupted test failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: Directory and symlink .hold markers report as unrecorded and corrupted while regular-file .hold stays excluded.${NC}"
+
+# When stat -c fails on a session directory, session mdate pipelines must fall back
+# cleanly under set -euo pipefail instead of aborting silently.
+echo -e "\n${BOLD}Test Case: Session Date Stat Failure Falls Back Cleanly${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'PY'; then
+import json, os, shutil, stat, subprocess, sys
+from pathlib import Path
+
+cleaner = sys.argv[1]
+work = Path(sys.argv[2]) / "stat_mdate_fallback"
+home = work / "home"
+qbase = home / ".cache" / "linux-cleaner" / "quarantine"
+sess = qbase / "2026-01-03_00-00-01"
+(sess / "0_Item").mkdir(parents=True)
+(sess / "0_Item" / "f.txt").write_text("hi\n", encoding="utf-8")
+uid, gid = os.getuid(), os.getgid()
+(sess / "quarantine.meta").write_text(
+    f"full|0_Item|{home / 'orig'}|false|{uid}|{gid}\n",
+    encoding="utf-8",
+)
+
+real_stat = shutil.which("stat")
+assert real_stat, "stat binary not found"
+stub_bin = work / "stub_bin"
+stub_bin.mkdir(parents=True)
+stub_stat = stub_bin / "stat"
+stub_stat.write_text(
+    f"#!/usr/bin/env bash\n"
+    f"for arg in \"$@\"; do\n"
+    f"  [[ \"$arg\" == -c ]] && exit 1\n"
+    f"done\n"
+    f"exec {real_stat!r} \"$@\"\n",
+    encoding="utf-8",
+)
+stub_stat.chmod(0o755)
+
+env = {k: v for k, v in os.environ.items() if not k.startswith(("LINUX_CLEANER_", "XDG_"))}
+env.update(
+    HOME=str(home),
+    XDG_STATE_HOME=str(work / "state"),
+    NO_COLOR="1",
+    PATH=f"{stub_bin}:{os.environ.get('PATH', '')}",
+)
+
+def run_cmd(*args):
+    return subprocess.run(
+        [cleaner, *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+r_restore = run_cmd("--restore", sess.name, "--dry-run")
+assert r_restore.returncode == 0, r_restore
+assert "date=?" in r_restore.stdout, r_restore.stdout
+
+r_list = run_cmd("--list-sessions")
+assert r_list.returncode == 0, r_list
+assert "date=?" in r_list.stdout, r_list.stdout
+
+r_list_json = run_cmd("--list-sessions", "--json")
+assert r_list_json.returncode == 0, r_list_json
+lj = json.loads(r_list_json.stdout)
+assert lj["sessions"][0]["date"] == "", lj
+
+r_purge = run_cmd("--purge-sessions", sess.name, "--dry-run")
+assert r_purge.returncode == 0, r_purge
+assert "date=?" in r_purge.stdout, r_purge.stdout
+
+r_purge_json = run_cmd("--purge-sessions", sess.name, "--dry-run", "--json")
+assert r_purge_json.returncode == 0, r_purge_json
+pj = json.loads(r_purge_json.stdout)
+assert pj["sessions"][0]["date"] == "", pj
+PY
+  echo -e "${RED}FAIL: Session Date Stat Failure Falls Back Cleanly test failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: Session date stat -c failures fall back cleanly to date=? / empty JSON date with exit 0.${NC}"
+
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0
