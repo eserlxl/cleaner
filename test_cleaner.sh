@@ -9307,7 +9307,90 @@ try:
         aqd1_lines = (aqd_one_home / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines()
         assert {"LINUX_CLEANER_DEBUG=1", "# LINUX_CLEANER_QUIET=1"} <= set(aqd1_lines), (amb_label, aqd1_lines)
 
-    # 10. CLI -c/--config, -e/--exclude, --lock-wait, --skip-if-locked, --log, --log-max-size, and --log-format are refused
+    # 9h. --lock-wait and --skip-if-locked scaffold LINUX_CLEANER_LOCK_WAIT /
+    #     LINUX_CLEANER_SKIP_IF_LOCKED=1 through the same writer, validate with
+    #     is_valid_lock_wait, and ignore ambient mirrors.
+    lock_home = root / "lock-home"
+    lock_home.mkdir()
+    r_lock = run_env(
+        [cleaner_sh, "--init-env", "--trash", "--lock-wait", "60", "--skip-if-locked"],
+        lock_home, xdg=other_xdg,
+    )
+    dest_lock = lock_home / ".config/linux-cleaner/env"
+    assert r_lock.returncode == 0, r_lock
+    assert not (other_xdg / "linux-cleaner/env").exists(), "should ignore XDG_CONFIG_HOME with lock flags"
+    lock_lines = dest_lock.read_text(encoding="utf-8").splitlines()
+    lock_map = {
+        "# LINUX_CLEANER_TRASH=1": "LINUX_CLEANER_TRASH=1",
+        "# LINUX_CLEANER_TRASH_KEEP_DAYS=30": "LINUX_CLEANER_TRASH_KEEP_DAYS=30",
+        "# LINUX_CLEANER_LOCK_WAIT=30": "LINUX_CLEANER_LOCK_WAIT=60",
+        "# LINUX_CLEANER_SKIP_IF_LOCKED=1": "LINUX_CLEANER_SKIP_IF_LOCKED=1",
+    }
+    assert all(k in tpl_lines for k in lock_map), "template lost a commented lock example"
+    assert lock_lines == [lock_map.get(l, l) for l in tpl_lines], lock_lines
+    for key in ("LINUX_CLEANER_TRASH", "LINUX_CLEANER_TRASH_KEEP_DAYS", "LINUX_CLEANER_LOCK_WAIT", "LINUX_CLEANER_SKIP_IF_LOCKED"):
+        assert sum(1 for l in lock_lines if l.lstrip(" \t").startswith(key + "=")) == 1, (key, lock_lines)
+    assert stat.S_IMODE(dest_lock.stat().st_mode) == 0o644, oct(dest_lock.stat().st_mode)
+    for needle in ("Created ", "quarantine enabled", "LINUX_CLEANER_LOCK_WAIT=60", "LINUX_CLEANER_SKIP_IF_LOCKED=1", "cleaner --doctor"):
+        assert needle in r_lock.stdout, (needle, r_lock.stdout)
+    r_lock_doc = run_env(
+        [cleaner_sh, "--doctor", "--json", "--config", str(doc_cfg)], lock_home,
+        extra_env={"PATH": f"{doc_bin}:{test_dir}/bin:" + os.environ.get("PATH", "")},
+    )
+    assert r_lock_doc.returncode == 0, r_lock_doc
+    assert json.loads(r_lock_doc.stdout)["daily_timer_plan"]["problems"] == [], r_lock_doc.stdout
+
+    # Leading zeros normalize on --lock-wait, 0 is accepted, and minimal template appends missing keys.
+    lock_min_home = root / "lock-min-home"
+    lock_min_home.mkdir()
+    r_lock_min = run_env(
+        [str(copied_cleaner), "--init-env", "--lock-wait", "0060", "--skip-if-locked"],
+        lock_min_home,
+    )
+    assert r_lock_min.returncode == 0, r_lock_min
+    assert (lock_min_home / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines() == [
+        "# staged share template", "LINUX_CLEANER_RISK=safe",
+        "LINUX_CLEANER_LOCK_WAIT=60", "LINUX_CLEANER_SKIP_IF_LOCKED=1",
+    ]
+    lock_zero_home = root / "lock-zero-home"
+    lock_zero_home.mkdir()
+    r_lock_zero = run_env([str(copied_cleaner), "--init-env", "--lock-wait", "000"], lock_zero_home)
+    assert r_lock_zero.returncode == 0, r_lock_zero
+    assert (lock_zero_home / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines() == [
+        "# staged share template", "LINUX_CLEANER_RISK=safe",
+        "LINUX_CLEANER_LOCK_WAIT=0",
+    ]
+
+    # Invalid, negative, or out-of-range --lock-wait values fail closed before creating .config.
+    bad_lock_home = root / "bad-lock-home"
+    bad_lock_home.mkdir()
+    for label, args in [
+        ("bad lock-wait", ["--init-env", "--lock-wait", "30s"]),
+        ("neg lock-wait", ["--init-env", "--lock-wait", "-1"]),
+        ("overflow lock-wait", ["--init-env", "--lock-wait", "2147483648"]),
+    ]:
+        rbl = run_env([cleaner_sh] + args, bad_lock_home)
+        assert rbl.returncode == 1 and "--lock-wait must be an integer from 0 to 2147483647 seconds" in rbl.stderr, (label, rbl)
+        assert not (bad_lock_home / ".config").exists(), (label, "created .config")
+
+    # Ambient mirrors for LOCK_WAIT and SKIP_IF_LOCKED (valid or invalid) never affect or fail --init-env.
+    for amb_label, amb_lock in (
+        ("valid", {"LINUX_CLEANER_LOCK_WAIT": "45", "LINUX_CLEANER_SKIP_IF_LOCKED": "1"}),
+        ("invalid", {"LINUX_CLEANER_LOCK_WAIT": "bad", "LINUX_CLEANER_SKIP_IF_LOCKED": "yes"}),
+    ):
+        al_home = root / f"ambient-lock-{amb_label}"
+        al_home.mkdir()
+        r_al = run_env([cleaner_sh, "--init-env"], al_home, extra_env=amb_lock)
+        assert r_al.returncode == 0, (amb_label, r_al)
+        assert (al_home / ".config/linux-cleaner/env").read_bytes() == template_bytes, amb_label
+        al_one_home = root / f"ambient-lock-one-{amb_label}"
+        al_one_home.mkdir()
+        r_al1 = run_env([cleaner_sh, "--init-env", "--skip-if-locked"], al_one_home, extra_env=amb_lock)
+        assert r_al1.returncode == 0, (amb_label, r_al1)
+        al1_lines = (al_one_home / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines()
+        assert {"LINUX_CLEANER_SKIP_IF_LOCKED=1", "# LINUX_CLEANER_LOCK_WAIT=30"} <= set(al1_lines), (amb_label, al1_lines)
+
+    # 10. CLI -c/--config, -e/--exclude, --log, --log-max-size, and --log-format are refused
     #     with exit 1 and create nothing (instead of being silently dropped), while the same
     #     values arriving through LINUX_CLEANER_* mirrors do not fail or change the scaffold.
     for drop_label, drop_args in [
@@ -9315,8 +9398,6 @@ try:
         ("--exclude with --trash", ["--init-env", "--trash", "--exclude", "*.keep"]),
         ("-c", ["--init-env", "-c", "/dev/null"]),
         ("--config", ["--init-env", "--config", str(doc_cfg)]),
-        ("--lock-wait", ["--init-env", "--lock-wait", "5"]),
-        ("--skip-if-locked", ["--init-env", "--skip-if-locked"]),
         ("--log bare", ["--init-env", "--log"]),
         ("--log path", ["--init-env", "--log", str(root / "op.log")]),
         ("--log-max-size", ["--init-env", "--log-max-size", "1M"]),
@@ -23812,51 +23893,70 @@ EOF
     exit 1
   fi
 
-  # Safety gates must re-run on the root-resolved path (protected path, '|' refusal, leaf symlink).
+  # Safety gates must re-run on the root-resolved path (protected path, '|' refusal,
+  # leaf symlink, [UNSAFE] HOME/system directory, and .git metadata).
   setup_mock_env
   bl_root2="$OUTSIDE_DIR/priv_blocked_guard"
+  bl_root_home="$OUTSIDE_DIR/priv_blocked_home"
+  bl_root_git="$OUTSIDE_DIR/priv_blocked_git"
   bl_prot="$OUTSIDE_DIR/priv_blocked_prot"
   bl_leaf_canary="$OUTSIDE_DIR/priv_blocked_leaf_canary"
-  mkdir -p "$bl_root2/v1" "$bl_root2/bad|pipe/cache" "$bl_prot/sub" "$bl_leaf_canary"
+  bl_git="$OUTSIDE_DIR/priv_blocked_repo"
+  mkdir -p "$bl_root2/v1" "$bl_root2/bad|pipe/cache" "$bl_root_home" "$bl_root_git" \
+    "$bl_prot/sub" "$bl_leaf_canary" "$bl_git/.git/objects"
   printf 'keep-prot\n' > "$bl_prot/sub/keep.txt"
   printf 'keep-pipe\n' > "$bl_root2/bad|pipe/cache/keep.txt"
   printf 'keep-leaf\n' > "$bl_leaf_canary/keep.txt"
+  printf 'keep-home\n' > "$MOCK_HOME/blocked_home_canary.txt"
+  printf 'keep-git\n' > "$bl_git/.git/objects/keep.txt"
   ln -s "$bl_prot" "$bl_root2/to_prot"
   ln -s "$bl_root2/bad|pipe" "$bl_root2/to_pipe"
   ln -s "$bl_root2/v1" "$bl_root2/current"
   ln -s "$bl_leaf_canary" "$bl_root2/v1/leaf_link"
-  chmod 000 "$bl_root2"
+  ln -s "$(dirname "$MOCK_HOME")" "$bl_root_home/to_home_parent"
+  ln -s "$bl_git/.git" "$bl_root_git/to_git"
+  # Give the HOME and .git rows their own blocked parents so unlocking an earlier
+  # row never makes them resolvable unprivileged, and keep .git/objects unreadable
+  # unprivileged so count_git_tracked does not mask the root-resolved .git branch.
+  chmod 000 "$bl_root2" "$bl_root_home" "$bl_root_git" "$bl_git/.git/objects"
   cat > "$TEST_ENV_DIR/priv_blocked_guard.conf" <<EOF
 protect|$bl_prot
 safe|Blocked Protected|$bl_root2/to_prot/sub|Resolves under protected path|0||
 safe|Blocked Pipe|$bl_root2/to_pipe/cache|Resolves to path containing pipe|0||
 safe|Blocked Leaf Link|$bl_root2/current/leaf_link|Resolves to leaf symlink|0||
+safe|Blocked Home|$bl_root_home/to_home_parent/$(basename "$MOCK_HOME")|Resolves to HOME itself|0||
+safe|Blocked Git Meta|$bl_root_git/to_git/objects|Resolves to .git/objects|0||
 EOF
   bl_marker2="$TEST_ENV_DIR/blocked_guard_unlocked"
   bl_log2="$TEST_ENV_DIR/blocked_guard.sudo"
   : > "$bl_log2"
   cat > "$TEST_ENV_DIR/hook_blocked_guard.sh" <<EOF
 #!/usr/bin/env bash
-if [[ ! -f "$bl_marker2" ]]; then
-  : > "$bl_marker2"
-  chmod 700 "$bl_root2"
-fi
+case "\$*" in
+  *"$bl_root2/"*) : > "$bl_marker2"; chmod 700 "$bl_root2" ;;
+  *"$bl_root_home/"*) : > "$bl_marker2"; chmod 700 "$bl_root_home" ;;
+  *"$bl_root_git/"*) : > "$bl_marker2"; chmod 700 "$bl_root_git" ;;
+esac
 EOF
   chmod +x "$TEST_ENV_DIR/hook_blocked_guard.sh"
   bl_guard_ok=true
   MOCK_SUDO_LOG="$bl_log2" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_blocked_guard.sh" \
     run_test_case "Privileged Blocked Lookup Re-runs Safety Checks" 0 "priv_blocked_guard.log" \
       --config "$TEST_ENV_DIR/priv_blocked_guard.conf" --clean --force || bl_guard_ok=false
-  chmod 700 "$bl_root2" 2>/dev/null || true
+  chmod 700 "$bl_root2" "$bl_root_home" "$bl_root_git" "$bl_git/.git/objects" 2>/dev/null || true
   if [[ "$bl_guard_ok" != true ]] \
      || [[ ! -f "$bl_marker2" ]] \
      || ! grep -qx 'keep-prot' "$bl_prot/sub/keep.txt" \
      || ! grep -qx 'keep-pipe' "$bl_root2/bad|pipe/cache/keep.txt" \
      || ! grep -qx 'keep-leaf' "$bl_leaf_canary/keep.txt" \
+     || ! grep -qx 'keep-home' "$MOCK_HOME/blocked_home_canary.txt" \
+     || ! grep -qx 'keep-git' "$bl_git/.git/objects/keep.txt" \
      || ! grep -qF "resolved path contains '|'" "$TEST_ENV_DIR/priv_blocked_guard.log" \
      || ! grep -qF "Refusing to delete symlink target" "$TEST_ENV_DIR/priv_blocked_guard.log" \
+     || ! grep -qF "[UNSAFE] Blocked Home:" "$TEST_ENV_DIR/priv_blocked_guard.log" \
+     || ! grep -qF "Blocked Git Meta: skipped: '$bl_git/.git/objects' is git repository metadata." "$TEST_ENV_DIR/priv_blocked_guard.log" \
      || grep -qE '^rm ' "$bl_log2"; then
-    echo -e "${RED}FAIL: root-resolved blocked target bypassed protected/pipe/symlink safety checks.${NC}"
+    echo -e "${RED}FAIL: root-resolved blocked target bypassed protected/pipe/symlink/unsafe/git safety checks.${NC}"
     cat "$TEST_ENV_DIR/priv_blocked_guard.log" "$bl_log2" 2>/dev/null || true
     exit 1
   fi

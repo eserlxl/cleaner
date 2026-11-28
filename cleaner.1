@@ -963,8 +963,10 @@ With
 .BR \-\-notify ,
 .BR \-\-fail\-fast ,
 .BR \-q / \-\-quiet ,
-and
 .BR \-\-debug ,
+.BI \-\-lock\-wait " " SECONDS ,
+and
+.BR \-\-skip\-if\-locked ,
 also sets
 .BI LINUX_CLEANER_RISK= LEVEL
 (normalized to safe, medium, or danger),
@@ -979,8 +981,10 @@ also sets
 .BR LINUX_CLEANER_NOTIFY=1 ,
 .BR LINUX_CLEANER_FAIL_FAST=1 ,
 .BR LINUX_CLEANER_QUIET=1 ,
+.BR LINUX_CLEANER_DEBUG=1 ,
+.BI LINUX_CLEANER_LOCK_WAIT= SECONDS ,
 and
-.B LINUX_CLEANER_DEBUG=1
+.B LINUX_CLEANER_SKIP_IF_LOCKED=1
 in the same staged file: the one active line for each key is replaced, otherwise
 its first commented example is uncommented, otherwise the line is appended; two
 active lines for a requested key fail closed with exit 1 and nothing is written.
@@ -1005,8 +1009,6 @@ is added to the file by hand;
 .BR \-\-env\-file ,
 .BR \-c / \-\-config ,
 .BR \-e / \-\-exclude ,
-.BR \-\-lock\-wait ,
-.BR \-\-skip\-if\-locked ,
 .BR \-\-log ,
 .BR \-\-log\-max\-size ,
 and
@@ -1030,6 +1032,8 @@ written (caller
 .BR LINUX_CLEANER_QUIET ,
 .BR LINUX_CLEANER_DEBUG ,
 .BR LINUX_CLEANER_SKIP_ACTIONS ,
+.BR LINUX_CLEANER_LOCK_WAIT ,
+.BR LINUX_CLEANER_SKIP_IF_LOCKED ,
 .BR LINUX_CLEANER_TRASH_KEEP_DAYS ,
 .BR LINUX_CLEANER_TRASH_MAX_SIZE ,
 and
@@ -1061,8 +1065,6 @@ Cannot be combined with
 .BR \-\-exclude\-target\-exact ,
 .BR \-\-only\-path ,
 .BR \-\-exclude\-path ,
-.BR \-\-lock\-wait ,
-.BR \-\-skip\-if\-locked ,
 .BR \-\-min\-free\-path ,
 .BR \-\-log ,
 .BR \-\-log\-max\-size ,
@@ -1617,11 +1619,13 @@ Wait up to a literal decimal 0..2147483647 seconds for the existing mutation loc
 and allows missing flock. Positive waits require flock and exit 1 on acquisition
 failure before target, session, report or log effects; lock-file opening may occur.
 Valid values are ignored by dry-run, inventories, report, check-config, init-config
-and doctor; the CLI flag is refused with
+and doctor. With
 .BR \-\-init\-env ,
-where only an inherited valid
+writes
+.BI LINUX_CLEANER_LOCK_WAIT= SECONDS
+into the created timer env file instead (inherited
 .B LINUX_CLEANER_LOCK_WAIT
-is ignored.
+is ignored there).
 Last CLI value overrides inherited input. Missing/empty CLI and invalid effective
 values fail before initialization or state creation. No retry loop is used.
 .TP
@@ -1645,8 +1649,13 @@ keeps aging the previous report and still fails once contention outlasts its
 window. A run that finds the lock free is unchanged. Dry-run previews, read-only
 modes, and runs without
 .BR flock (1)
-take no lock and ignore it. Refused with
-.BR \-\-init\-env .
+take no lock and ignore it. With
+.BR \-\-init\-env ,
+writes
+.B LINUX_CLEANER_SKIP_IF_LOCKED=1
+into the created timer env file instead (inherited
+.B LINUX_CLEANER_SKIP_IF_LOCKED
+is ignored there).
 Also set by a truthy
 .BR LINUX_CLEANER_SKIP_IF_LOCKED .
 .TP
@@ -2586,7 +2595,9 @@ means no exclusion. CLI flags override this variable.
 Literal decimal 0..2147483647 seconds for
 .BR \-\-lock\-wait .
 Unset/empty means zero; leading zeros are normalized. Last CLI overrides even
-malformed inherited input. Valid settings do not lock nonlocking modes.
+malformed inherited input. Valid settings do not lock nonlocking modes, and
+.B \-\-init\-env
+ignores inherited values.
 .TP
 .B LINUX_CLEANER_SKIP_IF_LOCKED
 When set to

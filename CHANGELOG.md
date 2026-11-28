@@ -17,6 +17,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ### Added
 
+- `--init-env` now also accepts `--lock-wait SECONDS` and `--skip-if-locked` (validated with `is_valid_lock_wait` while ignoring inherited `LINUX_CLEANER_LOCK_WAIT` and `LINUX_CLEANER_SKIP_IF_LOCKED` mirrors) and stages `LINUX_CLEANER_LOCK_WAIT` and `LINUX_CLEANER_SKIP_IF_LOCKED=1` in `$HOME/.config/linux-cleaner/env` alongside the sibling timer flags.
 - `--init-env` now also accepts `-q`/`--quiet` and `--debug` (ignoring inherited `LINUX_CLEANER_QUIET` and `LINUX_CLEANER_DEBUG` mirrors) and stages `LINUX_CLEANER_QUIET=1` and `LINUX_CLEANER_DEBUG=1` in `$HOME/.config/linux-cleaner/env` alongside the sibling boolean gates.
 - `--purge-sessions SELECTOR --dry-run --json` session objects now include the `"date"` field (`stat -c '%y'` truncated to seconds), matching `--list-sessions --json`.
 - `--init-env` now also accepts `--min-age DAYS`, `--action-timeout SECONDS`, and `--fail-fast` (validated identically to run time while ignoring inherited `LINUX_CLEANER_MIN_AGE`, `LINUX_CLEANER_ACTION_TIMEOUT`, and `LINUX_CLEANER_FAIL_FAST` mirrors) and stages `LINUX_CLEANER_MIN_AGE`, `LINUX_CLEANER_ACTION_TIMEOUT`, and `LINUX_CLEANER_FAIL_FAST=1` in `$HOME/.config/linux-cleaner/env` alongside the sibling unattended gates.

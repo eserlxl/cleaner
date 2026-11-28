@@ -61,7 +61,7 @@ Options:
   --check-config             Validate the configuration file (supports --json) and exit (no disk analysis).
   --init-config              Copy the active config to your user config path (never overwrites).
   --overlay                  With --init-config: write a minimal include| overlay layered over the active config.
-  --init-env                 Copy the shipped systemd timer env template to ~/.config/linux-cleaner/env (add --trash for 30d quarantine, --risk, --min-reclaim, --max-reclaim, --min-free, --min-interval, --min-age, --action-timeout, --max-duration, --no-sudo, --notify, --fail-fast, --quiet, --debug, --skip-actions, --trash-keep-days, --trash-max-size, --trash-keep-latest to set those keys; never overwrites).
+  --init-env                 Copy the shipped systemd timer env template to ~/.config/linux-cleaner/env (add --trash for 30d quarantine, --risk, --min-reclaim, --max-reclaim, --min-free, --min-interval, --min-age, --action-timeout, --max-duration, --no-sudo, --notify, --fail-fast, --quiet, --debug, --skip-actions, --lock-wait, --skip-if-locked, --trash-keep-days, --trash-max-size, --trash-keep-latest to set those keys; never overwrites).
   --doctor                   Check the runtime environment a cleanup depends on (read-only; supports --json) and exit.
   --strict                   With --doctor: exit 1 if any diagnostic warning is present.
   --restore SESSION          Restore files from quarantine session (latest or timestamp); --dry-run previews.
@@ -1186,11 +1186,14 @@ done
 # --init-env scaffolds only what its own flags ask for: an inherited LINUX_CLEANER_RISK,
 # _MIN_RECLAIM, _MAX_RECLAIM, _MIN_FREE, _MIN_FREE_PATH, _MIN_INTERVAL, _MIN_AGE,
 # _ACTION_TIMEOUT, _MAX_DURATION, _NO_SUDO, _NOTIFY, _FAIL_FAST, _QUIET, _DEBUG,
-# _SKIP_ACTIONS or _TRASH_* mirror neither changes the written file nor fails the
-# scaffold (other cleanup-only mirrors keep the documented mode mutex).
-# (An inherited LINUX_CLEANER_RISK, _NO_SUDO, _NOTIFY, _FAIL_FAST, _QUIET, _DEBUG, or
-# _SKIP_ACTIONS needs no reset: init_timer_env reads them only under their *_CLI flags.)
+# _SKIP_ACTIONS, _LOCK_WAIT, _SKIP_IF_LOCKED, or _TRASH_* mirror neither changes the
+# written file nor fails the scaffold (other cleanup-only mirrors keep the documented
+# mode mutex).
+# (An inherited LINUX_CLEANER_RISK, _NO_SUDO, _NOTIFY, _FAIL_FAST, _QUIET, _DEBUG,
+# _SKIP_ACTIONS, or _SKIP_IF_LOCKED needs no reset: init_timer_env reads them only
+# under their *_CLI flags.)
 if [[ "$INIT_ENV" == true ]]; then
+  [[ "$LOCK_WAIT_CLI" == true ]] || LOCK_WAIT="0"
   [[ "$MIN_RECLAIM_CLI" == true ]] || MIN_RECLAIM=""
   [[ "$MAX_RECLAIM_CLI" == true ]] || MAX_RECLAIM=""
   [[ "$MIN_FREE_CLI" == true ]] || MIN_FREE=""
@@ -1671,8 +1674,8 @@ fi
 
 # --init-env scaffolds only its supported timer keys; options it does not write to the
 # env file would otherwise be silently dropped.
-if [[ "$INIT_ENV" == true && ( "$CONFIG_CLI" == true || "$EXCLUDE_CLI" == true || "$LOCK_WAIT_CLI" == true || "$SKIP_IF_LOCKED_CLI" == true || "$LOG_CLI" == true || "$LOG_MAX_SIZE_CLI" == true || "$LOG_FORMAT_CLI" == true ) ]]; then
-  echo -e "${RED}Error: -c/--config, -e/--exclude, --lock-wait, --skip-if-locked, --log, --log-max-size, and --log-format cannot be combined with --init-env; set their LINUX_CLEANER_* keys by hand in the env file.${NC}" >&2
+if [[ "$INIT_ENV" == true && ( "$CONFIG_CLI" == true || "$EXCLUDE_CLI" == true || "$LOG_CLI" == true || "$LOG_MAX_SIZE_CLI" == true || "$LOG_FORMAT_CLI" == true ) ]]; then
+  echo -e "${RED}Error: -c/--config, -e/--exclude, --log, --log-max-size, and --log-format cannot be combined with --init-env; set their LINUX_CLEANER_* keys by hand in the env file.${NC}" >&2
   exit 1
 fi
 
@@ -1959,9 +1962,9 @@ init_timer_env() {
   local dest_parent dest_dir dest src="" candidate tmp
   # KEY=value settings requested by --risk, --min-reclaim, --max-reclaim, --min-free,
   # --min-interval, --min-age, --action-timeout, --max-duration, --no-sudo, --notify,
-  # --fail-fast, -q/--quiet, --debug, --skip-actions, --trash-keep-days,
-  # --trash-max-size, and --trash-keep-latest, validated before anything is created;
-  # values are plain tokens (no blanks or quotes) by construction.
+  # --fail-fast, -q/--quiet, --debug, --skip-actions, --lock-wait, --skip-if-locked,
+  # --trash-keep-days, --trash-max-size, and --trash-keep-latest, validated before
+  # anything is created; values are plain tokens (no blanks or quotes) by construction.
   local -a set_keys=() set_vals=()
   local risk_int=0 risk_name=""
   if [[ "$RISK_CLI" == true ]]; then
@@ -2055,6 +2058,18 @@ init_timer_env() {
   fi
   if [[ "$SKIP_ACTIONS_CLI" == true ]]; then
     set_keys+=(LINUX_CLEANER_SKIP_ACTIONS)
+    set_vals+=(1)
+  fi
+  if [[ "$LOCK_WAIT_CLI" == true ]]; then
+    if ! is_valid_lock_wait "$LOCK_WAIT"; then
+      echo -e "${RED}Error: --lock-wait must be an integer from 0 to 2147483647 seconds.${NC}" >&2
+      return 1
+    fi
+    set_keys+=(LINUX_CLEANER_LOCK_WAIT)
+    set_vals+=("$LOCK_WAIT")
+  fi
+  if [[ "$SKIP_IF_LOCKED_CLI" == true ]]; then
+    set_keys+=(LINUX_CLEANER_SKIP_IF_LOCKED)
     set_vals+=(1)
   fi
   # The global option checks already refused malformed retention values; these re-checks
