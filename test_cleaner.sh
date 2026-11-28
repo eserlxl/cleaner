@@ -7778,8 +7778,15 @@ with lock.open("r+") as fh:
 
 assert snap_quarantine() == before_q, "restore JSON preview under flock modified quarantine state or mtime"
 
-# Clean session text preview prints no unrecorded warning; unrecorded payload entries are
-# exposed in both JSON (unrecorded_entry_count) and text mode before the closing note.
+# Clean session text preview prints date=<mtime> and held in the header and no unrecorded warning;
+# unrecorded payload entries are exposed in both JSON (unrecorded_entry_count) and text mode before the closing note.
+def strip_ansi(s):
+    import re
+    return re.sub(r"\x1b\[[0-9;]*m", "", s)
+
+def fmt_mdate(p):
+    return subprocess.check_output(["stat", "-c", "%y", str(p)], text=True).split(".")[0]
+
 res_txt_clean = subprocess.run(
     ["bash", cleaner, "--restore", "latest", "--dry-run"],
     env=env, capture_output=True, text=True, timeout=20,
@@ -7787,6 +7794,7 @@ res_txt_clean = subprocess.run(
 assert res_txt_clean.returncode == 0, res_txt_clean
 assert "unrecorded" not in res_txt_clean.stdout.lower(), res_txt_clean.stdout
 txt_clean_lines = res_txt_clean.stdout.splitlines()
+assert strip_ansi(txt_clean_lines[0]) == f"=== Restoring from Quarantine Session: 2026-01-01_00-00-00  date={fmt_mdate(sess)}  held ===", txt_clean_lines[0]
 assert any("Warning: 3 problem record(s) in this session" in l for l in txt_clean_lines), txt_clean_lines
 assert txt_clean_lines[-1] == "Dry-run: nothing restored.", txt_clean_lines
 
@@ -7839,8 +7847,10 @@ res_ok_txt = subprocess.run(
     env=env, capture_output=True, text=True, timeout=20,
 )
 assert res_ok_txt.returncode == 0 and res_ok_txt.stderr == "", res_ok_txt
+ok_txt_lines = res_ok_txt.stdout.splitlines()
+assert strip_ansi(ok_txt_lines[0]) == f"=== Restoring from Quarantine Session: 2026-01-02_00-00-00  date={fmt_mdate(sess_ok)} ===", ok_txt_lines[0]
 assert "problem record" not in res_ok_txt.stdout.lower() and "corrupted" not in res_ok_txt.stdout.lower(), res_ok_txt.stdout
-assert res_ok_txt.stdout.splitlines()[-1] == "Dry-run: nothing restored.", res_ok_txt.stdout
+assert ok_txt_lines[-1] == "Dry-run: nothing restored.", res_ok_txt.stdout
 print("PASS: Restore Dry Run JSON Preview handles all statuses, holds, selectors, unrecorded entries, health audit, and mutating rejections", flush=True)
 RESTORE_DRY_JSON_PY
   echo -e "${RED}FAIL: Restore Dry Run JSON Preview failed.${NC}"
@@ -26688,11 +26698,20 @@ with tempfile.TemporaryDirectory() as td:
     # 3c. LINUX_CLEANER_LOG is validated with the same expansion, canonicalization, and HOME confinement as log_operation.
     outside_link = root / "outside-log-link"
     outside_link.symlink_to("/tmp/outside-cleaner.log")
+    existing_log_dir = root / "existing-log-dir"
+    existing_log_dir.mkdir()
+    existing_dir_link = root / "existing-dir-link"
+    existing_dir_link.symlink_to(existing_log_dir)
     for bad_log in (
         "/var/log/cleaner.log",
         "$HOME/absent/../ops.log",
         str(outside_link),
         "../outside.log",
+        "~",
+        "$HOME",
+        ".",
+        str(existing_log_dir),
+        str(existing_dir_link),
     ):
         env_path.write_text(f"LINUX_CLEANER_LOG={bad_log}\n", encoding="utf-8")
         r_blog_txt = run_doc("--strict")
@@ -31191,6 +31210,202 @@ PY
   exit 1
 fi
 echo -e "${GREEN}PASS: cleaner_lock_held_by_other ignores symlinked cleaner.lock and symlinked cache directories.${NC}"
+
+# A non-blank quarantine.meta record whose TYPE field is empty must count as an
+# unknown-type problem record instead of being skipped as blank.
+echo -e "\n${BOLD}Test Case: Empty-TYPE Quarantine Metadata Record Is Corrupted And Preserved${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$MOCK_HOME" <<'PY'; then
+import json, os, shutil, subprocess, sys
+from pathlib import Path
+
+cleaner = sys.argv[1]
+home = Path(sys.argv[2])
+base_env = {k: v for k, v in os.environ.items() if not k.startswith(("LINUX_CLEANER_", "XDG_"))}
+base_env.update(HOME=str(home), NO_COLOR="1")
+
+cfg_dir = home / ".config" / "linux-cleaner"
+cfg_dir.mkdir(parents=True, exist_ok=True)
+cfg = cfg_dir / "cleaner.conf"
+dummy = home / "dummy_empty_type"
+dummy.mkdir(exist_ok=True)
+cfg.write_text(f"safe|Dummy|{dummy}|dummy desc|0||\n", encoding="utf-8")
+
+q_base = home / ".cache" / "linux-cleaner" / "quarantine"
+uid, gid = os.getuid(), os.getgid()
+
+def run(*args):
+    return subprocess.run([cleaner, *args], env=base_env, capture_output=True, text=True, check=False, timeout=30)
+
+# Case 1: Empty-TYPE record WITH payload present plus blank and comment lines.
+s1 = q_base / "2026-03-01_00-00-00"
+s1.mkdir(parents=True)
+(s1 / "0_Lost").write_text("precious\n", encoding="utf-8")
+lost_dest = home / "lost"
+(s1 / "quarantine.meta").write_text(
+    f"\n   # comment line\n|0_Lost|{lost_dest}|false|{uid}|{gid}\n",
+    encoding="utf-8",
+)
+
+r_lj = run("--list-sessions", "--json")
+assert r_lj.returncode == 0 and r_lj.stderr == "", r_lj
+lj = json.loads(r_lj.stdout)
+assert lj["corrupted_count"] == 1 and len(lj["sessions"]) == 1, lj
+sec = lj["sessions"][0]
+assert sec["problem_record_count"] == 1 and sec["healthy"] is False, sec
+assert sec["unrecorded_entry_count"] == 0, sec
+assert sec["targets"] == [{"type": "", "path": str(lost_dest)}], sec
+
+r_lh = run("--list-sessions")
+assert r_lh.returncode == 0 and r_lh.stderr == "", r_lh
+assert "  corrupted" in r_lh.stdout and str(lost_dest) in r_lh.stdout, r_lh.stdout
+assert "Unrecorded entries:" not in r_lh.stdout, r_lh.stdout
+
+r_pj = run("--purge-sessions", "all", "--dry-run", "--json")
+assert r_pj.returncode == 0 and r_pj.stderr == "", r_pj
+pj = json.loads(r_pj.stdout)
+assert pj["corrupted_count"] == 1 and pj["sessions"][0]["problem_record_count"] == 1 and pj["sessions"][0]["healthy"] is False, pj
+assert pj["sessions"][0]["targets"] == [{"type": "", "path": str(lost_dest)}], pj
+
+r_rj = run("--restore", s1.name, "--dry-run", "--json")
+assert r_rj.returncode == 0 and r_rj.stderr == "", r_rj
+rj = json.loads(r_rj.stdout)
+assert rj["problem_record_count"] == 1 and rj["healthy"] is False and rj["unrecorded_entry_count"] == 0, rj
+assert rj["counts"]["unknown_type"] == 1, rj
+assert rj["records"] == [{
+    "type": "",
+    "original_path": str(lost_dest),
+    "relative_path": "0_Lost",
+    "use_sudo": False,
+    "status": "unknown_type",
+}], rj
+
+r_doc = run("--doctor", "--strict", "--json", "--config", str(cfg))
+assert r_doc.returncode == 1, r_doc
+dj = json.loads(r_doc.stdout)
+assert dj["quarantine"]["corrupted_count"] == 1, dj["quarantine"]
+
+r_res = run("--restore", s1.name, "--force")
+assert r_res.returncode == 1, r_res
+assert "Unknown restore type" in r_res.stderr, r_res
+assert "Restoration complete!" not in r_res.stdout, r_res
+assert s1.is_dir() and (s1 / "0_Lost").is_file() and (s1 / "quarantine.meta").is_file(), "restore deleted session"
+
+# Case 2: Empty-TYPE record WITHOUT payload on disk (previously deleted by --restore with exit 0).
+shutil.rmtree(s1)
+s2 = q_base / "2026-03-02_00-00-00"
+s2.mkdir(parents=True)
+lost_missing = home / "lost_missing"
+(s2 / "quarantine.meta").write_text(f"|0_Lost|{lost_missing}|false|{uid}|{gid}\n", encoding="utf-8")
+
+r_lj2 = run("--list-sessions", "--json")
+assert r_lj2.returncode == 0, r_lj2
+lj2 = json.loads(r_lj2.stdout)
+assert lj2["corrupted_count"] == 1 and lj2["sessions"][0]["problem_record_count"] == 1 and lj2["sessions"][0]["healthy"] is False, lj2
+
+r_doc2 = run("--doctor", "--strict", "--json", "--config", str(cfg))
+assert r_doc2.returncode == 1, r_doc2
+assert json.loads(r_doc2.stdout)["quarantine"]["corrupted_count"] == 1, r_doc2.stdout
+
+r_res2 = run("--restore", s2.name, "--force")
+assert r_res2.returncode == 1, r_res2
+assert "Restoration complete!" not in r_res2.stdout, r_res2
+assert s2.is_dir() and (s2 / "quarantine.meta").is_file(), "restore deleted session with empty-TYPE record"
+
+# Control: blank and comment lines alongside a healthy record remain healthy.
+shutil.rmtree(s2)
+s3 = q_base / "2026-03-03_00-00-00"
+s3.mkdir(parents=True)
+(s3 / "0_Ok").write_text("ok\n", encoding="utf-8")
+(s3 / "quarantine.meta").write_text(
+    f"\n  # comment only\nfull|0_Ok|{home / 'ok_dest'}|false|{uid}|{gid}\n",
+    encoding="utf-8",
+)
+r_lj3 = run("--list-sessions", "--json")
+assert r_lj3.returncode == 0, r_lj3
+lj3 = json.loads(r_lj3.stdout)
+assert lj3["corrupted_count"] == 0 and lj3["sessions"][0]["problem_record_count"] == 0 and lj3["sessions"][0]["healthy"] is True, lj3
+r_doc3 = run("--doctor", "--strict", "--json", "--config", str(cfg))
+assert r_doc3.returncode == 0, r_doc3
+PY
+  echo -e "${RED}FAIL: Empty-TYPE Quarantine Metadata Record test failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: Empty-TYPE quarantine.meta records count as corrupted and fail restore while preserving the session.${NC}"
+
+# log_operation must require the resolved log path strictly under HOME and not an existing
+# directory, warning once and disabling logging without rotating beside HOME or spamming EISDIR.
+echo -e "\n${BOLD}Test Case: Log Path Refuses HOME And Existing Directories${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'PY'; then
+import os, subprocess, sys
+from pathlib import Path
+
+cleaner = sys.argv[1]
+work = Path(sys.argv[2]) / "log_dir_guard"
+home = work / "home"
+home.mkdir(parents=True)
+
+def prep_targets():
+    for name in ("t1", "t2"):
+        d = home / ".cache" / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "f.txt").write_text("payload\n", encoding="utf-8")
+
+cfg = work / "cleaner.conf"
+cfg.write_text(
+    "safe|Target One|$HOME/.cache/t1|first target|0||\n"
+    "safe|Target Two|$HOME/.cache/t2|second target|0||\n",
+    encoding="utf-8",
+)
+existing_dir = home / "logs_dir"
+existing_dir.mkdir()
+dir_link = home / "logs_dir_link"
+dir_link.symlink_to(existing_dir)
+
+base_env = {k: v for k, v in os.environ.items() if not k.startswith(("LINUX_CLEANER_", "XDG_"))}
+base_env.update(HOME=str(home), XDG_STATE_HOME=str(work / "state"), NO_COLOR="1")
+
+def run_clean(log_arg, extra_args=()):
+    prep_targets()
+    return subprocess.run(
+        [cleaner, "--config", str(cfg), "--clean", "--force", "--log", log_arg, *extra_args],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+# 1. --log ~ (and --log "$HOME") with --log-max-size 1: warn once, disable logging, never rotate beside HOME.
+for arg in ("~", str(home)):
+    r = run_clean(arg, ("--log-max-size", "1"))
+    assert r.returncode == 0, (arg, r)
+    assert r.stderr.count("logging disabled.") == 1, (arg, r.stderr)
+    assert "Refusing to write log outside $HOME" in r.stderr, (arg, r.stderr)
+    assert "could not write to log" not in r.stderr, (arg, r.stderr)
+    assert not (work / "home.1").exists(), (arg, "rotation created sibling beside HOME")
+
+# 2. --log on an existing directory (and symlink to existing directory) under HOME: warn once, disable logging.
+for arg in (str(existing_dir), str(dir_link)):
+    r = run_clean(arg)
+    assert r.returncode == 0, (arg, r)
+    assert r.stderr.count("logging disabled.") == 1, (arg, r.stderr)
+    assert "Refusing to write log to directory" in r.stderr, (arg, r.stderr)
+    assert "could not write to log" not in r.stderr, (arg, r.stderr)
+
+# 3. Control: valid log path under HOME logs both cleaned targets without warnings.
+valid_log = home / ".cache" / "linux-cleaner" / "ops.log"
+r_ok = run_clean(str(valid_log))
+assert r_ok.returncode == 0, r_ok
+assert "logging disabled." not in r_ok.stderr and "could not write to log" not in r_ok.stderr, r_ok.stderr
+log_txt = valid_log.read_text(encoding="utf-8")
+assert "target='Target One'" in log_txt and "target='Target Two'" in log_txt, log_txt
+PY
+  echo -e "${RED}FAIL: Log Path Refuses HOME And Existing Directories test failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --log ~ and existing directory log paths warn once and disable logging without EISDIR spam or beside-HOME rotation.${NC}"
 
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0

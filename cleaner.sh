@@ -3556,8 +3556,13 @@ log_operation() {
     LOG_ENABLED=false
     return 0
   fi
-  if [[ "$resolved_target" != "$resolved_home" && "$resolved_target" != "$resolved_home"/* ]]; then
+  if [[ "$resolved_target" == "$resolved_home" || "$resolved_target" != "${resolved_home%/}"/* ]]; then
     echo -e "  [${YELLOW:-}LOG${NC:-}] Refusing to write log outside \$HOME ('$target'); logging disabled." >&2
+    LOG_ENABLED=false
+    return 0
+  fi
+  if [[ -d "$resolved_target" ]]; then
+    echo -e "  [${YELLOW:-}LOG${NC:-}] Refusing to write log to directory '$target'; logging disabled." >&2
     LOG_ENABLED=false
     return 0
   fi
@@ -3576,7 +3581,7 @@ log_operation() {
         if [[ -L "$rotated" || -d "$rotated" ]]; then
           echo -e "  [${YELLOW:-}LOG${NC:-}] Warning: refusing to rotate log to unsafe backup path '$rotated'." >&2
         elif ! resolved_rotated=$(canonicalize_physical "$rotated") || \
-             { [[ "$resolved_rotated" != "$resolved_home" && "$resolved_rotated" != "$resolved_home"/* ]]; }; then
+             [[ "$resolved_rotated" == "$resolved_home" || "$resolved_rotated" != "${resolved_home%/}"/* ]]; then
           echo -e "  [${YELLOW:-}LOG${NC:-}] Warning: refusing to rotate log outside \$HOME ('$rotated')." >&2
         elif ! mv -f -- "$resolved_target" "$rotated" 2>/dev/null; then
           echo -e "  [${YELLOW:-}LOG${NC:-}] Warning: could not rotate log '$target' to '$rotated'." >&2
@@ -4019,7 +4024,7 @@ session_is_held() {
 
 # Count immediate entries not referenced by active metadata; no integrity claim.
 quarantine_unrecorded_entry_count() {
-  local session="$1" meta="$1/quarantine.meta" records="" entry mtype rel top_rel count=0
+  local session="$1" meta="$1/quarantine.meta" records="" entry meta_line trimmed_line="" rel top_rel count=0
   local -A ref_seen=()
   if [[ ! -L "$meta" && -f "$meta" ]]; then
     if [[ ! -r "$meta" ]] || ! records=$(cat -- "$meta" 2>/dev/null && printf '.'); then
@@ -4028,10 +4033,12 @@ quarantine_unrecorded_entry_count() {
     fi
     records=${records%.}
   fi
-  while IFS='|' read -r mtype rel _ || [[ -n "$mtype" ]]; do
-    trim_to mtype "$mtype"
-    [[ -z "$mtype" || "$mtype" == \#* ]] && continue
-    trim_to rel "$rel"
+  while IFS= read -r meta_line || [[ -n "$meta_line" ]]; do
+    # Decide blank/comment on the whole line so an empty TYPE record still counts as recorded.
+    trim_to trimmed_line "$meta_line"
+    [[ -z "$trimmed_line" || "$trimmed_line" == \#* ]] && continue
+    IFS='|' read -r _ rel _ <<< "$meta_line"
+    trim_to rel "${rel:-}"
     top_rel="${rel%%/*}"
     [[ -n "$top_rel" ]] && ref_seen["$top_rel"]=1
   done <<< "$records"
@@ -4187,7 +4194,7 @@ aged_staging_unretirable() {
 # target with nothing old) has nothing to recover and counts zero. Always prints
 # a count: an unreadable session counts as a defect, never as an error.
 quarantine_session_problem_count() {
-  local session="$1" meta="$1/quarantine.meta" records="" meta_line payload=""
+  local session="$1" meta="$1/quarantine.meta" records="" meta_line trimmed_line="" payload=""
   local canon_session="" allow_leaf=false
   local type rel_path original_path use_sudo uid gid src clean_orig count=0 active=0
   local RESTORE_RECORD_ERROR="" RESTORE_ANCESTOR_CONFLICT="" RESTORE_SRC_CONFLICT=""
@@ -4207,9 +4214,10 @@ quarantine_session_problem_count() {
     records=${records%.}
   fi
   while IFS= read -r meta_line || [[ -n "$meta_line" ]]; do
+    trim_to trimmed_line "$meta_line"
+    [[ -z "$trimmed_line" || "$trimmed_line" == \#* ]] && continue
     IFS='|' read -r type rel_path original_path use_sudo uid gid _ <<< "$meta_line"
     trim_to type "$type"
-    [[ -z "$type" || "$type" =~ ^# ]] && continue
     active=$((active + 1))
     trim_to rel_path "$rel_path"
     trim_to original_path "$original_path"
@@ -4276,7 +4284,7 @@ quarantine_session_problem_count() {
 print_session_contents() {
   local session="$1" problems="${2:-}"
   local meta="$session/quarantine.meta"
-  local mtype morig unrecorded
+  local meta_line trimmed_line="" mtype morig unrecorded
   unrecorded=$(quarantine_unrecorded_entry_count "$session") || return 1
   if (( unrecorded > 0 )); then
     printf '      Unrecorded entries: %s — inspect this session manually before restore or purge.\n' "$unrecorded"
@@ -4293,10 +4301,12 @@ print_session_contents() {
     echo -e "      ${YELLOW}(no metadata)${NC}"
     return 0
   fi
-  while IFS='|' read -r mtype _ morig _ || [[ -n "$mtype" ]]; do
+  while IFS= read -r meta_line || [[ -n "$meta_line" ]]; do
+    trim_to trimmed_line "$meta_line"
+    [[ -z "$trimmed_line" || "$trimmed_line" == \#* ]] && continue
+    IFS='|' read -r mtype _ morig _ <<< "$meta_line"
     trim_to mtype "$mtype"
     [[ "$mtype" == aged-restored ]] && mtype=aged
-    [[ -z "$mtype" || "$mtype" =~ ^# ]] && continue
     trim_to morig "${morig:-}"
     # printf, not echo -e: a recorded path may hold backslashes such as \c.
     printf '      %s  %s\n' "$mtype" "$morig"
@@ -4318,12 +4328,14 @@ quarantine_size_bytes() {
 }
 
 _emit_session_targets_json() {
-  local meta="$1" mtype morig jmtype jmorig tgt_first=true
+  local meta="$1" meta_line trimmed_line="" mtype morig jmtype jmorig tgt_first=true
   [[ ! -L "$meta" && -f "$meta" ]] || return 0
-  while IFS='|' read -r mtype _ morig _ || [[ -n "$mtype" ]]; do
+  while IFS= read -r meta_line || [[ -n "$meta_line" ]]; do
+    trim_to trimmed_line "$meta_line"
+    [[ -z "$trimmed_line" || "$trimmed_line" == \#* ]] && continue
+    IFS='|' read -r mtype _ morig _ <<< "$meta_line"
     trim_to mtype "$mtype"
     [[ "$mtype" == aged-restored ]] && mtype=aged
-    [[ -z "$mtype" || "$mtype" =~ ^# ]] && continue
     trim_to morig "${morig:-}"
     json_escape "$mtype" jmtype
     json_escape "$morig" jmorig
@@ -5604,13 +5616,18 @@ restore_quarantine() {
   
   local session_name
   session_name=$(basename "$restore_dir")
-  if [[ "$DRY_RUN_EXPLICIT" != true || "$JSON_OUTPUT" != true ]]; then
+  if [[ "$DRY_RUN_EXPLICIT" == true && "$JSON_OUTPUT" != true ]]; then
+    local mdate="" held=""
+    mdate=$(stat -c '%y' "$restore_dir" 2>/dev/null | cut -d'.' -f1)
+    session_is_held "$restore_dir" && held="  held"
+    echo "${BOLD}${BLUE}=== Restoring from Quarantine Session: ${session_name}  date=${mdate:-?}${held} ===${NC}"
+  elif [[ "$DRY_RUN_EXPLICIT" != true ]]; then
     echo "${BOLD}${BLUE}=== Restoring from Quarantine Session: ${session_name} ===${NC}"
   fi
   
   # Read metadata line by line
   # Format: TYPE|RELATIVE_PATH|ORIGINAL_PATH|USE_SUDO|UID|GID
-  local type rel_path original_path use_sudo uid gid meta_line
+  local type rel_path original_path use_sudo uid gid meta_line trimmed_line=""
   local RESTORE_RECORD_ERROR="" RESTORE_SRC_CONFLICT="" RESTORE_ANCESTOR_CONFLICT=""
   local overall_success=true
   local matched_any=false
@@ -5625,9 +5642,10 @@ restore_quarantine() {
   # Checkpoints atomically replace the pathname; this loop keeps its old inode.
   # shellcheck disable=SC2094
   while IFS= read -r meta_line || [[ -n "$meta_line" ]]; do
+    trim_to trimmed_line "$meta_line"
+    [[ -z "$trimmed_line" || "$trimmed_line" == \#* ]] && continue
     IFS='|' read -r type rel_path original_path use_sudo uid gid _ <<< "$meta_line"
     trim_to type "$type"
-    [[ -z "$type" || "$type" =~ ^# ]] && continue
 
     trim_to original_path "$original_path"
     # Leave every non-matching target quarantined, untouched.
@@ -8522,7 +8540,7 @@ _collect_scheduler_env_problems() {
       [[ "$_log_exp" == /* ]] || _log_exp="$_cfg_base/$_log_exp"
       if ! _log_resolved=$(canonicalize_physical "$_log_exp") \
          || ! _home_resolved=$(canonicalize_physical "$_cfg_base") \
-         || { [[ "$_log_resolved" != "$_home_resolved" && "$_log_resolved" != "$_home_resolved"/* ]]; }; then
+         || [[ "$_log_resolved" == "$_home_resolved" || "$_log_resolved" != "${_home_resolved%/}"/* || -d "$_log_resolved" ]]; then
         _out_problems+=("invalid log")
       fi
     fi

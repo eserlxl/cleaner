@@ -1187,7 +1187,7 @@ when LINUX_CLEANER_LOCK_WAIT is a positive integer and flock(1) is not found on 
 (this and the timeout check apply to the clean timer env only: the monitor unit runs
 a dry run, which needs neither tool);
 .B "; invalid log"
-when LINUX_CLEANER_LOG fails safe placeholder expansion, cannot be physically canonicalized, or resolves outside HOME;
+when LINUX_CLEANER_LOG fails safe placeholder expansion, cannot be physically canonicalized, resolves to or outside HOME, or resolves to an existing directory;
 .B "; log-max-size without log"
 when LINUX_CLEANER_LOG_MAX_SIZE is set without LINUX_CLEANER_LOG;
 .B "; invalid log-max-size"
