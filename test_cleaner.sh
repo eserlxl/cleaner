@@ -31848,5 +31848,549 @@ PY
 fi
 echo -e "${GREEN}PASS: Session date stat -c failures fall back cleanly to date=? / empty JSON date with exit 0.${NC}"
 
+# Cross-filesystem partial-copy cleanup of symlinks across all four aged paths:
+# unprivileged aged quarantine, unprivileged aged restore, privileged aged
+# restore (plus ancestor/regular-source negative guards); privileged aged
+# quarantine symlink cleanup is covered alongside exit codes 10/11/13/14/15 below.
+echo -e "\n${BOLD}Test Case: Cross-Filesystem Symlink Partial-Copy Cleanup${NC}"
+setup_mock_env
+xfs_link_canary="$OUTSIDE_DIR/xfs_link_canary.txt"
+printf 'canary-intact\n' > "$xfs_link_canary"
+# (1) Unprivileged aged quarantine: symlink in a 0500 parent copied then mv fails.
+xfs_q_src="$MOCK_HOME/.cache/xfs_link_q"
+mkdir -p "$xfs_q_src/ro_sub"
+ln -s "$xfs_link_canary" "$xfs_q_src/ro_sub/old_link"
+touch -h -d '10 days ago' "$xfs_q_src/ro_sub/old_link"
+chmod 0500 "$xfs_q_src/ro_sub"
+cat > "$TEST_ENV_DIR/xfs_link_q.conf" <<'EOF'
+safe|Xfs Link Q|$HOME/.cache/xfs_link_q|Cross-fs symlink in 0500 parent|7||
+EOF
+cat > "$TEST_ENV_DIR/bin/mv" <<'XFS_Q_MV'
+#!/usr/bin/env bash
+if [[ $# -eq 2 && "$1" == */ro_sub/old_link ]]; then
+  /usr/bin/cp -P -- "$1" "$2"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+XFS_Q_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+xfs_q_ok=true
+run_test_case "Unprivileged Aged Quarantine Removes Copied Partial Symlink" 1 "xfs_link_q.log" \
+  --config "$TEST_ENV_DIR/xfs_link_q.conf" --clean --trash --force --no-sudo || xfs_q_ok=false
+rm -f "$TEST_ENV_DIR/bin/mv"
+chmod 700 "$xfs_q_src/ro_sub" 2>/dev/null || true
+xfs_q_sess=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
+xfs_q_left=$(find "$xfs_q_sess" -mindepth 1 -print -quit 2>/dev/null || true)
+xfs_q_ls_ok=true
+if [[ -n "$xfs_q_sess" ]]; then
+  HOME="$MOCK_HOME" "$CLEANER_SH" --list-sessions --json > "$TEST_ENV_DIR/xfs_q_ls.json" 2>/dev/null || xfs_q_ls_ok=false
+  python3 - "$TEST_ENV_DIR/xfs_q_ls.json" "$(basename "$xfs_q_sess")" <<'PY' || xfs_q_ls_ok=false
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+by_ts = {s["timestamp"]: s for s in data["sessions"]}
+s = by_ts[sys.argv[2]]
+assert s["unrecorded_entry_count"] == 0, s
+assert s["problem_record_count"] == 0, s
+assert s["healthy"] is True, s
+PY
+fi
+if [[ "$xfs_q_ok" != true || "$xfs_q_ls_ok" != true || -z "$xfs_q_sess" || -n "$xfs_q_left" ]] \
+   || [[ ! -L "$xfs_q_src/ro_sub/old_link" ]] \
+   || ! grep -qx 'canary-intact' "$xfs_link_canary"; then
+  echo -e "${RED}FAIL: unprivileged aged quarantine left a copied partial symlink or damaged the source/canary.${NC}"
+  cat "$TEST_ENV_DIR/xfs_link_q.log" "$TEST_ENV_DIR/xfs_q_ls.json" 2>/dev/null || true
+  exit 1
+fi
+# (1b) Negative guard: regular-file source must NOT unlink a symlink at dest_file.
+setup_mock_env
+xfs_neg_canary="$OUTSIDE_DIR/xfs_neg_canary.txt"
+printf 'neg-canary-intact\n' > "$xfs_neg_canary"
+xfs_neg_src="$MOCK_HOME/.cache/xfs_neg_q"
+mkdir -p "$xfs_neg_src/sub"
+printf 'regular-source\n' > "$xfs_neg_src/sub/reg.txt"
+touch -d '10 days ago' "$xfs_neg_src/sub/reg.txt"
+cat > "$TEST_ENV_DIR/xfs_neg_q.conf" <<'EOF'
+safe|Xfs Neg Q|$HOME/.cache/xfs_neg_q|Regular source with symlink at dest|7||
+EOF
+cat > "$TEST_ENV_DIR/bin/mv" <<EOF
+#!/usr/bin/env bash
+if [[ \$# -eq 2 && "\$1" == */sub/reg.txt ]]; then
+  ln -s "$xfs_neg_canary" "\$2"
+  exit 1
+fi
+exec /usr/bin/mv "\$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin/mv"
+xfs_neg_ok=true
+run_test_case "Unprivileged Aged Quarantine Keeps Unexpected Dest Symlink For Regular Source" 1 "xfs_neg_q.log" \
+  --config "$TEST_ENV_DIR/xfs_neg_q.conf" --clean --trash --force --no-sudo || xfs_neg_ok=false
+rm -f "$TEST_ENV_DIR/bin/mv"
+xfs_neg_sess=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
+if [[ "$xfs_neg_ok" != true || -z "$xfs_neg_sess" ]] \
+   || [[ ! -L "$xfs_neg_sess/0_Xfs_Neg_Q/sub/reg.txt" ]] \
+   || ! grep -qx 'regular-source' "$xfs_neg_src/sub/reg.txt" \
+   || ! grep -qx 'neg-canary-intact' "$xfs_neg_canary"; then
+  echo -e "${RED}FAIL: unprivileged aged quarantine unlinked an unexpected dest symlink when source was a regular file.${NC}"
+  cat "$TEST_ENV_DIR/xfs_neg_q.log" 2>/dev/null || true
+  exit 1
+fi
+# (2) Unprivileged cross-fs aged restore of a symlink: removes copied link & rolls back backup.
+setup_mock_env
+xfs_uid=$(id -u)
+xfs_gid=$(id -g)
+xfs_ur_canary="$OUTSIDE_DIR/xfs_ur_canary.txt"
+printf 'ur-canary\n' > "$xfs_ur_canary"
+xfs_ur_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-02-01_00-00-01"
+xfs_ur_orig="$MOCK_HOME/.cache/xfs_ur_orig"
+mkdir -p "$xfs_ur_sess/0_UrLink/sub" "$xfs_ur_orig/sub"
+ln -s "$xfs_ur_canary" "$xfs_ur_sess/0_UrLink/sub/old_link"
+printf 'orig-before-ur\n' > "$xfs_ur_orig/sub/old_link"
+printf 'aged|0_UrLink|%s|false|%s|%s\n' "$xfs_ur_orig" "$xfs_uid" "$xfs_gid" > "$xfs_ur_sess/quarantine.meta"
+cat > "$TEST_ENV_DIR/bin/mv" <<'XFS_UR_MV'
+#!/usr/bin/env bash
+if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */0_UrLink/sub/old_link ]]; then
+  /usr/bin/cp -P -- "$3" "$4"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+XFS_UR_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+xfs_ur_ok=true
+run_test_case "Unprivileged Aged Restore Removes Copied Partial Symlink And Rolls Back" 1 "xfs_ur.log" \
+  --restore 2026-02-01_00-00-01 --backup-conflicts || xfs_ur_ok=false
+rm -f "$TEST_ENV_DIR/bin/mv"
+if [[ "$xfs_ur_ok" != true ]] \
+   || grep -qF 'Warning: skipping cleanup of partial restore copy' "$TEST_ENV_DIR/xfs_ur.log" \
+   || [[ -L "$xfs_ur_orig/sub/old_link" ]] \
+   || ! grep -qx 'orig-before-ur' "$xfs_ur_orig/sub/old_link" \
+   || [[ ! -L "$xfs_ur_sess/0_UrLink/sub/old_link" ]] \
+   || ! grep -qx 'ur-canary' "$xfs_ur_canary"; then
+  echo -e "${RED}FAIL: unprivileged aged restore failed to clean up copied partial symlink or roll back backup.${NC}"
+  cat "$TEST_ENV_DIR/xfs_ur.log" 2>/dev/null || true
+  exit 1
+fi
+# (2b) Negative guard: unprivileged aged restore of regular file refuses symlink at dest.
+xfs_ur_neg_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-02-01_00-00-02"
+xfs_ur_neg_orig="$MOCK_HOME/.cache/xfs_ur_neg_orig"
+mkdir -p "$xfs_ur_neg_sess/0_UrReg/sub" "$xfs_ur_neg_orig/sub"
+printf 'staged-reg\n' > "$xfs_ur_neg_sess/0_UrReg/sub/reg.txt"
+printf 'aged|0_UrReg|%s|false|%s|%s\n' "$xfs_ur_neg_orig" "$xfs_uid" "$xfs_gid" > "$xfs_ur_neg_sess/quarantine.meta"
+cat > "$TEST_ENV_DIR/bin/mv" <<EOF
+#!/usr/bin/env bash
+if [[ \$# -eq 4 && "\$1" == -T && "\$2" == -- && "\$3" == */0_UrReg/sub/reg.txt ]]; then
+  ln -s "$xfs_ur_canary" "\$4"
+  exit 1
+fi
+exec /usr/bin/mv "\$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin/mv"
+xfs_ur_neg_ok=true
+run_test_case "Unprivileged Aged Restore Refuses Unexpected Dest Symlink For Regular Source" 1 "xfs_ur_neg.log" \
+  --restore 2026-02-01_00-00-02 || xfs_ur_neg_ok=false
+rm -f "$TEST_ENV_DIR/bin/mv"
+if [[ "$xfs_ur_neg_ok" != true ]] \
+   || ! grep -qF 'Warning: skipping cleanup of partial restore copy' "$TEST_ENV_DIR/xfs_ur_neg.log" \
+   || [[ ! -L "$xfs_ur_neg_orig/sub/reg.txt" ]] \
+   || ! grep -qx 'ur-canary' "$xfs_ur_canary"; then
+  echo -e "${RED}FAIL: unprivileged aged restore unlinked an unexpected dest symlink when source was regular.${NC}"
+  cat "$TEST_ENV_DIR/xfs_ur_neg.log" 2>/dev/null || true
+  exit 1
+fi
+# (3) Privileged cross-fs aged restore of a symlink: removes copied link & rolls back backup.
+xfs_pr_canary="$OUTSIDE_DIR/xfs_pr_canary.txt"
+printf 'pr-canary\n' > "$xfs_pr_canary"
+xfs_pr_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-02-01_00-00-03"
+xfs_pr_orig="$OUTSIDE_DIR/xfs_pr_orig"
+mkdir -p "$xfs_pr_sess/0_PrLink/sub" "$xfs_pr_orig/sub"
+ln -s "$xfs_pr_canary" "$xfs_pr_sess/0_PrLink/sub/old_link"
+printf 'orig-before-pr\n' > "$xfs_pr_orig/sub/old_link"
+printf 'aged|0_PrLink|%s|true|%s|%s\n' "$xfs_pr_orig" "$xfs_uid" "$xfs_gid" > "$xfs_pr_sess/quarantine.meta"
+cat > "$TEST_ENV_DIR/bin/mv" <<'XFS_PR_MV'
+#!/usr/bin/env bash
+if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */0_PrLink/sub/old_link ]]; then
+  /usr/bin/cp -P -- "$3" "$4"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+XFS_PR_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+xfs_pr_ok=true
+run_test_case "Privileged Aged Restore Removes Copied Partial Symlink And Rolls Back" 1 "xfs_pr.log" \
+  --restore 2026-02-01_00-00-03 --backup-conflicts || xfs_pr_ok=false
+rm -f "$TEST_ENV_DIR/bin/mv"
+if [[ "$xfs_pr_ok" != true ]] \
+   || grep -qF 'Warning: skipping cleanup of partial restore copy' "$TEST_ENV_DIR/xfs_pr.log" \
+   || [[ -L "$xfs_pr_orig/sub/old_link" ]] \
+   || ! grep -qx 'orig-before-pr' "$xfs_pr_orig/sub/old_link" \
+   || [[ ! -L "$xfs_pr_sess/0_PrLink/sub/old_link" ]] \
+   || ! grep -qx 'pr-canary' "$xfs_pr_canary"; then
+  echo -e "${RED}FAIL: privileged aged restore failed to clean up copied partial symlink or roll back backup.${NC}"
+  cat "$TEST_ENV_DIR/xfs_pr.log" 2>/dev/null || true
+  exit 1
+fi
+# (3b) Negative guard: privileged aged restore of a symlink still refuses a swapped ancestor.
+xfs_pr_anc_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-02-01_00-00-04"
+xfs_pr_anc_canary="$OUTSIDE_DIR/xfs_pr_anc_canary"
+xfs_pr_anc_parent="$MOCK_HOME/xfs_pr_anc_parent"
+xfs_pr_anc_orig="$xfs_pr_anc_parent/root"
+mkdir -p "$xfs_pr_anc_sess/0_PrAnc/sub" "$xfs_pr_anc_canary/root/sub" "$xfs_pr_anc_orig/sub"
+ln -s "$xfs_pr_canary" "$xfs_pr_anc_sess/0_PrAnc/sub/old_link"
+ln -s "$xfs_pr_canary" "$xfs_pr_anc_canary/root/sub/old_link"
+printf 'aged|0_PrAnc|%s|true|%s|%s\n' "$xfs_pr_anc_orig" "$xfs_uid" "$xfs_gid" > "$xfs_pr_anc_sess/quarantine.meta"
+cat > "$TEST_ENV_DIR/bin/mv" <<'XFS_PR_ANC_MV'
+#!/usr/bin/env bash
+if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */0_PrAnc/sub/old_link ]]; then
+  /usr/bin/cp -P -- "$3" "$4"
+  /usr/bin/mv -T -- "$XFS_ANC_PARENT" "${XFS_ANC_PARENT}.aside"
+  ln -s -- "$XFS_ANC_CANARY" "$XFS_ANC_PARENT"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+XFS_PR_ANC_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+xfs_pr_anc_sudo="$TEST_ENV_DIR/xfs_pr_anc.sudo"
+: > "$xfs_pr_anc_sudo"
+xfs_pr_anc_ok=true
+MOCK_SUDO_LOG="$xfs_pr_anc_sudo" XFS_ANC_PARENT="$xfs_pr_anc_parent" XFS_ANC_CANARY="$xfs_pr_anc_canary" \
+  run_test_case "Privileged Aged Restore Symlink Cleanup Still Refuses Swapped Ancestor" 1 "xfs_pr_anc.log" \
+    --restore 2026-02-01_00-00-04 || xfs_pr_anc_ok=false
+rm -f "$TEST_ENV_DIR/bin/mv"
+if [[ "$xfs_pr_anc_ok" != true ]] \
+   || ! grep -qF 'Warning: skipping cleanup of partial restore copy' "$TEST_ENV_DIR/xfs_pr_anc.log" \
+   || grep -q '^rm -f ' "$xfs_pr_anc_sudo" \
+   || [[ ! -L "$xfs_pr_anc_canary/root/sub/old_link" ]]; then
+  echo -e "${RED}FAIL: privileged aged restore symlink cleanup acted through a swapped symlinked ancestor.${NC}"
+  cat "$TEST_ENV_DIR/xfs_pr_anc.log" "$xfs_pr_anc_sudo" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: cross-filesystem symlink partial-copy cleanup removes copied leaf links while preserving ancestor and regular-source guards.${NC}"
+
+if [[ "$EUID" -ne 0 ]]; then
+  echo -e "\n${BOLD}Test Case: Privileged Aged Quarantine Move Exit Codes (10, 11, 13, 14, 15)${NC}"
+
+  # Exit 10a: staging subdirectory replaced by a symlink before mv.
+  setup_mock_env
+  q10_canary="$OUTSIDE_DIR/q10_canary"
+  q10_src="$MOCK_HOME/.cache/priv_q10"
+  mkdir -p "$q10_canary" "$q10_src/sub"
+  printf 'q10-old\n' > "$q10_src/sub/old.txt"
+  touch -d '10 days ago' "$q10_src/sub/old.txt"
+  chmod 000 "$q10_src"
+  cat > "$TEST_ENV_DIR/priv_q10.conf" <<'EOF'
+safe|Priv Q10|$HOME/.cache/priv_q10|Privileged aged staging symlink race|7||
+EOF
+  q10_marker="$TEST_ENV_DIR/q10_planted"
+  q10_log="$TEST_ENV_DIR/q10.sudo"
+  : > "$q10_log"
+  cat > "$TEST_ENV_DIR/hook_q10.sh" <<EOF
+#!/usr/bin/env bash
+if [[ ! -f "$q10_marker" && "\${1:-}" == bash && "\${2:-}" == -c && "\${6:-}" == *"/sub/old.txt" ]]; then
+  : > "$q10_marker"
+  ln -s "$q10_canary" "\${7}/sub"
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_q10.sh"
+  q10_ok=true
+  MOCK_SUDO_UNLOCK_PATH="$q10_src" MOCK_SUDO_LOG="$q10_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_q10.sh" \
+    run_test_case "Privileged Aged Quarantine Exit 10 (Staging Symlink)" 1 "priv_q10.log" \
+      --config "$TEST_ENV_DIR/priv_q10.conf" --clean --trash --force || q10_ok=false
+  chmod 755 "$q10_src" 2>/dev/null || true
+  if [[ "$q10_ok" != true || ! -f "$q10_marker" ]] \
+     || ! grep -qF "has a symlink or non-directory component" "$TEST_ENV_DIR/priv_q10.log" \
+     || ! grep -qx 'q10-old' "$q10_src/sub/old.txt" \
+     || [[ -e "$q10_canary/old.txt" ]] \
+     || [[ -n "$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -name old.txt 2>/dev/null)" ]] \
+     || grep -qE '^chown ' "$q10_log"; then
+    echo -e "${RED}FAIL: quarantine_privileged_aged_move exit 10 (staging symlink) did not refuse cleanly.${NC}"
+    cat "$TEST_ENV_DIR/priv_q10.log" "$q10_log" 2>/dev/null || true
+    exit 1
+  fi
+
+  # Exit 10b: staging subdirectory blocked by a regular file before mv.
+  setup_mock_env
+  q10b_src="$MOCK_HOME/.cache/priv_q10b"
+  mkdir -p "$q10b_src/sub"
+  printf 'q10b-old\n' > "$q10b_src/sub/old.txt"
+  touch -d '10 days ago' "$q10b_src/sub/old.txt"
+  chmod 000 "$q10b_src"
+  cat > "$TEST_ENV_DIR/priv_q10b.conf" <<'EOF'
+safe|Priv Q10b|$HOME/.cache/priv_q10b|Privileged aged staging non-dir race|7||
+EOF
+  q10b_marker="$TEST_ENV_DIR/q10b_planted"
+  q10b_log="$TEST_ENV_DIR/q10b.sudo"
+  : > "$q10b_log"
+  cat > "$TEST_ENV_DIR/hook_q10b.sh" <<EOF
+#!/usr/bin/env bash
+if [[ ! -f "$q10b_marker" && "\${1:-}" == bash && "\${2:-}" == -c && "\${6:-}" == *"/sub/old.txt" ]]; then
+  : > "$q10b_marker"
+  printf 'blocker\n' > "\${7}/sub"
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_q10b.sh"
+  q10b_ok=true
+  MOCK_SUDO_UNLOCK_PATH="$q10b_src" MOCK_SUDO_LOG="$q10b_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_q10b.sh" \
+    run_test_case "Privileged Aged Quarantine Exit 10 (Staging Non-Dir)" 1 "priv_q10b.log" \
+      --config "$TEST_ENV_DIR/priv_q10b.conf" --clean --trash --force || q10b_ok=false
+  chmod 755 "$q10b_src" 2>/dev/null || true
+  if [[ "$q10b_ok" != true || ! -f "$q10b_marker" ]] \
+     || ! grep -qF "has a symlink or non-directory component" "$TEST_ENV_DIR/priv_q10b.log" \
+     || ! grep -qx 'q10b-old' "$q10b_src/sub/old.txt" \
+     || [[ -n "$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -name old.txt 2>/dev/null)" ]] \
+     || grep -qE '^chown ' "$q10b_log"; then
+    echo -e "${RED}FAIL: quarantine_privileged_aged_move exit 10 (staging non-dir) did not refuse cleanly.${NC}"
+    cat "$TEST_ENV_DIR/priv_q10b.log" "$q10b_log" 2>/dev/null || true
+    exit 1
+  fi
+
+  # Exit 11: target root swapped for a symlink after outer check and find.
+  setup_mock_env
+  q11_canary="$OUTSIDE_DIR/q11_canary"
+  q11_src="$MOCK_HOME/.cache/priv_q11"
+  mkdir -p "$q11_canary/sub" "$q11_src/sub"
+  printf 'q11-secret\n' > "$q11_canary/sub/old.txt"
+  printf 'q11-old\n' > "$q11_src/sub/old.txt"
+  touch -d '10 days ago' "$q11_src/sub/old.txt"
+  chmod 000 "$q11_src"
+  cat > "$TEST_ENV_DIR/priv_q11.conf" <<'EOF'
+safe|Priv Q11|$HOME/.cache/priv_q11|Privileged aged target root swap race|7||
+EOF
+  q11_marker="$TEST_ENV_DIR/q11_swapped"
+  q11_log="$TEST_ENV_DIR/q11.sudo"
+  : > "$q11_log"
+  cat > "$TEST_ENV_DIR/hook_q11.sh" <<EOF
+#!/usr/bin/env bash
+if [[ ! -f "$q11_marker" && "\${1:-}" == bash && "\${2:-}" == -c && "\${6:-}" == *"/sub/old.txt" ]]; then
+  : > "$q11_marker"
+  chmod 700 "\$5"
+  /usr/bin/mv -T -- "\$5" "\${5}.bak"
+  ln -s "$q11_canary" "\$5"
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_q11.sh"
+  q11_ok=true
+  MOCK_SUDO_UNLOCK_PATH="$q11_src" MOCK_SUDO_LOG="$q11_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_q11.sh" \
+    run_test_case "Privileged Aged Quarantine Exit 11 (Target Root Swapped)" 1 "priv_q11.log" \
+      --config "$TEST_ENV_DIR/priv_q11.conf" --clean --trash --force || q11_ok=false
+  chmod 755 "${q11_src}.bak" "$q11_src" 2>/dev/null || true
+  q11_sess=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
+  q11_left=$(find "$q11_sess" -mindepth 1 -print -quit 2>/dev/null || true)
+  if [[ "$q11_ok" != true || ! -f "$q11_marker" || -z "$q11_sess" || -n "$q11_left" ]] \
+     || ! grep -qF "changed since analysis; leaving remaining files" "$TEST_ENV_DIR/priv_q11.log" \
+     || ! grep -qx 'q11-secret' "$q11_canary/sub/old.txt" \
+     || ! grep -qx 'q11-old' "${q11_src}.bak/sub/old.txt" \
+     || grep -qE '^chown ' "$q11_log"; then
+    echo -e "${RED}FAIL: quarantine_privileged_aged_move exit 11 (root swap) did not refuse cleanly or left unrecorded payload.${NC}"
+    cat "$TEST_ENV_DIR/priv_q11.log" "$q11_log" 2>/dev/null || true
+    exit 1
+  fi
+
+  # Exit 13: destination leaf already exists (collision) before mv.
+  setup_mock_env
+  q13_src="$MOCK_HOME/.cache/priv_q13"
+  mkdir -p "$q13_src/sub"
+  printf 'q13-old\n' > "$q13_src/sub/old.txt"
+  touch -d '10 days ago' "$q13_src/sub/old.txt"
+  chmod 000 "$q13_src"
+  cat > "$TEST_ENV_DIR/priv_q13.conf" <<'EOF'
+safe|Priv Q13|$HOME/.cache/priv_q13|Privileged aged dest collision race|7||
+EOF
+  q13_marker="$TEST_ENV_DIR/q13_collided"
+  q13_log="$TEST_ENV_DIR/q13.sudo"
+  : > "$q13_log"
+  cat > "$TEST_ENV_DIR/hook_q13.sh" <<EOF
+#!/usr/bin/env bash
+if [[ ! -f "$q13_marker" && "\${1:-}" == bash && "\${2:-}" == -c && "\${6:-}" == *"/sub/old.txt" ]]; then
+  : > "$q13_marker"
+  mkdir -p "\${7}/sub"
+  printf 'preexisting-dest\n' > "\$8"
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_q13.sh"
+  q13_ok=true
+  MOCK_SUDO_UNLOCK_PATH="$q13_src" MOCK_SUDO_LOG="$q13_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_q13.sh" \
+    run_test_case "Privileged Aged Quarantine Exit 13 (Dest Collision)" 1 "priv_q13.log" \
+      --config "$TEST_ENV_DIR/priv_q13.conf" --clean --trash --force || q13_ok=false
+  chmod 755 "$q13_src" 2>/dev/null || true
+  q13_sess=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
+  if [[ "$q13_ok" != true || ! -f "$q13_marker" || -z "$q13_sess" ]] \
+     || ! grep -qF "already exists or has a symlinked/non-directory ancestor" "$TEST_ENV_DIR/priv_q13.log" \
+     || ! grep -qx 'q13-old' "$q13_src/sub/old.txt" \
+     || ! grep -qx 'preexisting-dest' "$q13_sess/0_Priv_Q13/sub/old.txt" \
+     || [[ -e "$q13_sess/quarantine.meta" ]] \
+     || grep -qE '^chown ' "$q13_log"; then
+    echo -e "${RED}FAIL: quarantine_privileged_aged_move exit 13 (dest collision) overwrote dest or failed to refuse.${NC}"
+    cat "$TEST_ENV_DIR/priv_q13.log" "$q13_log" 2>/dev/null || true
+    exit 1
+  fi
+
+  # Exit 14a: failed cross-fs mv of a regular file removes partial copy and leaves no unrecorded payload.
+  setup_mock_env
+  q14_src="$MOCK_HOME/.cache/priv_q14"
+  mkdir -p "$q14_src/sub"
+  printf 'q14-intact\n' > "$q14_src/sub/old.txt"
+  touch -d '10 days ago' "$q14_src/sub/old.txt"
+  chmod 000 "$q14_src"
+  cat > "$TEST_ENV_DIR/priv_q14.conf" <<'EOF'
+safe|Priv Q14|$HOME/.cache/priv_q14|Privileged aged failed cross-fs mv regular file|7||
+EOF
+  cat > "$TEST_ENV_DIR/bin/mv" <<'Q14_MV'
+#!/usr/bin/env bash
+if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */priv_q14/sub/old.txt ]]; then
+  printf 'partial' > "$4"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+Q14_MV
+  chmod +x "$TEST_ENV_DIR/bin/mv"
+  q14_ok=true
+  MOCK_SUDO_UNLOCK_PATH="$q14_src" \
+    run_test_case "Privileged Aged Quarantine Exit 14 (Partial Regular File Cleanup)" 1 "priv_q14.log" \
+      --config "$TEST_ENV_DIR/priv_q14.conf" --clean --trash --force || q14_ok=false
+  rm -f "$TEST_ENV_DIR/bin/mv"
+  chmod 755 "$q14_src" 2>/dev/null || true
+  q14_sess=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
+  q14_left=$(find "$q14_sess" -mindepth 1 -print -quit 2>/dev/null || true)
+  if [[ "$q14_ok" != true || -z "$q14_sess" || -n "$q14_left" ]] \
+     || grep -qF "Warning: could not remove partial quarantine copy" "$TEST_ENV_DIR/priv_q14.log" \
+     || ! grep -qx 'q14-intact' "$q14_src/sub/old.txt"; then
+    echo -e "${RED}FAIL: quarantine_privileged_aged_move exit 14 did not clean up partial regular-file copy.${NC}"
+    cat "$TEST_ENV_DIR/priv_q14.log" 2>/dev/null || true
+    exit 1
+  fi
+
+  # Exit 14b: failed cross-fs mv of a symlink removes copied leaf link and leaves no unrecorded payload.
+  setup_mock_env
+  q14l_canary="$OUTSIDE_DIR/q14l_canary.txt"
+  printf 'q14l-canary\n' > "$q14l_canary"
+  q14l_src="$MOCK_HOME/.cache/priv_q14l"
+  mkdir -p "$q14l_src/sub"
+  ln -s "$q14l_canary" "$q14l_src/sub/old_link"
+  touch -h -d '10 days ago' "$q14l_src/sub/old_link"
+  chmod 000 "$q14l_src"
+  cat > "$TEST_ENV_DIR/priv_q14l.conf" <<'EOF'
+safe|Priv Q14L|$HOME/.cache/priv_q14l|Privileged aged failed cross-fs mv symlink|7||
+EOF
+  cat > "$TEST_ENV_DIR/bin/mv" <<'Q14L_MV'
+#!/usr/bin/env bash
+if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */priv_q14l/sub/old_link ]]; then
+  /usr/bin/cp -P -- "$3" "$4"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+Q14L_MV
+  chmod +x "$TEST_ENV_DIR/bin/mv"
+  q14l_ok=true
+  MOCK_SUDO_UNLOCK_PATH="$q14l_src" \
+    run_test_case "Privileged Aged Quarantine Exit 14 (Partial Symlink Cleanup)" 1 "priv_q14l.log" \
+      --config "$TEST_ENV_DIR/priv_q14l.conf" --clean --trash --force || q14l_ok=false
+  rm -f "$TEST_ENV_DIR/bin/mv"
+  chmod 755 "$q14l_src" 2>/dev/null || true
+  q14l_sess=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
+  q14l_left=$(find "$q14l_sess" -mindepth 1 -print -quit 2>/dev/null || true)
+  q14l_ls_ok=true
+  if [[ -n "$q14l_sess" ]]; then
+    HOME="$MOCK_HOME" "$CLEANER_SH" --list-sessions --json > "$TEST_ENV_DIR/q14l_ls.json" 2>/dev/null || q14l_ls_ok=false
+    python3 - "$TEST_ENV_DIR/q14l_ls.json" "$(basename "$q14l_sess")" <<'PY' || q14l_ls_ok=false
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+by_ts = {s["timestamp"]: s for s in data["sessions"]}
+s = by_ts[sys.argv[2]]
+assert s["unrecorded_entry_count"] == 0, s
+assert s["problem_record_count"] == 0, s
+assert s["healthy"] is True, s
+PY
+  fi
+  if [[ "$q14l_ok" != true || "$q14l_ls_ok" != true || -z "$q14l_sess" || -n "$q14l_left" ]] \
+     || grep -qF "Warning: could not remove partial quarantine copy" "$TEST_ENV_DIR/priv_q14l.log" \
+     || [[ ! -L "$q14l_src/sub/old_link" ]] \
+     || ! grep -qx 'q14l-canary' "$q14l_canary"; then
+    echo -e "${RED}FAIL: quarantine_privileged_aged_move exit 14 did not clean up copied partial symlink or damaged canary.${NC}"
+    cat "$TEST_ENV_DIR/priv_q14l.log" "$TEST_ENV_DIR/q14l_ls.json" 2>/dev/null || true
+    exit 1
+  fi
+
+  # Exit 14c (negative guard): regular-file source refuses to unlink a symlink at dest_file.
+  setup_mock_env
+  q14n_canary="$OUTSIDE_DIR/q14n_canary.txt"
+  printf 'q14n-canary\n' > "$q14n_canary"
+  q14n_src="$MOCK_HOME/.cache/priv_q14n"
+  mkdir -p "$q14n_src/sub"
+  printf 'q14n-reg\n' > "$q14n_src/sub/old.txt"
+  touch -d '10 days ago' "$q14n_src/sub/old.txt"
+  chmod 000 "$q14n_src"
+  cat > "$TEST_ENV_DIR/priv_q14n.conf" <<'EOF'
+safe|Priv Q14N|$HOME/.cache/priv_q14n|Privileged aged regular source with dest symlink|7||
+EOF
+  cat > "$TEST_ENV_DIR/bin/mv" <<EOF
+#!/usr/bin/env bash
+if [[ \$# -eq 4 && "\$1" == -T && "\$2" == -- && "\$3" == */priv_q14n/sub/old.txt ]]; then
+  ln -s "$q14n_canary" "\$4"
+  exit 1
+fi
+exec /usr/bin/mv "\$@"
+EOF
+  chmod +x "$TEST_ENV_DIR/bin/mv"
+  q14n_ok=true
+  MOCK_SUDO_UNLOCK_PATH="$q14n_src" \
+    run_test_case "Privileged Aged Quarantine Exit 14 Keeps Unexpected Dest Symlink For Regular Source" 1 "priv_q14n.log" \
+      --config "$TEST_ENV_DIR/priv_q14n.conf" --clean --trash --force || q14n_ok=false
+  rm -f "$TEST_ENV_DIR/bin/mv"
+  chmod 755 "$q14n_src" 2>/dev/null || true
+  q14n_sess=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
+  if [[ "$q14n_ok" != true || -z "$q14n_sess" ]] \
+     || [[ ! -L "$q14n_sess/0_Priv_Q14N/sub/old.txt" ]] \
+     || ! grep -qx 'q14n-reg' "$q14n_src/sub/old.txt" \
+     || ! grep -qx 'q14n-canary' "$q14n_canary"; then
+    echo -e "${RED}FAIL: quarantine_privileged_aged_move unlinked an unexpected dest symlink when source was regular.${NC}"
+    cat "$TEST_ENV_DIR/priv_q14n.log" 2>/dev/null || true
+    exit 1
+  fi
+
+  # Exit 15: failed cross-fs mv AND failed partial-copy rm emits warning.
+  setup_mock_env
+  q15_src="$MOCK_HOME/.cache/priv_q15"
+  mkdir -p "$q15_src/sub"
+  printf 'q15-intact\n' > "$q15_src/sub/old.txt"
+  touch -d '10 days ago' "$q15_src/sub/old.txt"
+  chmod 000 "$q15_src"
+  cat > "$TEST_ENV_DIR/priv_q15.conf" <<'EOF'
+safe|Priv Q15|$HOME/.cache/priv_q15|Privileged aged failed partial-copy rm|7||
+EOF
+  cat > "$TEST_ENV_DIR/bin/mv" <<'Q15_MV'
+#!/usr/bin/env bash
+if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */priv_q15/sub/old.txt ]]; then
+  printf 'partial' > "$4"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+Q15_MV
+  cat > "$TEST_ENV_DIR/bin/rm" <<'Q15_RM'
+#!/usr/bin/env bash
+for arg in "$@"; do
+  case "$arg" in
+    */0_Priv_Q15/sub/old.txt) exit 1 ;;
+  esac
+done
+exec /usr/bin/rm "$@"
+Q15_RM
+  chmod +x "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/rm"
+  q15_ok=true
+  MOCK_SUDO_UNLOCK_PATH="$q15_src" \
+    run_test_case "Privileged Aged Quarantine Exit 15 (Failed Partial Copy Rm)" 1 "priv_q15.log" \
+      --config "$TEST_ENV_DIR/priv_q15.conf" --clean --trash --force || q15_ok=false
+  rm -f "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/rm"
+  chmod 755 "$q15_src" 2>/dev/null || true
+  q15_sess=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
+  if [[ "$q15_ok" != true || -z "$q15_sess" ]] \
+     || ! grep -qF "Warning: could not remove partial quarantine copy" "$TEST_ENV_DIR/priv_q15.log" \
+     || ! grep -qx 'q15-intact' "$q15_src/sub/old.txt" \
+     || [[ -e "$q15_sess/quarantine.meta" ]]; then
+    echo -e "${RED}FAIL: quarantine_privileged_aged_move exit 15 did not emit partial-copy removal warning.${NC}"
+    cat "$TEST_ENV_DIR/priv_q15.log" 2>/dev/null || true
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: quarantine_privileged_aged_move exit codes 10, 11, 13, 14, and 15 are enforced and tested.${NC}"
+fi
+
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0

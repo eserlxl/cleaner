@@ -4968,12 +4968,13 @@ restore_source_conflict() {
 }
 
 # True when PATH has no symlinked or non-directory ancestor and is not itself a
-# symlink, verified as root when USE_SUDO is true.
+# symlink (unless ALLOW_LEAF_LINK is true), verified as root when USE_SUDO is true.
 _restore_cleanup_path_safe() {
-  local use_sudo="$1" clean_path="" RESTORE_ANCESTOR_CONFLICT=""
+  local use_sudo="$1" clean_path="" allow_leaf_link="${3:-false}" RESTORE_ANCESTOR_CONFLICT=""
   strip_trailing_slashes_to clean_path "$2"
   [[ -n "$clean_path" ]] || return 1
-  ! restore_ancestor_conflict "$use_sudo" "$clean_path" && ! with_sudo "$use_sudo" test -L "$clean_path"
+  ! restore_ancestor_conflict "$use_sudo" "$clean_path" \
+    && { [[ "$allow_leaf_link" == true ]] || ! with_sudo "$use_sudo" test -L "$clean_path"; }
 }
 
 # Verify every ancestor of DIR and create missing components one by one with
@@ -5237,7 +5238,8 @@ quarantine_privileged_aged_move() {
     script+='else mkdir -- "$cur" || exit 10; fi; done; '
     script+='if [[ -e "$dest_file" || -L "$dest_file" ]]; then exit 13; fi; '
     script+='if mv -T -- "$file" "$dest_file"; then exit 0; fi; '
-    script+='if [[ ( -e "$file" || -L "$file" ) && ( -e "$dest_file" || -L "$dest_file" ) && ! -L "$dest_file" ]]; then '
+    # A failed cross-fs mv of a symlink leaves a copied leaf link; rm -f never follows it.
+    script+='if [[ ( -e "$file" || -L "$file" ) && ( -e "$dest_file" || -L "$dest_file" ) && ( ! -L "$dest_file" || -L "$file" ) ]]; then '
     script+='p=${dest_file%/*}; ok_rm=true; if [[ -L "$p" || ! -d "$p" ]]; then ok_rm=false; else '
     script+='cur=$p; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
     script+='if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then ok_rm=false; break; fi; done; fi; '
@@ -6225,7 +6227,12 @@ restore_quarantine() {
               else
                 success=false
                 if path_present true "$file" && path_present true "$dest_file"; then
-                  if ! _restore_cleanup_path_safe true "$dest_file"; then
+                  local allow_leaf_link=false
+                  # A failed cross-fs mv of a symlink leaves a copied leaf link; rm -f never follows it.
+                  if with_sudo true test -L "$file"; then
+                    allow_leaf_link=true
+                  fi
+                  if ! _restore_cleanup_path_safe true "$dest_file" "$allow_leaf_link"; then
                     echo "${YELLOW}Warning: skipping cleanup of partial restore copy '$dest_file': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
                   elif ! with_sudo true rm -f -- "$dest_file"; then
                     echo "${YELLOW}Warning: could not remove partial restore copy '$dest_file'.${NC}" >&2
@@ -6341,7 +6348,11 @@ restore_quarantine() {
               else
                 success=false
                 if path_present false "$file" && path_present false "$dest_file"; then
-                  if ! _restore_cleanup_path_safe false "$dest_file"; then
+                  local allow_leaf_link=false
+                  if with_sudo false test -L "$file"; then
+                    allow_leaf_link=true
+                  fi
+                  if ! _restore_cleanup_path_safe false "$dest_file" "$allow_leaf_link"; then
                     echo "${YELLOW}Warning: skipping cleanup of partial restore copy '$dest_file': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
                   elif ! with_sudo false rm -f -- "$dest_file"; then
                     echo "${YELLOW}Warning: could not remove partial restore copy '$dest_file'.${NC}" >&2
@@ -10496,10 +10507,15 @@ for i in "${!parsed_names[@]}"; do
                 fi
               else
                 success=false
-                if path_present false "$file" && path_present false "$dest_file" \
-                   && ! with_sudo false test -L "$dest_file"; then
-                  if ! with_sudo false rm -f -- "$dest_file"; then
-                    echo "${YELLOW}Warning: could not remove partial quarantine copy '$dest_file'.${NC}" >&2
+                if path_present false "$file" && path_present false "$dest_file"; then
+                  allow_leaf_link=false
+                  if with_sudo false test -L "$file"; then
+                    allow_leaf_link=true
+                  fi
+                  if _restore_cleanup_path_safe false "$dest_file" "$allow_leaf_link"; then
+                    if ! with_sudo false rm -f -- "$dest_file"; then
+                      echo "${YELLOW}Warning: could not remove partial quarantine copy '$dest_file'.${NC}" >&2
+                    fi
                   fi
                 fi
               fi
