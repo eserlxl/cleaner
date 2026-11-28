@@ -6640,10 +6640,23 @@ measure_eligible_size() {
 
 # Bytes a process-blocked target would reclaim if it were not in use.
 # No sudo, and the result is not stored in size_bytes: action:* rows are not
-# measurable ahead of time, and a missing, unreadable, or recently idle path is 0.
+# measurable ahead of time (except action:trash_expire), and a missing,
+# unreadable, or recently idle path is 0.
 blocked_in_use_bytes() {
   local path="$1" effective_age="$2" idle_age="$3" custom_clean_cmd="$4"
   local size_bytes should_clean
+  if [[ "$custom_clean_cmd" == "action:trash_expire" ]]; then
+    local trash_count=0 trash_bytes=0
+    # shellcheck disable=SC2034
+    local trash_bad=""
+    if trash_expire_preview "$path" "$effective_age" trash_count trash_bytes trash_bad \
+       && [[ "$trash_count" -gt 0 ]]; then
+      echo "$trash_bytes"
+    else
+      echo 0
+    fi
+    return
+  fi
   if [[ "$custom_clean_cmd" == action:* ]]; then
     echo 0
     return
@@ -9843,9 +9856,10 @@ for i in "${!parsed_names[@]}"; do
   if [[ -n "$MAX_DURATION" && "$MAX_DURATION" != 0 && ${#MAX_DURATION} -le 18 ]] \
      && (( SECONDS - CLEANER_START_SECONDS >= MAX_DURATION )); then
     budget_stopped=true
-    budget_not_attempted=$((${#parsed_names[@]} - i))
+    budget_not_attempted=0
     for (( j = i; j < ${#parsed_names[@]}; j++ )); do
       if [[ "${parsed_exists[$j]}" == true && "${parsed_safety[$j]}" -ne 1 ]]; then
+        budget_not_attempted=$((budget_not_attempted + 1))
         result_skipped=$((result_skipped + 1))
       fi
     done

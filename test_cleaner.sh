@@ -15465,6 +15465,104 @@ if ! run_test_case "Trash Expire Accepts Positive Min Age" 0 "trash_age_ok.log" 
 fi
 echo -e "${GREEN}PASS: action:trash_expire expires by DeletionDate, refuses symlinks, requires MIN_AGE_DAYS > 0, and runs without sudo.${NC}"
 
+echo -e "\n${BOLD}Test Case: Trash Expire Blocked In-Use Bytes${NC}"
+setup_mock_env
+te_blk_old_date=$(date -d "40 days ago" '+%Y-%m-%dT%H:%M:%S')
+te_blk_today_date=$(date '+%Y-%m-%dT%H:%M:%S')
+te_blk_trash="$MOCK_HOME/.local/share/TrashBlocked"
+mkdir -p "$te_blk_trash/files" "$te_blk_trash/info"
+truncate -s 2M "$te_blk_trash/files/expired.bin"
+cat > "$te_blk_trash/info/expired.bin.trashinfo" <<EOF
+[Trash Info]
+Path=/tmp/expired.bin
+DeletionDate=${te_blk_old_date}
+EOF
+truncate -s 4M "$te_blk_trash/files/recent.bin"
+cat > "$te_blk_trash/info/recent.bin.trashinfo" <<EOF
+[Trash Info]
+Path=/tmp/recent.bin
+DeletionDate=${te_blk_today_date}
+EOF
+cat > "$TEST_ENV_DIR/trash_blocked.conf" <<'EOF'
+medium|Blocked Trash|$HOME/.local/share/TrashBlocked|Blocked trash expire|30|mock_running_proc|action:trash_expire
+EOF
+if ! run_test_case "Trash Expire Blocked In-Use Dry Run" 0 "trash_blocked_dry.log" \
+       --config "$TEST_ENV_DIR/trash_blocked.conf" --risk medium --dry-run \
+   || ! grep -qF "Skip cleanup because process 'mock_running_proc' is active; 2 MB would be reclaimable otherwise." "$TEST_ENV_DIR/trash_blocked_dry.log" \
+   || ! grep -qF "Held by active processes: 2 MB (not counted above)" "$TEST_ENV_DIR/trash_blocked_dry.log" \
+   || ! grep -qF "Blocked (process 'mock_running_proc' is active): Blocked Trash (2 MB)" "$TEST_ENV_DIR/trash_blocked_dry.log" \
+   || ! grep -qF "In use: blocked=1 would_reclaim=2 MB" "$TEST_ENV_DIR/trash_blocked_dry.log" \
+   || ! grep -qF "Total potential space savings: 0 B" "$TEST_ENV_DIR/trash_blocked_dry.log" \
+   || [[ ! -f "$te_blk_trash/files/expired.bin" || ! -f "$te_blk_trash/info/expired.bin.trashinfo" ]] \
+   || ! run_test_case "Trash Expire Blocked In-Use Dry Run JSON" 0 "trash_blocked_dry.json" \
+       --config "$TEST_ENV_DIR/trash_blocked.conf" --risk medium --dry-run --json \
+   || ! python3 - "$TEST_ENV_DIR/trash_blocked_dry.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+assert data["total_reclaimable_bytes"] == 0, data
+target = data["targets"][0]
+assert target["name"] == "Blocked Trash" and target["status"] == "blocked", target
+assert target["bytes"] == 0, target
+PY
+then
+  echo -e "${RED}FAIL: blocked action:trash_expire did not report expired in-use bytes like an ordinary blocked target.${NC}"
+  cat "$TEST_ENV_DIR/trash_blocked_dry.log" "$TEST_ENV_DIR/trash_blocked_dry.json" 2>/dev/null || true
+  exit 1
+fi
+
+# Blocked action:trash_expire with only recent entries or symlinked files/ reports 0 in-use bytes.
+te_blk_recent="$MOCK_HOME/.local/share/TrashBlockedRecent"
+mkdir -p "$te_blk_recent/files" "$te_blk_recent/info"
+truncate -s 2M "$te_blk_recent/files/recent.bin"
+cat > "$te_blk_recent/info/recent.bin.trashinfo" <<EOF
+[Trash Info]
+Path=/tmp/recent.bin
+DeletionDate=${te_blk_today_date}
+EOF
+te_blk_sym="$MOCK_HOME/.local/share/TrashBlockedSymlink"
+mkdir -p "$te_blk_sym/info" "$OUTSIDE_DIR/trash_blk_victim"
+truncate -s 2M "$OUTSIDE_DIR/trash_blk_victim/expired.bin"
+ln -s "$OUTSIDE_DIR/trash_blk_victim" "$te_blk_sym/files"
+cat > "$te_blk_sym/info/expired.bin.trashinfo" <<EOF
+[Trash Info]
+Path=/tmp/expired.bin
+DeletionDate=${te_blk_old_date}
+EOF
+cat > "$TEST_ENV_DIR/trash_blocked_zero.conf" <<'EOF'
+medium|Recent Blocked Trash|$HOME/.local/share/TrashBlockedRecent|No expired entries|30|mock_running_proc|action:trash_expire
+medium|Symlink Blocked Trash|$HOME/.local/share/TrashBlockedSymlink|Symlinked trash files|30|mock_running_proc|action:trash_expire
+EOF
+if ! run_test_case "Trash Expire Blocked Zero In-Use Dry Run" 0 "trash_blocked_zero.log" \
+       --config "$TEST_ENV_DIR/trash_blocked_zero.conf" --risk medium --dry-run \
+   || ! grep -qF "Recent Blocked Trash: Skip cleanup because process 'mock_running_proc' is active." "$TEST_ENV_DIR/trash_blocked_zero.log" \
+   || ! grep -qF "Symlink Blocked Trash: Skip cleanup because process 'mock_running_proc' is active." "$TEST_ENV_DIR/trash_blocked_zero.log" \
+   || grep -q "would be reclaimable otherwise" "$TEST_ENV_DIR/trash_blocked_zero.log" \
+   || grep -qF "Held by active processes:" "$TEST_ENV_DIR/trash_blocked_zero.log" \
+   || grep -q '^In use:' "$TEST_ENV_DIR/trash_blocked_zero.log"; then
+  echo -e "${RED}FAIL: blocked action:trash_expire with no expired entries or invalid layout reported non-zero in-use bytes.${NC}"
+  cat "$TEST_ENV_DIR/trash_blocked_zero.log" 2>/dev/null || true
+  exit 1
+fi
+
+# Real run records blocked action:trash_expire in-use bytes in the result report and saved --report.
+mkdir -p "$MOCK_HOME/.cache"
+printf 'sibling\n' > "$MOCK_HOME/.cache/trash_blk_sibling.bin"
+cat > "$TEST_ENV_DIR/trash_blocked_clean.conf" <<'EOF'
+medium|Blocked Trash|$HOME/.local/share/TrashBlocked|Blocked trash expire|30|mock_running_proc|action:trash_expire
+safe|Sibling Cache|$HOME/.cache/trash_blk_sibling.bin|Cleaned sibling|0||
+EOF
+if ! run_test_case "Trash Expire Blocked In-Use Result Report" 0 "trash_blocked_clean.log" \
+       --config "$TEST_ENV_DIR/trash_blocked_clean.conf" --risk medium --clean --force \
+   || ! grep -qxF "In use: blocked=1 would_reclaim=2 MB" "$TEST_ENV_DIR/trash_blocked_clean.log" \
+   || [[ ! -f "$te_blk_trash/files/expired.bin" || -e "$MOCK_HOME/.cache/trash_blk_sibling.bin" ]] \
+   || ! run_test_case "Trash Expire Blocked In-Use Saved Report" 0 "trash_blocked_report.log" --report \
+   || ! grep -qxF "In use: blocked=1 would_reclaim=2 MB" "$TEST_ENV_DIR/trash_blocked_report.log"; then
+  echo -e "${RED}FAIL: blocked action:trash_expire in-use bytes missing from clean result report or --report.${NC}"
+  cat "$TEST_ENV_DIR/trash_blocked_clean.log" "$TEST_ENV_DIR/trash_blocked_report.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: blocked action:trash_expire reports expired in-use bytes and returns 0 when nothing is expired or layout is invalid.${NC}"
+
 echo -e "\n${BOLD}Test Case: Trash Expire Guards (Unsearchable files/, Ownership, Timeout Reset)${NC}"
 setup_mock_env
 te_guard_old_date=$(date -d "40 days ago" '+%Y-%m-%dT%H:%M:%S')
@@ -18108,6 +18206,7 @@ md_report_file="$XDG_STATE_HOME/linux-cleaner/last-report.txt"
 cat > "$TEST_ENV_DIR/max_duration.conf" <<EOF
 safe|Slow First|\$HOME/.cache/uv|Slow first target|0||action:uv_cache_prune
 safe|Second Cache|$md_second|Second target after budget|0||
+safe|Missing Third|$MOCK_HOME/.cache/md_missing|Trailing missing target|0||
 EOF
 cat > "$TEST_ENV_DIR/bin/uv" <<'EOF'
 #!/usr/bin/env bash
@@ -18130,9 +18229,11 @@ export MOCK_MD_SLEEP=5
 if ! run_test_case "Max Duration Stops Between Targets" 0 "max_duration_stop.log" \
        --config "$TEST_ENV_DIR/max_duration.conf" --clean --force --max-duration 3 --trash-keep-days 7 \
    || [[ ! -f "$md_second/second.txt" || -d "$md_old_sess" ]] \
-   || ! grep -qF -- "--max-duration 3s budget reached" "$TEST_ENV_DIR/max_duration_stop.log" \
+   || ! grep -qF -- "--max-duration 3s budget reached; 1 targets not attempted." "$TEST_ENV_DIR/max_duration_stop.log" \
+   || ! grep -q '^Result: cleaned=1 skipped=1 failed=0 ' "$TEST_ENV_DIR/max_duration_stop.log" \
    || ! grep -qxF "Stopped early: --max-duration 3s reached; 1 targets not attempted" "$TEST_ENV_DIR/max_duration_stop.log" \
    || ! grep -qxF "Budget stopped: true" "$TEST_ENV_DIR/max_duration_stop.log" \
+   || ! grep -q '^Result: cleaned=1 skipped=1 failed=0 ' "$md_report_file" \
    || ! grep -qxF "Stopped early: --max-duration 3s reached; 1 targets not attempted" "$md_report_file" \
    || ! grep -qxF "Budget stopped: true" "$md_report_file" \
    || ! run_test_case "Max Duration Report JSON" 0 "max_duration_report.json" --report --json --check-health 60 \
