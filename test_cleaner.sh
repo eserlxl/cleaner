@@ -1111,11 +1111,12 @@ huge_age_ec=0
 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
   --config "$TEST_ENV_DIR/huge_age.conf" --force < /dev/null \
   > "$TEST_ENV_DIR/huge_age.log" 2>&1 || huge_age_ec=$?
-if [[ -f "$huge_age_target/recent.txt" ]] \
+if [[ "$huge_age_ec" -eq 0 ]] \
+   && [[ -f "$huge_age_target/recent.txt" ]] \
    && ! grep -Eq "value too great for base|invalid arithmetic" "$TEST_ENV_DIR/huge_age.log"; then
   echo -e "${GREEN}PASS: an oversized nonzero age did not overflow into whole-target cleanup (exit $huge_age_ec).${NC}"
 else
-  echo -e "${RED}FAIL: an oversized age triggered arithmetic fallback or removed the target.${NC}"
+  echo -e "${RED}FAIL: an oversized age failed (exit $huge_age_ec), triggered arithmetic fallback, or removed the target.${NC}"
   cat "$TEST_ENV_DIR/huge_age.log"
   exit 1
 fi
@@ -13695,11 +13696,14 @@ mkdir -p "$TEST_ENV_DIR/relcwd/rel/linux-cleaner"
 cat > "$TEST_ENV_DIR/relcwd/rel/linux-cleaner/cleaner.conf" <<'EOF'
 safe|Relative Config Marker|$HOME/rel_marker|relative config marker test|0||
 EOF
-( cd "$TEST_ENV_DIR/relcwd" && env -u LINUX_CLEANER_CONFIG XDG_CONFIG_HOME=rel PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --list-targets < /dev/null > "$TEST_ENV_DIR/rel_config.log" 2>&1 ) || true
-if ! grep -q "Relative Config Marker" "$TEST_ENV_DIR/rel_config.log"; then
+rel_config_ec=0
+( cd "$TEST_ENV_DIR/relcwd" && env -u LINUX_CLEANER_CONFIG XDG_CONFIG_HOME=rel PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --list-targets < /dev/null > "$TEST_ENV_DIR/rel_config.log" 2>&1 ) || rel_config_ec=$?
+if [[ "$rel_config_ec" -eq 0 ]] \
+   && grep -qF "NPM Cache" "$TEST_ENV_DIR/rel_config.log" \
+   && ! grep -q "Relative Config Marker" "$TEST_ENV_DIR/rel_config.log"; then
   echo -e "${GREEN}PASS: relative XDG_CONFIG_HOME was ignored during config discovery.${NC}"
 else
-  echo -e "${RED}FAIL: relative XDG_CONFIG_HOME was used for config discovery.${NC}"
+  echo -e "${RED}FAIL: relative XDG_CONFIG_HOME was used for config discovery or --list-targets failed (exit $rel_config_ec).${NC}"
   cat "$TEST_ENV_DIR/rel_config.log" 2>/dev/null || true
   exit 1
 fi
@@ -14942,6 +14946,46 @@ if run_test_case "Process Started After Analysis Blocks Cleanup" 0 "late_proc.lo
   else
     echo -e "${RED}FAIL: late process did not block cleanup.${NC}"
     cat "$TEST_ENV_DIR/late_proc.log"
+    exit 1
+  fi
+else
+  exit 1
+fi
+
+# A process check that passes at analysis and fails (exit 2) at execution must skip the target.
+setup_mock_env
+mkdir -p "$MOCK_HOME/.cache/late-proc-err"
+printf 'keep-me\n' > "$MOCK_HOME/.cache/late-proc-err/cache.txt"
+cat > "$TEST_ENV_DIR/late_proc_err.conf" <<'EOF'
+safe|Late Process Error|$HOME/.cache/late-proc-err|cache whose process check fails at execution|0|late_proc|
+EOF
+cat > "$TEST_ENV_DIR/bin/pgrep" <<'EOF'
+#!/usr/bin/env bash
+count_file="$TEST_ENV_DIR/pgrep_late_err_calls"
+count=0
+if [[ -f "$count_file" ]]; then
+  count=$(cat "$count_file")
+fi
+count=$((count + 1))
+printf '%s\n' "$count" > "$count_file"
+if [[ "$count" -eq 1 ]]; then
+  exit 1
+fi
+exit 2
+EOF
+chmod +x "$TEST_ENV_DIR/bin/pgrep"
+if run_test_case "Runtime Process Check Failure Skips The Target" 0 "late_proc_err.log" \
+     --config "$TEST_ENV_DIR/late_proc_err.conf" --clean --force; then
+  late_err_skip=$(grep -nE '\[[^]]*SKIP[^]]*\].*process check failed' "$TEST_ENV_DIR/late_proc_err.log" | head -1 | cut -d: -f1) || true
+  late_err_start=$(grep -n 'Starting cleanup' "$TEST_ENV_DIR/late_proc_err.log" | head -1 | cut -d: -f1) || true
+  if [[ -n "$late_err_skip" && -n "$late_err_start" && "$late_err_start" -lt "$late_err_skip" ]] \
+     && grep -qE '\[[^]]*SKIP[^]]*\] Late Process Error: skipped: process check failed for '\''late_proc'\''\.$' "$TEST_ENV_DIR/late_proc_err.log" \
+     && grep -q '^Result: cleaned=0 skipped=1 failed=0 ' "$TEST_ENV_DIR/late_proc_err.log" \
+     && [[ -f "$MOCK_HOME/.cache/late-proc-err/cache.txt" ]]; then
+    echo -e "${GREEN}PASS: runtime process check failure skips the target and leaves it in place.${NC}"
+  else
+    echo -e "${RED}FAIL: runtime process check failure did not skip the target.${NC}"
+    cat "$TEST_ENV_DIR/late_proc_err.log"
     exit 1
   fi
 else
@@ -18716,7 +18760,7 @@ fish_comp_missing_flags=""
 while IFS= read -r flag; do
   [[ -z "$flag" ]] && continue
   grep -qE -- "(^|[[:space:]])${flag}($|[[:space:]])" "$comp_file" || comp_missing_flags+=" $flag"
-  grep -qE -- "(^|[^a-z-])${flag}($|[^a-z-])" "$zsh_comp_file" || zsh_comp_missing_flags+=" $flag"
+  grep -qE -- "^[[:space:]]*(('\([^']*\)')?\*?\{([^}]*,)?${flag}(,[^}]*)?\}'[-+=]?\[|'(\([^']*\))?\*?${flag}([-+=]?\[|'))" "$zsh_comp_file" || zsh_comp_missing_flags+=" $flag"
   grep -qE -- "(^|[[:space:]])-l[[:space:]]+${flag#--}($|[[:space:]])" "$fish_comp_file" || fish_comp_missing_flags+=" $flag"
 done < <(grep -oE -- '--[a-z][a-z-]*' "$comp_help_out" | sort -u)
 if [[ -n "$comp_missing_flags" ]]; then
