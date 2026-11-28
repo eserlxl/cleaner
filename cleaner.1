@@ -83,8 +83,22 @@ previews the timer's plan even when the file sets
 .BR LINUX_CLEANER_FORCE=1 ).
 Unrecognized
 .B LINUX_CLEANER_*
-keys print one warning each on stderr and are ignored; comments and
-non\-LINUX_CLEANER_ lines are ignored. CLI\-only (no environment mirror);
+keys print one warning each on stderr and are ignored; assigned boolean keys
+whose non\-empty value is not
+.BR 0 ,
+.BR false ,
+.BR FALSE ,
+.BR no ,
+.BR NO ,
+.BR 1 ,
+.BR true ,
+.BR TRUE ,
+.BR yes ,
+or
+.B YES
+likewise print one warning each on stderr (and remain off at run time);
+comments and non\-LINUX_CLEANER_ lines are ignored. CLI\-only (no environment
+mirror);
 repeating
 .B \-\-env\-file
 is an error (exit 1). Applies to every mode except

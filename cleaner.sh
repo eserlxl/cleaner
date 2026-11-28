@@ -390,7 +390,8 @@ require_non_option_value() {
 
 # Load recognized LINUX_CLEANER_* variables from a systemd-style KEY=value file
 # without shell sourcing. Overrides ambient values of assigned keys; warns once
-# on stderr per unrecognized LINUX_CLEANER_* key; ignores non-LINUX_CLEANER_ lines.
+# on stderr per unrecognized LINUX_CLEANER_* key or invalid assigned boolean
+# value; ignores non-LINUX_CLEANER_ lines.
 load_cli_env_file() {
   local _ef_path="$1" _ef_key="" _ef_unk=""
   if [[ "$_ef_path" == *$'\n'* ]]; then
@@ -425,6 +426,16 @@ load_cli_env_file() {
   for _ef_key in "${CLEANER_KNOWN_ENV_KEYS[@]}"; do
     if [[ -n "${_ef_assigned[$_ef_key]+set}" ]]; then
       declare -gx -- "${_ef_key}=${_ef_vars[$_ef_key]}"
+    fi
+  done
+  for _ef_key in "${CLEANER_BOOLEAN_ENV_KEYS[@]}"; do
+    if [[ -n "${_ef_assigned[$_ef_key]+set}" ]]; then
+      case "${_ef_vars[$_ef_key]}" in
+        ""|0|false|FALSE|no|NO|1|true|TRUE|yes|YES) ;;
+        *)
+          echo "Warning: --env-file '$_ef_path': ignoring invalid boolean value for '$_ef_key'." >&2
+          ;;
+      esac
     fi
   done
   for _ef_unk in "${_ef_unknown[@]}"; do

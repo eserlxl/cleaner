@@ -4945,6 +4945,43 @@ else
   exit 1
 fi
 
+# Failing the post-restore session verification probe must keep the session and preserve its mtime.
+setup_mock_env
+echo -e "\n${BOLD}Test Case: Restore Keeps Session When Verification Find Fails${NC}"
+vf_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-01_00-00-00"
+vf_dst="$MOCK_HOME/.cache/vf_restored"
+mkdir -p "$vf_sess/0_Verify_Fail"
+printf 'restored payload\n' > "$vf_sess/0_Verify_Fail/data.txt"
+printf 'full|0_Verify_Fail|%s|false|%s|%s\n' "$vf_dst" "$(id -u)" "$(id -g)" > "$vf_sess/quarantine.meta"
+touch -d '@1700000000' "$vf_sess"
+vf_mtime_before=$(stat -c '%Y' "$vf_sess")
+vf_real_find=$(command -v find)
+mkdir -p "$TEST_ENV_DIR/vf_bin"
+cat > "$TEST_ENV_DIR/vf_bin/find" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "$vf_sess" && "\$*" == *"-mindepth 1 -maxdepth 1 ! -name quarantine.meta"*"-print -quit"* ]]; then
+  exit 1
+fi
+exec "$vf_real_find" "\$@"
+EOF
+chmod +x "$TEST_ENV_DIR/vf_bin/find"
+vf_ec=0
+PATH="$TEST_ENV_DIR/vf_bin:$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" NO_COLOR=1 \
+  "$CLEANER_SH" --restore 2026-03-01_00-00-00 < /dev/null > "$TEST_ENV_DIR/vf_restore.log" 2>&1 || vf_ec=$?
+vf_mtime_after=$(stat -c '%Y' "$vf_sess" 2>/dev/null || echo missing)
+if [[ "$vf_ec" -ne 1 ]] \
+   || ! grep -qF "Error: Unable to verify quarantine session contents. The session and metadata have been kept for recovery at '$vf_sess'." "$TEST_ENV_DIR/vf_restore.log" \
+   || grep -q "Restoration complete" "$TEST_ENV_DIR/vf_restore.log" \
+   || [[ ! -d "$vf_sess" ]] \
+   || [[ ! -f "$vf_sess/quarantine.meta" ]] \
+   || [[ "$vf_mtime_after" != "$vf_mtime_before" ]] \
+   || ! grep -qx 'restored payload' "$vf_dst/data.txt"; then
+  echo -e "${RED}FAIL: failed session verification probe did not keep session and preserve mtime (ec=$vf_ec mtime=$vf_mtime_before->$vf_mtime_after).${NC}"
+  cat "$TEST_ENV_DIR/vf_restore.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: failed quarantine session verification probe exits 1, keeps the session, and preserves its mtime.${NC}"
+
 # 49. Test Case: both installers ship the same tree under DESTDIR, and uninstall
 # removes what it shipped while preserving the system config. install.sh and the
 # Makefile duplicate the layout independently, so nothing else catches them drifting.
@@ -16924,12 +16961,45 @@ rm -f "$lock_file"
 ln -s "$TEST_ENV_DIR/lock_symlink_target" "$lock_file"
 if ! run_test_case "Concurrent Run Lock Refuses Symlink" 1 "concurrent_lock_sym.log" \
        --config "$TEST_ENV_DIR/test_cleaner.conf" --clean --force \
+   || ! grep -qF "Refusing to open symlinked lock path '$lock_file'." "$TEST_ENV_DIR/concurrent_lock_sym.log" \
    || [[ ! -f "$MOCK_HOME/.npm/_cacache/cache1.txt" ]] \
    || [[ -e "$TEST_ENV_DIR/lock_symlink_target" ]]; then
   echo -e "${RED}FAIL: symlinked lock path was not refused or followed the symlink.${NC}"
   cat "$TEST_ENV_DIR/concurrent_lock_sym.log" 2>/dev/null || true
   exit 1
 fi
+
+# A symlinked lock directory ($HOME/.cache/linux-cleaner -> outside HOME) is refused
+# across every mutating mode without creating cleaner.lock in the target directory.
+lock_dir_outside="$OUTSIDE_DIR/lock_dir_target"
+mkdir -p "$lock_dir_outside/quarantine/2026-02-02_00-00-00/0_Lock_Target"
+printf 'quarantined-payload\n' > "$lock_dir_outside/quarantine/2026-02-02_00-00-00/0_Lock_Target/item.txt"
+printf 'full|0_Lock_Target|%s/.cache/lock_dir_restored|false|%s|%s\n' \
+  "$MOCK_HOME" "$(id -u)" "$(id -g)" > "$lock_dir_outside/quarantine/2026-02-02_00-00-00/quarantine.meta"
+rm -rf "$lock_dir"
+ln -s "$lock_dir_outside" "$lock_dir"
+if ! run_test_case "Concurrent Run Lock Dir Symlink (clean)" 1 "concurrent_lock_dir_clean.log" \
+       --config "$TEST_ENV_DIR/test_cleaner.conf" --clean --force \
+   || ! grep -qF "Refusing to open symlinked lock path '$lock_file'." "$TEST_ENV_DIR/concurrent_lock_dir_clean.log" \
+   || ! run_test_case "Concurrent Run Lock Dir Symlink (restore)" 1 "concurrent_lock_dir_restore.log" \
+       --restore latest \
+   || ! grep -qF "Refusing to open symlinked lock path '$lock_file'." "$TEST_ENV_DIR/concurrent_lock_dir_restore.log" \
+   || ! run_test_case "Concurrent Run Lock Dir Symlink (purge)" 1 "concurrent_lock_dir_purge.log" \
+       --purge-sessions all --force \
+   || ! grep -qF "Refusing to open symlinked lock path '$lock_file'." "$TEST_ENV_DIR/concurrent_lock_dir_purge.log" \
+   || ! run_test_case "Concurrent Run Lock Dir Symlink (hold)" 1 "concurrent_lock_dir_hold.log" \
+       --hold-session latest \
+   || ! grep -qF "Refusing to open symlinked lock path '$lock_file'." "$TEST_ENV_DIR/concurrent_lock_dir_hold.log" \
+   || [[ -e "$lock_dir_outside/cleaner.lock" ]] \
+   || [[ ! -f "$MOCK_HOME/.npm/_cacache/cache1.txt" ]] \
+   || [[ -e "$MOCK_HOME/.cache/lock_dir_restored" ]] \
+   || [[ ! -f "$lock_dir_outside/quarantine/2026-02-02_00-00-00/0_Lock_Target/item.txt" ]] \
+   || [[ -e "$lock_dir_outside/quarantine/2026-02-02_00-00-00/.hold" ]]; then
+  echo -e "${RED}FAIL: symlinked lock directory was not refused across mutating modes or created cleaner.lock in target.${NC}"
+  cat "$TEST_ENV_DIR"/concurrent_lock_dir_*.log 2>/dev/null || true
+  exit 1
+fi
+rm -f "$lock_dir"
 echo -e "${GREEN}PASS: concurrent mutating runs exit 1 on lock contention while dry-run and read-only modes remain unaffected.${NC}"
 
 # Bounded waits use the same real flock and fd lifetime, with explicit handshakes.
@@ -23002,6 +23072,51 @@ try:
         assert r_tr.returncode == 0, (r_tr.returncode, r_tr.stdout, r_tr.stderr)
         assert "LINUX_CLEANER_INVAL_KEY" in r_tr.stderr, r_tr.stderr
         assert {t["name"] for t in json.loads(r_tr.stdout)["targets"]} == {"EF Safe", "EF Medium"}
+
+    # 11. Invalid assigned boolean values warn once per key and remain off at run time;
+    # all accepted boolean literals and empty assignments do not warn, nor do unassigned ambient values.
+    bad_bool_env = tmp / "bad_bool.env"
+    bad_bool_env.write_text(
+        'LINUX_CLEANER_TRASH="on"\n'
+        "LINUX_CLEANER_TRASH=on\n"
+        "LINUX_CLEANER_FORCE=True\n"
+        "LINUX_CLEANER_QUIET=2\n",
+        encoding="utf-8",
+    )
+    r_bb = run_ef(
+        ["-c", str(conf), "--env-file", str(bad_bool_env)],
+        extra_env={"LINUX_CLEANER_TRASH": "1"},
+    )
+    assert r_bb.returncode == 0, (r_bb.returncode, r_bb.stdout, r_bb.stderr)
+    for bad_key in ("LINUX_CLEANER_TRASH", "LINUX_CLEANER_FORCE", "LINUX_CLEANER_QUIET"):
+        expected_warn = f"Warning: --env-file '{bad_bool_env}': ignoring invalid boolean value for '{bad_key}'."
+        assert r_bb.stderr.count(expected_warn) == 1, (bad_key, r_bb.stderr)
+    # Invalid LINUX_CLEANER_FORCE stays off (no deletion) and overrides ambient LINUX_CLEANER_TRASH=1 to off.
+    assert (safe_dir / "s.dat").is_file(), "invalid LINUX_CLEANER_FORCE unexpectedly deleted files"
+    assert "Trash mode: OFF" in r_bb.stdout, r_bb.stdout
+
+    good_bool_env = tmp / "good_bool.env"
+    good_bool_env.write_text(
+        "LINUX_CLEANER_TRASH=on\n"
+        'LINUX_CLEANER_TRASH="true"\n'
+        "LINUX_CLEANER_QUIET=\n"
+        "LINUX_CLEANER_DEBUG=0\n"
+        "LINUX_CLEANER_NOTIFY=TRUE\n"
+        "LINUX_CLEANER_FAIL_FAST=false\n"
+        "LINUX_CLEANER_SKIP_ACTIONS=FALSE\n"
+        "LINUX_CLEANER_NO_SUDO=no\n"
+        "LINUX_CLEANER_RETRY_FAILED=NO\n"
+        "LINUX_CLEANER_SKIP_IF_LOCKED=1\n"
+        "LINUX_CLEANER_YES_DANGER=yes\n"
+        "LINUX_CLEANER_FORCE=YES\n",
+        encoding="utf-8",
+    )
+    r_gb = run_ef(
+        ["-c", str(conf), "--env-file", str(good_bool_env), "--dry-run"],
+        extra_env={"LINUX_CLEANER_JSON": "bogus_ambient"},
+    )
+    assert r_gb.returncode == 0, (r_gb.returncode, r_gb.stdout, r_gb.stderr)
+    assert "ignoring invalid boolean value" not in r_gb.stderr, r_gb.stderr
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 ENV_FILE_PY
@@ -25373,6 +25488,66 @@ try:
         assert len(baks8) == 1 and baks8[0].read_text(encoding="utf-8") == "ROOT_ORIG_8\n"
     finally:
         os.chmod(q8_sub, 0o755)
+
+    # 9. _backup_restore_conflict .1-.999 cap fails cleanly, keeps payload/record, and logs outcome=failed.
+    h9, env9 = make_env("case9")
+    sess9_name = "2026-03-11_00-00-00"
+    sess9 = h9 / ".cache/linux-cleaner/quarantine" / sess9_name
+    t9 = h9 / ".cache/bc_cap"
+    t9.mkdir(parents=True)
+    (t9 / "live.txt").write_text("live-cap\n", encoding="utf-8")
+    (sess9 / "0_Cap").mkdir(parents=True)
+    (sess9 / "0_Cap/old.txt").write_text("quarantined-cap\n", encoding="utf-8")
+    meta9_line = f"full|0_Cap|{t9}|false|{os.getuid()}|{os.getgid()}\n"
+    (sess9 / "quarantine.meta").write_text(meta9_line, encoding="utf-8")
+    cap_base = h9 / ".cache" / f"bc_cap.pre-restore-{sess9_name}"
+    cap_base.touch()
+    for cap_i in range(1, 1000):
+        (h9 / ".cache" / f"bc_cap.pre-restore-{sess9_name}.{cap_i}").touch()
+    log9 = h9 / "restore_cap.log"
+    r9 = run_cli(env9, ["--restore", sess9_name, "--backup-conflicts", "--log", str(log9)])
+    assert r9.returncode == 1, (r9.returncode, r9.stdout, r9.stderr)
+    assert f"Error: Too many existing pre-restore backups beside '{t9}'." in r9.stderr, r9.stderr
+    assert (t9 / "live.txt").read_text(encoding="utf-8") == "live-cap\n"
+    assert (sess9 / "0_Cap/old.txt").read_text(encoding="utf-8") == "quarantined-cap\n"
+    assert (sess9 / "quarantine.meta").read_text(encoding="utf-8") == meta9_line
+    assert not (h9 / ".cache" / f"bc_cap.pre-restore-{sess9_name}.1000").exists()
+    log9_txt = log9.read_text(encoding="utf-8")
+    assert f"mode=restore session='{sess9_name}' path='{t9}' outcome=failed" in log9_txt, log9_txt
+
+    # 10. _backup_restore_conflict backup mv failure exits 1, keeps payload/record, and logs outcome=failed.
+    h10, env10 = make_env("case10")
+    sess10_name = "2026-03-12_00-00-00"
+    sess10 = h10 / ".cache/linux-cleaner/quarantine" / sess10_name
+    t10 = h10 / ".cache/bc_mvfail"
+    t10.mkdir(parents=True)
+    (t10 / "live.txt").write_text("live-mvfail\n", encoding="utf-8")
+    (sess10 / "0_MvFail").mkdir(parents=True)
+    (sess10 / "0_MvFail/old.txt").write_text("quarantined-mvfail\n", encoding="utf-8")
+    meta10_line = f"full|0_MvFail|{t10}|false|{os.getuid()}|{os.getgid()}\n"
+    (sess10 / "quarantine.meta").write_text(meta10_line, encoding="utf-8")
+    mvfail_bin = tmp / "case10_bin"
+    mvfail_bin.mkdir()
+    mvfail_wrap = mvfail_bin / "mv"
+    mvfail_wrap.write_text(
+        f"#!/usr/bin/env bash\n"
+        f"if [[ \"$*\" == *'.pre-restore-'* ]]; then exit 1; fi\n"
+        f"exec {real_mv!r} \"$@\"\n",
+        encoding="utf-8",
+    )
+    mvfail_wrap.chmod(0o755)
+    env10_wrap = dict(env10)
+    env10_wrap["PATH"] = f"{mvfail_bin}:{env10['PATH']}"
+    log10 = h10 / "restore_mvfail.log"
+    r10 = run_cli(env10_wrap, ["--restore", sess10_name, "--backup-conflicts", "--log", str(log10)])
+    assert r10.returncode == 1, (r10.returncode, r10.stdout, r10.stderr)
+    assert f"Error: Failed to back up existing restore conflict '{t10}' to '{t10}.pre-restore-{sess10_name}'." in r10.stderr, r10.stderr
+    assert (t10 / "live.txt").read_text(encoding="utf-8") == "live-mvfail\n"
+    assert (sess10 / "0_MvFail/old.txt").read_text(encoding="utf-8") == "quarantined-mvfail\n"
+    assert (sess10 / "quarantine.meta").read_text(encoding="utf-8") == meta10_line
+    assert not list((h10 / ".cache").glob("bc_mvfail.pre-restore-*"))
+    log10_txt = log10.read_text(encoding="utf-8")
+    assert f"mode=restore session='{sess10_name}' path='{t10}' outcome=failed" in log10_txt, log10_txt
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 BACKUP_CONF_PY

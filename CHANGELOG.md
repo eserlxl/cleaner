@@ -17,6 +17,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ### Added
 
+- `--env-file` now warns on stderr (`Warning: --env-file '<path>': ignoring invalid boolean value for '<KEY>'.`) for any assigned boolean `LINUX_CLEANER_*` key whose non-empty value is outside `0|false|FALSE|no|NO|1|true|TRUE|yes|YES`, matching `--doctor`'s env audit so typos such as `LINUX_CLEANER_TRASH=on` no longer silently fall back to off.
 - Human `--restore SESSION --dry-run` previews now include `date=<mtime>` and `held` (when held) in the session header, matching `--restore --dry-run --json`, `--list-sessions`, and `--purge-sessions`.
 - A cleanable `--dry-run` now replays `--notify`, `--lock-wait`, and `--skip-if-locked` (when set via CLI or environment, including an explicit `--lock-wait 0`) in its `Next:` command alongside the sibling execution modifiers, and syncs the `Next:` option lists in `cleaner.1` and `docs/cli-reference.md`.
 - `--doctor` (`daily timer plan` and `monitor.env`, text and `--json`) now validates non-empty `LINUX_CLEANER_LOG` values using the same placeholder expansion, physical canonicalization, and `$HOME` confinement as `log_operation`, reporting `invalid log` (which fails `--doctor --strict`) on failure.
