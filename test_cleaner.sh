@@ -7643,6 +7643,7 @@ for args, extra in (
     assert d["session"] == "2026-01-01_00-00-00", d
     assert d["session_mtime"] == fixed_ts and d["held"] is False, d
     assert d["unrecorded_entry_count"] == 0, d
+    assert d["problem_record_count"] == 3 and d["healthy"] is False, d
     assert d["selector"] is None and d["selector_mode"] is None, d
     assert d["counts"] == {
         "would_restore": 1,
@@ -7692,6 +7693,7 @@ with lock.open("r+") as fh:
     assert res_only.returncode == 0 and res_only.stderr == "", res_only
     d_only = json.loads(res_only.stdout)
     assert d_only["held"] is True and d_only["selector"] == "dest_ok" and d_only["selector_mode"] == "--only", d_only
+    assert d_only["problem_record_count"] == 3 and d_only["healthy"] is False, d_only
     assert len(d_only["records"]) == 1 and d_only["records"][0]["status"] == "would_restore", d_only
 
     res_exact = subprocess.run(
@@ -7729,7 +7731,9 @@ res_txt_clean = subprocess.run(
 )
 assert res_txt_clean.returncode == 0, res_txt_clean
 assert "unrecorded" not in res_txt_clean.stdout.lower(), res_txt_clean.stdout
-assert res_txt_clean.stdout.splitlines()[-1] == "Dry-run: nothing restored.", res_txt_clean.stdout
+txt_clean_lines = res_txt_clean.stdout.splitlines()
+assert any("Warning: 3 problem record(s) in this session" in l for l in txt_clean_lines), txt_clean_lines
+assert txt_clean_lines[-1] == "Dry-run: nothing restored.", txt_clean_lines
 
 (sess / "stray_payload.bin").write_text("unrecorded\n", encoding="utf-8")
 (sess / ".hidden_stray").mkdir()
@@ -7742,14 +7746,15 @@ res_unrec_json = subprocess.run(
 )
 assert res_unrec_json.returncode == 0 and res_unrec_json.stderr == "", res_unrec_json
 d_unrec = json.loads(res_unrec_json.stdout)
-assert d_unrec["unrecorded_entry_count"] == 2 and d_unrec["counts"]["would_restore"] == 1, d_unrec
+assert d_unrec["unrecorded_entry_count"] == 2 and d_unrec["problem_record_count"] == 3 and d_unrec["healthy"] is False and d_unrec["counts"]["would_restore"] == 1, d_unrec
 
 res_unrec_only = subprocess.run(
     ["bash", cleaner, "--restore", "latest", "--only", "dest_ok", "--dry-run", "--json"],
     env=env, capture_output=True, text=True, timeout=20,
 )
 assert res_unrec_only.returncode == 0 and res_unrec_only.stderr == "", res_unrec_only
-assert json.loads(res_unrec_only.stdout)["unrecorded_entry_count"] == 2, res_unrec_only.stdout
+d_unrec_only = json.loads(res_unrec_only.stdout)
+assert d_unrec_only["unrecorded_entry_count"] == 2 and d_unrec_only["problem_record_count"] == 3 and d_unrec_only["healthy"] is False, d_unrec_only
 
 res_unrec_txt = subprocess.run(
     ["bash", cleaner, "--restore", "latest", "--dry-run"],
@@ -7758,9 +7763,30 @@ res_unrec_txt = subprocess.run(
 assert res_unrec_txt.returncode == 0, res_unrec_txt
 unrec_lines = res_unrec_txt.stdout.splitlines()
 assert any("Warning: 2 unrecorded quarantine payload entry(s)" in l for l in unrec_lines), unrec_lines
+assert any("Warning: 3 problem record(s) in this session" in l for l in unrec_lines), unrec_lines
 assert unrec_lines[-1] == "Dry-run: nothing restored.", unrec_lines
 assert snap_quarantine() == before_unrec, "restore preview with unrecorded entries modified quarantine state"
-print("PASS: Restore Dry Run JSON Preview handles all statuses, holds, selectors, unrecorded entries, and mutating rejections", flush=True)
+
+# Healthy session reports problem_record_count=0, healthy=true, and no problem warning in text mode.
+sess_ok = q_base / "2026-01-02_00-00-00"
+(sess_ok / "ok_item").mkdir(parents=True, exist_ok=True)
+(sess_ok / "ok_item/f.txt").write_text("healthy\n", encoding="utf-8")
+(sess_ok / "quarantine.meta").write_text(f"full|ok_item|{home / 'dest_healthy'}|false||\n", encoding="utf-8")
+res_ok_json = subprocess.run(
+    ["bash", cleaner, "--restore", "2026-01-02_00-00-00", "--dry-run", "--json"],
+    env=env, capture_output=True, text=True, timeout=20,
+)
+assert res_ok_json.returncode == 0 and res_ok_json.stderr == "", res_ok_json
+d_ok = json.loads(res_ok_json.stdout)
+assert d_ok["problem_record_count"] == 0 and d_ok["healthy"] is True and d_ok["unrecorded_entry_count"] == 0, d_ok
+res_ok_txt = subprocess.run(
+    ["bash", cleaner, "--restore", "2026-01-02_00-00-00", "--dry-run"],
+    env=env, capture_output=True, text=True, timeout=20,
+)
+assert res_ok_txt.returncode == 0 and res_ok_txt.stderr == "", res_ok_txt
+assert "problem record" not in res_ok_txt.stdout.lower() and "corrupted" not in res_ok_txt.stdout.lower(), res_ok_txt.stdout
+assert res_ok_txt.stdout.splitlines()[-1] == "Dry-run: nothing restored.", res_ok_txt.stdout
+print("PASS: Restore Dry Run JSON Preview handles all statuses, holds, selectors, unrecorded entries, health audit, and mutating rejections", flush=True)
 RESTORE_DRY_JSON_PY
   echo -e "${RED}FAIL: Restore Dry Run JSON Preview failed.${NC}"
   exit 1
@@ -9139,6 +9165,80 @@ try:
         assert r_ag1.returncode == 0, (amb_label, r_ag1)
         ag1_lines = (ag_one_home / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines()
         assert {"LINUX_CLEANER_MAX_RECLAIM=5G", "# LINUX_CLEANER_MIN_RECLAIM=500M", "# LINUX_CLEANER_MAX_DURATION=3600"} <= set(ag1_lines), (amb_label, ag1_lines)
+
+    # 9f. --min-age, --action-timeout, and --fail-fast scaffold their keys through the
+    #     same writer, validate identically to run time, and ignore ambient mirrors.
+    extra_gates_home = root / "extra-gates-home"
+    extra_gates_home.mkdir()
+    r_eg = run_env(
+        [cleaner_sh, "--init-env", "--min-age", "14", "--action-timeout", "1800", "--fail-fast"],
+        extra_gates_home, xdg=other_xdg,
+    )
+    dest_eg = extra_gates_home / ".config/linux-cleaner/env"
+    assert r_eg.returncode == 0, r_eg
+    assert not (other_xdg / "linux-cleaner/env").exists(), "should ignore XDG_CONFIG_HOME with extra gate flags"
+    eg_lines = dest_eg.read_text(encoding="utf-8").splitlines()
+    eg_map = {
+        "# LINUX_CLEANER_MIN_AGE=14": "LINUX_CLEANER_MIN_AGE=14",
+        "# LINUX_CLEANER_ACTION_TIMEOUT=1800": "LINUX_CLEANER_ACTION_TIMEOUT=1800",
+        "# LINUX_CLEANER_FAIL_FAST=1": "LINUX_CLEANER_FAIL_FAST=1",
+    }
+    assert all(k in tpl_lines for k in eg_map), "template lost a commented extra gate example"
+    assert eg_lines == [eg_map.get(l, l) for l in tpl_lines], eg_lines
+    for key in ("LINUX_CLEANER_MIN_AGE", "LINUX_CLEANER_ACTION_TIMEOUT", "LINUX_CLEANER_FAIL_FAST"):
+        assert sum(1 for l in eg_lines if l.lstrip(" \t").startswith(key + "=")) == 1, (key, eg_lines)
+    assert stat.S_IMODE(dest_eg.stat().st_mode) == 0o644, oct(dest_eg.stat().st_mode)
+    for needle in ("LINUX_CLEANER_MIN_AGE=14", "LINUX_CLEANER_ACTION_TIMEOUT=1800", "LINUX_CLEANER_FAIL_FAST=1"):
+        assert needle in r_eg.stdout, (needle, r_eg.stdout)
+    r_eg_doc = run_env(
+        [cleaner_sh, "--doctor", "--json", "--config", str(doc_cfg)], extra_gates_home,
+        extra_env={"PATH": f"{doc_bin}:{test_dir}/bin:" + os.environ.get("PATH", "")},
+    )
+    assert r_eg_doc.returncode == 0, r_eg_doc
+    assert json.loads(r_eg_doc.stdout)["daily_timer_plan"]["problems"] == [], r_eg_doc.stdout
+
+    # Leading zeros normalize on --min-age and --action-timeout, 0 is accepted, and minimal template appends missing keys.
+    eg_min_home = root / "extra-gates-min-home"
+    eg_min_home.mkdir()
+    r_eg_min = run_env(
+        [str(copied_cleaner), "--init-env", "--min-age", "0014", "--action-timeout", "000", "--fail-fast"],
+        eg_min_home,
+    )
+    assert r_eg_min.returncode == 0, r_eg_min
+    assert (eg_min_home / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines() == [
+        "# staged share template", "LINUX_CLEANER_RISK=safe",
+        "LINUX_CLEANER_MIN_AGE=14", "LINUX_CLEANER_ACTION_TIMEOUT=0", "LINUX_CLEANER_FAIL_FAST=1",
+    ]
+
+    # Invalid or negative --min-age and --action-timeout values fail closed before creating .config.
+    bad_eg_home = root / "bad-eg-home"
+    bad_eg_home.mkdir()
+    for label, args, needle in [
+        ("bad min-age", ["--init-env", "--min-age", "2w"], "--min-age expects a non-negative integer"),
+        ("neg min-age", ["--init-env", "--min-age", "-1"], "--min-age expects a non-negative integer"),
+        ("bad action-timeout", ["--init-env", "--action-timeout", "10s"], "--action-timeout expects a non-negative integer"),
+        ("neg action-timeout", ["--init-env", "--action-timeout", "-5"], "--action-timeout expects a non-negative integer"),
+    ]:
+        rbeg = run_env([cleaner_sh] + args, bad_eg_home)
+        assert rbeg.returncode == 1 and needle in rbeg.stderr, (label, rbeg)
+        assert not (bad_eg_home / ".config").exists(), (label, "created .config")
+
+    # Ambient mirrors for MIN_AGE, ACTION_TIMEOUT, and FAIL_FAST (valid or invalid) never affect or fail --init-env.
+    for amb_label, amb_eg in (
+        ("valid", {"LINUX_CLEANER_MIN_AGE": "7", "LINUX_CLEANER_ACTION_TIMEOUT": "300", "LINUX_CLEANER_FAIL_FAST": "1"}),
+        ("invalid", {"LINUX_CLEANER_MIN_AGE": "bad", "LINUX_CLEANER_ACTION_TIMEOUT": "bad", "LINUX_CLEANER_FAIL_FAST": "yes"}),
+    ):
+        aeg_home = root / f"ambient-eg-{amb_label}"
+        aeg_home.mkdir()
+        r_aeg = run_env([cleaner_sh, "--init-env"], aeg_home, extra_env=amb_eg)
+        assert r_aeg.returncode == 0, (amb_label, r_aeg)
+        assert (aeg_home / ".config/linux-cleaner/env").read_bytes() == template_bytes, amb_label
+        aeg_one_home = root / f"ambient-eg-one-{amb_label}"
+        aeg_one_home.mkdir()
+        r_aeg1 = run_env([cleaner_sh, "--init-env", "--min-age", "7"], aeg_one_home, extra_env=amb_eg)
+        assert r_aeg1.returncode == 0, (amb_label, r_aeg1)
+        aeg1_lines = (aeg_one_home / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines()
+        assert {"LINUX_CLEANER_MIN_AGE=7", "# LINUX_CLEANER_ACTION_TIMEOUT=1800", "# LINUX_CLEANER_FAIL_FAST=1"} <= set(aeg1_lines), (amb_label, aeg1_lines)
 
     # 10. CLI -c/--config, -e/--exclude, --lock-wait, --skip-if-locked, --log, --log-max-size, and --log-format are refused
     #     with exit 1 and create nothing (instead of being silently dropped), while the same
@@ -10997,12 +11097,13 @@ do
     check_args=("$check_flag" --check-config)
   fi
   [[ "$check_flag" == --min-free-path ]] && check_args+=(--min-free 1G)
-  # --min-reclaim, --max-reclaim, --min-free, --max-duration, --notify, and the three
-  # retention flags also scaffold timer env keys, so --init-env leaves their list.
+  # --min-reclaim, --max-reclaim, --min-free, --min-age, --action-timeout, --max-duration,
+  # --notify, --fail-fast, and the three retention flags also scaffold timer env keys, so
+  # --init-env leaves their list.
   check_expect="applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor)."
   check_count=nine
   case "$check_flag" in
-    --min-reclaim|--max-reclaim|--min-free|--max-duration|--notify|--trash-keep-days|--trash-max-size|--trash-keep-latest) check_init_env=true ;;
+    --min-reclaim|--max-reclaim|--min-free|--min-age|--action-timeout|--max-duration|--notify|--fail-fast|--trash-keep-days|--trash-max-size|--trash-keep-latest) check_init_env=true ;;
     *) check_init_env=false ;;
   esac
   if [[ "$check_init_env" == true ]]; then

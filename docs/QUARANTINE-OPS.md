@@ -89,10 +89,12 @@ An aged record reports `conflict` if any destination file or symlinked parent
 conflicts (an `aged-restored` checkpoint does too when its staging cannot be retired); other files in that record may still be recoverable in a real restore.
 The preview prints a warning line before `Dry-run: nothing restored.` when the
 session holds unrecorded payload entries (which prevent a real `--restore` from
-retiring the session), and `--dry-run --json` includes `"unrecorded_entry_count"`
-at the top level.
+retiring the session) or when the session integrity audit finds problem records
+(missing payload, malformed records, unknown types, or unretirable staging), and
+`--dry-run --json` includes `"unrecorded_entry_count"`, `"problem_record_count"`,
+and `"healthy"` at the top level.
 The preview ends with `Dry-run: nothing restored.` and exits `0` even when records
-conflict, payload is missing, or unrecorded entries remain. An unmatched selector still exits `1`.
+conflict, payload is missing, problem records exist, or unrecorded entries remain. An unmatched selector still exits `1`.
 It does not invoke sudo, move files, write logs or metadata, reset session mtime,
 or create/acquire a lock. Probes use the current user's access and do not guarantee
 permissions or free space for a later restore (`Restore Preview` tests).
@@ -172,9 +174,10 @@ nothing to recover). The original path is probed without `sudo`, so a restored
 root-owned path the user cannot see still counts.
 
 ```
-cleaner --list-sessions          # a corrupted session's line ends with "corrupted" and prints "Corrupted: <N> problem record(s) ..."
-cleaner --list-sessions --json   # per session "problem_record_count" and "healthy"; top-level "corrupted_count"
-cleaner --doctor --strict        # "WARN: quarantine: <K> corrupted session(s) detected (<path>)" and exit 1
+cleaner --list-sessions                   # a corrupted session's line ends with "corrupted" and prints "Corrupted: <N> problem record(s) ..."
+cleaner --list-sessions --json            # per session "problem_record_count" and "healthy"; top-level "corrupted_count"
+cleaner --restore SESSION --dry-run --json # session-level "problem_record_count" and "healthy" (text preview warns when positive)
+cleaner --doctor --strict                 # "WARN: quarantine: <K> corrupted session(s) detected (<path>)" and exit 1
 ```
 
 `--doctor --json` reports the count as `quarantine.corrupted_count` (`0` when none,

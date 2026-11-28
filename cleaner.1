@@ -394,7 +394,11 @@ Safety skips and blocked targets do not trigger a stop. Without this option,
 cleanup and retention continue after target failures as before. Dry-run performs
 no cleanup and carries this option in its
 .B Next:
-command. Notifications and metrics are unchanged. Cannot be combined with
+command. Notifications and metrics are unchanged. With
+.BR \-\-init\-env ,
+writes
+.B LINUX_CLEANER_FAIL_FAST=1
+into the created timer env file instead. Cannot be combined with
 .BR \-\-restore ,
 .BR \-\-purge\-sessions ,
 .BR \-\-list\-sessions ,
@@ -405,7 +409,6 @@ command. Notifications and metrics are unchanged. Cannot be combined with
 .BR \-\-report ,
 .BR \-\-check\-health ,
 .BR \-\-init\-config ,
-.BR \-\-init\-env ,
 or
 .BR \-\-doctor .
 .TP
@@ -614,7 +617,7 @@ With
 and an active explicit
 .BR \-\-dry\-run ,
 emit a machine-readable JSON restore preview
-.RB ( session ", " session_mtime ", " held ", " selector ", " selector_mode ", " records ,
+.RB ( session ", " session_mtime ", " held ", " unrecorded_entry_count ", " problem_record_count ", " healthy ", " selector ", " selector_mode ", " records ,
 and
 .BR counts )
 instead of plain text; mutating restores (including
@@ -943,10 +946,13 @@ With
 .BI \-\-max\-reclaim " " SIZE ,
 .BI \-\-min\-free " " SIZE ,
 .BI \-\-min\-interval " " SECONDS ,
+.BI \-\-min\-age " " DAYS ,
+.BI \-\-action\-timeout " " SECONDS ,
 .BI \-\-max\-duration " " SECONDS ,
 .BR \-\-no\-sudo ,
-and
 .BR \-\-notify ,
+and
+.BR \-\-fail\-fast ,
 also sets
 .BI LINUX_CLEANER_RISK= LEVEL
 (normalized to safe, medium, or danger),
@@ -954,10 +960,13 @@ also sets
 .BI LINUX_CLEANER_MAX_RECLAIM= SIZE ,
 .BI LINUX_CLEANER_MIN_FREE= SIZE ,
 .BI LINUX_CLEANER_MIN_INTERVAL= SECONDS ,
+.BI LINUX_CLEANER_MIN_AGE= DAYS ,
+.BI LINUX_CLEANER_ACTION_TIMEOUT= SECONDS ,
 .BI LINUX_CLEANER_MAX_DURATION= SECONDS ,
 .BR LINUX_CLEANER_NO_SUDO=1 ,
+.BR LINUX_CLEANER_NOTIFY=1 ,
 and
-.B LINUX_CLEANER_NOTIFY=1
+.B LINUX_CLEANER_FAIL_FAST=1
 in the same staged file: the one active line for each key is replaced, otherwise
 its first commented example is uncommented, otherwise the line is appended; two
 active lines for a requested key fail closed with exit 1 and nothing is written.
@@ -998,9 +1007,12 @@ written (caller
 .BR LINUX_CLEANER_MIN_FREE ,
 .BR LINUX_CLEANER_MIN_FREE_PATH ,
 .BR LINUX_CLEANER_MIN_INTERVAL ,
+.BR LINUX_CLEANER_MIN_AGE ,
+.BR LINUX_CLEANER_ACTION_TIMEOUT ,
 .BR LINUX_CLEANER_MAX_DURATION ,
 .BR LINUX_CLEANER_NO_SUDO ,
 .BR LINUX_CLEANER_NOTIFY ,
+.BR LINUX_CLEANER_FAIL_FAST ,
 .BR LINUX_CLEANER_SKIP_ACTIONS ,
 .BR LINUX_CLEANER_TRASH_KEEP_DAYS ,
 .BR LINUX_CLEANER_TRASH_MAX_SIZE ,
@@ -1036,12 +1048,9 @@ Cannot be combined with
 .BR \-\-lock\-wait ,
 .BR \-\-skip\-if\-locked ,
 .BR \-\-min\-free\-path ,
-.BR \-\-min\-age ,
-.BR \-\-action\-timeout ,
 .BR \-\-log ,
 .BR \-\-log\-max\-size ,
 .BR \-\-log\-format ,
-.BR \-\-fail\-fast ,
 .BR \-\-show\-matches ,
 .BR \-\-exit\-code ,
 .BR \-\-yes\-danger ,
@@ -1859,7 +1868,11 @@ rows are skipped because external commands cannot apply a file-age filter. Exits
 .I DAYS
 or when no eligible config target remains after skipping
 .B action:*
-rows. Cannot be combined with
+rows. With
+.BR \-\-init\-env ,
+writes
+.BI LINUX_CLEANER_MIN_AGE= DAYS
+into the created timer env file instead. Cannot be combined with
 .BR \-\-restore ,
 .BR \-\-purge\-sessions ,
 .BR \-\-list\-sessions ,
@@ -1870,7 +1883,6 @@ rows. Cannot be combined with
 .BR \-\-report ,
 .BR \-\-check\-health ,
 .BR \-\-init\-config ,
-.BR \-\-init\-env ,
 or
 .BR \-\-doctor .
 .TP
@@ -1891,6 +1903,11 @@ timeout then signals only the action's own process (sudo passes it on), so a
 helper process the action started itself may outlive the limit.
 Exits 1 on a malformed
 .IR SECONDS .
+With
+.BR \-\-init\-env ,
+writes
+.BI LINUX_CLEANER_ACTION_TIMEOUT= SECONDS
+into the created timer env file instead.
 Cannot be combined with
 .BR \-\-restore ,
 .BR \-\-purge\-sessions ,
@@ -1902,7 +1919,6 @@ Cannot be combined with
 .BR \-\-report ,
 .BR \-\-check\-health ,
 .BR \-\-init\-config ,
-.BR \-\-init\-env ,
 or
 .BR \-\-doctor .
 .TP
@@ -2068,7 +2084,8 @@ The preview honours
 and
 .BR \-\-only\-exact ,
 prints a warning line before the closing note when the session holds unrecorded
-payload entries (which prevent a real restore from retiring the session),
+payload entries (which prevent a real restore from retiring the session) or when
+the session integrity audit finds problem records,
 ends with \(lqDry-run: nothing restored.\(rq, and exits 0 even for conflicts or missing payload.
 An unmatched selector still exits 1.
 With both an active explicit
@@ -2076,7 +2093,7 @@ With both an active explicit
 and
 .BR \-\-json ,
 emits one JSON preview object
-.RB ( session ", " session_mtime ", " held ", " unrecorded_entry_count ", " selector ", " selector_mode ", " records ", and " counts )
+.RB ( session ", " session_mtime ", " held ", " unrecorded_entry_count ", " problem_record_count ", " healthy ", " selector ", " selector_mode ", " records ", and " counts )
 while mutating restores (without an active
 .BR \-\-dry\-run ,
 such as
