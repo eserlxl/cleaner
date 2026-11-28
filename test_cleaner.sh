@@ -21764,6 +21764,257 @@ EOF
   echo -e "${GREEN}PASS: privileged full and aged delete re-verify the target path as root and refuse symlink-swapped paths.${NC}"
 fi
 
+if [[ "$EUID" -ne 0 ]]; then
+  echo -e "\n${BOLD}Test Case: Privileged Aged Quarantine Rechecks Each File Chain${NC}"
+  setup_mock_env
+  ac_canary="$OUTSIDE_DIR/etc_canary_aged_chain"
+  ac_src="$MOCK_HOME/.cache/priv_aged_chain"
+  mkdir -p "$ac_canary" "$ac_src/sub"
+  printf 'root-secret\n' > "$ac_canary/shadow"
+  printf 'old-cache\n' > "$ac_src/sub/shadow"
+  touch -d '10 days ago' "$ac_src/sub/shadow"
+  chmod 000 "$ac_src"
+  cat > "$TEST_ENV_DIR/priv_aged_chain.conf" <<'EOF'
+safe|Priv Aged Chain|$HOME/.cache/priv_aged_chain|Privileged aged subdir race|7||
+EOF
+  ac_marker="$TEST_ENV_DIR/aged_chain_swapped"
+  ac_log="$TEST_ENV_DIR/aged_chain.sudo"
+  : > "$ac_log"
+  cat > "$TEST_ENV_DIR/hook_aged_chain.sh" <<EOF
+#!/usr/bin/env bash
+if [[ ! -f "$ac_marker" && "\$*" == *"/sub/shadow"* ]]; then
+  : > "$ac_marker"
+  chmod 700 "$ac_src"
+  mv -T -- "$ac_src/sub" "$ac_src/sub.bak"
+  ln -s "$ac_canary" "$ac_src/sub"
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_aged_chain.sh"
+  ac_ok=true
+  MOCK_SUDO_UNLOCK_PATH="$ac_src" MOCK_SUDO_LOG="$ac_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_aged_chain.sh" \
+    run_test_case "Privileged Aged Quarantine Swapped Subdir Chain" 1 "priv_aged_chain.log" \
+      --config "$TEST_ENV_DIR/priv_aged_chain.conf" --clean --trash --force || ac_ok=false
+  chmod 755 "$ac_src" 2>/dev/null || true
+  if [[ "$ac_ok" != true ]] \
+     || [[ ! -f "$ac_marker" ]] \
+     || ! grep -qx 'root-secret' "$ac_canary/shadow" \
+     || ! grep -qx 'old-cache' "$ac_src/sub.bak/shadow" \
+     || [[ -n "$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -name shadow 2>/dev/null)" ]] \
+     || ! grep -qF "symlinked or non-directory ancestor" "$TEST_ENV_DIR/priv_aged_chain.log" \
+     || grep -qE '^chown ' "$ac_log" \
+     || grep -qF "$ac_canary" "$ac_log"; then
+    echo -e "${RED}FAIL: privileged aged quarantine followed a swapped subdirectory symlink under the target.${NC}"
+    cat "$TEST_ENV_DIR/priv_aged_chain.log" "$ac_log" 2>/dev/null || true
+    exit 1
+  fi
+
+  # Steady-state sudo cost for 20 files at depth 1: at most 2 sudo calls per file
+  # plus a constant 25 covering analysis probes, session/staging setup, find,
+  # chown, and empty-dir sweep.
+  setup_mock_env
+  ac_cost_src="$MOCK_HOME/.cache/priv_aged_cost"
+  mkdir -p "$ac_cost_src/sub"
+  for ac_idx in 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20; do
+    printf 'aged-%s\n' "$ac_idx" > "$ac_cost_src/sub/f_${ac_idx}.txt"
+    touch -d '10 days ago' "$ac_cost_src/sub/f_${ac_idx}.txt"
+  done
+  chmod 000 "$ac_cost_src"
+  cat > "$TEST_ENV_DIR/priv_aged_cost.conf" <<'EOF'
+safe|Priv Aged Cost|$HOME/.cache/priv_aged_cost|Privileged aged cost check|7||
+EOF
+  ac_cost_log="$TEST_ENV_DIR/aged_cost.sudo"
+  : > "$ac_cost_log"
+  ac_cost_ok=true
+  MOCK_SUDO_UNLOCK_PATH="$ac_cost_src" MOCK_SUDO_LOG="$ac_cost_log" \
+    run_test_case "Privileged Aged Quarantine Steady-State Sudo Cost" 0 "priv_aged_cost.log" \
+      --config "$TEST_ENV_DIR/priv_aged_cost.conf" --clean --trash --force || ac_cost_ok=false
+  chmod 755 "$ac_cost_src" 2>/dev/null || true
+  ac_sudo_calls=$(wc -l < "$ac_cost_log")
+  ac_sudo_budget=$((2 * 20 + 25))
+  ac_moved_count=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -type f -name 'f_*.txt' 2>/dev/null | wc -l)
+  if [[ "$ac_cost_ok" != true ]] \
+     || [[ "$ac_moved_count" -ne 20 ]] \
+     || [[ -e "$ac_cost_src/sub" ]] \
+     || [[ "$ac_sudo_calls" -gt "$ac_sudo_budget" ]]; then
+    echo -e "${RED}FAIL: privileged aged quarantine for 20 files used $ac_sudo_calls sudo calls (budget $ac_sudo_budget) or moved $ac_moved_count files.${NC}"
+    cat "$TEST_ENV_DIR/priv_aged_cost.log" 2>/dev/null || true
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: privileged aged quarantine rechecks each file ancestor chain in one root step ($ac_sudo_calls sudo calls for 20 files).${NC}"
+fi
+
+if [[ "$EUID" -ne 0 ]]; then
+  echo -e "\n${BOLD}Test Case: Privileged Blocked Lookup Resolves As Root${NC}"
+  setup_mock_env
+  bl_root="$OUTSIDE_DIR/priv_blocked_root"
+  mkdir -p "$bl_root/v1/cache"
+  printf 'blocked-cache-data\n' > "$bl_root/v1/cache/item.bin"
+  ln -s "$bl_root/v1" "$bl_root/current"
+  chmod 000 "$bl_root"
+  cat > "$TEST_ENV_DIR/priv_blocked_ok.conf" <<EOF
+safe|Priv Blocked App|$bl_root/current/cache|Target inside root-only dir behind symlink|0||
+EOF
+  bl_marker="$TEST_ENV_DIR/blocked_unlocked"
+  bl_log="$TEST_ENV_DIR/blocked_ok.sudo"
+  : > "$bl_log"
+  cat > "$TEST_ENV_DIR/hook_blocked_ok.sh" <<EOF
+#!/usr/bin/env bash
+if [[ ! -f "$bl_marker" ]]; then
+  : > "$bl_marker"
+  chmod 700 "$bl_root"
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_blocked_ok.sh"
+  bl_ok=true
+  MOCK_SUDO_LOG="$bl_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_blocked_ok.sh" \
+    run_test_case "Privileged Blocked Lookup Cleans Resolved Target" 0 "priv_blocked_ok.log" \
+      --config "$TEST_ENV_DIR/priv_blocked_ok.conf" --clean --force || bl_ok=false
+  chmod 700 "$bl_root" 2>/dev/null || true
+  if [[ "$bl_ok" != true ]] \
+     || [[ ! -f "$bl_marker" ]] \
+     || [[ -e "$bl_root/v1/cache" ]] \
+     || [[ ! -d "$bl_root/v1" ]] \
+     || grep -qF "path changed since analysis" "$TEST_ENV_DIR/priv_blocked_ok.log"; then
+    echo -e "${RED}FAIL: privileged target behind a symlink inside a blocked directory was refused instead of resolved as root.${NC}"
+    cat "$TEST_ENV_DIR/priv_blocked_ok.log" "$bl_log" 2>/dev/null || true
+    exit 1
+  fi
+
+  # Safety gates must re-run on the root-resolved path (protected path, '|' refusal, leaf symlink).
+  setup_mock_env
+  bl_root2="$OUTSIDE_DIR/priv_blocked_guard"
+  bl_prot="$OUTSIDE_DIR/priv_blocked_prot"
+  bl_leaf_canary="$OUTSIDE_DIR/priv_blocked_leaf_canary"
+  mkdir -p "$bl_root2/v1" "$bl_root2/bad|pipe/cache" "$bl_prot/sub" "$bl_leaf_canary"
+  printf 'keep-prot\n' > "$bl_prot/sub/keep.txt"
+  printf 'keep-pipe\n' > "$bl_root2/bad|pipe/cache/keep.txt"
+  printf 'keep-leaf\n' > "$bl_leaf_canary/keep.txt"
+  ln -s "$bl_prot" "$bl_root2/to_prot"
+  ln -s "$bl_root2/bad|pipe" "$bl_root2/to_pipe"
+  ln -s "$bl_root2/v1" "$bl_root2/current"
+  ln -s "$bl_leaf_canary" "$bl_root2/v1/leaf_link"
+  chmod 000 "$bl_root2"
+  cat > "$TEST_ENV_DIR/priv_blocked_guard.conf" <<EOF
+protect|$bl_prot
+safe|Blocked Protected|$bl_root2/to_prot/sub|Resolves under protected path|0||
+safe|Blocked Pipe|$bl_root2/to_pipe/cache|Resolves to path containing pipe|0||
+safe|Blocked Leaf Link|$bl_root2/current/leaf_link|Resolves to leaf symlink|0||
+EOF
+  bl_marker2="$TEST_ENV_DIR/blocked_guard_unlocked"
+  bl_log2="$TEST_ENV_DIR/blocked_guard.sudo"
+  : > "$bl_log2"
+  cat > "$TEST_ENV_DIR/hook_blocked_guard.sh" <<EOF
+#!/usr/bin/env bash
+if [[ ! -f "$bl_marker2" ]]; then
+  : > "$bl_marker2"
+  chmod 700 "$bl_root2"
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_blocked_guard.sh"
+  bl_guard_ok=true
+  MOCK_SUDO_LOG="$bl_log2" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_blocked_guard.sh" \
+    run_test_case "Privileged Blocked Lookup Re-runs Safety Checks" 0 "priv_blocked_guard.log" \
+      --config "$TEST_ENV_DIR/priv_blocked_guard.conf" --clean --force || bl_guard_ok=false
+  chmod 700 "$bl_root2" 2>/dev/null || true
+  if [[ "$bl_guard_ok" != true ]] \
+     || [[ ! -f "$bl_marker2" ]] \
+     || ! grep -qx 'keep-prot' "$bl_prot/sub/keep.txt" \
+     || ! grep -qx 'keep-pipe' "$bl_root2/bad|pipe/cache/keep.txt" \
+     || ! grep -qx 'keep-leaf' "$bl_leaf_canary/keep.txt" \
+     || ! grep -qF "resolved path contains '|'" "$TEST_ENV_DIR/priv_blocked_guard.log" \
+     || ! grep -qF "Refusing to delete symlink target" "$TEST_ENV_DIR/priv_blocked_guard.log" \
+     || grep -qE '^rm ' "$bl_log2"; then
+    echo -e "${RED}FAIL: root-resolved blocked target bypassed protected/pipe/symlink safety checks.${NC}"
+    cat "$TEST_ENV_DIR/priv_blocked_guard.log" "$bl_log2" 2>/dev/null || true
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: privileged blocked-lookup targets resolve once as root and re-run safety checks before cleanup.${NC}"
+fi
+
+if [[ "$EUID" -ne 0 ]]; then
+  echo -e "\n${BOLD}Test Case: Privileged Delete Of A Vanished Target Is A No-op${NC}"
+  setup_mock_env
+  pv_src="$MOCK_HOME/.cache/priv_del_vanished"
+  mkdir -p "$pv_src"
+  printf 'vanishing-cache\n' > "$pv_src/cache.txt"
+  chmod 000 "$pv_src"
+  cat > "$TEST_ENV_DIR/priv_del_van.conf" <<'EOF'
+safe|Priv Del Vanished|$HOME/.cache/priv_del_vanished|Privileged vanished delete target|0||
+EOF
+  pv_marker="$TEST_ENV_DIR/del_van_removed"
+  pv_log="$TEST_ENV_DIR/del_van.sudo"
+  pv_report="${XDG_STATE_HOME:-$MOCK_HOME/.local/state}/linux-cleaner/last-report.txt"
+  : > "$pv_log"
+  cat > "$TEST_ENV_DIR/hook_van_ok.sh" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "du" ]]; then
+  chmod 755 "$pv_src" 2>/dev/null || true
+fi
+if [[ ! -f "$pv_marker" && -f "$pv_report" ]]; then
+  : > "$pv_marker"
+  rm -rf -- "$pv_src"
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_van_ok.sh"
+  pv_ok=true
+  MOCK_SUDO_LOG="$pv_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_van_ok.sh" \
+    run_test_case "Privileged Delete Vanished Target Clean Ancestors" 0 "priv_del_van_ok.log" \
+      --config "$TEST_ENV_DIR/priv_del_van.conf" --clean --force || pv_ok=false
+  chmod 755 "$pv_src" 2>/dev/null || true
+  if [[ "$pv_ok" != true ]] \
+     || [[ ! -f "$pv_marker" ]] \
+     || [[ -e "$pv_src" ]] \
+     || grep -qF "path changed since analysis" "$TEST_ENV_DIR/priv_del_van_ok.log" \
+     || grep -qE '^rm ' "$pv_log"; then
+    echo -e "${RED}FAIL: privileged MIN_AGE_DAYS=0 delete of a vanished target with clean ancestors did not succeed as a no-op.${NC}"
+    cat "$TEST_ENV_DIR/priv_del_van_ok.log" "$pv_log" 2>/dev/null || true
+    exit 1
+  fi
+
+  # A target that is absent only because an ancestor became a symlink must still be refused.
+  setup_mock_env
+  pv_sym_src="$MOCK_HOME/.cache/priv_del_van_sym"
+  pv_sym_canary="$OUTSIDE_DIR/etc_canary_van_sym"
+  pv_sym_saved="$TEST_ENV_DIR/saved_cache_van_sym"
+  mkdir -p "$pv_sym_src" "$pv_sym_canary"
+  printf 'cache-data\n' > "$pv_sym_src/cache.txt"
+  chmod 000 "$pv_sym_src"
+  cat > "$TEST_ENV_DIR/priv_del_van_sym.conf" <<'EOF'
+safe|Priv Del Van Sym|$HOME/.cache/priv_del_van_sym|Privileged vanished behind symlink|0||
+EOF
+  pv_sym_marker="$TEST_ENV_DIR/del_van_sym_swapped"
+  pv_sym_log="$TEST_ENV_DIR/del_van_sym.sudo"
+  pv_sym_report="${XDG_STATE_HOME:-$MOCK_HOME/.local/state}/linux-cleaner/last-report.txt"
+  : > "$pv_sym_log"
+  cat > "$TEST_ENV_DIR/hook_van_sym.sh" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "du" ]]; then
+  chmod 755 "$pv_sym_src" 2>/dev/null || true
+fi
+if [[ ! -f "$pv_sym_marker" && -f "$pv_sym_report" ]]; then
+  : > "$pv_sym_marker"
+  mv "$MOCK_HOME/.cache" "$pv_sym_saved"
+  ln -s "$pv_sym_canary" "$MOCK_HOME/.cache"
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_van_sym.sh"
+  pv_sym_ok=true
+  MOCK_SUDO_LOG="$pv_sym_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_van_sym.sh" \
+    run_test_case "Privileged Delete Vanished Behind Symlink Ancestor" 1 "priv_del_van_sym.log" \
+      --config "$TEST_ENV_DIR/priv_del_van_sym.conf" --clean --force || pv_sym_ok=false
+  chmod 755 "$pv_sym_saved/priv_del_van_sym" "$pv_sym_src" 2>/dev/null || true
+  if [[ "$pv_sym_ok" != true ]] \
+     || [[ ! -f "$pv_sym_marker" ]] \
+     || ! grep -qF "path changed since analysis" "$TEST_ENV_DIR/priv_del_van_sym.log" \
+     || grep -qE '^rm ' "$pv_sym_log" \
+     || grep -qF "$pv_sym_canary" "$pv_sym_log"; then
+    echo -e "${RED}FAIL: privileged delete treated an absent target behind a symlinked ancestor as a no-op instead of refusing.${NC}"
+    cat "$TEST_ENV_DIR/priv_del_van_sym.log" "$pv_sym_log" 2>/dev/null || true
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: privileged delete treats a vanished target with clean ancestors as a no-op and still refuses symlinked ancestors.${NC}"
+fi
+
 echo -e "\n${BOLD}Test Case: Config Include Directive Overlay And Guards${NC}"
 setup_mock_env
 if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" "$MOCK_HOME" <<'INCLUDE_PY'; then

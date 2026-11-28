@@ -4786,21 +4786,42 @@ partial_copy_still_in_source() {
 # True when DIR is an existing real directory with no symlinked or
 # non-directory ancestor, verified as root when USE_SUDO is true.
 quarantine_dir_safe() {
-  local use_sudo="$1" dir=""
+  local use_sudo="$1" dir="" script=""
   strip_trailing_slashes_to dir "$2"
   [[ -n "$dir" ]] || return 1
-  ! restore_ancestor_conflict "$use_sudo" "$dir" && path_is_real_dir "$use_sudo" "$dir"
+  if [[ "$use_sudo" == true ]]; then
+    # shellcheck disable=SC2016
+    {
+      script='dir=$1; [[ -d "$dir" && ! -L "$dir" ]] || exit 1; '
+      script+='cur=$dir; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
+      script+='if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then exit 1; fi; done; exit 0'
+    }
+    with_sudo true bash -c "$script" _ "$dir"
+    return
+  fi
+  ! restore_ancestor_conflict false "$dir" && path_is_real_dir false "$dir"
 }
 
 # True when DEST does not exist (not even as a dangling symlink) and its parent
 # and every ancestor are real directories.
 quarantine_new_dest_safe() {
-  local use_sudo="$1" dest="" parent=""
+  local use_sudo="$1" dest="" parent="" script=""
   strip_trailing_slashes_to dest "$2"
   [[ -n "$dest" && "$dest" != "/" ]] || return 1
   parent="${dest%/*}"
   [[ -n "$parent" ]] || parent="/"
-  quarantine_dir_safe "$use_sudo" "$parent" && ! path_present "$use_sudo" "$dest"
+  if [[ "$use_sudo" == true ]]; then
+    # shellcheck disable=SC2016
+    {
+      script='dest=$1; parent=$2; [[ ! -e "$dest" && ! -L "$dest" ]] || exit 1; '
+      script+='[[ -d "$parent" && ! -L "$parent" ]] || exit 1; '
+      script+='cur=$parent; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
+      script+='if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then exit 1; fi; done; exit 0'
+    }
+    with_sudo true bash -c "$script" _ "$dest" "$parent"
+    return
+  fi
+  quarantine_dir_safe false "$parent" && ! path_present false "$dest"
 }
 
 # Verify the staging root and create each missing component from BASE_DIR to
@@ -4835,19 +4856,96 @@ quarantine_ensure_staging_dir() {
   return 0
 }
 
-# True when a privileged target still resolves as root to its planned canonical
-# path with no symlink at the target itself or any ancestor.
+# Canonicalize a target whose unprivileged lookup was blocked, in one root call.
+# Prints the resolved path and returns 0; returns 3 if PROBE itself is a symlink;
+# returns 1 on resolution error or a line feed in the resolved path.
+canonicalize_physical_privileged() {
+  local target="$1" probe="$2" out="" rc=0 script=""
+  if [[ "$target" != /* ]]; then
+    target="$PWD/$target"
+  fi
+  if [[ "$probe" != /* ]]; then
+    probe="$PWD/$probe"
+  fi
+  [[ "$target" != *$'\n'* && "$probe" != *$'\n'* ]] || return 1
+  # shellcheck disable=SC2016
+  {
+    script='target=$1; probe=$2; if [[ -L "$probe" ]]; then exit 3; fi; printf -v nl "\n"; '
+    script+='resolved=$(realpath -m -- "$target" 2>/dev/null && printf ".") || exit 1; '
+    script+='resolved=${resolved%.}; resolved=${resolved%"$nl"}; '
+    script+='[[ "$resolved" == /* && "$resolved" != *"$nl"* ]] || exit 1; printf "%s." "$resolved"'
+  }
+  out=$(with_sudo true bash -c "$script" _ "$target" "$probe") || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    return "$rc"
+  fi
+  out=${out%.}
+  [[ "$out" == /* && "$out" != *$'\n'* ]] || return 1
+  printf '%s' "$out"
+}
+
+# Check whether a privileged target still resolves as root to its planned
+# canonical path with no symlink at the target itself or any ancestor.
+# Returns 0 when present and unchanged, 2 when absent with clean ancestors,
+# and 1 on any symlink, non-directory ancestor, or canonical mismatch.
 privileged_target_path_unchanged() {
-  local clean_path="" resolved=""
+  local clean_path="" script=""
   strip_trailing_slashes_to clean_path "$1"
   [[ -n "$clean_path" && "$clean_path" == /* && "$clean_path" != "/" ]] || return 1
-  if with_sudo true test -L "$clean_path" || restore_ancestor_conflict true "$clean_path"; then
-    return 1
-  fi
-  resolved=$(with_sudo true realpath -e -- "$clean_path" 2>/dev/null && printf '.') || return 1
-  resolved=${resolved%.}
-  resolved=${resolved%$'\n'}
-  [[ "$resolved" == "$clean_path" ]]
+  # shellcheck disable=SC2016
+  {
+    script='p=$1; [[ ! -L "$p" ]] || exit 1; '
+    script+='cur=$p; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
+    script+='if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then exit 1; fi; done; '
+    script+='printf -v nl "\n"; if [[ ! -e "$p" ]]; then '
+    script+='resolved=$(realpath -m -- "$p" 2>/dev/null && printf ".") || exit 1; '
+    script+='resolved=${resolved%.}; resolved=${resolved%"$nl"}; [[ "$resolved" == "$p" ]] || exit 1; exit 2; fi; '
+    script+='resolved=$(realpath -e -- "$p" 2>/dev/null && printf ".") || exit 1; '
+    script+='resolved=${resolved%.}; resolved=${resolved%"$nl"}; [[ "$resolved" == "$p" ]] || exit 1; exit 0'
+  }
+  with_sudo true bash -c "$script" _ "$clean_path"
+}
+
+# Move one aged/filtered file into quarantine in a single root process so
+# per-file checks stay atomic with mv -T and cost one sudo invocation per file.
+# Exit codes: 0 moved, 10 staging dir unsafe/mkdir failed, 11 target root
+# changed, 12 source ancestor chain unsafe, 13 destination exists,
+# 14 mv failed (partial copy absent or removed), 15 mv failed and partial copy
+# removal failed.
+quarantine_privileged_aged_move() {
+  local clean_path="" file="$2" clean_q_target="" dest_file="$4" script=""
+  strip_trailing_slashes_to clean_path "$1"
+  strip_trailing_slashes_to clean_q_target "$3"
+  [[ -n "$clean_path" && "$clean_path" == /* && "$clean_path" != "/" ]] || return 11
+  [[ -n "$clean_q_target" && "$clean_q_target" == /* && "$clean_q_target" != "/" ]] || return 10
+  # shellcheck disable=SC2016
+  {
+    script='path=$1; file=$2; q_target=$3; dest_file=$4; printf -v nl "\n"; '
+    script+='[[ ! -L "$path" && -d "$path" ]] || exit 11; '
+    script+='cur=$path; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
+    script+='if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then exit 11; fi; done; '
+    script+='resolved=$(realpath -e -- "$path" 2>/dev/null && printf ".") || exit 11; '
+    script+='resolved=${resolved%.}; resolved=${resolved%"$nl"}; [[ "$resolved" == "$path" ]] || exit 11; '
+    script+='[[ "$file" == "$path/"?* && "$file" != */ ]] || exit 12; rel=${file#"$path"/}; '
+    script+='cur=$path; rest=$rel; while [[ "$rest" == */* ]]; do comp=${rest%%/*}; rest=${rest#*/}; '
+    script+='[[ -n "$comp" && "$comp" != "." && "$comp" != ".." ]] || exit 12; '
+    script+='cur="$cur/$comp"; [[ ! -L "$cur" && -d "$cur" ]] || exit 12; done; '
+    script+='[[ -n "$rest" && "$rest" != "." && "$rest" != ".." ]] || exit 12; [[ -L "$file" || ! -d "$file" ]] || exit 12; '
+    script+='[[ "$dest_file" == "$q_target/$rel" ]] || exit 10; [[ ! -L "$q_target" && -d "$q_target" ]] || exit 10; '
+    script+='cur=$q_target; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
+    script+='if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then exit 10; fi; done; '
+    script+='cur=$q_target; rest=$rel; while [[ "$rest" == */* ]]; do comp=${rest%%/*}; rest=${rest#*/}; '
+    script+='cur="$cur/$comp"; if [[ -e "$cur" || -L "$cur" ]]; then [[ ! -L "$cur" && -d "$cur" ]] || exit 10; '
+    script+='else mkdir -- "$cur" || exit 10; fi; done; '
+    script+='if [[ -e "$dest_file" || -L "$dest_file" ]]; then exit 13; fi; '
+    script+='if mv -T -- "$file" "$dest_file"; then exit 0; fi; '
+    script+='if [[ ( -e "$file" || -L "$file" ) && ( -e "$dest_file" || -L "$dest_file" ) && ! -L "$dest_file" ]]; then '
+    script+='p=${dest_file%/*}; ok_rm=true; if [[ -L "$p" || ! -d "$p" ]]; then ok_rm=false; else '
+    script+='cur=$p; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
+    script+='if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then ok_rm=false; break; fi; done; fi; '
+    script+='if [[ "$ok_rm" == true ]]; then rm -f -- "$dest_file" || exit 15; fi; fi; exit 14'
+  }
+  with_sudo true bash -c "$script" _ "$clean_path" "$file" "$clean_q_target" "$dest_file"
 }
 
 # Move a whole target into quarantine and record it in quarantine.meta. The
@@ -4968,7 +5066,13 @@ delete_path_full() {
 
   status_echo "  Cleaning ${YELLOW}${label}${NC} at '${target}'${via}..."
   if [[ "$use_sudo" = true ]]; then
-    if ! privileged_target_path_unchanged "$target"; then
+    local path_rc=0
+    privileged_target_path_unchanged "$target" || path_rc=$?
+    if [[ "$path_rc" -eq 2 ]]; then
+      # Already absent with clean ancestors: no-op success, matching rm -rf.
+      return 0
+    fi
+    if [[ "$path_rc" -ne 0 ]]; then
       printf "  %sError: Refusing to delete '%s'%s: path changed since analysis.%s\n" "$RED" "$target" "$via" "$NC" >&2
       OPERATION_FAILED=true
       target_failed=true
@@ -8683,9 +8787,13 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
         # never prompts. A real run skips the target when privileges are unavailable.
         requires_sudo=false
         root_unavailable=false
+        lookup_was_blocked=false
+        if [[ "$custom_clean_cmd" != action:* ]] && path_lookup_blocked "$path"; then
+          lookup_was_blocked=true
+        fi
         if { [[ "$custom_clean_cmd" == action:* ]] && ! action_is_user_level "$custom_clean_cmd"; } || \
            { [[ "$custom_clean_cmd" != action:* && -e "$path" ]] && { [[ ! -r "$path" ]] || [[ -d "$path" && ! -x "$path" ]]; }; } || \
-           { [[ "$custom_clean_cmd" != action:* ]] && path_lookup_blocked "$path"; } || \
+           [[ "$lookup_was_blocked" == true ]] || \
            { [[ "$custom_clean_cmd" != action:* && "$safety_status" -eq 2 ]] && path_present false "$path" && \
              { { { [[ ! -d "$path" ]] || { ! has_positive_age "$effective_age" && [[ "$TARGET_EXCLUDE_ACTIVE" != true ]]; }; } && \
                  [[ ! -w "$(dirname "$path" 2>/dev/null || echo /)" ]]; } || \
@@ -8696,7 +8804,7 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
           # regardless of root visibility, so skip root elevation and [ROOT] reporting.
           if has_positive_age "$idle_age" \
              && [[ "$custom_clean_cmd" != action:* ]] \
-             && ! path_lookup_blocked "$path" \
+             && [[ "$lookup_was_blocked" != true ]] \
              && [[ -e "$path" && -r "$path" && ( ! -d "$path" || -x "$path" ) ]] \
              && [[ -n $(with_sudo false find "$path" "${EXCLUDE_FIND_ARGS[@]}" -mtime -"$idle_age" -print -quit 2>/dev/null) ]]; then
             requires_sudo=false
@@ -8727,12 +8835,61 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
           fi
         fi
 
+        # Unprivileged canonicalize_physical could not enter a root-only ancestor;
+        # resolve once as root and re-run the same safety gates on the real path.
+        if [[ "$use_sudo" == true && "$root_unavailable" != true && "$lookup_was_blocked" == true ]]; then
+          root_resolve_rc=0
+          root_resolved=""
+          root_resolved=$(canonicalize_physical_privileged "$stripped_path" "$symlink_probe") || root_resolve_rc=$?
+          if [[ "$root_resolve_rc" -eq 3 ]]; then
+            target_status=symlink
+            status_echo "  [${RED}SYMLINK${NC}] $name: Refusing to delete symlink target '$path'. Skipping."
+            safety_status=1
+          elif [[ "$root_resolve_rc" -ne 0 || -z "$root_resolved" ]]; then
+            target_status=skipped
+            target_reason="could not resolve target path as root"
+            status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: $target_reason."
+            safety_status=1
+          else
+            path="$root_resolved"
+            safety_status=0
+            if [[ "$path" == *'|'* ]]; then
+              safety_status=4
+            else
+              check_path_safety "$path" || safety_status=$?
+            fi
+            if [[ $safety_status -eq 1 ]]; then
+              target_status=unsafe
+              status_echo "  [${RED}UNSAFE${NC}] $name: Path '$path' is a protected system directory! Skipping."
+            elif [[ $safety_status -eq 3 ]]; then
+              target_status=symlink
+              status_echo "  [${RED}SYMLINK${NC}] $name: Refusing to delete symlink target '$path'. Skipping."
+              safety_status=1
+            elif [[ $safety_status -eq 4 ]]; then
+              target_status=skipped
+              target_reason="resolved path contains '|'"
+              status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: $target_reason."
+              safety_status=1
+            elif is_path_protected "$path"; then
+              target_status=protected
+              target_reason="protected by config"
+              debug_echo "  [PROTECTED] $name: '$path' is protected by the config. Skipping."
+              safety_status=1
+            elif [[ "/${path%/}/" == */.git/* ]]; then
+              target_status=skipped
+              target_reason="git repository metadata"
+              status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: '$path' is git repository metadata."
+              safety_status=1
+            fi
+          fi
+        fi
+
         git_tracked_count=0
         git_tracked_status=0
-        if [[ "$root_unavailable" != true && -e "$path" && -r "$path" && ( ! -d "$path" || -x "$path" ) ]]; then
+        if [[ "$root_unavailable" != true && "$safety_status" -ne 1 && -e "$path" && -r "$path" && ( ! -d "$path" || -x "$path" ) ]]; then
           git_tracked_count=$(count_git_tracked "$path") || git_tracked_status=$?
         fi
-        if [[ "$root_unavailable" == true ]]; then
+        if [[ "$root_unavailable" == true || "$safety_status" -eq 1 ]]; then
           :
         elif [[ "$git_tracked_status" -eq 2 ]]; then
           target_status=skipped
@@ -9393,7 +9550,11 @@ for i in "${!parsed_names[@]}"; do
 
   row_uses_trash=false
   target_uses_trash "$row_trash_policy" && row_uses_trash=true
-  if [[ "$use_sudo" = true ]] && ! privileged_target_path_unchanged "$path"; then
+  priv_path_rc=0
+  if [[ "$use_sudo" = true ]]; then
+    privileged_target_path_unchanged "$path" || priv_path_rc=$?
+  fi
+  if [[ "$use_sudo" = true ]] && { [[ "$priv_path_rc" -eq 1 ]] || { [[ "$priv_path_rc" -eq 2 ]] && { [[ "$row_uses_trash" = true ]] || has_positive_age "$age" || [[ "$TARGET_EXCLUDE_ACTIVE" == true ]]; }; }; }; then
     printf "  %sError: Skipping '%s' ('%s'): path changed since analysis; left in place.%s\n" "$RED" "$name" "$path" "$NC" >&2
     OPERATION_FAILED=true
     target_failed=true
@@ -9488,23 +9649,40 @@ for i in "${!parsed_names[@]}"; do
               dest_file="$q_target/$rel_path"
               # ${dest_file%/*}, not $(dirname): keep a trailing line feed in a directory name.
               if [[ "$use_sudo" = true ]]; then
-                if ! quarantine_ensure_staging_dir true "$q_target" "${dest_file%/*}"; then
-                  echo "  ${RED}Error: Quarantine staging directory '${dest_file%/*}' has a symlink or non-directory component; leaving remaining files for '$name' in place.${NC}" >&2
-                  success=false
-                  break
-                fi
-                if ! privileged_target_path_unchanged "$path"; then
-                  echo "  ${RED}Error: Target path '$path' changed since analysis; leaving remaining files for '$name' in place.${NC}" >&2
-                  success=false
-                  break
-                fi
-                if ! quarantine_new_dest_safe true "$dest_file"; then
-                  echo "  ${RED}Error: Quarantine destination '$dest_file' already exists or has a symlinked/non-directory ancestor; leaving '$file' in place.${NC}" >&2
-                  success=false
-                  break
-                fi
                 mv_rc=0
-                with_sudo true mv -T -- "$file" "$dest_file" || mv_rc=$?
+                quarantine_privileged_aged_move "$path" "$file" "$q_target" "$dest_file" || mv_rc=$?
+                case "$mv_rc" in
+                  0) ;;
+                  10)
+                    echo "  ${RED}Error: Quarantine staging directory '${dest_file%/*}' has a symlink or non-directory component; leaving remaining files for '$name' in place.${NC}" >&2
+                    success=false
+                    break
+                    ;;
+                  11)
+                    echo "  ${RED}Error: Target path '$path' changed since analysis; leaving remaining files for '$name' in place.${NC}" >&2
+                    success=false
+                    break
+                    ;;
+                  12)
+                    echo "  ${RED}Error: Source path '$file' has a symlinked or non-directory ancestor; leaving remaining files for '$name' in place.${NC}" >&2
+                    success=false
+                    break
+                    ;;
+                  13)
+                    echo "  ${RED}Error: Quarantine destination '$dest_file' already exists or has a symlinked/non-directory ancestor; leaving '$file' in place.${NC}" >&2
+                    success=false
+                    break
+                    ;;
+                  15)
+                    echo "${YELLOW}Warning: could not remove partial quarantine copy '$dest_file'.${NC}" >&2
+                    success=false
+                    continue
+                    ;;
+                  *)
+                    success=false
+                    continue
+                    ;;
+                esac
               else
                 if ! with_sudo false mkdir -p "${dest_file%/*}"; then
                   success=false
@@ -9521,10 +9699,9 @@ for i in "${!parsed_names[@]}"; do
                 fi
               else
                 success=false
-                if path_present "$use_sudo" "$file" && path_present "$use_sudo" "$dest_file" \
-                   && ! with_sudo "$use_sudo" test -L "$dest_file" \
-                   && { [[ "$use_sudo" != true ]] || quarantine_dir_safe true "${dest_file%/*}"; }; then
-                  if ! with_sudo "$use_sudo" rm -f -- "$dest_file"; then
+                if path_present false "$file" && path_present false "$dest_file" \
+                   && ! with_sudo false test -L "$dest_file"; then
+                  if ! with_sudo false rm -f -- "$dest_file"; then
                     echo "${YELLOW}Warning: could not remove partial quarantine copy '$dest_file'.${NC}" >&2
                   fi
                 fi
