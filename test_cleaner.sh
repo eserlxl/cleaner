@@ -14385,6 +14385,37 @@ if [[ "$dash_proc_ec" -ne 0 ]] || grep -q 'BLOCKED\|process check failed' <<< "$
 fi
 echo -e "${GREEN}PASS: a process name starting with '-' is checked literally.${NC}"
 
+# The kernel keeps the first 15 BYTES of a process name: a multibyte name longer
+# than that must still block its target, not read as idle and get cleaned.
+echo -e "\n${BOLD}Test Case: Process Check Matches A Multibyte Name By Bytes${NC}"
+setup_mock_env
+mb_locale=""
+for mb_try in tr_TR.UTF-8 C.UTF-8; do
+  if locale -a 2>/dev/null | grep -qix -- "${mb_try/UTF-8/utf8}"; then mb_locale="$mb_try"; break; fi
+done
+if [[ -z "$mb_locale" ]]; then
+  echo -e "${YELLOW}SKIP: no UTF-8 locale installed; the multibyte process name check did not run.${NC}"
+else
+  mb_name='İndirici_servisi'
+  mkdir -p "$TEST_ENV_DIR/mb_bin" "$MOCK_HOME/.cache/mb_target"
+  printf 'x\n' > "$MOCK_HOME/.cache/mb_target/f"
+  cp -- "$(command -v sleep)" "$TEST_ENV_DIR/mb_bin/$mb_name"
+  "$TEST_ENV_DIR/mb_bin/$mb_name" 30 &
+  mb_pid=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -r "/proc/$mb_pid/comm" ]] && break; sleep 0.1; done
+  printf 'safe|MB Proc|%s/.cache/mb_target|multibyte process guard|0|%s|\n' "$MOCK_HOME" "$mb_name" > "$TEST_ENV_DIR/mb.conf"
+  # Real pgrep, not the harness stub: the kernel's truncation is what is under test.
+  mb_out=$(LC_ALL="$mb_locale" PATH=/usr/bin:/bin HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/mb.conf" --clean --force </dev/null 2>&1) || true
+  kill "$mb_pid" 2>/dev/null || true
+  wait "$mb_pid" 2>/dev/null || true
+  if [[ ! -f "$MOCK_HOME/.cache/mb_target/f" ]] || ! grep -q 'BLOCKED' <<< "$mb_out"; then
+    echo -e "${RED}FAIL: a running process with a multibyte name over 15 bytes did not block its target.${NC}"
+    printf '%s\n' "$mb_out"
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: a multibyte process name is matched on its first 15 bytes and blocks its target.${NC}"
+fi
+
 # A config row with fields but an empty risk level is a mistake, not a comment: it
 # must fail validation instead of being dropped without a word.
 echo -e "\n${BOLD}Test Case: Config Row With Empty Risk Fails Validation${NC}"

@@ -7544,6 +7544,28 @@ _is_own_descendant() {
 }
 
 # Print the token and optional PID on separate lines; return 0 active, 1 idle, 2 unknown.
+# True when NAME is longer than the 15 bytes the kernel keeps of a process name.
+_process_name_over_comm_limit() {
+  local LC_ALL=C
+  (( ${#1} > 15 ))
+}
+
+# pgrep -x pattern for a name the kernel cut at 15 bytes: the longest prefix of
+# whole characters that fits, plus ".*" only when that prefix is shorter than 15
+# bytes, for the partial character the kernel kept after it.
+_process_comm_pattern_to() {
+  local prefix="$2" bytes
+  while _process_name_over_comm_limit "$prefix"; do
+    prefix="${prefix%?}"
+  done
+  bytes=$(LC_ALL=C; printf '%s' "${#prefix}")
+  if (( bytes < 15 )); then
+    printf -v "$1" '%s.*' "$prefix"
+  else
+    printf -v "$1" '%s' "$prefix"
+  fi
+}
+
 is_process_running() {
   local procs="$1"
   if [[ -z "$procs" ]]; then
@@ -7572,12 +7594,16 @@ is_process_running() {
       trim_to cmdline_pat "${proc#cmdline:}"
       pid=$(_cmdline_match "$cmdline_pat") || query_status=$?
     else
-      # The kernel keeps only the first 15 characters of a process name, and
-      # pgrep -x refuses a longer plain name outright, so compare such a name on
-      # its first 15. A plain name may contain '.' (python3.13-debug). Regex-bearing
-      # tokens are the user's own and pass unchanged.
+      # The kernel keeps only the first 15 BYTES of a process name, and pgrep -x
+      # refuses a longer plain name outright, so compare such a name on what the
+      # kernel kept. Count bytes, not characters: a multibyte name
+      # (İndirici_servisi) counted in characters stays over the limit and reads as
+      # idle. A plain name may contain '.' (python3.13-debug). Regex-bearing tokens
+      # are the user's own and pass unchanged.
       local comm="$proc"
-      [[ ${#comm} -gt 15 && "$comm" =~ ^[[:alnum:]._-]+$ ]] && comm="${comm:0:15}"
+      if [[ "$comm" =~ ^[[:alnum:]._-]+$ ]] && _process_name_over_comm_limit "$comm"; then
+        _process_comm_pattern_to comm "$comm"
+      fi
       pid=$(pgrep -x -- "$comm" 2>/dev/null) || query_status=$?
     fi
     case "$query_status" in
