@@ -22,6 +22,7 @@ CLEANER_SH="$SCRIPT_DIR/cleaner.sh"
 # Colors for test output
 RED='\033[0;31m'
 GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 BOLD='\033[1m'
 NC='\033[0m'
@@ -32651,6 +32652,216 @@ PY
   exit 1
 fi
 echo -e "${GREEN}PASS: --doctor warns (and fails --strict / emits JSON status=warn) on 0-byte, truncated, unrecognized, and future-dated last-report.txt.${NC}"
+
+echo -e "\n${BOLD}Test Case: Report Recognises All Interrupted Spellings In JSON And Check-Health${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'PY'; then
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
+cleaner = sys.argv[1]
+work = pathlib.Path(sys.argv[2]) / "report_interrupted_spellings"
+home = work / "home"
+state_dir = work / "state" / "linux-cleaner"
+home.mkdir(parents=True)
+state_dir.mkdir(parents=True)
+
+base_env = {k: v for k, v in os.environ.items() if not k.startswith(("LINUX_CLEANER_", "XDG_"))}
+base_env.update(
+    HOME=str(home),
+    XDG_CONFIG_HOME=str(work / "cfg"),
+    XDG_STATE_HOME=str(work / "state"),
+    NO_COLOR="1",
+)
+
+report = state_dir / "last-report.txt"
+header = "Saved: 2026-01-01T00:00:00\nResult: cleaned=1 skipped=0 failed=0 elapsed=2s\n"
+
+def run_report(args):
+    return subprocess.run(
+        [cleaner, "--report", *args],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+# Baseline without Interrupted: stays healthy with null interrupted.
+report.write_text(header, encoding="utf-8")
+r_ok = run_report(["--json", "--check-health", "3600"])
+assert r_ok.returncode == 0, r_ok
+assert json.loads(r_ok.stdout)["interrupted"] is None, r_ok.stdout
+
+cases = [
+    ("bare_empty", "Interrupted:", "unknown"),
+    ("no_space", "Interrupted:SIGTERM", "SIGTERM"),
+    ("double_space", "Interrupted:  SIGTERM", "SIGTERM"),
+    ("double_space_context", "Interrupted:  SIGTERM before all targets finished", "SIGTERM"),
+]
+for label, line, expected_sig in cases:
+    report.write_text(f"{header}{line}\n", encoding="utf-8")
+
+    r_json = run_report(["--json"])
+    assert r_json.returncode == 0, (label, r_json)
+    data = json.loads(r_json.stdout)
+    assert data["interrupted"] == expected_sig, (label, data)
+
+    r_health = run_report(["--check-health", "3600"])
+    assert r_health.returncode == 1, (label, r_health)
+    assert "Unhealthy: cleanup was interrupted." in r_health.stderr, (label, r_health.stderr)
+
+    r_both = run_report(["--json", "--check-health", "3600"])
+    assert r_both.returncode == 1, (label, r_both)
+    assert json.loads(r_both.stdout)["interrupted"] == expected_sig, (label, r_both.stdout)
+    assert "Unhealthy: cleanup was interrupted." in r_both.stderr, (label, r_both.stderr)
+PY
+  echo -e "${RED}FAIL: Report Interrupted spellings test failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --report --json and --check-health recognize Interrupted:, Interrupted:SIGTERM, and Interrupted:  SIGTERM.${NC}"
+
+echo -e "\n${BOLD}Test Case: Doctor Warns On Pre-1970 Mtime And Unreadable Report Age${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'PY'; then
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+
+cleaner = sys.argv[1]
+work = pathlib.Path(sys.argv[2]) / "doctor_report_age_edge"
+home = work / "home"
+state_dir = work / "state" / "linux-cleaner"
+bin_dir = work / "bin"
+home.mkdir(parents=True)
+state_dir.mkdir(parents=True)
+bin_dir.mkdir(parents=True)
+
+cfg = work / "cleaner.conf"
+cfg.write_text("safe|Ok|$HOME/cache|Ok|0||\n", encoding="utf-8")
+
+systemctl_stub = bin_dir / "systemctl"
+systemctl_stub.write_text(
+    "#!/usr/bin/env bash\n"
+    "if [[ \"${1:-}\" == \"--user\" && \"${2:-}\" == \"is-enabled\" ]]; then\n"
+    "  case \"${3:-}\" in\n"
+    "    linux-cleaner-clean.timer) echo \"${DOC_CLEAN_TIMER:-disabled}\"; exit 0 ;;\n"
+    "    linux-cleaner-retention.timer|linux-cleaner-monitor.timer) echo disabled; exit 1 ;;\n"
+    "  esac\n"
+    "fi\n"
+    "exit 1\n",
+    encoding="utf-8",
+)
+systemctl_stub.chmod(0o755)
+
+base_env = {k: v for k, v in os.environ.items() if not k.startswith(("LINUX_CLEANER_", "XDG_"))}
+base_env.update(
+    HOME=str(home),
+    XDG_CONFIG_HOME=str(work / "cfg"),
+    XDG_STATE_HOME=str(work / "state"),
+    NO_COLOR="1",
+    PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
+)
+
+report = state_dir / "last-report.txt"
+saved_ts = "2026-01-01T00:00:00"
+res_text = "cleaned=1 skipped=0 failed=0 elapsed=2s"
+ok_body = f"Saved: {saved_ts}\nResult: {res_text}\n"
+
+def run_doc(args, timer_state="enabled", extra_env=None):
+    env = dict(base_env, DOC_CLEAN_TIMER=timer_state)
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run(
+        [cleaner, "--doctor", "--config", str(cfg), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+def last_line(stdout):
+    lines = [l for l in stdout.splitlines() if l.startswith(("INFO: last cleanup:", "WARN: last cleanup:"))]
+    assert len(lines) == 1, stdout
+    return lines[0]
+
+# 1. Pre-1970 mtime (-86400): stale WARN when clean timer is enabled, INFO when disabled.
+report.write_text(ok_body, encoding="utf-8")
+subprocess.run(["touch", "-d", "@-86400", str(report)], check=True)
+
+r_neg_txt = run_doc([], timer_state="enabled")
+assert r_neg_txt.returncode == 0, r_neg_txt
+assert last_line(r_neg_txt.stdout) == f"WARN: last cleanup: {saved_ts} {res_text}", r_neg_txt.stdout
+
+r_neg_strict = run_doc(["--strict"], timer_state="enabled")
+assert r_neg_strict.returncode == 1, r_neg_strict
+
+r_neg_sj = run_doc(["--strict", "--json"], timer_state="enabled")
+assert r_neg_sj.returncode == 1, r_neg_sj
+d_neg = json.loads(r_neg_sj.stdout)
+assert d_neg["ready"] is False and d_neg["exit_code"] == 1, d_neg
+assert d_neg["last_cleanup"]["status"] == "warn" and d_neg["last_cleanup"]["stale"] is True, d_neg["last_cleanup"]
+assert f"last cleanup: {saved_ts} {res_text}" in d_neg["warnings"], d_neg["warnings"]
+
+r_neg_dis = run_doc(["--json"], timer_state="disabled")
+assert r_neg_dis.returncode == 0, r_neg_dis
+d_neg_dis = json.loads(r_neg_dis.stdout)
+assert d_neg_dis["last_cleanup"]["status"] == "ok" and d_neg_dis["last_cleanup"]["stale"] is False, d_neg_dis["last_cleanup"]
+
+# 2. Stub stat that fails (or returns non-integer) on %Y while keeping check_gnu_userland's %u probe working.
+real_stat = shutil.which("stat")
+assert real_stat, "stat not found on PATH"
+stat_stub = bin_dir / "stat"
+stat_stub.write_text(
+    "#!/usr/bin/env bash\n"
+    "for arg in \"$@\"; do\n"
+    "  if [[ \"$arg\" == \"%Y\" ]]; then\n"
+    "    if [[ \"${STUB_STAT_MODE:-fail}\" == \"garbage\" ]]; then\n"
+    "      echo 'not-an-int'\n"
+    "      exit 0\n"
+    "    fi\n"
+    "    exit 1\n"
+    "  fi\n"
+    "done\n"
+    f"exec {real_stat!r} \"$@\"\n",
+    encoding="utf-8",
+)
+stat_stub.chmod(0o755)
+
+report.write_text(ok_body, encoding="utf-8")
+expected_age_line = f"WARN: last cleanup: {saved_ts} {res_text}; cannot read report age"
+expected_age_warn = f"last cleanup: {saved_ts} {res_text}; cannot read report age"
+
+for mode in ("fail", "garbage"):
+    for timer_state in ("enabled", "disabled"):
+        extra = {"STUB_STAT_MODE": mode}
+        r_txt = run_doc([], timer_state=timer_state, extra_env=extra)
+        assert r_txt.returncode == 0, (mode, timer_state, r_txt)
+        assert "OK: check_gnu_userland:" in r_txt.stdout, (mode, timer_state, r_txt.stdout)
+        assert last_line(r_txt.stdout) == expected_age_line, (mode, timer_state, last_line(r_txt.stdout))
+
+        r_strict = run_doc(["--strict"], timer_state=timer_state, extra_env=extra)
+        assert r_strict.returncode == 1, (mode, timer_state, r_strict)
+
+        r_sj = run_doc(["--strict", "--json"], timer_state=timer_state, extra_env=extra)
+        assert r_sj.returncode == 1, (mode, timer_state, r_sj)
+        dj = json.loads(r_sj.stdout)
+        assert dj["gnu_userland"]["ok"] is True, (mode, timer_state, dj["gnu_userland"])
+        assert dj["ready"] is False and dj["exit_code"] == 1, (mode, timer_state, dj)
+        assert dj["last_cleanup"]["status"] == "warn" and dj["last_cleanup"]["stale"] is False, (mode, timer_state, dj["last_cleanup"])
+        assert expected_age_warn in dj["warnings"], (mode, timer_state, dj["warnings"])
+PY
+  echo -e "${RED}FAIL: Doctor pre-1970 mtime / unreadable report age test failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --doctor treats pre-1970 negative report mtime as stale when clean timer is enabled and warns with '; cannot read report age' on stat failure.${NC}"
 
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0

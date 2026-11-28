@@ -7251,9 +7251,10 @@ show_last_report() {
         "Quarantine session: "*)
           quarantine_session="${line#Quarantine session: }"
           ;;
-        "Interrupted: "*)
-          interrupted="${line#Interrupted: }"
-          interrupted="${interrupted%% *}"
+        Interrupted:*)
+          trim_to interrupted "${line#Interrupted:}"
+          interrupted="${interrupted%%[[:space:]]*}"
+          [[ -n "$interrupted" ]] || interrupted="unknown"
           ;;
         "Budget stopped: true")
           budget_stopped=true
@@ -8784,8 +8785,13 @@ run_doctor() {
     fi
     if report_mtime=$(stat -c '%Y' -- "$report_file" 2>/dev/null) \
        && now=$(date +%s 2>/dev/null) \
-       && [[ "$report_mtime" =~ ^[0123456789]+$ && "$now" =~ ^[0123456789]+$ ]]; then
-      if (( 10#$report_mtime > 10#$now )); then
+       && [[ "$report_mtime" =~ ^-?[0123456789]+$ && "$now" =~ ^[0123456789]+$ ]]; then
+      if [[ "$report_mtime" == -* ]]; then
+        if [[ "$clean_timer" == enabled ]]; then
+          last_level=WARN
+          last_stale=true
+        fi
+      elif (( 10#$report_mtime > 10#$now )); then
         last_level=WARN
         last_notes+="; report dated in the future"
       elif [[ "$clean_timer" == enabled ]] \
@@ -8793,6 +8799,9 @@ run_doctor() {
         last_level=WARN
         last_stale=true
       fi
+    else
+      last_level=WARN
+      last_notes+="; cannot read report age"
     fi
     if [[ -n "$saved" && -n "$result" ]]; then
       last_summary="${saved} ${result}"
