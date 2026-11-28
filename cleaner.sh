@@ -7550,6 +7550,42 @@ _process_name_over_comm_limit() {
   (( ${#1} > 15 ))
 }
 
+# True when VALUE contains any byte outside 7-bit ASCII.
+_has_non_ascii_bytes() {
+  local LC_ALL=C
+  [[ "$1" == *[![:ascii:]]* ]]
+}
+
+# True when the active LC_CTYPE decodes UTF-8. procps-ng rewrites /proc bytes it
+# cannot decode in LC_CTYPE to '?', so non-ASCII patterns silently miss outside
+# a UTF-8 locale.
+_ctype_is_utf8() {
+  if command -v locale >/dev/null 2>&1; then
+    local charmap
+    charmap=$(locale charmap 2>/dev/null || true)
+    [[ "$charmap" == "UTF-8" || "$charmap" == "utf-8" || "$charmap" == "UTF8" || "$charmap" == "utf8" ]]
+    return
+  fi
+  local ctype="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
+  case "$ctype" in
+    [Uu][Tt][Ff]-8|[Uu][Tt][Ff]8|*.[Uu][Tt][Ff]-8|*.[Uu][Tt][Ff]-8@*|*.[Uu][Tt][Ff]8|*.[Uu][Tt][Ff]8@*)
+      local probe=$'\xe2\x82\xac'
+      (( ${#probe} == 1 ))
+      return
+      ;;
+  esac
+  return 1
+}
+
+# True when a CHECK_PROCESSES token can be matched faithfully in the active
+# locale. Pure ASCII tokens pass untouched; non-ASCII tokens require UTF-8
+# LC_CTYPE and valid printable text so invalid bytes never read as idle.
+_process_token_decodable() {
+  local token="$1"
+  _has_non_ascii_bytes "$token" || return 0
+  _ctype_is_utf8 && [[ "$token" =~ ^[[:print:][:blank:]]+$ ]]
+}
+
 # pgrep -x pattern for a name the kernel cut at 15 bytes: the longest prefix of
 # whole characters that fits, plus ".*" only when that prefix is shorter than 15
 # bytes, for the partial character the kernel kept after it.
@@ -7581,7 +7617,9 @@ is_process_running() {
   for proc in "${proc_list[@]}"; do
     trim_to proc "$proc"
     query_status=0
-    if [[ "$proc" == cmdline:* ]]; then
+    if ! _process_token_decodable "$proc"; then
+      query_status=2
+    elif [[ "$proc" == cmdline:* ]]; then
       # A tool launched through a shared runtime (Electron, node) has a comm that is
       # not its own name, so exact-comm matching silently never fires. Match the full
       # command line instead -- but pgrep -f also matches THIS script whenever the

@@ -91,8 +91,13 @@ moves the target to the run's quarantine session, through the same session creat
 ## CHECK_PROCESSES: name tokens and cmdline tokens
 
 A bare token matches the kernel `comm` field exactly (`pgrep -x`). The kernel keeps only
-the first 15 characters of that name, so a plain name longer than 15 characters is
-compared on its first 15. That works only when the tool runs under its own name. It does not for a tool launched through a shared
+the first 15 bytes of that name, so a plain name longer than 15 bytes is compared on its
+longest whole-character prefix within 15 bytes (with `.*` appended when a multibyte
+character straddles byte 15). Because `pgrep` rewrites bytes it cannot decode in the
+current locale to `?`, any token (plain or `cmdline:`) containing non-ASCII bytes fails
+closed (`process check failed`, skipping the target) outside a UTF-8 `LC_CTYPE` locale
+or when it is not valid printable text in the current locale; pure ASCII tokens keep
+their existing behavior in every locale. That works only when the tool runs under its own name. It does not for a tool launched through a shared
 runtime: `/usr/bin/cursor` execs `/usr/lib/electron42/electron`, and `cursor-agent` runs
 `exec -a "$0" node index.js` — measured to leave `comm` as `node-MainThread`, which
 matches neither `cursor-agent` nor `node`. An exact-name guard there fails **silently**,

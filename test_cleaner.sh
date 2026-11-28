@@ -63,12 +63,12 @@ setup_mock_env() {
 # Mock pgrep command
 # -x matches the whole process name as a regular expression, like the real pgrep.
 # The mocked binary is "mock_running_proc", but the kernel stores only its first 15
-# characters, and real pgrep refuses a plain -x pattern longer than that.
+# bytes, and real pgrep refuses a plain -x pattern longer than that.
 # "-x -- NAME" is the same as "-x NAME": drop the end-of-options marker.
 if [[ "$1" == "-x" && "${2:-}" == "--" ]]; then
   set -- "$1" "${@:3}"
 fi
-if [[ "$1" == "-x" && ${#2} -gt 15 && "$2" =~ ^[[:alnum:]._-]+$ ]]; then
+if [[ "$1" == "-x" && "$2" =~ ^[[:alnum:]._-]+$ ]] && (LC_ALL=C; (( ${#2} > 15 ))); then
   echo "pgrep: pattern that searches for process name longer than 15 characters will result in zero matches" >&2
   exit 1
 fi
@@ -11306,7 +11306,7 @@ record_pattern() {
 }
 if [[ "$1" == "-x" ]]; then
   record_pattern "$2"
-  if [[ ${#2} -gt 15 && "$2" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  if [[ "$2" =~ ^[[:alnum:]._-]+$ ]] && (LC_ALL=C; (( ${#2} > 15 ))); then
     echo "pgrep: pattern that searches for process name longer than 15 characters will result in zero matches" >&2
     exit 1
   fi
@@ -14394,26 +14394,120 @@ for mb_try in tr_TR.UTF-8 C.UTF-8; do
   if locale -a 2>/dev/null | grep -qix -- "${mb_try/UTF-8/utf8}"; then mb_locale="$mb_try"; break; fi
 done
 if [[ -z "$mb_locale" ]]; then
-  echo -e "${YELLOW}SKIP: no UTF-8 locale installed; the multibyte process name check did not run.${NC}"
+  echo -e "${YELLOW:-}SKIP: no UTF-8 locale installed; the multibyte process name check did not run.${NC}"
 else
   mb_name='İndirici_servisi'
-  mkdir -p "$TEST_ENV_DIR/mb_bin" "$MOCK_HOME/.cache/mb_target"
+  mb_split_name='aaaaaaaaaaaaaaİab'
+  mkdir -p "$TEST_ENV_DIR/mb_bin" "$MOCK_HOME/.cache/mb_target" "$MOCK_HOME/.cache/mb_split_target"
   printf 'x\n' > "$MOCK_HOME/.cache/mb_target/f"
+  printf 'x\n' > "$MOCK_HOME/.cache/mb_split_target/f"
   cp -- "$(command -v sleep)" "$TEST_ENV_DIR/mb_bin/$mb_name"
+  cp -- "$(command -v sleep)" "$TEST_ENV_DIR/mb_bin/$mb_split_name"
   "$TEST_ENV_DIR/mb_bin/$mb_name" 30 &
   mb_pid=$!
-  for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -r "/proc/$mb_pid/comm" ]] && break; sleep 0.1; done
-  printf 'safe|MB Proc|%s/.cache/mb_target|multibyte process guard|0|%s|\n' "$MOCK_HOME" "$mb_name" > "$TEST_ENV_DIR/mb.conf"
+  "$TEST_ENV_DIR/mb_bin/$mb_split_name" 30 &
+  mb_split_pid=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [[ -r "/proc/$mb_pid/comm" && -r "/proc/$mb_split_pid/comm" ]] && break
+    sleep 0.1
+  done
+  {
+    printf 'safe|MB Proc|%s/.cache/mb_target|multibyte process guard|0|%s|\n' "$MOCK_HOME" "$mb_name"
+    printf 'safe|MB Split Proc|%s/.cache/mb_split_target|multibyte mid-char guard|0|%s|\n' "$MOCK_HOME" "$mb_split_name"
+  } > "$TEST_ENV_DIR/mb.conf"
   # Real pgrep, not the harness stub: the kernel's truncation is what is under test.
   mb_out=$(LC_ALL="$mb_locale" PATH=/usr/bin:/bin HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/mb.conf" --clean --force </dev/null 2>&1) || true
-  kill "$mb_pid" 2>/dev/null || true
-  wait "$mb_pid" 2>/dev/null || true
-  if [[ ! -f "$MOCK_HOME/.cache/mb_target/f" ]] || ! grep -q 'BLOCKED' <<< "$mb_out"; then
+  kill "$mb_pid" "$mb_split_pid" 2>/dev/null || true
+  wait "$mb_pid" "$mb_split_pid" 2>/dev/null || true
+  if [[ ! -f "$MOCK_HOME/.cache/mb_target/f" ]] || ! grep -q 'BLOCKED.*MB Proc' <<< "$mb_out"; then
     echo -e "${RED}FAIL: a running process with a multibyte name over 15 bytes did not block its target.${NC}"
     printf '%s\n' "$mb_out"
     exit 1
   fi
-  echo -e "${GREEN}PASS: a multibyte process name is matched on its first 15 bytes and blocks its target.${NC}"
+  if [[ ! -f "$MOCK_HOME/.cache/mb_split_target/f" ]] || ! grep -q 'BLOCKED.*MB Split Proc' <<< "$mb_out"; then
+    echo -e "${RED}FAIL: a running process whose name is cut mid-character at byte 15 did not block its target.${NC}"
+    printf '%s\n' "$mb_out"
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: multibyte process names (whole-char and mid-char at byte 15) block their targets.${NC}"
+fi
+
+# Non-ASCII CHECK_PROCESSES tokens cannot be matched reliably outside a UTF-8
+# locale or when containing invalid bytes; fail closed (skip as process check
+# failed) while leaving pure ASCII tokens unchanged.
+echo -e "\n${BOLD}Test Case: Process Check Fails Closed On Non-ASCII Names Outside UTF-8${NC}"
+setup_mock_env
+mb_fc_locale=""
+for mb_try in tr_TR.UTF-8 C.UTF-8; do
+  if locale -a 2>/dev/null | grep -qix -- "${mb_try/UTF-8/utf8}"; then mb_fc_locale="$mb_try"; break; fi
+done
+if [[ -z "$mb_fc_locale" ]]; then
+  echo -e "${YELLOW:-}SKIP: no UTF-8 locale installed; the non-ASCII fail-closed process check did not run.${NC}"
+else
+  mb_fc_name='İndirici_servisi'
+  mkdir -p "$TEST_ENV_DIR/mb_fc_bin" \
+    "$MOCK_HOME/.cache/mb_fc_plain" \
+    "$MOCK_HOME/.cache/mb_fc_cmd" \
+    "$MOCK_HOME/.cache/mb_fc_ascii" \
+    "$MOCK_HOME/.cache/mb_fc_empty" \
+    "$MOCK_HOME/.cache/mb_fc_bad_plain" \
+    "$MOCK_HOME/.cache/mb_fc_bad_iso" \
+    "$MOCK_HOME/.cache/mb_fc_bad_cmd"
+  printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_plain/f"
+  printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_cmd/f"
+  printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_ascii/f"
+  printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_empty/f"
+  printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_bad_plain/f"
+  printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_bad_iso/f"
+  printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_bad_cmd/f"
+  cp -- "$(command -v sleep)" "$TEST_ENV_DIR/mb_fc_bin/$mb_fc_name"
+  "$TEST_ENV_DIR/mb_fc_bin/$mb_fc_name" 30 &
+  mb_fc_pid=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -r "/proc/$mb_fc_pid/comm" ]] && break; sleep 0.1; done
+  {
+    printf 'safe|MB C Plain|%s/.cache/mb_fc_plain|non-ASCII plain under C|0|%s|\n' "$MOCK_HOME" "$mb_fc_name"
+    printf 'safe|MB C Cmdline|%s/.cache/mb_fc_cmd|non-ASCII cmdline under C|0|cmdline:/opt/%s/app|\n' "$MOCK_HOME" "$mb_fc_name"
+    printf 'safe|MB C ASCII|%s/.cache/mb_fc_ascii|ASCII idle under C|0|no_such_ascii_proc_w12|\n' "$MOCK_HOME"
+  } > "$TEST_ENV_DIR/mb_fc_c.conf"
+  mb_fc_c_out=$(LC_ALL=C PATH=/usr/bin:/bin HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/mb_fc_c.conf" --clean --force </dev/null 2>&1) || true
+  printf 'safe|MB Empty Locale|%s/.cache/mb_fc_empty|non-ASCII under empty locale|0|%s|\n' "$MOCK_HOME" "$mb_fc_name" > "$TEST_ENV_DIR/mb_fc_empty.conf"
+  mb_fc_empty_out=$(env -i PATH=/usr/bin:/bin HOME="$MOCK_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/mb_fc_empty.conf" --clean --force </dev/null 2>&1) || true
+  kill "$mb_fc_pid" 2>/dev/null || true
+  wait "$mb_fc_pid" 2>/dev/null || true
+  if [[ ! -f "$MOCK_HOME/.cache/mb_fc_plain/f" ]] || ! grep -q 'SKIP.*MB C Plain.*process check failed' <<< "$mb_fc_c_out"; then
+    echo -e "${RED}FAIL: non-ASCII plain token under LC_ALL=C did not fail closed and keep its target.${NC}"
+    printf '%s\n' "$mb_fc_c_out"
+    exit 1
+  fi
+  if [[ ! -f "$MOCK_HOME/.cache/mb_fc_cmd/f" ]] || ! grep -q 'SKIP.*MB C Cmdline.*process check failed' <<< "$mb_fc_c_out"; then
+    echo -e "${RED}FAIL: non-ASCII cmdline token under LC_ALL=C did not fail closed and keep its target.${NC}"
+    printf '%s\n' "$mb_fc_c_out"
+    exit 1
+  fi
+  if [[ -e "$MOCK_HOME/.cache/mb_fc_ascii/f" ]]; then
+    echo -e "${RED}FAIL: idle ASCII token under LC_ALL=C was not cleaned normally.${NC}"
+    printf '%s\n' "$mb_fc_c_out"
+    exit 1
+  fi
+  if [[ ! -f "$MOCK_HOME/.cache/mb_fc_empty/f" ]] || ! grep -q 'SKIP.*MB Empty Locale.*process check failed' <<< "$mb_fc_empty_out"; then
+    echo -e "${RED}FAIL: non-ASCII plain token under empty locale did not fail closed and keep its target.${NC}"
+    printf '%s\n' "$mb_fc_empty_out"
+    exit 1
+  fi
+  {
+    printf 'safe|Bad UTF8 Plain|%s/.cache/mb_fc_bad_plain|invalid UTF-8 plain|0|node\377|\n' "$MOCK_HOME"
+    printf 'safe|Bad ISO Plain|%s/.cache/mb_fc_bad_iso|ISO-8859-9 bytes in UTF-8|0|\335ndirici|\n' "$MOCK_HOME"
+    printf 'safe|Bad UTF8 Cmdline|%s/.cache/mb_fc_bad_cmd|invalid UTF-8 cmdline|0|cmdline:/opt/dir\377/app|\n' "$MOCK_HOME"
+  } > "$TEST_ENV_DIR/mb_fc_bad.conf"
+  mb_fc_bad_out=$(LC_ALL="$mb_fc_locale" PATH=/usr/bin:/bin HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/mb_fc_bad.conf" --clean --force </dev/null 2>&1) || true
+  if [[ ! -f "$MOCK_HOME/.cache/mb_fc_bad_plain/f" ]] || ! grep -q 'SKIP.*Bad UTF8 Plain.*process check failed' <<< "$mb_fc_bad_out" \
+     || [[ ! -f "$MOCK_HOME/.cache/mb_fc_bad_iso/f" ]] || ! grep -q 'SKIP.*Bad ISO Plain.*process check failed' <<< "$mb_fc_bad_out" \
+     || [[ ! -f "$MOCK_HOME/.cache/mb_fc_bad_cmd/f" ]] || ! grep -q 'SKIP.*Bad UTF8 Cmdline.*process check failed' <<< "$mb_fc_bad_out"; then
+    echo -e "${RED}FAIL: invalid-UTF-8 CHECK_PROCESSES tokens under UTF-8 locale did not fail closed.${NC}"
+    printf '%s\n' "$mb_fc_bad_out"
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: non-ASCII tokens outside UTF-8 and invalid-UTF-8 tokens fail closed while ASCII tokens behave normally.${NC}"
 fi
 
 # A config row with fields but an empty risk level is a mistake, not a comment: it
