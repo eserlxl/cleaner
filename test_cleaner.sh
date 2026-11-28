@@ -6015,6 +6015,174 @@ PY
 fi
 echo -e "${GREEN}PASS: zero-match expandable rows honor --skip-actions, --min-age, and --exclude-path while failing when excluded.${NC}"
 
+echo -e "\n${BOLD}Test Case: Exclude Path Removing Every Match Of A Wildcard Row Exits 1${NC}"
+if ! python3 - "$CLEANER_SH" <<'PY'; then
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+cleaner = sys.argv[1]
+root = Path(tempfile.mkdtemp(prefix="test_exclude_all_wildcard_matches_"))
+try:
+    home = root / "home"
+    app_build = home / "src" / "app" / "build"
+    app_build.mkdir(parents=True)
+    (app_build / "obj.o").write_text("build artifact\n", encoding="utf-8")
+
+    cxx_build = home / "cxx" / "app" / "build"
+    cxx_build.mkdir(parents=True)
+    (cxx_build / "CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=Release\n", encoding="utf-8")
+
+    cfg = root / "matched_wildcard.conf"
+    cfg.write_text(f"safe|Builds|{home}/src/*/build|desc|0||\n", encoding="utf-8")
+
+    cfg_cxx = root / "matched_cxx.conf"
+    cfg_cxx.write_text(f"safe|C++ Builds|{home}/cxx/*/build|cxx|0||filter:cxx_build\n", encoding="utf-8")
+
+    env = {
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(root / ".config"),
+        "XDG_CACHE_HOME": str(root / ".cache"),
+        "XDG_STATE_HOME": str(root / "state"),
+        "PATH": os.environ["PATH"],
+        "NO_COLOR": "1",
+    }
+
+    def run_cmd(conf, *args):
+        return subprocess.run(
+            [cleaner, "--config", str(conf), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    for label, extra in (
+        ("dry-run", ["--dry-run"]),
+        ("dry-run-json", ["--dry-run", "--json"]),
+        ("dry-run-combo", ["--skip-actions", "--min-age", "0", "--dry-run"]),
+        ("list-targets", ["--list-targets"]),
+        ("list-targets-json", ["--list-targets", "--json"]),
+    ):
+        r = run_cmd(cfg, "--exclude-path", str(home / "src" / "app"), *extra)
+        assert r.returncode == 1 and "--exclude-path" in r.stderr and "left no config targets to process" in r.stderr, (label, r)
+
+    for label, extra in (
+        ("cxx-dry-run", ["--dry-run"]),
+        ("cxx-list-targets", ["--list-targets"]),
+        ("cxx-list-targets-json", ["--list-targets", "--json"]),
+    ):
+        r_cxx = run_cmd(cfg_cxx, "--exclude-path", str(home / "cxx" / "app"), *extra)
+        assert r_cxx.returncode == 1 and "--exclude-path" in r_cxx.stderr and "left no config targets to process" in r_cxx.stderr, (label, r_cxx)
+
+    # Adding a second match outside --exclude-path keeps only that match.
+    other_build = home / "src" / "other" / "build"
+    other_build.mkdir(parents=True)
+    (other_build / "obj.o").write_text("other artifact\n", encoding="utf-8")
+
+    r_keep_dry = run_cmd(cfg, "--exclude-path", str(home / "src" / "app"), "--dry-run", "--json")
+    assert r_keep_dry.returncode == 0, r_keep_dry
+    dry_doc = json.loads(r_keep_dry.stdout)
+    assert [t["path"] for t in dry_doc["targets"]] == [str(other_build.resolve())], dry_doc
+
+    r_keep_lt = run_cmd(cfg, "--exclude-path", str(home / "src" / "app"), "--list-targets", "--json")
+    assert r_keep_lt.returncode == 0, r_keep_lt
+    lt_doc = json.loads(r_keep_lt.stdout)
+    assert [t["path"] for t in lt_doc["targets"]] == [str(other_build)], lt_doc
+finally:
+    shutil.rmtree(root, ignore_errors=True)
+PY
+  echo -e "${RED}FAIL: --exclude-path removing every match of a wildcard row did not fail selection.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --exclude-path removing every match of a wildcard row exits 1 across dry-run and list-targets.${NC}"
+
+echo -e "\n${BOLD}Test Case: Only Path With Exclude Path Ignores Out-Of-Scope Zero-Match Rows${NC}"
+if ! python3 - "$CLEANER_SH" <<'PY'; then
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+cleaner = sys.argv[1]
+root = Path(tempfile.mkdtemp(prefix="test_only_path_exclude_zero_match_"))
+try:
+    home = root / "home"
+    npm_dir = home / ".npm"
+    cacache = npm_dir / "_cacache"
+    cacache.mkdir(parents=True)
+    (cacache / "entry.tgz").write_text("npm payload\n", encoding="utf-8")
+
+    empty_opt = root / "opt_empty"
+    empty_opt.mkdir()
+    lit_non_build = root / "lit_non_build"
+    lit_non_build.mkdir()
+    (lit_non_build / "readme.txt").write_text("not a build dir\n", encoding="utf-8")
+    unrelated = root / "unrelated"
+    unrelated.mkdir()
+
+    cfg = root / "only_exclude.conf"
+    cfg.write_text(
+        f"safe|NPM Cache|{npm_dir}|npm|0||\n"
+        f"medium|C++ Build|{empty_opt}/**/build*|cxx builds|14||filter:cxx_build\n"
+        f"safe|Literal C++ Build|{lit_non_build}|literal cxx build|14||filter:cxx_build\n",
+        encoding="utf-8",
+    )
+
+    env = {
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(root / ".config"),
+        "XDG_CACHE_HOME": str(root / ".cache"),
+        "XDG_STATE_HOME": str(root / "state"),
+        "PATH": os.environ["PATH"],
+        "NO_COLOR": "1",
+    }
+
+    def run_cmd(*args):
+        return subprocess.run(
+            [cleaner, "--config", str(cfg), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    for label, extra in (
+        ("dry-run", ["--dry-run"]),
+        ("dry-run-json", ["--dry-run", "--json"]),
+        ("dry-run-medium", ["--dry-run", "--risk", "medium"]),
+        ("dry-run-combo", ["--dry-run", "--skip-actions", "--min-age", "30"]),
+        ("list-targets", ["--list-targets"]),
+        ("list-targets-json", ["--list-targets", "--json"]),
+    ):
+        r = run_cmd("--only-path", str(npm_dir), "--exclude-path", str(cacache), *extra)
+        assert r.returncode == 1 and "--exclude-path" in r.stderr and "left no config targets to process" in r.stderr, (label, r)
+
+    # An unrelated --exclude-path keeps the in-scope NPM Cache target.
+    r_ok_dry = run_cmd("--only-path", str(npm_dir), "--exclude-path", str(unrelated), "--dry-run", "--json")
+    assert r_ok_dry.returncode == 0, r_ok_dry
+    dry_doc = json.loads(r_ok_dry.stdout)
+    assert [t["name"] for t in dry_doc["targets"]] == ["NPM Cache"], dry_doc
+
+    r_ok_lt = run_cmd("--only-path", str(npm_dir), "--exclude-path", str(unrelated), "--list-targets", "--json")
+    assert r_ok_lt.returncode == 0, r_ok_lt
+    lt_doc = json.loads(r_ok_lt.stdout)
+    assert [t["name"] for t in lt_doc["targets"]] == ["NPM Cache"], lt_doc
+finally:
+    shutil.rmtree(root, ignore_errors=True)
+PY
+  echo -e "${RED}FAIL: --only-path with --exclude-path let out-of-scope zero-match rows pass selection.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --only-path with --exclude-path ignores out-of-scope zero-match expandable rows.${NC}"
+
 echo -e "\n${BOLD}Test Case: Only Target With Restore Rejected${NC}"
 if run_test_case "Only Target With Restore Rejected" 1 "only_target_norestore.log" \
      --restore latest --only-target NPM; then

@@ -2337,17 +2337,19 @@ select_target_name() {
   name_filter_kept=true
 }
 
-# Record configured row NAME matches (and other selection filters for expandable
-# rows) before glob or filter expansion can drop a zero-match row, so selecting
-# a valid configured wildcard or filter:cxx_build target exits 0 while still
-# failing when the selected row is itself excluded.
+# Record selection-filter matches for expandable rows (wildcard or filter:cxx_build)
+# that expand_config_globs did not emit (true zero-match rows), so selecting a valid
+# zero-match row exits 0 while matched rows are judged strictly by their actual matches.
 record_configured_target_names() {
-  local line pipes fields risk name raw_path custom_clean_cmd expanded stripped excl_lit
+  local rec_idx row_key line pipes fields risk name raw_path custom_clean_cmd expanded stripped excl_lit
   local prefix tail_part depth max_depth has_globstar leaf norm_raw_path
   if [[ "${_CFG_REC_LOADED:-false}" != true || "${_CFG_REC_LOADED_CONFIG:-}" != "$CONFIG_FILE" ]]; then
     load_config_lines || return 1
   fi
-  for line in "${CFG_REC_LINES[@]}"; do
+  for rec_idx in "${!CFG_REC_LINES[@]}"; do
+    row_key="${CFG_REC_FILES[$rec_idx]}:${CFG_REC_LINENOS[$rec_idx]}"
+    [[ -n "${_CFG_EMITTED_ROWS[$row_key]+set}" ]] && continue
+    line="${CFG_REC_LINES[$rec_idx]}"
     pipes="${line//[^|]/}"
     fields=$(( ${#pipes} + 1 ))
     [[ "$fields" -lt 5 || "$fields" -gt 8 ]] && continue
@@ -2356,10 +2358,13 @@ record_configured_target_names() {
     [[ -z "$risk" || "$risk" =~ ^# || "$risk" == "protect" ]] && continue
     trim_to name "$name"
     [[ -z "$name" ]] && continue
-    select_target_name "$name" || continue
     trim_to raw_path "${raw_path:-}"
     trim_to custom_clean_cmd "${custom_clean_cmd:-}"
     [[ "$raw_path" == *[*?]* || "$custom_clean_cmd" == "filter:cxx_build" ]] || continue
+    select_target_name "$name" || continue
+    # --only-path requires an existing target under ONLY_PATH, so out-of-scope
+    # zero-match rows must never satisfy exclude/action/age filters.
+    [[ -n "$ONLY_PATH" ]] && continue
     if [[ -n "$EXCLUDE_PATH" ]]; then
       expand_path_safe "$raw_path" expanded || continue
       strip_trailing_slashes_to excl_lit "$EXCLUDE_PATH"
@@ -2655,7 +2660,7 @@ emit_dry_run_json() {
 
 emit_list_targets_json() {
   local -a lt_names=() lt_risks=() lt_paths=() lt_descs=() lt_min_ages=() lt_procs=() lt_actions=() lt_policies=()
-  local config_line
+  local config_src_file config_lineno config_line
   local risk name raw_path desc min_age check_procs custom_clean_cmd trash_policy
   local i first=true
 
@@ -2678,8 +2683,9 @@ emit_list_targets_json() {
       lt_policies+=("${CFG_TGT_POLICIES[$i]:-inherit}")
     done
   else
-    record_configured_target_names || return 1
-    while IFS= read -r -d '' _ && IFS= read -r -d '' _ && IFS= read -r -d '' config_line; do
+    _CFG_EMITTED_ROWS=()
+    while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && IFS= read -r -d '' config_line; do
+      _CFG_EMITTED_ROWS["${config_src_file}:${config_lineno}"]=1
       # validate_config_file already rejected malformed records before this runs.
       IFS='|' read -r risk name raw_path desc min_age check_procs custom_clean_cmd trash_policy <<< "$config_line"
       trim_to risk "$risk"
@@ -2703,6 +2709,7 @@ emit_list_targets_json() {
       lt_actions+=("$custom_clean_cmd")
       lt_policies+=("${trash_policy:-inherit}")
     done < <(expand_config_globs)
+    record_configured_target_names || return 1
   fi
 
   check_target_selection || return 1
@@ -2897,6 +2904,7 @@ CONFIG_INCLUDE_MAX_DEPTH=8
 CFG_REC_FILES=()
 CFG_REC_LINENOS=()
 CFG_REC_LINES=()
+declare -A _CFG_EMITTED_ROWS=()
 _CFG_INCLUDE_STACK=()
 _CFG_WALKED_FILES=()
 _CFG_WALKED_CANON=()
@@ -3591,7 +3599,7 @@ log_operation_event() {
 # Print configured cleanup targets (strictly read-only): NAME, risk, path, and
 # description for every active config line. No disk analysis or mutation.
 list_config_targets() {
-  local config_line
+  local config_src_file config_lineno config_line
   local risk name raw_path desc min_age check_procs custom_clean_cmd
   local i
 
@@ -3615,8 +3623,9 @@ list_config_targets() {
       printf '%s\t%s\t%s\t%s\n' "$name" "${CFG_TGT_RISKS[$i]}" "$raw_path" "${CFG_TGT_DESCS[$i]}"
     done
   else
-    record_configured_target_names || return 1
-    while IFS= read -r -d '' _ && IFS= read -r -d '' _ && IFS= read -r -d '' config_line; do
+    _CFG_EMITTED_ROWS=()
+    while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && IFS= read -r -d '' config_line; do
+      _CFG_EMITTED_ROWS["${config_src_file}:${config_lineno}"]=1
       # validate_config_file already rejected malformed records before this runs.
       # The trailing _ keeps an optional TRASH_POLICY (field 8) out of CUSTOM_ACTION.
       IFS='|' read -r risk name raw_path desc min_age check_procs custom_clean_cmd _ <<< "$config_line"
@@ -3631,6 +3640,7 @@ list_config_targets() {
       trim_to desc "$desc"
       printf '%s\t%s\t%s\t%s\n' "$name" "$risk" "$raw_path" "$desc"
     done < <(expand_config_globs)
+    record_configured_target_names || return 1
   fi
   check_target_selection
 }
@@ -8953,10 +8963,11 @@ collect_protected_paths || exit 1
 status_echo "${BOLD}Analyzing targets...${NC}"
 
 # Read configuration file line by line
-record_configured_target_names || exit 1
+_CFG_EMITTED_ROWS=()
 config_src_file="$CONFIG_FILE"
 config_lineno=0
 while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && IFS= read -r -d '' config_line; do
+  _CFG_EMITTED_ROWS["${config_src_file}:${config_lineno}"]=1
   # validate_config_file already rejected malformed records (field count, empty
   # NAME/PATH, CHECK_PROCESSES, CUSTOM_ACTION, risk, MIN_AGE_DAYS) before this runs.
   IFS='|' read -r risk name raw_path desc min_age check_procs custom_clean_cmd trash_policy <<< "$config_line"
@@ -9421,6 +9432,7 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
 
 done < <(expand_config_globs)
 
+record_configured_target_names || exit 1
 check_target_selection || exit 1
 
 if [[ "$JSON_OUTPUT" != true ]]; then
