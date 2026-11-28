@@ -7637,6 +7637,7 @@ for args, extra in (
     d = json.loads(res.stdout)
     assert d["session"] == "2026-01-01_00-00-00", d
     assert d["session_mtime"] == fixed_ts and d["held"] is False, d
+    assert d["unrecorded_entry_count"] == 0, d
     assert d["selector"] is None and d["selector_mode"] is None, d
     assert d["counts"] == {
         "would_restore": 1,
@@ -7714,7 +7715,47 @@ with lock.open("r+") as fh:
         assert res_bad.returncode == 1 and res_bad.stdout == "" and "json is valid only" in res_bad.stderr, (bad_args, extra, res_bad)
 
 assert snap_quarantine() == before_q, "restore JSON preview under flock modified quarantine state or mtime"
-print("PASS: Restore Dry Run JSON Preview handles all statuses, holds, selectors, and mutating rejections", flush=True)
+
+# Clean session text preview prints no unrecorded warning; unrecorded payload entries are
+# exposed in both JSON (unrecorded_entry_count) and text mode before the closing note.
+res_txt_clean = subprocess.run(
+    ["bash", cleaner, "--restore", "latest", "--dry-run"],
+    env=env, capture_output=True, text=True, timeout=20,
+)
+assert res_txt_clean.returncode == 0, res_txt_clean
+assert "unrecorded" not in res_txt_clean.stdout.lower(), res_txt_clean.stdout
+assert res_txt_clean.stdout.splitlines()[-1] == "Dry-run: nothing restored.", res_txt_clean.stdout
+
+(sess / "stray_payload.bin").write_text("unrecorded\n", encoding="utf-8")
+(sess / ".hidden_stray").mkdir()
+os.utime(sess, (fixed_ts, fixed_ts))
+before_unrec = snap_quarantine()
+
+res_unrec_json = subprocess.run(
+    ["bash", cleaner, "--restore", "latest", "--dry-run", "--json"],
+    env=env, capture_output=True, text=True, timeout=20,
+)
+assert res_unrec_json.returncode == 0 and res_unrec_json.stderr == "", res_unrec_json
+d_unrec = json.loads(res_unrec_json.stdout)
+assert d_unrec["unrecorded_entry_count"] == 2 and d_unrec["counts"]["would_restore"] == 1, d_unrec
+
+res_unrec_only = subprocess.run(
+    ["bash", cleaner, "--restore", "latest", "--only", "dest_ok", "--dry-run", "--json"],
+    env=env, capture_output=True, text=True, timeout=20,
+)
+assert res_unrec_only.returncode == 0 and res_unrec_only.stderr == "", res_unrec_only
+assert json.loads(res_unrec_only.stdout)["unrecorded_entry_count"] == 2, res_unrec_only.stdout
+
+res_unrec_txt = subprocess.run(
+    ["bash", cleaner, "--restore", "latest", "--dry-run"],
+    env=env, capture_output=True, text=True, timeout=20,
+)
+assert res_unrec_txt.returncode == 0, res_unrec_txt
+unrec_lines = res_unrec_txt.stdout.splitlines()
+assert any("Warning: 2 unrecorded quarantine payload entry(s)" in l for l in unrec_lines), unrec_lines
+assert unrec_lines[-1] == "Dry-run: nothing restored.", unrec_lines
+assert snap_quarantine() == before_unrec, "restore preview with unrecorded entries modified quarantine state"
+print("PASS: Restore Dry Run JSON Preview handles all statuses, holds, selectors, unrecorded entries, and mutating rejections", flush=True)
 RESTORE_DRY_JSON_PY
   echo -e "${RED}FAIL: Restore Dry Run JSON Preview failed.${NC}"
   exit 1
@@ -9016,6 +9057,83 @@ try:
         "# staged share template", "LINUX_CLEANER_RISK=safe", "LINUX_CLEANER_TRASH=1",
         "LINUX_CLEANER_TRASH_KEEP_DAYS=5", "LINUX_CLEANER_SKIP_ACTIONS=1",
     ]
+
+    # 9e. --min-reclaim, --max-reclaim, and --max-duration scaffold their keys through the
+    #     same writer, validate identically to run time, and ignore ambient mirrors.
+    gates_home = root / "gates-home"
+    gates_home.mkdir()
+    r_gates = run_env(
+        [cleaner_sh, "--init-env", "--min-reclaim", "500M", "--max-reclaim", "20G", "--max-duration", "3600"],
+        gates_home, xdg=other_xdg,
+    )
+    dest_gates = gates_home / ".config/linux-cleaner/env"
+    assert r_gates.returncode == 0, r_gates
+    assert not (other_xdg / "linux-cleaner/env").exists(), "should ignore XDG_CONFIG_HOME with gate flags"
+    gates_lines = dest_gates.read_text(encoding="utf-8").splitlines()
+    gates_map = {
+        "# LINUX_CLEANER_MIN_RECLAIM=500M": "LINUX_CLEANER_MIN_RECLAIM=500M",
+        "# LINUX_CLEANER_MAX_RECLAIM=20G": "LINUX_CLEANER_MAX_RECLAIM=20G",
+        "# LINUX_CLEANER_MAX_DURATION=3600": "LINUX_CLEANER_MAX_DURATION=3600",
+    }
+    assert all(k in tpl_lines for k in gates_map), "template lost a commented gate example"
+    assert gates_lines == [gates_map.get(l, l) for l in tpl_lines], gates_lines
+    for key in ("LINUX_CLEANER_MIN_RECLAIM", "LINUX_CLEANER_MAX_RECLAIM", "LINUX_CLEANER_MAX_DURATION"):
+        assert sum(1 for l in gates_lines if l.lstrip(" \t").startswith(key + "=")) == 1, (key, gates_lines)
+    assert stat.S_IMODE(dest_gates.stat().st_mode) == 0o644, oct(dest_gates.stat().st_mode)
+    for needle in ("LINUX_CLEANER_MIN_RECLAIM=500M", "LINUX_CLEANER_MAX_RECLAIM=20G", "LINUX_CLEANER_MAX_DURATION=3600"):
+        assert needle in r_gates.stdout, (needle, r_gates.stdout)
+    r_gates_doc = run_env(
+        [cleaner_sh, "--doctor", "--json", "--config", str(doc_cfg)], gates_home,
+        extra_env={"PATH": f"{doc_bin}:{test_dir}/bin:" + os.environ.get("PATH", "")},
+    )
+    assert r_gates_doc.returncode == 0, r_gates_doc
+    assert json.loads(r_gates_doc.stdout)["daily_timer_plan"]["problems"] == [], r_gates_doc.stdout
+
+    # Leading zeros normalize on --max-duration and 0 is accepted; minimal template appends missing keys.
+    gates_min_home = root / "gates-min-home"
+    gates_min_home.mkdir()
+    r_gates_min = run_env(
+        [str(copied_cleaner), "--init-env", "--min-reclaim", "0", "--max-reclaim", "1G", "--max-duration", "003600"],
+        gates_min_home,
+    )
+    assert r_gates_min.returncode == 0, r_gates_min
+    assert (gates_min_home / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines() == [
+        "# staged share template", "LINUX_CLEANER_RISK=safe",
+        "LINUX_CLEANER_MIN_RECLAIM=0", "LINUX_CLEANER_MAX_RECLAIM=1G", "LINUX_CLEANER_MAX_DURATION=3600",
+    ]
+
+    # Invalid, overflowing, or inverted gate values fail closed before creating .config.
+    bad_gates_home = root / "bad-gates-home"
+    bad_gates_home.mkdir()
+    for label, args, needle in [
+        ("bad min-reclaim", ["--init-env", "--min-reclaim", "5X"], "--min-reclaim expects a size"),
+        ("huge min-reclaim", ["--init-env", "--min-reclaim", "99999999999999999999T"], "--min-reclaim size '99999999999999999999T' is too large"),
+        ("bad max-reclaim", ["--init-env", "--max-reclaim", "20X"], "--max-reclaim expects a size"),
+        ("huge max-reclaim", ["--init-env", "--max-reclaim", "99999999999999999999T"], "--max-reclaim size '99999999999999999999T' is too large"),
+        ("inverted reclaim", ["--init-env", "--min-reclaim", "20G", "--max-reclaim", "5G"], "--min-reclaim (20G) cannot exceed --max-reclaim (5G)"),
+        ("bad max-duration", ["--init-env", "--max-duration", "10s"], "--max-duration expects a non-negative integer"),
+        ("neg max-duration", ["--init-env", "--max-duration", "-5"], "--max-duration expects a non-negative integer"),
+    ]:
+        rbg = run_env([cleaner_sh] + args, bad_gates_home)
+        assert rbg.returncode == 1 and needle in rbg.stderr, (label, rbg)
+        assert not (bad_gates_home / ".config").exists(), (label, "created .config")
+
+    # Ambient gate mirrors (valid, invalid, or inverted) never affect or fail --init-env.
+    for amb_label, amb_gates in (
+        ("valid", {"LINUX_CLEANER_MIN_RECLAIM": "20G", "LINUX_CLEANER_MAX_RECLAIM": "5G", "LINUX_CLEANER_MAX_DURATION": "900"}),
+        ("invalid", {"LINUX_CLEANER_MIN_RECLAIM": "bad", "LINUX_CLEANER_MAX_RECLAIM": "bad", "LINUX_CLEANER_MAX_DURATION": "bad"}),
+    ):
+        ag_home = root / f"ambient-gates-{amb_label}"
+        ag_home.mkdir()
+        r_ag = run_env([cleaner_sh, "--init-env"], ag_home, extra_env=amb_gates)
+        assert r_ag.returncode == 0, (amb_label, r_ag)
+        assert (ag_home / ".config/linux-cleaner/env").read_bytes() == template_bytes, amb_label
+        ag_one_home = root / f"ambient-gates-one-{amb_label}"
+        ag_one_home.mkdir()
+        r_ag1 = run_env([cleaner_sh, "--init-env", "--max-reclaim", "5G"], ag_one_home, extra_env=amb_gates)
+        assert r_ag1.returncode == 0, (amb_label, r_ag1)
+        ag1_lines = (ag_one_home / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines()
+        assert {"LINUX_CLEANER_MAX_RECLAIM=5G", "# LINUX_CLEANER_MIN_RECLAIM=500M", "# LINUX_CLEANER_MAX_DURATION=3600"} <= set(ag1_lines), (amb_label, ag1_lines)
 
     # 10. CLI -c/--config, -e/--exclude, --lock-wait, --skip-if-locked, --log, --log-max-size, and --log-format are refused
     #     with exit 1 and create nothing (instead of being silently dropped), while the same
@@ -10874,12 +10992,12 @@ do
     check_args=("$check_flag" --check-config)
   fi
   [[ "$check_flag" == --min-free-path ]] && check_args+=(--min-free 1G)
-  # --min-free, --notify, and the three retention flags also scaffold timer env keys, so
-  # --init-env leaves their list.
+  # --min-reclaim, --max-reclaim, --min-free, --max-duration, --notify, and the three
+  # retention flags also scaffold timer env keys, so --init-env leaves their list.
   check_expect="applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor)."
   check_count=nine
   case "$check_flag" in
-    --min-free|--notify|--trash-keep-days|--trash-max-size|--trash-keep-latest) check_init_env=true ;;
+    --min-reclaim|--max-reclaim|--min-free|--max-duration|--notify|--trash-keep-days|--trash-max-size|--trash-keep-latest) check_init_env=true ;;
     *) check_init_env=false ;;
   esac
   if [[ "$check_init_env" == true ]]; then
@@ -23081,6 +23199,100 @@ EOF
     exit 1
   fi
   echo -e "${GREEN}PASS: privileged full and aged quarantine refuse a swapped staging symlink or session directory and leave source and canary intact.${NC}"
+fi
+
+if [[ "$EUID" -ne 0 ]]; then
+  echo -e "\n${BOLD}Test Case: Privileged Quarantine Refuses Chown On Post-Move Swapped Path${NC}"
+  # Full quarantine: swap destination for a symlink right after the privileged mv succeeds.
+  setup_mock_env
+  pqc_canary_full="$OUTSIDE_DIR/etc_canary_qfull_chown"
+  pqc_src_full="$MOCK_HOME/.cache/priv_q_full_chown"
+  mkdir -p "$pqc_canary_full" "$pqc_src_full"
+  printf 'root-canary-full-chown\n' > "$pqc_canary_full/passwd"
+  printf 'move-me\n' > "$pqc_src_full/payload.txt"
+  chmod 000 "$pqc_src_full"
+  cat > "$TEST_ENV_DIR/priv_q_full_chown.conf" <<'EOF'
+safe|Priv Quarantine Full Chown|$HOME/.cache/priv_q_full_chown|Privileged full post-mv chown race|0||
+EOF
+  pqc_full_marker="$TEST_ENV_DIR/q_full_chown_swapped"
+  pqc_full_log="$TEST_ENV_DIR/q_full_chown.sudo"
+  : > "$pqc_full_log"
+  cat > "$TEST_ENV_DIR/hook_q_full_chown.sh" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "du" ]]; then
+  chmod 755 "$pqc_src_full" 2>/dev/null || true
+fi
+if [[ ! -f "$pqc_full_marker" && -d "$MOCK_HOME/.cache/linux-cleaner/quarantine" ]]; then
+  sess=\$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null)
+  if [[ -n "\$sess" && -f "\$sess/0_Priv_Quarantine_Full_Chown/payload.txt" ]]; then
+    : > "$pqc_full_marker"
+    mv -T -- "\$sess/0_Priv_Quarantine_Full_Chown" "\$sess/0_Priv_Quarantine_Full_Chown.aside"
+    ln -s -- "$pqc_canary_full" "\$sess/0_Priv_Quarantine_Full_Chown"
+  fi
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_q_full_chown.sh"
+  pqc_full_ok=true
+  MOCK_SUDO_LOG="$pqc_full_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_q_full_chown.sh" \
+    run_test_case "Privileged Full Quarantine Post-Move Chown Guard" 1 "priv_q_full_chown.log" \
+      --config "$TEST_ENV_DIR/priv_q_full_chown.conf" --clean --trash --force || pqc_full_ok=false
+  chmod 755 "$pqc_src_full" 2>/dev/null || true
+  if [[ "$pqc_full_ok" != true ]] \
+     || [[ ! -f "$pqc_full_marker" ]] \
+     || ! grep -qE '^mv ' "$pqc_full_log" \
+     || grep -qE '^chown ' "$pqc_full_log" \
+     || ! grep -qF "refusing to chown" "$TEST_ENV_DIR/priv_q_full_chown.log" \
+     || ! grep -qx 'root-canary-full-chown' "$pqc_canary_full/passwd" \
+     || [[ "$(find "$pqc_canary_full" -mindepth 1 | wc -l)" -ne 1 ]]; then
+    echo -e "${RED}FAIL: privileged full quarantine did not refuse chown on a post-move swapped destination.${NC}"
+    cat "$TEST_ENV_DIR/priv_q_full_chown.log" "$pqc_full_log" 2>/dev/null || true
+    exit 1
+  fi
+
+  # Aged quarantine: swap staging directory for a symlink right after the privileged per-file move succeeds.
+  setup_mock_env
+  pqc_canary_aged="$OUTSIDE_DIR/etc_canary_qaged_chown"
+  pqc_src_aged="$MOCK_HOME/.cache/priv_q_aged_chown"
+  mkdir -p "$pqc_canary_aged" "$pqc_src_aged/nested"
+  printf 'root-canary-aged-chown\n' > "$pqc_canary_aged/passwd"
+  printf 'move-aged\n' > "$pqc_src_aged/nested/old.txt"
+  touch -d '10 days ago' "$pqc_src_aged/nested/old.txt"
+  chmod 000 "$pqc_src_aged"
+  cat > "$TEST_ENV_DIR/priv_q_aged_chown.conf" <<'EOF'
+safe|Priv Quarantine Aged Chown|$HOME/.cache/priv_q_aged_chown|Privileged aged post-mv chown race|7||
+EOF
+  pqc_aged_marker="$TEST_ENV_DIR/q_aged_chown_swapped"
+  pqc_aged_log="$TEST_ENV_DIR/q_aged_chown.sudo"
+  : > "$pqc_aged_log"
+  cat > "$TEST_ENV_DIR/hook_q_aged_chown.sh" <<EOF
+#!/usr/bin/env bash
+if [[ ! -f "$pqc_aged_marker" && -d "$MOCK_HOME/.cache/linux-cleaner/quarantine" ]]; then
+  sess=\$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null)
+  if [[ -n "\$sess" && -f "\$sess/0_Priv_Quarantine_Aged_Chown/nested/old.txt" ]]; then
+    : > "$pqc_aged_marker"
+    mv -T -- "\$sess/0_Priv_Quarantine_Aged_Chown" "\$sess/0_Priv_Quarantine_Aged_Chown.aside"
+    ln -s -- "$pqc_canary_aged" "\$sess/0_Priv_Quarantine_Aged_Chown"
+  fi
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_q_aged_chown.sh"
+  pqc_aged_ok=true
+  MOCK_SUDO_UNLOCK_PATH="$pqc_src_aged" MOCK_SUDO_LOG="$pqc_aged_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_q_aged_chown.sh" \
+    run_test_case "Privileged Aged Quarantine Post-Move Chown Guard" 1 "priv_q_aged_chown.log" \
+      --config "$TEST_ENV_DIR/priv_q_aged_chown.conf" --clean --trash --force || pqc_aged_ok=false
+  chmod 755 "$pqc_src_aged" 2>/dev/null || true
+  if [[ "$pqc_aged_ok" != true ]] \
+     || [[ ! -f "$pqc_aged_marker" ]] \
+     || [[ -e "$pqc_src_aged/nested/old.txt" ]] \
+     || grep -qE '^chown ' "$pqc_aged_log" \
+     || ! grep -qF "refusing to chown" "$TEST_ENV_DIR/priv_q_aged_chown.log" \
+     || ! grep -qx 'root-canary-aged-chown' "$pqc_canary_aged/passwd" \
+     || [[ "$(find "$pqc_canary_aged" -mindepth 1 | wc -l)" -ne 1 ]]; then
+    echo -e "${RED}FAIL: privileged aged quarantine did not refuse chown on a post-move swapped staging directory.${NC}"
+    cat "$TEST_ENV_DIR/priv_q_aged_chown.log" "$pqc_aged_log" 2>/dev/null || true
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: privileged full and aged quarantine refuse chown on a post-move swapped symlink and leave canary untouched.${NC}"
 fi
 
 if [[ "$EUID" -ne 0 ]]; then

@@ -61,7 +61,7 @@ Options:
   --check-config             Validate the configuration file (supports --json) and exit (no disk analysis).
   --init-config              Copy the active config to your user config path (never overwrites).
   --overlay                  With --init-config: write a minimal include| overlay layered over the active config.
-  --init-env                 Copy the shipped systemd timer env template to ~/.config/linux-cleaner/env (add --trash for 30d quarantine, --risk, --min-free, --min-interval, --no-sudo, --notify, --skip-actions, --trash-keep-days, --trash-max-size, --trash-keep-latest to set those keys; never overwrites).
+  --init-env                 Copy the shipped systemd timer env template to ~/.config/linux-cleaner/env (add --trash for 30d quarantine, --risk, --min-reclaim, --max-reclaim, --min-free, --min-interval, --max-duration, --no-sudo, --notify, --skip-actions, --trash-keep-days, --trash-max-size, --trash-keep-latest to set those keys; never overwrites).
   --doctor                   Check the runtime environment a cleanup depends on (read-only; supports --json) and exit.
   --strict                   With --doctor: exit 1 if any diagnostic warning is present.
   --restore SESSION          Restore files from quarantine session (latest or timestamp); --dry-run previews.
@@ -178,8 +178,10 @@ EXCLUDE_PATH=""
 EXCLUDE_PATH_CANONICAL=""
 MIN_RECLAIM=""
 MIN_RECLAIM_BYTES=0
+MIN_RECLAIM_CLI=false
 MAX_RECLAIM=""
 MAX_RECLAIM_BYTES=0
+MAX_RECLAIM_CLI=false
 MIN_FREE=""
 MIN_FREE_BYTES=0
 MIN_FREE_PATH=""
@@ -190,6 +192,7 @@ MIN_INTERVAL_CLI=false
 MIN_AGE_OVERRIDE=""
 ACTION_TIMEOUT=""
 MAX_DURATION=""
+MAX_DURATION_CLI=false
 TRASH_KEEP_DAYS=""
 TRASH_MAX_SIZE=""
 TRASH_KEEP_LATEST=""
@@ -963,6 +966,7 @@ while [[ $# -gt 0 ]]; do
       fi
       require_non_option_value "$1" "$2"
       MIN_RECLAIM="$2"
+      MIN_RECLAIM_CLI=true
       shift 2
       ;;
     --max-reclaim)
@@ -972,6 +976,7 @@ while [[ $# -gt 0 ]]; do
       fi
       require_non_option_value "$1" "$2"
       MAX_RECLAIM="$2"
+      MAX_RECLAIM_CLI=true
       shift 2
       ;;
     --min-free)
@@ -1029,6 +1034,7 @@ while [[ $# -gt 0 ]]; do
       fi
       require_non_option_value "$1" "$2"
       MAX_DURATION="$2"
+      MAX_DURATION_CLI=true
       shift 2
       ;;
     --trash-keep-days)
@@ -1170,15 +1176,18 @@ while [[ $# -gt 0 ]]; do
 done
 
 # --init-env scaffolds only what its own flags ask for: an inherited LINUX_CLEANER_RISK,
-# _MIN_FREE, _MIN_FREE_PATH, _MIN_INTERVAL, _NO_SUDO, _NOTIFY, _SKIP_ACTIONS or _TRASH_* mirror neither
-# changes the written file nor fails the scaffold (other cleanup-only mirrors keep the
-# documented mode mutex). (An inherited
-# LINUX_CLEANER_RISK or LINUX_CLEANER_SKIP_ACTIONS needs no reset: init_timer_env reads
-# them only under RISK_CLI or SKIP_ACTIONS_CLI.)
+# _MIN_RECLAIM, _MAX_RECLAIM, _MIN_FREE, _MIN_FREE_PATH, _MIN_INTERVAL, _MAX_DURATION,
+# _NO_SUDO, _NOTIFY, _SKIP_ACTIONS or _TRASH_* mirror neither changes the written file
+# nor fails the scaffold (other cleanup-only mirrors keep the documented mode mutex).
+# (An inherited LINUX_CLEANER_RISK or LINUX_CLEANER_SKIP_ACTIONS needs no reset:
+# init_timer_env reads them only under RISK_CLI or SKIP_ACTIONS_CLI.)
 if [[ "$INIT_ENV" == true ]]; then
+  [[ "$MIN_RECLAIM_CLI" == true ]] || MIN_RECLAIM=""
+  [[ "$MAX_RECLAIM_CLI" == true ]] || MAX_RECLAIM=""
   [[ "$MIN_FREE_CLI" == true ]] || MIN_FREE=""
   [[ "$MIN_FREE_PATH_CLI" == true ]] || MIN_FREE_PATH=""
   [[ "$MIN_INTERVAL_CLI" == true ]] || MIN_INTERVAL=""
+  [[ "$MAX_DURATION_CLI" == true ]] || MAX_DURATION=""
   [[ "$TRASH_KEEP_DAYS_CLI" == true ]] || TRASH_KEEP_DAYS=""
   [[ "$TRASH_MAX_SIZE_CLI" == true ]] || TRASH_MAX_SIZE=""
   [[ "$TRASH_KEEP_LATEST_CLI" == true ]] || TRASH_KEEP_LATEST=""
@@ -1552,13 +1561,13 @@ if [[ "$NO_SUDO_CLI" == true && ( -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == 
   exit 1
 fi
 
-if [[ -n "$MIN_RECLAIM" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
-  echo -e "${RED}Error: --min-reclaim applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
+if [[ -n "$MIN_RECLAIM" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$DOCTOR" == true ) ]]; then
+  echo -e "${RED}Error: --min-reclaim applies only to cleanup runs or --init-env (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, or --doctor).${NC}" >&2
   exit 1
 fi
 
-if [[ -n "$MAX_RECLAIM" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
-  echo -e "${RED}Error: --max-reclaim applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
+if [[ -n "$MAX_RECLAIM" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$DOCTOR" == true ) ]]; then
+  echo -e "${RED}Error: --max-reclaim applies only to cleanup runs or --init-env (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, or --doctor).${NC}" >&2
   exit 1
 fi
 
@@ -1587,8 +1596,8 @@ if [[ -n "$ACTION_TIMEOUT" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-
   exit 1
 fi
 
-if [[ -n "$MAX_DURATION" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
-  echo -e "${RED}Error: --max-duration applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
+if [[ -n "$MAX_DURATION" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$DOCTOR" == true ) ]]; then
+  echo -e "${RED}Error: --max-duration applies only to cleanup runs or --init-env (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, or --doctor).${NC}" >&2
   exit 1
 fi
 
@@ -1937,7 +1946,8 @@ fi
 # Copy the shipped systemd timer environment template to ~/.config/linux-cleaner/env without overwriting.
 init_timer_env() {
   local dest_parent dest_dir dest src="" candidate tmp
-  # KEY=value settings requested by --risk, --min-free, --min-interval, --no-sudo, --notify, --skip-actions,
+  # KEY=value settings requested by --risk, --min-reclaim, --max-reclaim, --min-free,
+  # --min-interval, --max-duration, --no-sudo, --notify, --skip-actions,
   # --trash-keep-days, --trash-max-size, and --trash-keep-latest, validated before anything
   # is created; values are plain tokens (no blanks or quotes) by construction.
   local -a set_keys=() set_vals=()
@@ -1955,6 +1965,22 @@ init_timer_env() {
     set_keys+=(LINUX_CLEANER_RISK)
     set_vals+=("$risk_name")
   fi
+  if [[ "$MIN_RECLAIM_CLI" == true ]]; then
+    if [[ "$MIN_RECLAIM" == *[!0123456789KMGTkmgt]* ]] || ! parse_size_bytes "$MIN_RECLAIM" >/dev/null; then
+      echo -e "${RED}Error: --min-reclaim expects a size such as 500M or 2G, got '${MIN_RECLAIM}'.${NC}" >&2
+      return 1
+    fi
+    set_keys+=(LINUX_CLEANER_MIN_RECLAIM)
+    set_vals+=("$MIN_RECLAIM")
+  fi
+  if [[ "$MAX_RECLAIM_CLI" == true ]]; then
+    if [[ "$MAX_RECLAIM" == *[!0123456789KMGTkmgt]* ]] || ! parse_size_bytes "$MAX_RECLAIM" >/dev/null; then
+      echo -e "${RED}Error: --max-reclaim expects a size such as 500M or 2G, got '${MAX_RECLAIM}'.${NC}" >&2
+      return 1
+    fi
+    set_keys+=(LINUX_CLEANER_MAX_RECLAIM)
+    set_vals+=("$MAX_RECLAIM")
+  fi
   if [[ "$MIN_FREE_CLI" == true ]]; then
     if [[ "$MIN_FREE" == *[!0123456789KMGTkmgt]* ]] || ! parse_size_bytes "$MIN_FREE" >/dev/null; then
       echo -e "${RED}Error: --min-free expects a size such as 500M or 2G, got '${MIN_FREE}'.${NC}" >&2
@@ -1970,6 +1996,14 @@ init_timer_env() {
     fi
     set_keys+=(LINUX_CLEANER_MIN_INTERVAL)
     set_vals+=("$MIN_INTERVAL")
+  fi
+  if [[ "$MAX_DURATION_CLI" == true ]]; then
+    if [[ -z "$MAX_DURATION" || "$MAX_DURATION" == *[!0123456789]* ]]; then
+      echo -e "${RED}Error: --max-duration expects a non-negative integer second count, got '${MAX_DURATION}'.${NC}" >&2
+      return 1
+    fi
+    set_keys+=(LINUX_CLEANER_MAX_DURATION)
+    set_vals+=("$MAX_DURATION")
   fi
   if [[ "$NO_SUDO_CLI" == true ]]; then
     set_keys+=(LINUX_CLEANER_NO_SUDO)
@@ -6265,6 +6299,8 @@ restore_quarantine() {
   fi
 
   if [[ "$DRY_RUN_EXPLICIT" == true ]]; then
+    local unrecorded_count=0
+    unrecorded_count=$(quarantine_unrecorded_entry_count "$restore_dir") || exit 1
     if [[ "$JSON_OUTPUT" == true ]]; then
       local held_json="false" mtime_json="null" has_sel=false sel_mode_val="" rec_idx=0
       session_is_held "$restore_dir" && held_json="true"
@@ -6273,10 +6309,11 @@ restore_quarantine() {
         has_sel=true
         sel_mode_val="$RESTORE_ONLY_MODE"
       fi
-      printf '{"session":"%s","session_mtime":%s,"held":%s,"selector":%s,"selector_mode":%s' \
+      printf '{"session":"%s","session_mtime":%s,"held":%s,"unrecorded_entry_count":%s,"selector":%s,"selector_mode":%s' \
         "$(json_escape "$session_name")" \
         "$mtime_json" \
         "$held_json" \
+        "$unrecorded_count" \
         "$(_json_str_or_null "$has_sel" "${RESTORE_ONLY:-}")" \
         "$(_json_str_or_null "$has_sel" "$sel_mode_val")"
       if [[ "$BACKUP_CONFLICTS" == true ]]; then
@@ -6299,6 +6336,10 @@ restore_quarantine() {
       fi
       printf '}}\n'
     else
+      if (( unrecorded_count > 0 )); then
+        printf '%sWarning: %s unrecorded quarantine payload entry(s) in this session; real --restore will keep the session for manual recovery.%s\n' \
+          "$YELLOW" "$unrecorded_count" "$NC"
+      fi
       echo "Dry-run: nothing restored."
     fi
     return 0

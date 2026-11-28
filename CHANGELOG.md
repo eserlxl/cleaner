@@ -17,6 +17,8 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ### Added
 
+- `--init-env` now also accepts `--min-reclaim SIZE`, `--max-reclaim SIZE`, and `--max-duration SECONDS` (validated identically to run time, including refusing `--min-reclaim` above `--max-reclaim`, while ignoring inherited `LINUX_CLEANER_MIN_RECLAIM`, `LINUX_CLEANER_MAX_RECLAIM`, and `LINUX_CLEANER_MAX_DURATION` mirrors) and stages `LINUX_CLEANER_MIN_RECLAIM`, `LINUX_CLEANER_MAX_RECLAIM`, and `LINUX_CLEANER_MAX_DURATION` in `$HOME/.config/linux-cleaner/env` alongside the sibling gates.
+- `--restore SESSION --dry-run [--json]` now reports unrecorded quarantine payload entries via additive JSON `"unrecorded_entry_count"` and a text warning line before `Dry-run: nothing restored.` when the count is positive, matching `--list-sessions` and `--purge-sessions --dry-run` before a real `--restore` fails session retirement.
 - `--hold-session` and `--release-session` with `--log` (`LINUX_CLEANER_LOG`) now record `mode=hold` / `mode=release session='<name>' outcome=success|failed` entries in both text and `--log-format json` NDJSON operation logs, matching `--restore` and `--purge-sessions`.
 - `--doctor` now probes `timeout(1)` (text and JSON `tools.timeout`) and flags the clean timer env when a positive `LINUX_CLEANER_ACTION_TIMEOUT` lacks `timeout` (`action-timeout requires timeout`) or a positive `LINUX_CLEANER_LOCK_WAIT` lacks `flock` (`lock-wait requires flock`), both fatal at every timer run; `monitor.env` is exempt because its unit runs a dry run.
 - `--purge-sessions SELECTOR --dry-run --json` now carries each session's `problem_record_count` and `healthy` and a top-level `corrupted_count`, matching `--list-sessions --json`.

@@ -87,8 +87,12 @@ Preview first with `cleaner --restore latest --dry-run`, optionally adding `--on
 records the real restore skips as failed), followed by two spaces and its original path.
 An aged record reports `conflict` if any destination file or symlinked parent
 conflicts (an `aged-restored` checkpoint does too when its staging cannot be retired); other files in that record may still be recoverable in a real restore.
+The preview prints a warning line before `Dry-run: nothing restored.` when the
+session holds unrecorded payload entries (which prevent a real `--restore` from
+retiring the session), and `--dry-run --json` includes `"unrecorded_entry_count"`
+at the top level.
 The preview ends with `Dry-run: nothing restored.` and exits `0` even when records
-conflict or payload is missing. An unmatched selector still exits `1`.
+conflict, payload is missing, or unrecorded entries remain. An unmatched selector still exits `1`.
 It does not invoke sudo, move files, write logs or metadata, reset session mtime,
 or create/acquire a lock. Probes use the current user's access and do not guarantee
 permissions or free space for a later restore (`Restore Preview` tests).
@@ -127,7 +131,7 @@ There is no environment mirror for `--only-exact`.
 
 A full record skips when the destination exists (`Restore with Conflict`). An aged record merges into an existing directory, skipping conflicting files. If the original path (full or aged) or any existing intermediate directory component up to the destination file's parent (aged) is a symlink, restore treats it as a conflict without following the link (`Restore Aged Subdir Symlink Conflict`, `Restore Aged Original Path Symlink Conflict`, `Restore Full Original Path Symlink Conflict`). Partial failures preserve session (`Restore with Partial Failure`). Re-run `--list-sessions` before retry. A retry after an interrupted restore finishes the job: a whole-target record whose payload is gone while its original path is back is treated as already restored and dropped (`Restore Retry After Interrupted Restore`); a payload missing with the original also absent still fails (`Restore Missing Source Still Fails`). A cleanup killed during an aged quarantine already wrote that target's record, so its moved files restore normally (`Trash Aged Interrupted Keeps Metadata`).
 
-If restore reports `Unrecorded quarantine payload`, the session contains data not accounted for by its metadata. Inspect the preserved session directly and recover that data manually before purging it; inventory lists recorded targets and reports `unrecorded_entry_count` (a positive count also produces a human warning).
+If restore reports `Unrecorded quarantine payload`, the session contains data not accounted for by its metadata. Inspect the preserved session directly and recover that data manually before purging it; inventory (`--list-sessions`), purge previews, and restore previews (`--restore SESSION --dry-run [--json]`) report `unrecorded_entry_count` (a positive count also produces a human warning).
 
 Inventory counts immediate session entries, excluding exactly `quarantine.meta` and `.hold`,
 that are not equal to a trimmed recorded relative path or its literal first path
