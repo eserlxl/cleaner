@@ -4250,6 +4250,7 @@ arb_ok=true
 [[ "$(arb action:hf_cache_prune)" == "hf" ]] || arb_ok=false
 [[ "$(arb action:nix_store_gc)" == "nix-store" ]] || arb_ok=false
 [[ "$(arb action:flatpak_unused)" == "flatpak" ]] || arb_ok=false
+[[ -z "$(arb action:trash_expire)" ]] || arb_ok=false
 [[ -z "$(arb action:bogus)" ]] || arb_ok=false
 if [[ "$arb_ok" == true ]]; then
   echo -e "${GREEN}PASS: paccache actions require 'paccache' (not 'pacman'); apt/dnf/zypper/apk map to their real binaries.${NC}"
@@ -14765,6 +14766,191 @@ if ! run_test_case "Flatpak Positive Min Age Rejected" 1 "flatpak_pos_age.log" \
   exit 1
 fi
 echo -e "${GREEN}PASS: action:flatpak_unused runs without sudo, honors XDG_DATA_HOME/dry-run/guards, and skips/blocks cleanly.${NC}"
+
+echo -e "\n${BOLD}Test Case: Trash Expire Action${NC}"
+setup_mock_env
+te_trash="$MOCK_HOME/.local/share/Trash"
+mkdir -p "$te_trash/files" "$te_trash/info" "$OUTSIDE_DIR/trash_keep"
+printf 'keep outside dir target\n' > "$OUTSIDE_DIR/trash_keep/dir_referent.txt"
+printf 'keep outside link target\n' > "$OUTSIDE_DIR/trash_keep/link_referent.txt"
+te_old_date=$(date -d "40 days ago" '+%Y-%m-%dT%H:%M:%S')
+te_today_date=$(date '+%Y-%m-%dT%H:%M:%S')
+
+# (a) File trashed 40 days ago (fresh mtime proves expiry uses DeletionDate, not mtime).
+printf 'expired file payload\n' > "$te_trash/files/old_trashed.txt"
+cat > "$te_trash/info/old_trashed.txt.trashinfo" <<EOF
+[Trash Info]
+Path=/tmp/old_trashed.txt
+DeletionDate=${te_old_date}
+EOF
+
+# (b) File with 40-day-old mtime trashed today: must stay with its .trashinfo.
+printf 'recently trashed old mtime\n' > "$te_trash/files/old_mtime_new_trash.txt"
+touch -d "40 days ago" "$te_trash/files/old_mtime_new_trash.txt"
+cat > "$te_trash/info/old_mtime_new_trash.txt.trashinfo" <<EOF
+[Trash Info]
+Path=/tmp/old_mtime_new_trash.txt
+DeletionDate=${te_today_date}
+EOF
+
+# (c) Directory trashed 40 days ago (with fresh nested file and symlink outside Trash).
+mkdir -p "$te_trash/files/old_dir/sub"
+printf 'nested in old dir\n' > "$te_trash/files/old_dir/sub/nested.txt"
+ln -s "$OUTSIDE_DIR/trash_keep/dir_referent.txt" "$te_trash/files/old_dir/escape_link"
+cat > "$te_trash/info/old_dir.trashinfo" <<EOF
+[Trash Info]
+Path=/tmp/old_dir
+DeletionDate=${te_old_date}
+EOF
+
+# (d) Orphaned expired .trashinfo (no matching files/ entry): .trashinfo must go.
+cat > "$te_trash/info/orphan_expired.trashinfo" <<EOF
+[Trash Info]
+Path=/tmp/orphan_expired
+DeletionDate=${te_old_date}
+EOF
+
+# (e) files/ entry without .trashinfo (even with old mtime): must stay.
+printf 'no info entry\n' > "$te_trash/files/no_info.txt"
+touch -d "40 days ago" "$te_trash/files/no_info.txt"
+
+# (f) .trashinfo with garbage DeletionDate (even with old mtime): both must stay.
+printf 'garbage date entry\n' > "$te_trash/files/garbage_date.txt"
+touch -d "40 days ago" "$te_trash/files/garbage_date.txt"
+cat > "$te_trash/info/garbage_date.txt.trashinfo" <<'EOF'
+[Trash Info]
+Path=/tmp/garbage_date.txt
+DeletionDate=not-a-valid-date
+EOF
+
+# (g) Symlink in files/ trashed 40 days ago: symlink and .trashinfo go; outside referent stays.
+ln -s "$OUTSIDE_DIR/trash_keep/link_referent.txt" "$te_trash/files/old_link"
+cat > "$te_trash/info/old_link.trashinfo" <<EOF
+[Trash Info]
+Path=/tmp/old_link
+DeletionDate=${te_old_date}
+EOF
+
+cat > "$TEST_ENV_DIR/bin/sudo" <<'FAIL_TRASH_SUDO'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$TEST_ENV_DIR/trash_sudo.calls"
+exit 1
+FAIL_TRASH_SUDO
+chmod +x "$TEST_ENV_DIR/bin/sudo"
+rm -f "$TEST_ENV_DIR/trash_sudo.calls"
+
+# Dry-run previews expired bytes and count without deleting anything or invoking sudo.
+te_dry_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$SCRIPT_DIR/cleaner.conf" --only-target-exact "System Trash" --risk medium --dry-run --debug \
+  < /dev/null > "$TEST_ENV_DIR/trash_dry_debug.log" 2>&1 || te_dry_ec=$?
+te_dry_json_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$SCRIPT_DIR/cleaner.conf" --only-target-exact "System Trash" --risk medium --dry-run --json \
+  < /dev/null > "$TEST_ENV_DIR/trash_dry.json" 2>&1 || te_dry_json_ec=$?
+if [[ "$te_dry_ec" -ne 0 || "$te_dry_json_ec" -ne 0 ]] \
+   || [[ -e "$TEST_ENV_DIR/trash_sudo.calls" ]] \
+   || [[ ! -f "$te_trash/files/old_trashed.txt" || ! -f "$te_trash/info/orphan_expired.trashinfo" ]] \
+   || ! grep -qF "4 expired" "$TEST_ENV_DIR/trash_dry_debug.log" \
+   || ! python3 - "$TEST_ENV_DIR/trash_dry.json" "$te_trash" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+t = [x for x in d.get("targets", []) if x.get("name") == "System Trash"]
+assert len(t) == 1, d
+item = t[0]
+assert item["path"] == sys.argv[2], item
+assert item["status"] == "found" and item["size_at_run_time"] is False and item["bytes"] > 0, item
+PY
+then
+  echo -e "${RED}FAIL: action:trash_expire dry-run preview failed or modified Trash.${NC}"
+  cat "$TEST_ENV_DIR/trash_dry_debug.log" "$TEST_ENV_DIR/trash_dry.json" 2>/dev/null || true
+  exit 1
+fi
+
+# Clean execution removes only (a), (c), (d), (g) and their .trashinfo files without sudo.
+te_clean_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$SCRIPT_DIR/cleaner.conf" --only-target-exact "System Trash" --risk medium --clean --force \
+  < /dev/null > "$TEST_ENV_DIR/trash_clean.log" 2>&1 || te_clean_ec=$?
+if [[ "$te_clean_ec" -ne 0 ]] \
+   || [[ -e "$TEST_ENV_DIR/trash_sudo.calls" ]] \
+   || grep -qi "requires root" "$TEST_ENV_DIR/trash_clean.log" \
+   || ! grep -q '^Result: cleaned=1 skipped=0 failed=0 ' "$TEST_ENV_DIR/trash_clean.log" \
+   || grep -q 'reclaimed=0 B' "$TEST_ENV_DIR/trash_clean.log" \
+   || [[ -e "$te_trash/files/old_trashed.txt" || -e "$te_trash/info/old_trashed.txt.trashinfo" ]] \
+   || [[ -e "$te_trash/files/old_dir" || -e "$te_trash/info/old_dir.trashinfo" ]] \
+   || [[ -e "$te_trash/info/orphan_expired.trashinfo" ]] \
+   || [[ -L "$te_trash/files/old_link" || -e "$te_trash/info/old_link.trashinfo" ]] \
+   || [[ ! -f "$te_trash/files/old_mtime_new_trash.txt" || ! -f "$te_trash/info/old_mtime_new_trash.txt.trashinfo" ]] \
+   || [[ ! -f "$te_trash/files/no_info.txt" ]] \
+   || [[ ! -f "$te_trash/files/garbage_date.txt" || ! -f "$te_trash/info/garbage_date.txt.trashinfo" ]] \
+   || [[ ! -f "$OUTSIDE_DIR/trash_keep/dir_referent.txt" || ! -f "$OUTSIDE_DIR/trash_keep/link_referent.txt" ]]; then
+  echo -e "${RED}FAIL: action:trash_expire did not expire the exact FreeDesktop Trash set safely (ec=$te_clean_ec).${NC}"
+  cat "$TEST_ENV_DIR/trash_clean.log" "$TEST_ENV_DIR/trash_sudo.calls" 2>/dev/null || true
+  ls -la "$te_trash/files" "$te_trash/info" "$OUTSIDE_DIR/trash_keep" 2>/dev/null || true
+  exit 1
+fi
+
+# Re-running dry-run after expiry reports clean (0 expired entries).
+te_after_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$SCRIPT_DIR/cleaner.conf" --only-target-exact "System Trash" --risk medium --dry-run \
+  < /dev/null > "$TEST_ENV_DIR/trash_after.log" 2>&1 || te_after_ec=$?
+if [[ "$te_after_ec" -ne 0 ]] \
+   || ! grep -q '^Targets: found=0 clean/missing=1 ' "$TEST_ENV_DIR/trash_after.log"; then
+  echo -e "${RED}FAIL: action:trash_expire did not report clean after expiring entries.${NC}"
+  cat "$TEST_ENV_DIR/trash_after.log" 2>/dev/null || true
+  exit 1
+fi
+
+# Refusal when files/ is a symlink: neither the outside victim nor the .trashinfo is deleted.
+te_sym_trash="$MOCK_HOME/.local/share/TrashSymlink"
+mkdir -p "$te_sym_trash/info" "$OUTSIDE_DIR/trash_victim"
+printf 'victim payload\n' > "$OUTSIDE_DIR/trash_victim/target.txt"
+ln -s "$OUTSIDE_DIR/trash_victim" "$te_sym_trash/files"
+cat > "$te_sym_trash/info/target.txt.trashinfo" <<EOF
+[Trash Info]
+Path=/tmp/target.txt
+DeletionDate=${te_old_date}
+EOF
+cat > "$TEST_ENV_DIR/trash_symlink.conf" <<'EOF'
+medium|System Trash|$HOME/.local/share/TrashSymlink|Trash symlink refusal|30||action:trash_expire
+EOF
+if ! run_test_case "Trash Expire Refuses Symlinked files/ Dry Run" 0 "trash_sym_dry.log" \
+       --config "$TEST_ENV_DIR/trash_symlink.conf" --risk medium --dry-run \
+   || ! grep -q '\[SYMLINK\].*Refusing to expire trash' "$TEST_ENV_DIR/trash_sym_dry.log" \
+   || ! run_test_case "Trash Expire Refuses Symlinked files/ Clean" 0 "trash_sym_clean.log" \
+       --config "$TEST_ENV_DIR/trash_symlink.conf" --risk medium --clean --force \
+   || ! grep -q '\[SYMLINK\].*Refusing to expire trash' "$TEST_ENV_DIR/trash_sym_clean.log" \
+   || [[ ! -L "$te_sym_trash/files" || ! -f "$OUTSIDE_DIR/trash_victim/target.txt" || ! -f "$te_sym_trash/info/target.txt.trashinfo" ]]; then
+  echo -e "${RED}FAIL: action:trash_expire did not refuse symlinked files/ directory.${NC}"
+  cat "$TEST_ENV_DIR/trash_sym_dry.log" "$TEST_ENV_DIR/trash_sym_clean.log" 2>/dev/null || true
+  exit 1
+fi
+
+# Validator accepts MIN_AGE_DAYS 30 and rejects 0/empty for action:trash_expire while keeping rejection for other actions.
+cat > "$TEST_ENV_DIR/trash_age_ok.conf" <<'EOF'
+medium|System Trash|$HOME/.local/share/Trash|Trash expire|30||action:trash_expire
+EOF
+cat > "$TEST_ENV_DIR/trash_age_zero.conf" <<'EOF'
+medium|System Trash|$HOME/.local/share/Trash|Trash expire|0||action:trash_expire
+EOF
+cat > "$TEST_ENV_DIR/trash_age_empty.conf" <<'EOF'
+medium|System Trash|$HOME/.local/share/Trash|Trash expire|||action:trash_expire
+EOF
+if ! run_test_case "Trash Expire Accepts Positive Min Age" 0 "trash_age_ok.log" \
+       --config "$TEST_ENV_DIR/trash_age_ok.conf" --check-config \
+   || ! run_test_case "Trash Expire Rejects Zero Min Age" 1 "trash_age_zero.log" \
+       --config "$TEST_ENV_DIR/trash_age_zero.conf" --check-config \
+   || ! grep -qF "MIN_AGE_DAYS must be > 0 for action:trash_expire" "$TEST_ENV_DIR/trash_age_zero.log" \
+   || ! run_test_case "Trash Expire Rejects Empty Min Age" 1 "trash_age_empty.log" \
+       --config "$TEST_ENV_DIR/trash_age_empty.conf" --check-config \
+   || ! grep -qF "MIN_AGE_DAYS must be > 0 for action:trash_expire" "$TEST_ENV_DIR/trash_age_empty.log"; then
+  echo -e "${RED}FAIL: action:trash_expire validator age checks failed.${NC}"
+  cat "$TEST_ENV_DIR/trash_age_ok.log" "$TEST_ENV_DIR/trash_age_zero.log" "$TEST_ENV_DIR/trash_age_empty.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: action:trash_expire expires by DeletionDate, refuses symlinks, requires MIN_AGE_DAYS > 0, and runs without sudo.${NC}"
 
 # 6b. A package-cache action credits only what left its directory, not the planned
 # cache size: paccache -rk1 keeps the newest packages, and may remove nothing.

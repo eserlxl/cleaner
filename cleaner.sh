@@ -3682,7 +3682,7 @@ validate_config_file() {
             return 1
           fi
           ;;
-        action:paccache_keep1|action:paccache_keep2|action:paccache_keep3|action:pacman_clean|action:apt_clean|action:dnf_clean|action:zypper_clean|action:apk_clean|action:uv_cache_prune|action:pnpm_store_prune|action:hf_cache_prune|action:nix_store_gc|action:flatpak_unused|filter:cxx_build)
+        action:paccache_keep1|action:paccache_keep2|action:paccache_keep3|action:pacman_clean|action:apt_clean|action:dnf_clean|action:zypper_clean|action:apk_clean|action:uv_cache_prune|action:pnpm_store_prune|action:hf_cache_prune|action:nix_store_gc|action:flatpak_unused|action:trash_expire|filter:cxx_build)
           ;;
         *)
           _cfg_report_error "$config_src" "$config_lineno" true "${config_src}:${config_lineno}: Error: Unknown action '${custom_clean_cmd}' in target '${name}'."
@@ -3711,12 +3711,15 @@ validate_config_file() {
       [[ "$_CFG_SUPPRESS_STDERR" == true ]] || printf '%s\n' "$risk_err" >&2
       return 1
     fi
-    if [[ -z "$min_age" ]]; then
-      :
-    elif [[ ! "$min_age" =~ ^[[:digit:]]+$ ]]; then
+    if [[ -n "$min_age" && ! "$min_age" =~ ^[[:digit:]]+$ ]]; then
       _cfg_report_error "$config_src" "$config_lineno" true "Error: ${config_src}:${config_lineno}: invalid MIN_AGE_DAYS '${min_age}'"
       return 1
-    elif [[ "$custom_clean_cmd" == action:* ]] && has_positive_age "$min_age"; then
+    elif [[ "$custom_clean_cmd" == "action:trash_expire" ]]; then
+      if ! has_positive_age "${min_age:-0}"; then
+        _cfg_report_error "$config_src" "$config_lineno" true "Error: ${config_src}:${config_lineno}: MIN_AGE_DAYS must be > 0 for ${custom_clean_cmd}"
+        return 1
+      fi
+    elif [[ "$custom_clean_cmd" == action:* ]] && has_positive_age "${min_age:-0}"; then
       # The action runs its own command over the whole cache; an age would only narrow the plan's estimate.
       _cfg_report_error "$config_src" "$config_lineno" true "Error: ${config_src}:${config_lineno}: MIN_AGE_DAYS must be 0 for ${custom_clean_cmd} (the action ignores file age)"
       return 1
@@ -6682,14 +6685,17 @@ print_plan_report() {
       age_note=""
       if has_positive_age "${parsed_idle[$i]:-0}"; then
         age_note=" (idle > ${parsed_idle[$i]} days)"
+      elif [[ "${parsed_cmds[$i]:-}" == "action:trash_expire" ]] && has_positive_age "${parsed_ages[$i]}"; then
+        age_note=" (deleted > ${parsed_ages[$i]} days)"
       elif has_positive_age "${parsed_ages[$i]}"; then
         age_note=" (files > ${parsed_ages[$i]} days)"
       fi
       size_label=$(format_bytes "${parsed_sizes[$i]}")
       # User-level prune actions are not sized in advance; 0 B would mislead.
-      if action_is_user_level "${parsed_cmds[$i]:-}"; then
+      # action:trash_expire pre-measures expired entries with du.
+      if action_is_user_level "${parsed_cmds[$i]:-}" && [[ "${parsed_cmds[$i]:-}" != "action:trash_expire" ]]; then
         size_label="(size at run time)"
-      elif [[ "${parsed_cmds[$i]:-}" == action:* ]]; then
+      elif [[ "${parsed_cmds[$i]:-}" == action:* && "${parsed_cmds[$i]:-}" != "action:trash_expire" ]]; then
         age_note+=" (cache size; the action may keep part)"
       fi
       # Under --trash every row is quarantined; mark only the rows that differ.
@@ -7557,15 +7563,15 @@ action_required_binary() {
     hf_cache_prune) echo "hf" ;;
     nix_store_gc) echo "nix-store" ;;
     flatpak_unused) echo "flatpak" ;;
+    trash_expire) echo "" ;;
     *) echo "" ;;
   esac
 }
 
-# True when a predefined action runs as the invoking user without sudo and
-# measures reclaimed bytes from filesystem free-space delta at run time.
+# True when a predefined action runs as the invoking user without sudo.
 action_is_user_level() {
   case "${1:-}" in
-    action:uv_cache_prune|action:pnpm_store_prune|action:hf_cache_prune|action:nix_store_gc|action:flatpak_unused) return 0 ;;
+    action:uv_cache_prune|action:pnpm_store_prune|action:hf_cache_prune|action:nix_store_gc|action:flatpak_unused|action:trash_expire) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -7618,8 +7624,241 @@ action_display_command() {
     action:hf_cache_prune) echo "hf cache prune --yes" ;;
     action:nix_store_gc) echo "nix-store --gc" ;;
     action:flatpak_unused) echo "flatpak uninstall --user --unused --assumeyes --noninteractive" ;;
+    action:trash_expire) echo "built-in FreeDesktop Trash expiry (by DeletionDate)" ;;
     *) echo "" ;;
   esac
+}
+
+# Validate FreeDesktop Trash DeletionDate (YYYY-MM-DDThh:mm:ss) without forking.
+_trash_valid_deletion_date() {
+  local val="$1"
+  [[ "$val" =~ ^([0123456789]{4})-([0123456789]{2})-([0123456789]{2})T([0123456789]{2}):([0123456789]{2}):([0123456789]{2})$ ]] || return 1
+  local y=$((10#${BASH_REMATCH[1]}))
+  local m=$((10#${BASH_REMATCH[2]}))
+  local d=$((10#${BASH_REMATCH[3]}))
+  local H=$((10#${BASH_REMATCH[4]}))
+  local M=$((10#${BASH_REMATCH[5]}))
+  local S=$((10#${BASH_REMATCH[6]}))
+  (( m >= 1 && m <= 12 && d >= 1 && H <= 23 && M <= 59 && S <= 59 )) || return 1
+  local max_d=31
+  case "$m" in
+    4|6|9|11) max_d=30 ;;
+    2)
+      if (( (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 )); then
+        max_d=29
+      else
+        max_d=28
+      fi
+      ;;
+  esac
+  (( d <= max_d ))
+}
+
+# Read [Trash Info] DeletionDate from a .trashinfo file in pure bash (no forks).
+_trash_read_deletion_date_to() {
+  local info_file="$1"
+  local -n _trdd_out="$2"
+  _trdd_out=""
+  [[ -r "$info_file" ]] || return 1
+  local line in_section=false val
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    if [[ "$line" == "[Trash Info]" ]]; then
+      in_section=true
+    elif [[ "$line" == "["* ]]; then
+      in_section=false
+    elif [[ "$in_section" == true && "$line" == DeletionDate=* ]]; then
+      val="${line#DeletionDate=}"
+      if _trash_valid_deletion_date "$val"; then
+        _trdd_out="$val"
+        return 0
+      fi
+      return 1
+    fi
+  done < "$info_file"
+  return 1
+}
+
+# Refuse symlinked or non-directory Trash/info/files roots before inspecting or deleting.
+# Returns: 0 ok, 2 symlink refusal, 1 invalid/unreadable directory layout.
+_trash_validate_dir() {
+  local trash_dir="$1"
+  local -n _tvd_bad="$2"
+  _tvd_bad=""
+  local info_dir="$trash_dir/info" files_dir="$trash_dir/files"
+  if [[ -L "$trash_dir" ]]; then
+    _tvd_bad="$trash_dir"
+    return 2
+  fi
+  if [[ ! -d "$trash_dir" || ! -r "$trash_dir" || ! -x "$trash_dir" ]]; then
+    _tvd_bad="$trash_dir"
+    return 1
+  fi
+  if [[ -L "$info_dir" ]]; then
+    _tvd_bad="$info_dir"
+    return 2
+  fi
+  if [[ -L "$files_dir" ]]; then
+    _tvd_bad="$files_dir"
+    return 2
+  fi
+  if [[ -e "$info_dir" ]] && { [[ ! -d "$info_dir" || ! -r "$info_dir" || ! -x "$info_dir" ]]; }; then
+    _tvd_bad="$info_dir"
+    return 1
+  fi
+  if [[ -e "$files_dir" && ! -d "$files_dir" ]]; then
+    _tvd_bad="$files_dir"
+    return 1
+  fi
+  return 0
+}
+
+# Collect expired .trashinfo files and their matching files/<name> paths into nameref arrays.
+# Computes the local-time cutoff once so per-entry checks do zero forks.
+_trash_collect_expired() {
+  local trash_dir="$1" age_days="$2"
+  local -n _tce_infos="$3"
+  local -n _tce_payloads="$4"
+  local -n _tce_bad="$5"
+  _tce_infos=()
+  _tce_payloads=()
+  _tce_bad=""
+  local val_rc=0
+  _trash_validate_dir "$trash_dir" _tce_bad || val_rc=$?
+  [[ "$val_rc" -ne 0 ]] && return "$val_rc"
+
+  local info_dir="$trash_dir/info" files_dir="$trash_dir/files"
+  [[ ! -d "$info_dir" ]] && return 0
+
+  local clean_age="${age_days#"${age_days%%[!0]*}"}"
+  if [[ -z "$clean_age" || ! "$clean_age" =~ ^[0123456789]+$ ]]; then
+    _tce_bad="$trash_dir"
+    return 1
+  fi
+  # Above 99,999 days (~273 years) predates every valid Trash entry; avoid date(1) overflow.
+  if [[ ${#clean_age} -gt 5 ]]; then
+    return 0
+  fi
+  local cutoff=""
+  if ! cutoff=$(date -d "${clean_age} days ago" '+%Y-%m-%dT%H:%M:%S' 2>/dev/null) \
+     || ! _trash_valid_deletion_date "$cutoff"; then
+    _tce_bad="$trash_dir"
+    return 1
+  fi
+
+  local cutoff_num=${cutoff//[!0123456789]/} del_num=""
+  local had_nullglob=0 had_dotglob=0
+  shopt -q nullglob && had_nullglob=1
+  shopt -q dotglob && had_dotglob=1
+  shopt -s nullglob dotglob
+  local -a _tc_candidates=("$info_dir"/*.trashinfo)
+  (( had_nullglob )) || shopt -u nullglob
+  (( had_dotglob )) || shopt -u dotglob
+
+  local info_file base entry_name del_date
+  for info_file in "${_tc_candidates[@]}"; do
+    # Never follow a symlinked .trashinfo or non-regular entry.
+    [[ -L "$info_file" || ! -f "$info_file" ]] && continue
+    base="${info_file##*/}"
+    entry_name="${base%.trashinfo}"
+    if [[ -z "$entry_name" || "$entry_name" == "." || "$entry_name" == ".." || "$entry_name" == */* ]]; then
+      continue
+    fi
+    del_date=""
+    _trash_read_deletion_date_to "$info_file" del_date || continue
+    # Compare the digits as numbers: [[ < ]] collates by the locale (tr_TR here).
+    del_num=${del_date//[!0123456789]/}
+    if (( 10#$del_num < 10#$cutoff_num )); then
+      _tce_infos+=("$info_file")
+      _tce_payloads+=("$files_dir/$entry_name")
+    fi
+  done
+  return 0
+}
+
+# Measure apparent bytes of expired trash paths in one du call without following symlinks.
+_trash_measure_paths_to() {
+  local -n _tmp_out="$1"
+  shift
+  _tmp_out=0
+  [[ $# -eq 0 ]] && return 0
+  local measured=""
+  measured=$({ printf '%s\0' "$@" | du -sb -0 --files0-from=- 2>/dev/null || true; } | sum_du0_records)
+  _tmp_out="${measured:-0}"
+}
+
+trash_expire_preview() {
+  local trash_dir="$1" age_days="$2"
+  local -n _tep_count="$3"
+  local -n _tep_bytes="$4"
+  local -n _tep_bad="$5"
+  _tep_count=0
+  _tep_bytes=0
+  _tep_bad=""
+  local -a _tep_infos=() _tep_payloads=() _tep_du_paths=()
+  local rc=0 i payload
+  _trash_collect_expired "$trash_dir" "$age_days" _tep_infos _tep_payloads _tep_bad || rc=$?
+  [[ "$rc" -ne 0 ]] && return "$rc"
+  _tep_count=${#_tep_infos[@]}
+  [[ "$_tep_count" -eq 0 ]] && return 0
+  for i in "${!_tep_infos[@]}"; do
+    _tep_du_paths+=("${_tep_infos[$i]}")
+    payload="${_tep_payloads[$i]}"
+    if [[ -L "$payload" || -e "$payload" ]]; then
+      _tep_du_paths+=("$payload")
+    fi
+  done
+  _trash_measure_paths_to _tep_bytes "${_tep_du_paths[@]}"
+  return 0
+}
+
+trash_expire_run() {
+  local trash_dir="$1" age_days="$2"
+  local -n _ter_bytes="$3"
+  _ter_bytes=0
+  local -a _ter_infos=() _ter_payloads=() _ter_du_paths=()
+  local rc=0 bad_path="" i info_file payload had_error=false
+  _trash_collect_expired "$trash_dir" "$age_days" _ter_infos _ter_payloads bad_path || rc=$?
+  if [[ "$rc" -eq 2 ]]; then
+    echo -e "  ${RED}Error: Refusing to expire trash: '$bad_path' is a symlink.${NC}" >&2
+    return 1
+  elif [[ "$rc" -ne 0 ]]; then
+    echo -e "  ${RED}Error: Refusing to expire trash: invalid trash directory '$bad_path'.${NC}" >&2
+    return 1
+  fi
+  [[ ${#_ter_infos[@]} -eq 0 ]] && return 0
+  for i in "${!_ter_infos[@]}"; do
+    _ter_du_paths+=("${_ter_infos[$i]}")
+    payload="${_ter_payloads[$i]}"
+    if [[ -L "$payload" || -e "$payload" ]]; then
+      _ter_du_paths+=("$payload")
+    fi
+  done
+  local measured_bytes=0
+  _trash_measure_paths_to measured_bytes "${_ter_du_paths[@]}"
+  for i in "${!_ter_infos[@]}"; do
+    info_file="${_ter_infos[$i]}"
+    payload="${_ter_payloads[$i]}"
+    if [[ -L "$payload" ]]; then
+      if ! rm -f -- "$payload"; then
+        had_error=true
+        continue
+      fi
+    elif [[ -e "$payload" ]]; then
+      if ! rm -rf -- "$payload"; then
+        had_error=true
+        continue
+      fi
+    fi
+    if ! rm -f -- "$info_file"; then
+      had_error=true
+    fi
+  done
+  if [[ "$had_error" == true ]]; then
+    return 1
+  fi
+  _ter_bytes="$measured_bytes"
+  return 0
 }
 
 # Free space in bytes on the filesystem holding PATH.
@@ -8801,6 +9040,7 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
     # safety_status 2 (outside HOME) is cleaned like an in-HOME target.
     if [[ "$custom_clean_cmd" == action:* ]] \
          && required_bin=$(action_required_binary "$custom_clean_cmd") \
+         && [[ -n "$required_bin" ]] \
          && ! command -v "$required_bin" >/dev/null 2>&1; then
       target_status=skipped
       target_reason="'$required_bin' not available"
@@ -8997,7 +9237,35 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
             if has_positive_age "$idle_age"; then
               activity_out=$(with_sudo "$use_sudo" find "$path" "${EXCLUDE_FIND_ARGS[@]}" -mtime -"$idle_age" -print -quit 2>/dev/null) || activity_rc=$?
             fi
-            if action_is_user_level "$custom_clean_cmd"; then
+            if [[ "$custom_clean_cmd" == "action:trash_expire" ]]; then
+              trash_scan_rc=0
+              trash_bad_path=""
+              trash_expired_count=0
+              trash_expired_bytes=0
+              trash_expire_preview "$path" "$effective_age" trash_expired_count trash_expired_bytes trash_bad_path || trash_scan_rc=$?
+              if [[ "$trash_scan_rc" -eq 2 ]]; then
+                target_status=symlink
+                status_echo "  [${RED}SYMLINK${NC}] $name: Refusing to expire trash: '$trash_bad_path' is a symlink. Skipping."
+                safety_status=1
+              elif [[ "$trash_scan_rc" -ne 0 ]]; then
+                target_status=skipped
+                target_reason="invalid trash directory '$trash_bad_path'"
+                status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: $target_reason."
+                safety_status=1
+              elif [[ "$trash_expired_count" -gt 0 ]]; then
+                size_bytes="$trash_expired_bytes"
+                readable_size=$(format_bytes "$size_bytes")
+                exists=true
+                total_reclaimable_bytes=$((total_reclaimable_bytes + size_bytes))
+                target_status=found
+                outside_home_suffix=""
+                [[ $safety_status -eq 2 ]] && outside_home_suffix=" (outside HOME)"
+                debug_echo "  [${GREEN}FOUND${NC}] $name ($readable_size, ${trash_expired_count} expired): $desc (Deleted > $effective_age days)$outside_home_suffix"
+              else
+                target_status=clean
+                debug_echo "  [${BLUE}CLEAN${NC}] $name: No trash entries deleted more than $effective_age days ago."
+              fi
+            elif action_is_user_level "$custom_clean_cmd"; then
               size_bytes=0
               runtime_sized=true
               exists=true
@@ -9420,7 +9688,9 @@ for i in "${!parsed_names[@]}"; do
   if [[ "$INTERACTIVE" = true && "$proceed_all" = false && "$danger_prompted" != true ]]; then
     readable_size=$(format_bytes "$size")
     # User-level prune actions are not sized in advance; 0 B would mislead.
-    action_is_user_level "${parsed_cmds[$i]:-}" && readable_size="size at run time"
+    if action_is_user_level "${parsed_cmds[$i]:-}" && [[ "${parsed_cmds[$i]:-}" != "action:trash_expire" ]]; then
+      readable_size="size at run time"
+    fi
     if has_positive_age "$age"; then
       printf "Clean old files (> %s days) in '%s' (%s) at '%s'? [y/N]: " "$age" "$name" "$readable_size" "$path"
     else
@@ -9484,7 +9754,7 @@ for i in "${!parsed_names[@]}"; do
       continue
     fi
   fi
-  if has_positive_age "$age" && ! path_is_real_dir "$use_sudo" "$path" \
+  if [[ "$custom_clean_cmd" != action:* ]] && has_positive_age "$age" && ! path_is_real_dir "$use_sudo" "$path" \
      && ! path_still_older_than "$use_sudo" "$path" "$age"; then
     status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: no longer older than $age days."
     result_skipped=$((result_skipped + 1))
@@ -9507,10 +9777,11 @@ for i in "${!parsed_names[@]}"; do
       status_echo "  Executing action for ${YELLOW}$name${NC}..."
     fi
     avail_before=0
-    if action_is_user_level "$custom_clean_cmd"; then
+    if action_is_user_level "$custom_clean_cmd" && [[ "$custom_clean_cmd" != "action:trash_expire" ]]; then
       avail_before=$(get_fs_avail_bytes "$path")
     fi
     action_success=false
+    trash_reclaimed_bytes=0
     case "$custom_clean_cmd" in
       action:paccache_keep1)
         if run_action sudo paccache -rk1; then
@@ -9577,10 +9848,17 @@ for i in "${!parsed_names[@]}"; do
           action_success=true
         fi
         ;;
+      action:trash_expire)
+        if trash_expire_run "$path" "$age" trash_reclaimed_bytes; then
+          action_success=true
+        fi
+        ;;
     esac
     if [[ "$action_success" = true ]]; then
       credited_bytes="$size"
-      if action_is_user_level "$custom_clean_cmd"; then
+      if [[ "$custom_clean_cmd" == "action:trash_expire" ]]; then
+        credited_bytes="$trash_reclaimed_bytes"
+      elif action_is_user_level "$custom_clean_cmd"; then
         avail_after=$(get_fs_avail_bytes "$path")
         if [[ -n "$avail_before" && -n "$avail_after" ]]; then
           credited_bytes=$((avail_after - avail_before))

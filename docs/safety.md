@@ -9,7 +9,7 @@ Every target in `cleaner.conf` has a risk level (`safe`, `medium`, or `danger`),
 - **`safe` (default)**: Purely regenerable caches, temporary scratch directories, rotated logs, and idle C/C++ build trees. Deleting them does not lose user work or history.
 - **`medium`**: Browser caches, package-manager caches, and **non-cache user records or artifacts that cannot be recovered after permanent deletion**. In the shipped `cleaner.conf`, `medium` rows are:
   - **AI assistant transcripts and generated/downloaded artifacts**: Codex CLI conversation transcripts (`$HOME/.codex/sessions`, >7 days) and generated images (`$HOME/.codex/generated_images`, >7 days), Cursor chat transcripts (`$HOME/.cursor/chats`, >7 days), and Grok CLI session transcripts (`$HOME/.grok/sessions`, >30 days) and downloads (`$HOME/.grok/downloads`, >30 days).
-  - **Desktop Trash**: `$HOME/.local/share/Trash` items older than 30 days.
+  - **Desktop Trash**: `$HOME/.local/share/Trash` entries deleted more than 30 days ago (by FreeDesktop `.trashinfo` `DeletionDate`, via `action:trash_expire`).
   - **Browser caches**: Chromium (>3 days), Firefox (>7 days), and Google Chrome (>7 days) under `$HOME/.cache`.
   - **Package and crate caches**: Cargo registry download cache (`$HOME/.cargo/registry/cache`, >30 days) and Pacman package cache (`action:paccache_keep1` on `/var/cache/pacman/pkg`), plus commented cross-distro package-cache actions (`apt`, `dnf`, `zypper`, `apk`).
   - **Local VM image**: Claude Desktop local-agent VM image (`$HOME/.config/Claude/vm_bundles/claudevm.bundle/rootfs.img`, >30 days; rebuilds from `rootfs.img.zst` beside it).
@@ -36,7 +36,7 @@ Per-artifact default paths, overrides, `$HOME` confinement, runtime permissions,
 | Operation | Privilege |
 |---|---|
 | System package-cache actions (`action:paccache_keep1`, `action:paccache_keep2`, `action:paccache_keep3`, `action:pacman_clean`, `action:apt_clean`, `action:dnf_clean`, `action:zypper_clean`, `action:apk_clean`) | May use `sudo` |
-| User-level prune actions (`action:uv_cache_prune`, `action:pnpm_store_prune`, `action:hf_cache_prune`, `action:nix_store_gc`, `action:flatpak_unused`) | Always run as the invoking user, never `sudo`; no `action:*` command is quarantined |
+| User-level actions (`action:uv_cache_prune`, `action:pnpm_store_prune`, `action:hf_cache_prune`, `action:nix_store_gc`, `action:flatpak_unused`, `action:trash_expire`) | Always run as the invoking user, never `sudo`; no `action:*` command is quarantined |
 | Root-owned ordinary targets (unreadable paths, or outside-`$HOME` targets under an unwritable parent) | May use `sudo` for deletion |
 | Quarantine move of a privileged ordinary target (`--trash`) | `sudo mv -T`, then `sudo chown -hR` to the invoking user; the record stores `use_sudo=true` in `quarantine.meta` |
 | Restore of a `use_sudo=true` record | Uses `sudo`; ownership goes back to the recorded `uid:gid` on a best-effort basis |

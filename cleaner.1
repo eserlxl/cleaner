@@ -2980,6 +2980,20 @@ runs \fBnix\-store \-\-gc\fR as the invoking user
 .IP \(bu 3
 .BR action:flatpak_unused
 runs \fBflatpak uninstall \-\-user \-\-unused \-\-assumeyes \-\-noninteractive\fR as the invoking user
+.IP \(bu 3
+.BR action:trash_expire
+expires FreeDesktop Trash entries under the target directory whose
+.I info/*.trashinfo
+.B DeletionDate
+is older than
+.B MIN_AGE_DAYS
+days as the invoking user with no external binary (requires
+.B MIN_AGE_DAYS
+> 0; refuses symlinked trash,
+.IR files ,
+or
+.I info
+directories)
 .RE
 .SH SAFETY
 Deletions are blocked for the filesystem root, system directories
