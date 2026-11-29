@@ -17,7 +17,7 @@ PKGNAME    ?= linux-cleaner
 SHELLCHECK_FILES = cleaner.sh test_cleaner.sh install.sh release-notes.sh \
 	scripts/validate-runbook-examples.sh completions/cleaner.bash
 
-.PHONY: all help install uninstall install-man check-binname check-pkgname check check-package lint clean pre-release check-runbook-examples
+.PHONY: all help install uninstall install-man check-binname check-pkgname check-paths check check-package lint clean pre-release check-runbook-examples
 
 all: help
 
@@ -35,7 +35,24 @@ check-pkgname:
 	@case "$(PKGNAME)" in ''|.|..|-*|*[!0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ._-]*) \
 	  echo "Error: PKGNAME '$(PKGNAME)' must be a plain name of ASCII letters, digits, '.', '_' or '-'." >&2; exit 1 ;; esac
 
-install: check-binname check-pkgname install-man
+# Install directory variables must be absolute so an empty or relative value
+# cannot collapse $(DESTDIR)$(BINDIR)/$(BINNAME) into /cleaner or touch $PWD.
+check-paths:
+	@for pair in \
+	  "PREFIX=$(PREFIX)" \
+	  "BINDIR=$(BINDIR)" \
+	  "SYSCONFDIR=$(SYSCONFDIR)" \
+	  "MANDIR=$(MANDIR)" \
+	  "DATADIR=$(DATADIR)" \
+	  "SYSTEMDUSERUNITDIR=$(SYSTEMDUSERUNITDIR)"; do \
+	  var=$${pair%%=*}; val=$${pair#*=}; \
+	  case "$$val" in \
+	    /*) ;; \
+	    *) printf "Error: %s '%s' must be a non-empty absolute path.\n" "$$var" "$$val" >&2; exit 1 ;; \
+	  esac; \
+	done
+
+install: check-binname check-pkgname check-paths install-man
 	install -d "$(DESTDIR)$(BINDIR)"
 	install -m 0755 cleaner.sh "$(DESTDIR)$(BINDIR)/$(BINNAME)"
 	install -d "$(DESTDIR)$(SYSCONFDIR)/$(PKGNAME)"
@@ -68,11 +85,11 @@ install: check-binname check-pkgname install-man
 	  done; \
 	fi
 
-install-man: check-binname
+install-man: check-binname check-paths
 	install -d "$(DESTDIR)$(MANDIR)/man1"
 	install -m 0644 cleaner.1 "$(DESTDIR)$(MANDIR)/man1/$(BINNAME).1"
 
-uninstall: check-binname check-pkgname
+uninstall: check-binname check-pkgname check-paths
 	rm -f "$(DESTDIR)$(BINDIR)/$(BINNAME)"
 	rm -f "$(DESTDIR)$(MANDIR)/man1/$(BINNAME).1"
 	rm -f "$(DESTDIR)$(SYSCONFDIR)/$(PKGNAME)/cleaner.conf.example"

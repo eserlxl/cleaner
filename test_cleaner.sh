@@ -33962,5 +33962,296 @@ then
 fi
 echo -e "${GREEN}PASS: action:* rows ignore --exclude/--exclude-from so dry-run sizing and credited bytes agree while ordinary rows still exclude.${NC}"
 
+# Installer path variable guard: empty or relative PREFIX/BINDIR/SYSCONFDIR/MANDIR/DATADIR/SYSTEMDUSERUNITDIR
+# must fail non-zero before creating or removing anything in DESTDIR or $PWD.
+echo -e "\n${BOLD}Test Case: Installer Non-Empty Absolute Path Variable Validation${NC}"
+setup_mock_env
+path_installers=(install.sh)
+command -v make >/dev/null 2>&1 && path_installers+=(make)
+path_cwd="$TEST_ENV_DIR/path_guard_cwd"
+mkdir -p "$path_cwd/rel/path"
+printf 'keep-cwd\n' > "$path_cwd/rel/path/cleaner"
+
+for path_var in PREFIX BINDIR SYSCONFDIR MANDIR DATADIR SYSTEMDUSERUNITDIR; do
+  for path_bad in '' 'rel/path' '.'; do
+    for path_inst in "${path_installers[@]}"; do
+      path_modes=(env)
+      [[ "$path_inst" == make ]] && path_modes=(env cli)
+      for path_mode in "${path_modes[@]}"; do
+        # 1. install must fail non-zero and create neither DESTDIR nor files in $PWD.
+        path_in_root="$TEST_ENV_DIR/path_guard_in"
+        rm -rf "$path_in_root"
+        path_in_rc=0
+        if [[ "$path_inst" == install.sh ]]; then
+          (
+            cd "$path_cwd"
+            env "$path_var=$path_bad" DESTDIR="$path_in_root" \
+              sh "$SCRIPT_DIR/install.sh" install
+          ) > "$TEST_ENV_DIR/path_guard.log" 2>&1 || path_in_rc=$?
+        elif [[ "$path_mode" == env ]]; then
+          (
+            cd "$path_cwd"
+            env "$path_var=$path_bad" \
+              make -s -C "$SCRIPT_DIR" install DESTDIR="$path_in_root"
+          ) > "$TEST_ENV_DIR/path_guard.log" 2>&1 || path_in_rc=$?
+        else
+          (
+            cd "$path_cwd"
+            make -s -C "$SCRIPT_DIR" install DESTDIR="$path_in_root" "$path_var=$path_bad"
+          ) > "$TEST_ENV_DIR/path_guard.log" 2>&1 || path_in_rc=$?
+        fi
+        if [[ "$path_in_rc" -eq 0 ]] || { [[ "$path_inst" == install.sh ]] && [[ "$path_in_rc" -ne 1 ]]; } \
+           || [[ -e "$path_in_root" ]] \
+           || [[ -e "$path_cwd/bin" ]] || [[ -e "$path_cwd/share" ]] || [[ -e "$path_cwd/etc" ]] \
+           || ! grep -qF "must be a non-empty absolute path" "$TEST_ENV_DIR/path_guard.log"; then
+          echo -e "${RED}FAIL: $path_inst ($path_mode) install accepted $path_var='$path_bad' or touched filesystem (rc=$path_in_rc).${NC}"
+          cat "$TEST_ENV_DIR/path_guard.log"
+          exit 1
+        fi
+
+        # 2. uninstall must fail non-zero and remove nothing in DESTDIR or $PWD.
+        path_un_root="$TEST_ENV_DIR/path_guard_un"
+        rm -rf "$path_un_root"
+        mkdir -p "$path_un_root/usr/bin" "$path_un_root/usr/local/bin" \
+          "$path_un_root/etc/linux-cleaner" "$path_un_root/rel/path"
+        printf 'keep-root\n' > "$path_un_root/cleaner"
+        printf 'keep-usr\n' > "$path_un_root/usr/bin/cleaner"
+        printf 'keep-local\n' > "$path_un_root/usr/local/bin/cleaner"
+        printf 'keep-ex\n' > "$path_un_root/etc/linux-cleaner/cleaner.conf.example"
+        printf 'keep-rel\n' > "$path_un_root/rel/path/cleaner"
+        path_un_rc=0
+        if [[ "$path_inst" == install.sh ]]; then
+          (
+            cd "$path_cwd"
+            env "$path_var=$path_bad" DESTDIR="$path_un_root" \
+              sh "$SCRIPT_DIR/install.sh" uninstall
+          ) > "$TEST_ENV_DIR/path_guard_un.log" 2>&1 || path_un_rc=$?
+        elif [[ "$path_mode" == env ]]; then
+          (
+            cd "$path_cwd"
+            env "$path_var=$path_bad" \
+              make -s -C "$SCRIPT_DIR" uninstall DESTDIR="$path_un_root"
+          ) > "$TEST_ENV_DIR/path_guard_un.log" 2>&1 || path_un_rc=$?
+        else
+          (
+            cd "$path_cwd"
+            make -s -C "$SCRIPT_DIR" uninstall DESTDIR="$path_un_root" "$path_var=$path_bad"
+          ) > "$TEST_ENV_DIR/path_guard_un.log" 2>&1 || path_un_rc=$?
+        fi
+        if [[ "$path_un_rc" -eq 0 ]] || { [[ "$path_inst" == install.sh ]] && [[ "$path_un_rc" -ne 1 ]]; } \
+           || [[ ! -f "$path_un_root/cleaner" ]] \
+           || [[ ! -f "$path_un_root/usr/bin/cleaner" ]] \
+           || [[ ! -f "$path_un_root/usr/local/bin/cleaner" ]] \
+           || [[ ! -f "$path_un_root/etc/linux-cleaner/cleaner.conf.example" ]] \
+           || [[ ! -f "$path_un_root/rel/path/cleaner" ]] \
+           || [[ ! -f "$path_cwd/rel/path/cleaner" ]] \
+           || ! grep -qF "must be a non-empty absolute path" "$TEST_ENV_DIR/path_guard_un.log"; then
+          echo -e "${RED}FAIL: $path_inst ($path_mode) uninstall accepted $path_var='$path_bad' or removed files (rc=$path_un_rc).${NC}"
+          cat "$TEST_ENV_DIR/path_guard_un.log"
+          exit 1
+        fi
+      done
+    done
+  done
+done
+
+# 3. make install-man also enforces check-paths on empty/relative MANDIR and PREFIX.
+if command -v make >/dev/null 2>&1; then
+  for man_pair in 'MANDIR|' 'MANDIR|rel/man' 'PREFIX|'; do
+    man_var="${man_pair%%|*}"
+    man_val="${man_pair#*|}"
+    man_root="$TEST_ENV_DIR/path_guard_man"
+    rm -rf "$man_root"
+    man_rc=0
+    env "$man_var=$man_val" make -s -C "$SCRIPT_DIR" install-man DESTDIR="$man_root" \
+      > "$TEST_ENV_DIR/path_guard_man.log" 2>&1 || man_rc=$?
+    if [[ "$man_rc" -eq 0 ]] || [[ -e "$man_root" ]] \
+       || ! grep -qF "must be a non-empty absolute path" "$TEST_ENV_DIR/path_guard_man.log"; then
+      echo -e "${RED}FAIL: make install-man accepted $man_var='$man_val' or created DESTDIR (rc=$man_rc).${NC}"
+      cat "$TEST_ENV_DIR/path_guard_man.log"
+      exit 1
+    fi
+  done
+fi
+
+# 4. Positive control: unset defaults and valid absolute overrides still install and uninstall cleanly.
+for path_inst in "${path_installers[@]}"; do
+  ok_root="$TEST_ENV_DIR/path_guard_ok_$path_inst"
+  rm -rf "$ok_root"
+  if [[ "$path_inst" == install.sh ]]; then
+    env -u PREFIX -u BINDIR -u SYSCONFDIR -u MANDIR -u DATADIR -u SYSTEMDUSERUNITDIR \
+      DESTDIR="$ok_root" sh "$SCRIPT_DIR/install.sh" install > "$TEST_ENV_DIR/path_ok.log" 2>&1
+    env -u PREFIX -u BINDIR -u SYSCONFDIR -u MANDIR -u DATADIR -u SYSTEMDUSERUNITDIR \
+      DESTDIR="$ok_root" sh "$SCRIPT_DIR/install.sh" uninstall >> "$TEST_ENV_DIR/path_ok.log" 2>&1
+  else
+    env -u PREFIX -u BINDIR -u SYSCONFDIR -u MANDIR -u DATADIR -u SYSTEMDUSERUNITDIR \
+      make -s -C "$SCRIPT_DIR" install DESTDIR="$ok_root" > "$TEST_ENV_DIR/path_ok.log" 2>&1
+    env -u PREFIX -u BINDIR -u SYSCONFDIR -u MANDIR -u DATADIR -u SYSTEMDUSERUNITDIR \
+      make -s -C "$SCRIPT_DIR" uninstall DESTDIR="$ok_root" >> "$TEST_ENV_DIR/path_ok.log" 2>&1
+  fi
+  if [[ -e "$ok_root/usr/local/bin/cleaner" ]] || [[ ! -f "$ok_root/etc/linux-cleaner/cleaner.conf" ]]; then
+    echo -e "${RED}FAIL: $path_inst unset default install/uninstall did not succeed cleanly.${NC}"
+    cat "$TEST_ENV_DIR/path_ok.log"
+    exit 1
+  fi
+done
+echo -e "${GREEN}PASS: Makefile and install.sh reject empty or relative install path variables before touching the filesystem.${NC}"
+
+# release-notes.sh roll: rolls docs/test-coverage-matrix.md (via COVERAGE_MATRIX copy) alongside CHANGELOG.md.
+echo -e "\n${BOLD}Test Case: Release Notes Roll Coverage Matrix${NC}"
+setup_mock_env
+rnm_sh="$SCRIPT_DIR/release-notes.sh"
+rnm_cl_sha_before=$(sha256sum "$SCRIPT_DIR/CHANGELOG.md")
+rnm_mat_sha_before=$(sha256sum "$SCRIPT_DIR/docs/test-coverage-matrix.md")
+
+rnm_cl="$TEST_ENV_DIR/rnm-changelog.md"
+rnm_mat="$TEST_ENV_DIR/rnm-matrix.md"
+rnm_base="https://example.invalid/owner/repo"
+
+rnm_write_cl() {
+  local body="$1"
+  {
+    printf '# Changelog\n\n## [Unreleased]\n\n%s\n## [1.6.0] - 2026-10-19\n\n### Added\n\n- Prior release.\n\n' "$body"
+    printf '[Unreleased]: %s/compare/v1.6.0...HEAD\n[1.6.0]: %s/releases/tag/v1.6.0\n' "$rnm_base" "$rnm_base"
+  } > "$rnm_cl"
+  chmod 0644 "$rnm_cl"
+}
+
+rnm_write_mat() {
+  local body="$1"
+  {
+    printf '# Test coverage matrix\n\n## Unreleased\n\n%s\n## 1.6.0 shipped feature inventory\n\n| ID | Feature | Test case |\n|----|---------|-----------|\n| U-86 | Prior feature | Prior test |\n' "$body"
+  } > "$rnm_mat"
+  chmod 0644 "$rnm_mat"
+}
+
+rnm_unreleased_rows() {
+  LC_ALL=C awk '/^## Unreleased/{f=1;next} f&&/^## /{exit} f&&/^\| U-[0123456789]+/{c++} END{print c+0}' "$1"
+}
+
+# 1. Rolling CHANGELOG + COVERAGE_MATRIX moves Unreleased rows under the new version inventory heading.
+rnm_write_cl $'### Added\n\n- New 1.10.0 feature.\n'
+rnm_write_mat $'| ID | Feature | Test case |\n|----|---------|-----------|\n| U-138 | First new feature | First test |\n| U-202 | Second new feature | Second test |\n'
+CHANGELOG="$rnm_cl" "$rnm_sh" extract Unreleased > "$TEST_ENV_DIR/rnm_before.md"
+rnm_rc=0
+CHANGELOG="$rnm_cl" COVERAGE_MATRIX="$rnm_mat" "$rnm_sh" roll 1.10.0 2026-11-29 > "$TEST_ENV_DIR/rnm_roll.log" 2>&1 || rnm_rc=$?
+CHANGELOG="$rnm_cl" "$rnm_sh" extract 1.10.0 > "$TEST_ENV_DIR/rnm_after.md" 2>&1 || rnm_rc=$?
+if [[ "$rnm_rc" -ne 0 ]] \
+   || ! cmp -s "$TEST_ENV_DIR/rnm_before.md" "$TEST_ENV_DIR/rnm_after.md" \
+   || [[ "$(rnm_unreleased_rows "$rnm_mat")" -ne 0 ]] \
+   || ! grep -qxF '## Unreleased' "$rnm_mat" \
+   || ! grep -qxF 'No unreleased rows yet.' "$rnm_mat" \
+   || ! grep -qxF '## 1.10.0 shipped feature inventory' "$rnm_mat" \
+   || ! grep -qF 'Rows below moved here after the 1.10.0 release;' "$rnm_mat" \
+   || ! grep -qF '| U-138 | First new feature | First test |' "$rnm_mat" \
+   || ! grep -qF '| U-202 | Second new feature | Second test |' "$rnm_mat" \
+   || ! grep -qxF '## 1.6.0 shipped feature inventory' "$rnm_mat" \
+   || [[ "$(stat -c %a "$rnm_mat")" != 644 ]]; then
+  echo -e "${RED}FAIL: release-notes.sh roll did not roll COVERAGE_MATRIX Unreleased rows into 1.10.0 shipped feature inventory (rc=$rnm_rc).${NC}"
+  cat "$TEST_ENV_DIR/rnm_roll.log" "$rnm_mat"
+  exit 1
+fi
+
+# 2. Patch release where COVERAGE_MATRIX has no Unreleased rows leaves the matrix untouched.
+rnm_write_cl $'### Fixed\n\n- Docs typo.\n'
+rnm_write_mat $'No unreleased rows yet.\n'
+cp "$rnm_mat" "$TEST_ENV_DIR/rnm_mat_empty.snap"
+rnm_patch_rc=0
+CHANGELOG="$rnm_cl" COVERAGE_MATRIX="$rnm_mat" "$rnm_sh" roll 1.10.1 2026-11-30 > "$TEST_ENV_DIR/rnm_patch.log" 2>&1 || rnm_patch_rc=$?
+if [[ "$rnm_patch_rc" -ne 0 ]] \
+   || ! grep -qxF '## [1.10.1] - 2026-11-30' "$rnm_cl" \
+   || ! cmp -s "$rnm_mat" "$TEST_ENV_DIR/rnm_mat_empty.snap"; then
+  echo -e "${RED}FAIL: release-notes.sh roll modified an already-empty COVERAGE_MATRIX (rc=$rnm_patch_rc).${NC}"
+  cat "$TEST_ENV_DIR/rnm_patch.log" "$rnm_mat"
+  exit 1
+fi
+
+# 3. Refusals on COVERAGE_MATRIX leave BOTH CHANGELOG and COVERAGE_MATRIX byte-identical.
+rnm_refused() {
+  local ver="$1" mat_path="$2" expect="$3" ec=0
+  cp "$rnm_cl" "$TEST_ENV_DIR/rnm_cl.snap"
+  [[ -f "$rnm_mat" ]] && cp "$rnm_mat" "$TEST_ENV_DIR/rnm_mat.snap"
+  CHANGELOG="$rnm_cl" COVERAGE_MATRIX="$mat_path" "$rnm_sh" roll "$ver" 2026-11-29 > "$TEST_ENV_DIR/rnm_bad.log" 2>&1 || ec=$?
+  if [[ "$ec" -ne 1 ]] || ! grep -qF "$expect" "$TEST_ENV_DIR/rnm_bad.log" \
+     || ! cmp -s "$rnm_cl" "$TEST_ENV_DIR/rnm_cl.snap" \
+     || { [[ -f "$rnm_mat" ]] && ! cmp -s "$rnm_mat" "$TEST_ENV_DIR/rnm_mat.snap"; }; then
+    echo -e "${RED}FAIL: release-notes.sh roll ($ver, mat='$mat_path') was not refused cleanly without modifying files (ec=$ec).${NC}"
+    cat "$TEST_ENV_DIR/rnm_bad.log"
+    exit 1
+  fi
+}
+
+# 3a. Duplicate section already in matrix (version absent from CHANGELOG so matrix check triggers).
+rnm_write_cl $'### Added\n\n- Entry.\n'
+rnm_write_mat $'| ID | Feature | Test case |\n|----|---------|-----------|\n| U-203 | Feature | Test |\n\n## 1.9.0 shipped feature inventory\n'
+rnm_refused "1.9.0" "$rnm_mat" "'$rnm_mat' already has a section"
+
+# 3b. Missing ## Unreleased heading in matrix.
+rnm_write_cl $'### Added\n\n- Entry.\n'
+printf '# Test coverage matrix\n\n## 1.6.0 shipped feature inventory\n' > "$rnm_mat"
+rnm_refused "1.10.0" "$rnm_mat" "no '## Unreleased' heading"
+
+# 3c. Merge-conflict marker in matrix.
+rnm_write_cl $'### Added\n\n- Entry.\n'
+rnm_write_mat $'<<<<<<< HEAD\n| U-203 | Feature | Test |\n'
+rnm_refused "1.10.0" "$rnm_mat" "merge-conflict markers"
+
+# 3d. Missing or explicit-empty COVERAGE_MATRIX.
+rnm_write_cl $'### Added\n\n- Entry.\n'
+rnm_write_mat $'| U-203 | Feature | Test |\n'
+rnm_refused "1.10.0" "$TEST_ENV_DIR/no-such-matrix.md" "coverage matrix not found"
+rnm_refused "1.10.0" "" "coverage matrix not found"
+
+# 3e. Unreadable COVERAGE_MATRIX (mode 0000).
+if [[ "$EUID" -ne 0 ]]; then
+  rnm_write_cl $'### Added\n\n- Entry.\n'
+  rnm_write_mat $'| U-203 | Feature | Test |\n'
+  cp "$rnm_cl" "$TEST_ENV_DIR/rnm_cl.snap"
+  chmod 000 "$rnm_mat"
+  rnm_unr_ec=0
+  CHANGELOG="$rnm_cl" COVERAGE_MATRIX="$rnm_mat" "$rnm_sh" roll 1.10.0 2026-11-29 \
+    > "$TEST_ENV_DIR/rnm_unr.out" 2> "$TEST_ENV_DIR/rnm_unr.err" || rnm_unr_ec=$?
+  chmod 0644 "$rnm_mat"
+  if [[ "$rnm_unr_ec" -ne 1 ]] || [[ -s "$TEST_ENV_DIR/rnm_unr.out" ]] \
+     || ! grep -qF "not readable" "$TEST_ENV_DIR/rnm_unr.err" \
+     || grep -qi "Permission denied" "$TEST_ENV_DIR/rnm_unr.err" \
+     || ! cmp -s "$rnm_cl" "$TEST_ENV_DIR/rnm_cl.snap"; then
+    echo -e "${RED}FAIL: release-notes.sh roll did not refuse unreadable COVERAGE_MATRIX cleanly (ec=$rnm_unr_ec).${NC}"
+    cat "$TEST_ENV_DIR/rnm_unr.out" "$TEST_ENV_DIR/rnm_unr.err"
+    exit 1
+  fi
+fi
+
+# 3f. Refused CHANGELOG leaves COVERAGE_MATRIX untouched.
+rnm_write_cl ''
+rnm_write_mat $'| U-203 | Feature | Test |\n'
+rnm_refused "1.10.0" "$rnm_mat" "has no entries to roll"
+
+# 4. Locale safety under LC_ALL=tr_TR.UTF-8.
+if locale -a 2>/dev/null | grep -qiE '^tr_TR\.utf-?8$'; then
+  rnm_write_cl $'### Added\n\n- Turkish locale roll.\n'
+  rnm_write_mat $'| ID | Feature | Test case |\n|----|---------|-----------|\n| U-204 | Feature | Test |\n'
+  if ! LC_ALL=tr_TR.UTF-8 CHANGELOG="$rnm_cl" COVERAGE_MATRIX="$rnm_mat" "$rnm_sh" roll 1.10.0 2026-11-29 \
+       > "$TEST_ENV_DIR/rnm_tr.log" 2>&1 \
+     || [[ "$(rnm_unreleased_rows "$rnm_mat")" -ne 0 ]] \
+     || ! grep -qxF '## 1.10.0 shipped feature inventory' "$rnm_mat"; then
+    echo -e "${RED}FAIL: release-notes.sh roll COVERAGE_MATRIX failed under LC_ALL=tr_TR.UTF-8.${NC}"
+    cat "$TEST_ENV_DIR/rnm_tr.log" "$rnm_mat"
+    exit 1
+  fi
+fi
+
+# 5. Overriding only CHANGELOG (COVERAGE_MATRIX unset) never touches the real repo matrix,
+#    and neither real repo file was modified by any test above.
+rnm_write_cl $'### Added\n\n- Changelog-only roll.\n'
+if ! env -u COVERAGE_MATRIX CHANGELOG="$rnm_cl" "$rnm_sh" roll 1.10.2 2026-12-01 > "$TEST_ENV_DIR/rnm_cl_only.log" 2>&1 \
+   || [[ "$(sha256sum "$SCRIPT_DIR/CHANGELOG.md")" != "$rnm_cl_sha_before" ]] \
+   || [[ "$(sha256sum "$SCRIPT_DIR/docs/test-coverage-matrix.md")" != "$rnm_mat_sha_before" ]]; then
+  echo -e "${RED}FAIL: release-notes.sh roll modified the real repository CHANGELOG.md or docs/test-coverage-matrix.md.${NC}"
+  cat "$TEST_ENV_DIR/rnm_cl_only.log"
+  exit 1
+fi
+echo -e "${GREEN}PASS: release-notes.sh roll updates COVERAGE_MATRIX atomically alongside CHANGELOG, skips empty matrices, and fails closed without touching real repo files.${NC}"
+
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0

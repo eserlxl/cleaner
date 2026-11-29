@@ -5,8 +5,10 @@
 #
 #   release-notes.sh extract <version>         Print that version's changelog section.
 #   release-notes.sh roll <version> [<date>]   Move the [Unreleased] entries under a new
-#                                              "## [<version>] - <date>" heading and
-#                                              rewrite the compare/tag link footer.
+#                                              "## [<version>] - <date>" heading, rewrite
+#                                              the compare/tag link footer, and roll any
+#                                              Unreleased rows in docs/test-coverage-matrix.md
+#                                              (or COVERAGE_MATRIX) into the release inventory.
 #
 # This lives as a tracked, tested script rather than as inline awk inside the release
 # workflow: an extractor embedded in YAML is covered by no test, and this one decides
@@ -21,25 +23,30 @@ usage() {
   echo "Usage: $(basename "$0") extract <version> | roll <version> [<YYYY-MM-DD>]" >&2
 }
 
-check_changelog_file() {
-  if [[ ! -f "$CHANGELOG" ]]; then
-    echo "Error: changelog not found at '$CHANGELOG'." >&2
+check_readable_file() {
+  local path="$1" label="$2"
+  if [[ ! -f "$path" ]]; then
+    echo "Error: $label not found at '$path'." >&2
     exit 1
   fi
-  if [[ ! -r "$CHANGELOG" ]]; then
-    echo "Error: changelog at '$CHANGELOG' is not readable." >&2
+  if [[ ! -r "$path" ]]; then
+    echo "Error: $label at '$path' is not readable." >&2
     exit 1
   fi
   # Refuse unresolved git merge-conflict markers before extracting or rewriting.
   local conflict_rc=0
-  LC_ALL=C grep -qE '^(<<<<<<< |=======$|>>>>>>> )' "$CHANGELOG" 2>/dev/null || conflict_rc=$?
+  LC_ALL=C grep -qE '^(<<<<<<< |=======$|>>>>>>> )' "$path" 2>/dev/null || conflict_rc=$?
   if [[ "$conflict_rc" -eq 0 ]]; then
-    echo "Error: '$CHANGELOG' contains merge-conflict markers." >&2
+    echo "Error: '$path' contains merge-conflict markers." >&2
     exit 1
   elif [[ "$conflict_rc" -ne 1 ]]; then
-    echo "Error: could not read '$CHANGELOG'." >&2
+    echo "Error: could not read '$path'." >&2
     exit 1
   fi
+}
+
+check_changelog_file() {
+  check_readable_file "$CHANGELOG" "changelog"
 }
 
 # Print the changelog block for <version>. The block ends at the next '## [' heading,
@@ -70,12 +77,14 @@ extract() {
   printf '%s\n' "$notes"
 }
 
-# Move the [Unreleased] entries under "## [<version>] - <date>" and rewrite the footer:
-# the [Unreleased] compare link moves its base to v<version>, and a tag link for
-# <version> follows it. Every refusal happens before CHANGELOG is touched, and the
-# result replaces it atomically, so a failed roll leaves the file byte-identical.
+# Move the [Unreleased] entries under "## [<version>] - <date>", rewrite the footer
+# (moving the [Unreleased] compare link base to v<version> and adding the <version> tag
+# link), and roll any Unreleased rows in docs/test-coverage-matrix.md (or COVERAGE_MATRIX)
+# under "## <version> shipped feature inventory". Every refusal happens before either file
+# is touched, and results replace atomically so a failed roll leaves files byte-identical.
 roll() {
   local version="$1" date base tmp
+  local matrix_file="" matrix_required=0 roll_matrix=0 matrix_tmp=""
   if [[ $# -ge 2 ]]; then
     date="$2"
   else
@@ -93,7 +102,7 @@ roll() {
   check_changelog_file
   # Only grep's "no match" (1) may continue; 2 means the check itself failed.
   local dup_rc=0
-  grep -q "^## \[${version//./\\.}\]" "$CHANGELOG" || dup_rc=$?
+  LC_ALL=C grep -q "^## \[${version//./\\.}\]" "$CHANGELOG" || dup_rc=$?
   if [[ "$dup_rc" -eq 0 ]]; then
     echo "Error: '$CHANGELOG' already has a section for version '$version'." >&2
     exit 1
@@ -116,7 +125,51 @@ roll() {
     exit 1
   fi
 
-  tmp=$(mktemp "$CHANGELOG.roll.XXXXXX")
+  # Roll the repo's coverage matrix only when rolling the repo's CHANGELOG or when
+  # COVERAGE_MATRIX is explicitly supplied, so CHANGELOG-only fixture tests never
+  # mutate the repository's docs/test-coverage-matrix.md.
+  if [[ -n "${COVERAGE_MATRIX+x}" ]]; then
+    matrix_file="$COVERAGE_MATRIX"
+    matrix_required=1
+  elif [[ "$CHANGELOG" == "$SCRIPT_DIR/CHANGELOG.md" ]] \
+       && [[ -e "$SCRIPT_DIR/docs/test-coverage-matrix.md" || -L "$SCRIPT_DIR/docs/test-coverage-matrix.md" ]]; then
+    matrix_file="$SCRIPT_DIR/docs/test-coverage-matrix.md"
+  fi
+
+  if [[ -n "$matrix_file" || "$matrix_required" -eq 1 ]]; then
+    check_readable_file "$matrix_file" "coverage matrix"
+    local mh_rc=0
+    LC_ALL=C grep -qE '^## Unreleased[[:space:]]*$' "$matrix_file" || mh_rc=$?
+    if [[ "$mh_rc" -eq 1 ]]; then
+      echo "Error: no '## Unreleased' heading found in '$matrix_file'." >&2
+      exit 1
+    elif [[ "$mh_rc" -ne 0 ]]; then
+      echo "Error: could not check '$matrix_file' for a '## Unreleased' heading." >&2
+      exit 1
+    fi
+    local mdup_rc=0
+    LC_ALL=C grep -q "^## ${version//./\\.} shipped feature inventory" "$matrix_file" || mdup_rc=$?
+    if [[ "$mdup_rc" -eq 0 ]]; then
+      echo "Error: '$matrix_file' already has a section for version '$version'." >&2
+      exit 1
+    elif [[ "$mdup_rc" -ne 1 ]]; then
+      echo "Error: could not check '$matrix_file' for an existing '$version' section." >&2
+      exit 1
+    fi
+    if LC_ALL=C awk '
+      /^## Unreleased[[:space:]]*$/ { inblk = 1; next }
+      inblk && /^## /               { exit }
+      inblk && /^\| U-[0123456789]+/ { found = 1; exit }
+      END { exit !found }
+    ' "$matrix_file"; then
+      roll_matrix=1
+    fi
+  fi
+
+  if ! tmp=$(mktemp "$CHANGELOG.roll.XXXXXX"); then
+    echo "Error: failed to rewrite '$CHANGELOG'." >&2
+    exit 1
+  fi
   if ! awk -v ver="$version" -v date="$date" -v base="$base" '
     /^## \[Unreleased\]/ { print; print ""; print "## [" ver "] - " date; next }
     /^\[Unreleased\]: / {
@@ -125,12 +178,55 @@ roll() {
       next
     }
     { print }
-  ' "$CHANGELOG" > "$tmp" || ! chmod --reference="$CHANGELOG" -- "$tmp" || ! mv -- "$tmp" "$CHANGELOG"; then
+  ' "$CHANGELOG" > "$tmp" || ! chmod --reference="$CHANGELOG" -- "$tmp"; then
     rm -f -- "$tmp"
     echo "Error: failed to rewrite '$CHANGELOG'." >&2
     exit 1
   fi
+
+  if [[ "$roll_matrix" -eq 1 ]]; then
+    if ! matrix_tmp=$(mktemp "$matrix_file.roll.XXXXXX"); then
+      rm -f -- "$tmp"
+      echo "Error: failed to rewrite '$matrix_file'." >&2
+      exit 1
+    fi
+    if ! LC_ALL=C awk -v ver="$version" '
+      /^## Unreleased[[:space:]]*$/ && !rolled {
+        rolled = 1
+        print "## Unreleased"
+        print ""
+        print "No unreleased rows yet."
+        print ""
+        print "## " ver " shipped feature inventory"
+        print ""
+        print "Rows below moved here after the " ver " release; add new unreleased rows only while `[Unreleased]` in `CHANGELOG.md` still holds entries."
+        next
+      }
+      { print }
+    ' "$matrix_file" > "$matrix_tmp" || ! chmod --reference="$matrix_file" -- "$matrix_tmp"; then
+      rm -f -- "$tmp" "$matrix_tmp"
+      echo "Error: failed to rewrite '$matrix_file'." >&2
+      exit 1
+    fi
+  fi
+
+  if ! mv -- "$tmp" "$CHANGELOG"; then
+    rm -f -- "$tmp"
+    [[ -n "$matrix_tmp" ]] && rm -f -- "$matrix_tmp"
+    echo "Error: failed to rewrite '$CHANGELOG'." >&2
+    exit 1
+  fi
+  if [[ "$roll_matrix" -eq 1 ]]; then
+    if ! mv -- "$matrix_tmp" "$matrix_file"; then
+      rm -f -- "$matrix_tmp"
+      echo "Error: failed to rewrite '$matrix_file'." >&2
+      exit 1
+    fi
+  fi
   echo "Rolled [Unreleased] into [$version] - $date in $CHANGELOG"
+  if [[ "$roll_matrix" -eq 1 ]]; then
+    echo "Rolled Unreleased rows into '$version shipped feature inventory' in $matrix_file"
+  fi
 }
 
 case "${1:-}" in

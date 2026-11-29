@@ -4,13 +4,13 @@
 # Mirrors the Makefile install/uninstall; honors PREFIX and DESTDIR.
 set -eu
 
-PREFIX="${PREFIX:-/usr/local}"
+PREFIX="${PREFIX-/usr/local}"
 DESTDIR="${DESTDIR:-}"
-BINDIR="${BINDIR:-$PREFIX/bin}"
-SYSCONFDIR="${SYSCONFDIR:-/etc}"
-MANDIR="${MANDIR:-$PREFIX/share/man}"
-DATADIR="${DATADIR:-$PREFIX/share}"
-SYSTEMDUSERUNITDIR="${SYSTEMDUSERUNITDIR:-$PREFIX/lib/systemd/user}"
+BINDIR="${BINDIR-$PREFIX/bin}"
+SYSCONFDIR="${SYSCONFDIR-/etc}"
+MANDIR="${MANDIR-$PREFIX/share/man}"
+DATADIR="${DATADIR-$PREFIX/share}"
+SYSTEMDUSERUNITDIR="${SYSTEMDUSERUNITDIR-$PREFIX/lib/systemd/user}"
 BINNAME="${BINNAME-cleaner}"
 PKGNAME="${PKGNAME-linux-cleaner}"
 UNITS="linux-cleaner-clean.service linux-cleaner-clean.timer linux-cleaner-retention.service linux-cleaner-retention.timer linux-cleaner-monitor.service linux-cleaner-monitor.timer"
@@ -108,14 +108,36 @@ check_pkgname() {
   esac
 }
 
+# Install directory variables must be absolute so an empty or relative value
+# cannot collapse $DESTDIR$BINDIR/$BINNAME into /cleaner or touch $PWD.
+check_paths() {
+  for pair in \
+    "PREFIX=$PREFIX" \
+    "BINDIR=$BINDIR" \
+    "SYSCONFDIR=$SYSCONFDIR" \
+    "MANDIR=$MANDIR" \
+    "DATADIR=$DATADIR" \
+    "SYSTEMDUSERUNITDIR=$SYSTEMDUSERUNITDIR"; do
+    var="${pair%%=*}"
+    val="${pair#*=}"
+    case "$val" in
+      /*) ;;
+      *)
+        printf "Error: %s '%s' must be a non-empty absolute path.\n" "$var" "$val" >&2
+        exit 1
+        ;;
+    esac
+  done
+}
+
 if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ -z "$1" ]; }; then
   usage
   exit 1
 fi
 
 case "${1:-install}" in
-  install) check_binname; check_pkgname; do_install ;;
-  uninstall) check_binname; check_pkgname; do_uninstall ;;
+  install) check_binname; check_pkgname; check_paths; do_install ;;
+  uninstall) check_binname; check_pkgname; check_paths; do_uninstall ;;
   -h|--help|help) usage ;;
   *) usage; exit 1 ;;
 esac

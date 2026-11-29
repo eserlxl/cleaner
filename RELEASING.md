@@ -22,13 +22,16 @@ This project ships as a single script; releases are cut from `main` as annotated
    ```
    Confirm `./cleaner.sh --version` prints the new version. The AUR `pkgver` is not
    edited here: `aurgen aur` takes it from the `vX.Y.Z` tag after the release is cut.
-3. **Roll the changelog**: `./release-notes.sh roll X.Y.Z` moves the `[Unreleased]`
-   entries under a new `## [X.Y.Z] - <YYYY-MM-DD>` heading (today's date, or pass it as a
-   third argument) and rewrites the compare/tag links at the bottom. It refuses an
-   existing section, an empty `[Unreleased]`, or a missing `[Unreleased]` compare link,
-   leaving `CHANGELOG.md` untouched.
+3. **Roll the changelog and coverage matrix**: `./release-notes.sh roll X.Y.Z` moves the
+   `[Unreleased]` entries in `CHANGELOG.md` under a new `## [X.Y.Z] - <YYYY-MM-DD>` heading
+   (today's date, or pass it as a third argument), rewrites the compare/tag links at the
+   bottom, and rolls any `## Unreleased` rows in `docs/test-coverage-matrix.md` under
+   `## X.Y.Z shipped feature inventory` (leaving `No unreleased rows yet.` under
+   `## Unreleased`, as required by the pre-release guard). It refuses an existing section,
+   an empty `[Unreleased]`, a missing `[Unreleased]` compare link, or a missing/malformed
+   coverage matrix before modifying either file.
 4. **Run the pre-release gate** (below) — it must be green.
-5. **Commit** the version bump and changelog roll.
+5. **Commit** the version bump, changelog roll, and coverage-matrix roll.
 6. **Tag** an annotated release and push it:
    ```sh
    git tag -a vX.Y.Z -m "Release vX.Y.Z"
