@@ -15,6 +15,8 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-11-29
+
 ### Added
 
 - Config files now support the `include|PATH` directive to layer a user config over packaged defaults (such as `include|/etc/linux-cleaner/cleaner.conf`) while keeping custom `protect|PATH` rules and targets in `~/.config/linux-cleaner/cleaner.conf`. Includes expand placeholders, preserve `file:lineno:` error diagnostics, and fail closed on missing, unreadable, non-regular, glob-bearing, relative, cyclic, or over-depth (`>8`) files.
@@ -801,7 +803,8 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
   > checkout).
 - A CI workflow running ShellCheck and the full test suite.
 
-[Unreleased]: https://github.com/eserlxl/cleaner/compare/v1.9.1...HEAD
+[Unreleased]: https://github.com/eserlxl/cleaner/compare/v1.10.0...HEAD
+[1.10.0]: https://github.com/eserlxl/cleaner/releases/tag/v1.10.0
 [1.9.1]: https://github.com/eserlxl/cleaner/releases/tag/v1.9.1
 [1.9.0]: https://github.com/eserlxl/cleaner/releases/tag/v1.9.0
 [1.8.0]: https://github.com/eserlxl/cleaner/releases/tag/v1.8.0

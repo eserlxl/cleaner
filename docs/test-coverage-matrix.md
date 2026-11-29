@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+No unreleased rows yet.
+
+## 1.10.0 shipped feature inventory
+
+Rows below moved here after the 1.10.0 release; add new unreleased rows only while `[Unreleased]` in `CHANGELOG.md` still holds entries.
+
 | ID | Feature | Test case |
 |----|---------|-----------|
 | U-138 | `--restore` leaves `quarantine.meta` untouched (preserving file mode, inode, and contents) when zero records were restored because every selected record failed validation, conflicted, or could not be moved | Restore Exact literal relative stored path refused |
