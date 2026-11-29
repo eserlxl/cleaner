@@ -11353,23 +11353,24 @@ for line in open(gov).read().splitlines():
     rhs_flags = set(re.findall(r'`(--[a-z-]+)`', rhs))
     for lhs_flag in re.findall(r'`(--[a-z-]+)`', lhs):
         gov_bullets[lhs_flag] = rhs_flags
-# A mode flag's own list must name every refused mode; it may also name the cleanup
-# filters (each filter documents its own restriction), but never a partner that works.
-modes = {'--restore', '--purge-sessions', '--list-sessions', '--hold-session', '--release-session', '--list-targets',
-         '--check-config', '--report', '--init-config', '--init-env', '--doctor'}
-def ok(subj, got, want):
+# Six mode entries in cli-reference.md and cleaner.1 name only the refused mode flags
+# (and --check-health) while each filter documents its own restriction; the remaining
+# five modes and every governance-doc bullet give the full refused set.
+mode_only_ref_docs = {'--restore', '--purge-sessions', '--list-sessions', '--list-targets', '--check-config', '--report'}
+modes = mode_only_ref_docs | {'--hold-session', '--release-session', '--init-config', '--init-env', '--doctor'}
+def ok(subj, got, want, exhaustive):
     if got is None:
         return False
-    need = want & modes if subj in modes else want
-    if subj == '--init-env':
-        need |= want & init_env_only
+    if exhaustive or subj not in mode_only_ref_docs:
+        return got == want
+    need = want & (modes | {'--check-health'})
     return need <= got <= want
 drift = []
 for subj, want in refused.items():
     subj_universe = universe | init_env_only if subj == '--init-env' else universe
     m = re.search(r'^- \*\*`' + re.escape(subj) + r'[ `].*?Cannot be combined with (.*)$', readme_text, re.M)
     got = set(re.findall(r'`(--[a-z-]+)`', m.group(1))) & subj_universe if m else None
-    if not ok(subj, got, want):
+    if not ok(subj, got, want, False):
         drift.append(f"docs/cli-reference.md {subj}: documents {sorted(got) if got is not None else 'nothing'}, refuses {sorted(want)}")
     man_flag = subj.replace('-', r'\-')
     got = None
@@ -11390,12 +11391,11 @@ for subj, want in refused.items():
                     k += 1
                 got &= subj_universe
             break
-    if not ok(subj, got, want):
+    if not ok(subj, got, want, False):
         drift.append(f"cleaner.1 {subj}: documents {sorted(got) if got is not None else 'nothing'}, refuses {sorted(want)}")
-    if subj not in {'--check-health', '--show-matches'}:
-        gov_got = (gov_bullets[subj] & subj_universe) if subj in gov_bullets else None
-        if not ok(subj, gov_got, want):
-            drift.append(f"docs/cli-env-json-governance.md {subj}: documents {sorted(gov_got) if gov_got is not None else 'nothing'}, refuses {sorted(want)}")
+    gov_got = (gov_bullets[subj] & subj_universe) if subj in gov_bullets else None
+    if not ok(subj, gov_got, want, True):
+        drift.append(f"docs/cli-env-json-governance.md {subj}: documents {sorted(gov_got) if gov_got is not None else 'nothing'}, refuses {sorted(want)}")
 print("\n".join(drift))
 sys.exit(1 if drift else 0)
 MXPY
@@ -21922,6 +21922,7 @@ for mode_args, extra in (
     assert d["sudo_non_interactive"]["available"] is True, d["sudo_non_interactive"]
     assert d["timers"] == {"clean": "disabled", "retention": "disabled", "monitor": "enabled"}, d["timers"]
     assert d["last_cleanup"]["status"] == "none_recorded" and d["last_cleanup"]["saved"] is None, d["last_cleanup"]
+    assert d["last_cleanup"]["budget_stopped"] is False and d["last_cleanup"]["fail_fast_stopped"] is False, d["last_cleanup"]
     assert d["daily_timer_plan"] is None, d["daily_timer_plan"]
     assert d["quarantine_retention"] == {"warn": False, "env_file": None}, d["quarantine_retention"]
     assert d["monitor_env"]["status"] == "absent" and d["monitor_env"]["present"] is False, d["monitor_env"]
@@ -21982,6 +21983,8 @@ dw = json.loads(res_warn.stdout)
 assert dw["ready"] is True and dw["exit_code"] == 0, dw
 assert dw["last_cleanup"]["status"] == "warn"
 assert dw["last_cleanup"]["interrupted"] is True
+assert dw["last_cleanup"]["budget_stopped"] is False
+assert dw["last_cleanup"]["fail_fast_stopped"] is False
 assert dw["last_cleanup"]["retention_failed"] is True
 assert dw["last_cleanup"]["stale"] is True
 assert dw["daily_timer_plan"]["status"] == "warn"
@@ -22012,6 +22015,48 @@ assert set(dkd["daily_timer_plan"]["problems"]) == {
 q_dir.unlink()
 env_file.unlink()
 mon_file.unlink()
+
+# 2b. last_cleanup budget_stopped and fail_fast_stopped booleans match show_last_report parsing.
+report_file.write_text(
+    "Saved: 2026-01-01T00:00:00\n"
+    "Result: cleaned=1 skipped=1 failed=0 elapsed=2s\n"
+    "Stopped early: --max-duration 2s reached; 1 targets not attempted\n"
+    "Budget stopped: true\n",
+    encoding="utf-8",
+)
+res_budget = run_doc(["--json"])
+assert res_budget.returncode == 0, (res_budget.returncode, res_budget.stdout, res_budget.stderr)
+dbudget = json.loads(res_budget.stdout)
+assert dbudget["last_cleanup"]["status"] == "ok", dbudget["last_cleanup"]
+assert dbudget["last_cleanup"]["budget_stopped"] is True, dbudget["last_cleanup"]
+assert dbudget["last_cleanup"]["fail_fast_stopped"] is False, dbudget["last_cleanup"]
+
+report_file.write_text(
+    "Saved: 2026-01-01T00:00:00\n"
+    "Result: cleaned=0 skipped=0 failed=1 elapsed=1s\n"
+    "Stopped early: --fail-fast after Target A; 2 targets not attempted\n",
+    encoding="utf-8",
+)
+res_ff = run_doc(["--json"])
+assert res_ff.returncode == 0, (res_ff.returncode, res_ff.stdout, res_ff.stderr)
+dff = json.loads(res_ff.stdout)
+assert dff["last_cleanup"]["status"] == "warn", dff["last_cleanup"]
+assert dff["last_cleanup"]["budget_stopped"] is False, dff["last_cleanup"]
+assert dff["last_cleanup"]["fail_fast_stopped"] is True, dff["last_cleanup"]
+
+report_file.write_text(
+    "Saved: 2026-01-01T00:00:00\n"
+    "Result: cleaned=1 skipped=1 failed=0 elapsed=2s\n"
+    "Stopped early: --max-duration 2s reached; 1 targets not attempted\n"
+    "Budget stopped: false\n",
+    encoding="utf-8",
+)
+res_neither = run_doc(["--json"])
+assert res_neither.returncode == 0, (res_neither.returncode, res_neither.stdout, res_neither.stderr)
+dneither = json.loads(res_neither.stdout)
+assert dneither["last_cleanup"]["status"] == "ok", dneither["last_cleanup"]
+assert dneither["last_cleanup"]["budget_stopped"] is False, dneither["last_cleanup"]
+assert dneither["last_cleanup"]["fail_fast_stopped"] is False, dneither["last_cleanup"]
 
 # 3. Missing config and schema-invalid config exit 1 while emitting single valid JSON doc on stdout.
 res_miss = run_doc(["--config", f"{test_env}/missing_doc.conf", "--json"])
@@ -26763,6 +26808,9 @@ try:
     assert rr.returncode == 0, rr
     rq2 = run_cli(env3, ["--config", str(cfg3), "--clean", "--force", "--trash", "--log", str(log3), "--log-format", "json"])
     assert rq2.returncode == 0, rq2
+    q_sessions = sorted((h3 / ".cache" / "linux-cleaner" / "quarantine").iterdir())
+    assert len(q_sessions) == 1, q_sessions
+    expected_purge_bytes = int(subprocess.check_output(["du", "-sb", "--", str(q_sessions[0])], text=True).split()[0])
     rp = run_cli(env3, ["--purge-sessions", "latest", "--force", "--log", str(log3), "--log-format", "json"])
     assert rp.returncode == 0, rp
 
@@ -26772,8 +26820,22 @@ try:
     assert isinstance(objs3[0]["bytes"], int) and objs3[0]["bytes"] >= 7 and objs3[0].get("session")
     assert objs3[1]["target"] is None and objs3[1]["id"] is None and objs3[1]["path"] == str(t3) and objs3[1]["bytes"] is None
     assert objs3[1]["outcome"] == "success" and objs3[1].get("session")
-    assert objs3[3]["target"] is None and objs3[3]["id"] is None and objs3[3]["path"] is None and objs3[3]["bytes"] is None
-    assert objs3[3]["outcome"] == "success" and objs3[3].get("session")
+    assert objs3[3]["target"] is None and objs3[3]["id"] is None and objs3[3]["path"] is None
+    assert isinstance(objs3[3]["bytes"], int) and objs3[3]["bytes"] == expected_purge_bytes and objs3[3]["bytes"] >= 7, objs3[3]
+    assert objs3[3]["outcome"] == "success" and objs3[3].get("session") == q_sessions[0].name
+
+    # Text log format keeps purge lines unchanged even though purge passes --bytes.
+    t3.mkdir(parents=True, exist_ok=True)
+    (t3 / "payload.txt").write_text("1234567", encoding="utf-8")
+    rq3 = run_cli(env3, ["--config", str(cfg3), "--clean", "--force", "--trash"])
+    assert rq3.returncode == 0, rq3
+    q_sessions_txt = sorted((h3 / ".cache" / "linux-cleaner" / "quarantine").iterdir())
+    assert len(q_sessions_txt) == 1, q_sessions_txt
+    log3_txt = h3 / "purge_text.log"
+    rp_txt = run_cli(env3, ["--purge-sessions", "latest", "--force", "--log", str(log3_txt), "--log-format", "text"])
+    assert rp_txt.returncode == 0, rp_txt
+    purge_txt_line = log3_txt.read_text(encoding="utf-8").strip()
+    assert purge_txt_line.split(" ", 1)[1] == f"mode=purge session='{q_sessions_txt[0].name}' outcome=success", purge_txt_line
 
     # 4. Predefined action (success + failure), root-skip (non-root), and SIGTERM interruption emit valid NDJSON.
     h4 = tmp / "h4"

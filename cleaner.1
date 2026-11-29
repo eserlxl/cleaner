@@ -1157,6 +1157,19 @@ more than two days old. An unreadable report prints
 Without
 .BR \-\-strict ,
 these warnings do not change the exit status.
+JSON
+.B last_cleanup
+exposes
+.BR status ", " saved ", " result ", " interrupted ", " budget_stopped ", " fail_fast_stopped ", " retention_failed ", and " stale
+(with
+.B budget_stopped
+and
+.B fail_fast_stopped
+true when the report records
+.B "Budget stopped: true"
+or
+.B "Stopped early: \-\-fail\-fast ..."
+respectively, else false).
 When the clean timer is enabled, also prints
 .B "INFO: daily timer plan: risk=<value|safe> deletion=<quarantine|permanent> keep-days=<N|none> [max-size=<SIZE>] [keep-latest=<N>] [config=<path>] (<env path|no env file>)"
 from

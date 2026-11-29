@@ -4768,12 +4768,16 @@ purge_quarantine_sessions() {
     fi
   fi
 
-  local purged=0 purge_status=0
+  local purged=0 purge_status=0 purge_bytes=""
   for d in "${targets[@]}"; do
+    purge_bytes=""
+    if [[ "${LOG_ENABLED:-false}" == true ]]; then
+      purge_bytes=$(quarantine_size_bytes "$d" 2>/dev/null || true)
+    fi
     if rm -rf "$d"; then
       echo "${GREEN}Purged $(basename "$d")${NC}"
       purged=$((purged + 1))
-      log_operation_event --mode purge --session "$(basename "$d")" --outcome success
+      log_operation_event --mode purge --session "$(basename "$d")" --bytes "$purge_bytes" --outcome success
     else
       echo "${RED}Error: Failed to purge '$d'.${NC}" >&2
       OPERATION_FAILED=true
@@ -8771,7 +8775,7 @@ run_doctor() {
   [[ "$JSON_OUTPUT" == true ]] || printf 'INFO: timers (systemctl --user is-enabled): clean=%s retention=%s monitor=%s\n' "$clean_timer" "$retention_timer" "$monitor_timer"
 
   local state_dir report_file report_line saved="" result="" last_level=INFO report_mtime now
-  local last_status="none_recorded" last_has_fields=false last_interrupted=false last_retention_failed=false last_stale=false
+  local last_status="none_recorded" last_has_fields=false last_interrupted=false last_budget_stopped=false last_fail_fast_stopped=false last_retention_failed=false last_stale=false
   local last_result_kind="" last_result_failed="null" last_notes="" last_summary="" last_detail=""
   state_dir=$(_xdg_dir XDG_STATE_HOME "$HOME/.local/state" && printf '.') || return 1
   state_dir="${state_dir%.}/linux-cleaner"
@@ -8793,6 +8797,8 @@ run_doctor() {
           _parse_report_result_line "$report_line" last_result_kind "" "" last_result_failed ""
           ;;
         Interrupted:*) last_level=WARN; last_interrupted=true ;;
+        "Budget stopped: true") last_budget_stopped=true ;;
+        "Stopped early: --fail-fast "*) last_fail_fast_stopped=true ;;
         "Retention failed: true") last_level=WARN; last_retention_failed=true ;;
       esac
     done < "$report_file"
@@ -9049,11 +9055,11 @@ run_doctor() {
     printf '"sudo_non_interactive":{"available":%s},' "$sudo_avail"
     printf '"timers":{"clean":"%s","retention":"%s","monitor":"%s"},' \
       "$(json_escape "$clean_timer")" "$(json_escape "$retention_timer")" "$(json_escape "$monitor_timer")"
-    printf '"last_cleanup":{"status":"%s","saved":%s,"result":%s,"interrupted":%s,"retention_failed":%s,"stale":%s},' \
+    printf '"last_cleanup":{"status":"%s","saved":%s,"result":%s,"interrupted":%s,"budget_stopped":%s,"fail_fast_stopped":%s,"retention_failed":%s,"stale":%s},' \
       "$last_status" \
       "$(_json_str_or_null "$last_has_fields" "$saved")" \
       "$(_json_str_or_null "$last_has_fields" "$result")" \
-      "$last_interrupted" "$last_retention_failed" "$last_stale"
+      "$last_interrupted" "$last_budget_stopped" "$last_fail_fast_stopped" "$last_retention_failed" "$last_stale"
     if [[ "$clean_timer" != enabled ]]; then
       printf '"daily_timer_plan":null,'
     else

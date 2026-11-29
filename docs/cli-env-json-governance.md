@@ -83,14 +83,18 @@ Report JSON (`--report --json` and `--json` cleanup runs) adds nullable booleans
 `true` when cleanup stopped early between targets after reaching `--max-duration`
 (`Budget stopped: true`), and `fail_fast_stopped` is `true` when `--fail-fast`
 stopped cleanup after a failed target (`Stopped early: --fail-fast ...`); each is
-`null` when absent.
+`null` when absent. `--doctor --json` adds additive booleans
+`last_cleanup.budget_stopped` and `last_cleanup.fail_fast_stopped` (`true` when
+the corresponding line is present in `last-report.txt`, otherwise `false`),
+matching `last_cleanup.interrupted` and `last_cleanup.retention_failed`.
 
 ## 4. Mutex flags
 
 Documented mutual exclusions (enforced in code):
 
-- `--check-health` requires `--report` and inherits all its exclusions: `--restore`, `--purge-sessions`, `--list-sessions`, `--hold-session`, `--release-session`, `--list-targets`, `--check-config`, `--init-config`, `--init-env`, `--doctor`, cleanup filters/modifiers, `--show-matches`, and `--exit-code`. It works with text and `--json` reports.
+- `--check-health` vs `--restore`, `--purge-sessions`, `--list-sessions`, `--hold-session`, `--release-session`, `--list-targets`, `--check-config`, `--init-config`, `--init-env`, `--doctor`, `--exclude-from`, `--skip-actions`, `--no-sudo`, `--only-target`, `--only-target-exact`, `--retry-failed`, `--exclude-target`, `--exclude-target-exact`, `--only-path`, `--exclude-path`, `--min-reclaim`, `--max-reclaim`, `--min-free`, `--min-free-path`, `--min-interval`, `--min-age`, `--action-timeout`, `--max-duration`, `--trash-keep-days`, `--trash-max-size`, `--trash-keep-latest`, `--notify`, `--fail-fast`, `--show-matches`, `--exit-code` (requires `--report`, inheriting all its exclusions; works with text and `--json` reports).
 - CLI-only `--exit-code` vs `--clean`, `--force`, `--interactive` (even with a later `--dry-run`), `--restore`, `--purge-sessions`, `--list-sessions`, `--hold-session`, `--release-session`, `--list-targets`, `--check-config`, `--report`, `--check-health`, `--init-config`, `--init-env`, `--doctor`. No environment mirror. Text/JSON cleanup previews return `2` exactly when `would_skip` is `null`, otherwise `0`; errors remain `1`.
+- CLI-only `--show-matches` vs `--clean`, `--force`, `--interactive` (even with a later `--dry-run`), `--json`, `--restore`, `--purge-sessions`, `--list-sessions`, `--hold-session`, `--release-session`, `--list-targets`, `--check-config`, `--report`, `--check-health`, `--init-config`, `--init-env`, `--doctor`. No environment mirror.
 - `--only-target` vs `--only-target-exact`, `--retry-failed`, `--restore`, `--purge-sessions`, `--list-sessions`, `--hold-session`, `--release-session`, `--check-config`, `--report`, `--check-health`, `--init-config`, `--init-env`, `--doctor`
 - `--only-target-exact` vs `--only-target`, `--retry-failed`, `--restore`, `--purge-sessions`, `--list-sessions`, `--hold-session`, `--release-session`, `--check-config`, `--report`, `--check-health`, `--init-config`, `--init-env`, `--doctor`
 - `--retry-failed` vs `--only-target`, `--only-target-exact`, `--restore`, `--purge-sessions`, `--list-sessions`, `--hold-session`, `--release-session`, `--check-config`, `--report`, `--check-health`, `--init-config`, `--init-env`, `--doctor`
