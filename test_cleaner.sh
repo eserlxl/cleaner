@@ -35067,6 +35067,8 @@ fi
 # 2. Same layout with broken .git on the same device still fails closed.
 rm -rf "$MOCK_HOME/.git"
 mkdir -p "$MOCK_HOME/.git" "$MOCK_HOME/same_dev/target" "$MOCK_HOME/mnt_cache/target"
+# A broken repository still has HEAD; an empty .git is not a repository to git.
+printf 'ref: refs/heads/main\n' > "$MOCK_HOME/.git/HEAD"
 printf 'keep\n' > "$MOCK_HOME/same_dev/target/item.tmp"
 printf 'cross\n' > "$MOCK_HOME/mnt_cache/target/item.tmp"
 cat > "$TEST_ENV_DIR/git_fs_same.conf" <<'GIT_FS_SAME_CONF'
