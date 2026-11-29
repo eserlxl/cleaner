@@ -33791,6 +33791,7 @@ printf 'source\n' > "$MOCK_HOME/brokenwt/build/tracked.c"
 printf 'source\n' > "$MOCK_HOME/corrupt_head/build/tracked.c"
 printf 'output\n' > "$MOCK_HOME/plain-build/output.bin"
 (
+  # shellcheck disable=SC2030,SC2031  # deliberately local: this ( ... ) subshell isolates HOME and git config
   export HOME="$MOCK_HOME" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
   git init -q "$MOCK_HOME/badcfg"
   git -C "$MOCK_HOME/badcfg" config user.name 'Cleaner Test'
@@ -33860,6 +33861,7 @@ mkdir -p "$bad_home/repo/build" "$bad_home/plain-build"
 printf 'source\n' > "$bad_home/repo/build/tracked.c"
 printf 'output\n' > "$bad_home/plain-build/output.bin"
 (
+  # shellcheck disable=SC2030,SC2031  # deliberately local: this ( ... ) subshell isolates HOME and git config
   export HOME="$bad_home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
   git init -q "$bad_home/repo"
   git -C "$bad_home/repo" config user.name 'Cleaner Test'
@@ -34273,6 +34275,7 @@ mkdir -p "$MOCK_HOME/trace_repo/build" "$MOCK_HOME/trace_plain"
 printf 'source\n' > "$MOCK_HOME/trace_repo/build/tracked.c"
 printf 'cache\n' > "$MOCK_HOME/trace_plain/cache.tmp"
 (
+  # shellcheck disable=SC2030,SC2031  # deliberately local: this ( ... ) subshell isolates HOME and git config
   export HOME="$MOCK_HOME" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
   git init -q "$MOCK_HOME/trace_repo"
   git -C "$MOCK_HOME/trace_repo" config user.name 'Cleaner Test'
@@ -34397,6 +34400,7 @@ setup_mock_env
 mkdir -p "$MOCK_HOME/bare_corrupt_plain"
 printf 'cache\n' > "$MOCK_HOME/bare_corrupt_plain/cache.tmp"
 (
+  # shellcheck disable=SC2030,SC2031  # deliberately local: this ( ... ) subshell isolates HOME and git config
   export HOME="$MOCK_HOME" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
   git init -q --bare "$MOCK_HOME/bare_corrupt.git"
 )
@@ -34981,6 +34985,7 @@ echo -e "${GREEN}PASS: action:trash_expire unlocks and removes expired 0555 payl
 echo -e "\n${BOLD}Test Case: Git Ancestor Marker Honors Filesystem Boundaries And GIT_DISCOVERY_ACROSS_FILESYSTEM${NC}"
 setup_mock_env
 (
+  # shellcheck disable=SC2030,SC2031  # deliberately local: this ( ... ) subshell isolates HOME and git config
   export HOME="$MOCK_HOME" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
   git init -q "$MOCK_HOME"
 )
