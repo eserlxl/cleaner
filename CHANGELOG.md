@@ -15,10 +15,12 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-11-30
+
 ### Changed
 
 - When run as root, or where `git` is not installed, a target that is itself a git repository (a `.git` directory with `HEAD`, a `gitdir:` file, a `.git` symlink, or a bare repository) is now skipped as `git-tracked check failed` instead of deleted, since its tracked files cannot be checked. Build directories inside a repository hold no `.git` of their own and are cleaned as before.
-- The test suite is split into tests/lib/harness.sh and per-area files under tests/cases/ (run it as before with make check or bash test_cleaner.sh), so shellcheck can lint it file by file.
+- The test suite is split into `tests/lib/harness.sh` and per-area files under `tests/cases/`; run it as before with `make check` or `bash test_cleaner.sh`. `make lint` now checks each test file on its own, so it no longer needs more than 18 GB of memory.
 
 ## [1.10.0] - 2026-11-29
 
@@ -808,7 +810,8 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
   > checkout).
 - A CI workflow running ShellCheck and the full test suite.
 
-[Unreleased]: https://github.com/eserlxl/cleaner/compare/v1.10.0...HEAD
+[Unreleased]: https://github.com/eserlxl/cleaner/compare/v1.11.0...HEAD
+[1.11.0]: https://github.com/eserlxl/cleaner/releases/tag/v1.11.0
 [1.10.0]: https://github.com/eserlxl/cleaner/releases/tag/v1.10.0
 [1.9.1]: https://github.com/eserlxl/cleaner/releases/tag/v1.9.1
 [1.9.0]: https://github.com/eserlxl/cleaner/releases/tag/v1.9.0
