@@ -2,11 +2,11 @@
 
 ## On-disk layout
 
-Sessions under `~/.cache/linux-cleaner/quarantine/<timestamp>/` with `quarantine.meta` recording original paths and ownership. Each session directory is created with mode `0700` (and any missing parent directories under `~/.cache/linux-cleaner/quarantine` are created `0700` when created by the tool). A symlink at that quarantine directory is refused: trash cleanup, `--list-sessions`, `--restore`, and `--purge-sessions` exit non-zero and move nothing, and `--doctor` prints a warning (leaving JSON `session_count`, `held_count`, and `corrupted_count` as `null`).
+Sessions under `~/.cache/linux-cleaner/quarantine/<timestamp>/` with `quarantine.meta` recording original paths and ownership. Each session directory is created with mode `0700` (and any missing parent directories under `~/.cache/linux-cleaner/quarantine` are created `0700` when created by the tool). Both a symlink and an existing non-directory at `~/.cache/linux-cleaner/quarantine` are refused: trash cleanup, `--list-sessions` (text and `--json`), `--restore` (real and `--dry-run`), `--purge-sessions` (every selector, including `older-than:`, `max-size:`, and `keep-latest:`, plus inline `--trash-keep-*` retention), `--hold-session`, and `--release-session` exit `1` and move nothing, and `--doctor` prints a warning (failing `--strict`, leaving JSON `session_count`, `held_count`, and `corrupted_count` as `null`).
 
 Per-artifact default paths, overrides, `$HOME` confinement, runtime permissions, and failure behavior are summarized in [Artifact locations](reports-and-logs.md#artifact-locations).
 
-Restore trusts this metadata for source and destination paths, privilege use, and ownership within a private `0700` quarantine tree owned by the user. Before probing paths or invoking `sudo`, `--restore` (and `--restore ... --dry-run`) structurally validates each selected record and refuses it when `RELATIVE_PATH` is empty, starts with `/`, or contains a `.` or `..` path component (`.`, `./...`, `.../.`, `..././...`, `..`, `../...`, `.../..`, or `.../../...`); `ORIGINAL_PATH` does not start with `/` or contains a `..` path component; `USE_SUDO` is neither `true` nor `false`; or a non-empty `UID` or `GID` is not all ASCII digits (a real restore logs `outcome=failed`, keeps the payload and `quarantine.meta` entry, and exits `1`; a preview prints `invalid record`). Keep the quarantine tree private and restore only sessions you trust; metadata is not authenticated or tamper-proof. Which operations may use `sudo`, and what an unattended restore does without it, is in the [privilege matrix](safety.md#privilege-matrix).
+Restore trusts this metadata for source and destination paths, privilege use, and ownership within a private `0700` quarantine tree owned by the user. `--restore` (real, `--dry-run`, and `--dry-run --json`) refuses a symlinked or non-regular `quarantine.meta` with exit `1` without following or reading it and keeps the session untouched; `--list-sessions` and `--purge-sessions --dry-run` likewise refuse to follow or read symlinked or non-regular `quarantine.meta` (showing `(no metadata)` / empty `targets`, counting immediate entries as unrecorded, and flagging the session as `corrupted`), while `--doctor --strict` exits `1`. Before probing paths or invoking `sudo`, `--restore` (and `--restore ... --dry-run`) structurally validates each selected record and refuses it when `RELATIVE_PATH` is empty, starts with `/`, or contains a `.` or `..` path component (`.`, `./...`, `.../.`, `..././...`, `..`, `../...`, `.../..`, or `.../../...`); `ORIGINAL_PATH` does not start with `/` or contains a `..` path component; `USE_SUDO` is neither `true` nor `false`; or a non-empty `UID` or `GID` is not all ASCII digits (a real restore logs `outcome=failed`, keeps the payload and `quarantine.meta` entry, and exits `1`; a preview prints `invalid record`). Keep the quarantine tree private and restore only sessions you trust; metadata is not authenticated or tamper-proof. Which operations may use `sudo`, and what an unattended restore does without it, is in the [privilege matrix](safety.md#privilege-matrix).
 
 An aged record whose files have finished moving back is atomically changed to
 `aged-restored` before empty staging directories are removed, retaining the same
@@ -63,7 +63,8 @@ In `--doctor` (human and `--json`), quarantine session diagnostics enumerate ses
 | No match (`Purge Older-Than No Match`) | 0 |
 | Successful selective purge | 0 |
 | Invalid day count | 1 |
-| `older-than:DAYS` or `max-size:SIZE` without a quarantine directory (`Retention Purge Without Quarantine Dir`) | 0 |
+| `older-than:DAYS`, `max-size:SIZE`, or `keep-latest:N` without a quarantine directory (`Retention Purge Without Quarantine Dir`) | 0 |
+| Quarantine base exists as a symlink or non-directory (any selector, including retention) | 1 |
 | `latest` or a timestamp without a quarantine directory (`Purge Missing Base`) | 1 |
 
 Message on no match includes: `No quarantine sessions older than`
@@ -154,7 +155,7 @@ broken backup shows up before you rely on it or let retention purge the sessions
 around it (tests: `Quarantine Session Integrity Audit`). Each of these counts as
 one problem:
 
-- `quarantine.meta` exists but cannot be read;
+- `quarantine.meta` is a symlink, is not a regular file (for example a directory), or exists as a regular file that cannot be read (`--restore` real and `--dry-run` refuse symlinked or non-regular metadata with exit `1` and keep the session; `--list-sessions` and `--purge-sessions --dry-run` refuse to follow or read symlinked/non-regular metadata, leaving targets empty and counting payload as unrecorded while marking the session `corrupted`, and exit `1` on unreadable regular metadata);
 - `quarantine.meta` is missing or holds no active record while the session still
   holds payload (any entry other than `quarantine.meta` and `.hold`);
 - a record fails the structural record check (relative path, original path,

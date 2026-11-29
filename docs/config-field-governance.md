@@ -42,17 +42,22 @@ an action or filter. Actions and filters are validated against their enumeration
 exclusion lists reject empty/blank elements, pipes, and newlines. Invalid tokens
 are rejected with a line-numbered error, including by `--check-config`.
 
-`filter:cxx_build` keeps a match only when it holds a build-system marker
-(`CMakeCache.txt`, `CMakeFiles`, `build.ninja`, `meson-info`, `compile_commands.json`,
-`.qmake.stash`) directly or one level below — the one-level allowance covers a qmake
-per-kit layout such as `build/Desktop-Debug`. Selecting by contents is what separates
+`filter:cxx_build` keeps a match only when it is a directory holding a regular-file or
+directory build-system marker (`CMakeCache.txt`, `CMakeFiles`, `build.ninja`,
+`meson-info`, `compile_commands.json`, `.qmake.stash`) directly or one level below —
+the one-level allowance covers a qmake per-kit layout such as `build/Desktop-Debug`.
+Symlinked markers are refused, as are source roots (`CMakeLists.txt` or `meson.build`
+at the target directory or in the marker's directory, preventing in-source builds and
+checkouts with `compile_commands.json` from matching) and any `.git` entry within two
+levels (refusing a folder of project checkouts). Selecting by contents is what separates
 real build output from a source directory whose name merely begins with "build".
 Surrounding field whitespace is trimmed before applying the filter, for both
 wildcard and literal paths. When paired with a positive `MIN_AGE_DAYS`, the age is an
 idle threshold for the whole directory rather than a per-file filter: if anything under
 the directory (other than files a global exclusion matches) was modified within `MIN_AGE_DAYS` days, the target is reported clean
 (`active within N days`) and untouched; otherwise the entire build tree is sized and
-removed as a whole, or file by file when a global exclusion applies (`(idle > N days)` in the plan report), while JSON dry-run preserves
+removed as a whole, or cleaned file by file when a global exclusion applies (preserving
+excluded entries and the target directory, `(idle > N days)` in the plan report), while JSON dry-run preserves
 the configured `min_age_days`.
 
 `exclude:notes` protects matching `notes` directories and everything beneath

@@ -34,6 +34,12 @@ The retention unit reads no profile, so its command line already waits up to
 Use literal decimal seconds `0..2147483647` (leading zeros allowed); last CLI
 value overrides inherited input. A positive wait requires `flock`. Timeout exits
 `1` before target/session/report/log effects; lock-file opening may still occur.
+Add `--skip-if-locked` (or `LINUX_CLEANER_SKIP_IF_LOCKED=1` in the environment
+profile) to turn a lock that stays busy—immediately, or after `--lock-wait`
+expires—into a clean exit `0` (`Skipped: another linux-cleaner run holds the lock (<path>).`
+on stderr) instead of `1`, without touching targets, sessions, logs, notifications,
+or `last-report.txt` (so `--report --check-health SECONDS` still ages out
+persistent contention).
 Dry-run, inventory, report, check-config and init-config never acquire or wait.
 
 ## Cron: daily cleanup
@@ -109,11 +115,11 @@ Preview the same scope before enabling the timer:
 LINUX_CLEANER_ONLY_PATH="/absolute/project path" cleaner --list-targets --json
 ```
 
-Enable the daily cleanup timer. It deletes permanently unless `LINUX_CLEANER_TRASH=1` is set in `~/.config/linux-cleaner/env`. Enable the retention timer only in that case:
+Enable the daily cleanup timer. It deletes ordinary rows permanently unless `LINUX_CLEANER_TRASH=1` is set in `~/.config/linux-cleaner/env` or individual rows set field-8 `TRASH_POLICY` to `quarantine` (see [Configuration](docs/configuration.md#row-format)). Enable the retention timer whenever quarantine is used (`LINUX_CLEANER_TRASH=1` or field-8 `quarantine` rows) without inline retention (`LINUX_CLEANER_TRASH_KEEP_DAYS`, `LINUX_CLEANER_TRASH_MAX_SIZE`, or `LINUX_CLEANER_TRASH_KEEP_LATEST`):
 
 ```sh
 systemctl --user enable --now linux-cleaner-clean.timer
-# When LINUX_CLEANER_TRASH=1 is set in ~/.config/linux-cleaner/env:
+# When quarantine is used (LINUX_CLEANER_TRASH=1 or field-8 quarantine rows) without inline retention:
 systemctl --user enable --now linux-cleaner-retention.timer
 # Optional JSON monitoring dry-run (parity with cron below):
 systemctl --user enable --now linux-cleaner-monitor.timer
@@ -209,10 +215,10 @@ cleaner --list-sessions --json
 cleaner --report --json
 ```
 
-`cleaner --report --json` summarizes the last saved cleanup (`result`, `failed`, `failed_targets`, `interrupted`, `retention_failed`), so a monitor can alert on a failed or interrupted nightly run. Check `retention_failed` separately from target failures: it is `true` on inline retention failure, `false` when retention did not fail (including cancellation), and `null` for historical reports, runs without retention, or retention interrupted before its outcome is known:
+`cleaner --report --json` summarizes the last saved cleanup (`result`, `failed`, `failed_targets`, `interrupted`, `retention_failed`), and exits `0` for any readable report regardless of age or outcome. Pair it with `--check-health SECONDS` (see [docs/reports-and-logs.md](docs/reports-and-logs.md)) so a monitor keeps the same JSON stdout and exits `1` on a missing, unreadable, symlinked, stale, future-dated, failed, interrupted, incomplete, or retention-failed nightly run. Check `retention_failed` separately from target failures: it is `true` on inline retention failure, `false` when retention did not fail (including cancellation), and `null` for historical reports, runs without retention, or retention interrupted before its outcome is known:
 
 ```cron
-30 3 * * * cleaner --report --json
+30 3 * * * cleaner --report --json --check-health 86400
 ```
 
 The same monitor can read `quarantined_bytes` and `permanent_bytes` for the last cleanup's exact accounted estimates, without rounded-unit parsing. They are `null` for historical or malformed byte records, zero for new nothing-to-clean/minimum-reclaim/maximum-reclaim/minimum-free skips, and exclude retention purges. Interrupted runs include only already-credited work. Ordinary targets credit planned sizes, system package actions credit planned minus post-action cache size (clamped at zero), and user prune actions credit nonnegative free-space deltas, so these counters do not guarantee physically freed blocks. Cancelling cleanup before work preserves the previous report.
@@ -248,7 +254,7 @@ cleanup risk ceiling still controls which selected targets a cleanup processes.
 
 | Path | Purpose |
 |------|---------|
-| examples/systemd/linux-cleaner-clean.service | daily permanent cleanup (quarantine if LINUX_CLEANER_TRASH=1) |
+| examples/systemd/linux-cleaner-clean.service | daily permanent cleanup (quarantine if LINUX_CLEANER_TRASH=1 or field-8 quarantine rows) |
 | examples/systemd/linux-cleaner-clean.timer | clean timer |
 | examples/systemd/linux-cleaner-retention.service | retention purge |
 | examples/systemd/linux-cleaner-retention.timer | retention timer |

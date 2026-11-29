@@ -1648,7 +1648,7 @@ never prompt for a
 .B sudo
 password, and never run commands through
 .BR sudo ,
-even when cached credentials or a controlling terminal exist. Root-privileged targets (system package-cache actions, unreadable targets, or outside-\fB$HOME\fR targets with unwritable parents) are skipped cleanly as requiring root in both \fB\-\-dry\-run\fR (reported \fBskipped\fR with 0 reclaimable bytes and excluded from \fBtotal_reclaimable_bytes\fR, \fB\-\-exit\-code\fR, \fB\-\-min\-reclaim\fR, and \fBNext:\fR) and cleanup runs while user-owned targets proceed normally, and privileged
+even when cached credentials or a controlling terminal exist. Root-privileged targets (system package-cache actions, unreadable targets or unsearchable directories, targets whose closest existing ancestor lacks search permission, or outside-\fB$HOME\fR targets that are unwritable directories, unowned sticky directories, or files/whole-removed directories under an unwritable or foreign sticky parent; writable non-sticky or user-owned sticky outside-\fB$HOME\fR directories cleaned file by file with positive \fBMIN_AGE_DAYS\fR or exclusions, and active readable \fBfilter:cxx_build\fR trees, run without \fBsudo\fR) are skipped cleanly as requiring root in both \fB\-\-dry\-run\fR (reported \fBskipped\fR with 0 reclaimable bytes and excluded from \fBtotal_reclaimable_bytes\fR, \fB\-\-exit\-code\fR, \fB\-\-min\-reclaim\fR, and \fBNext:\fR) and cleanup runs while user-owned targets proceed normally, and privileged
 .RB ( use_sudo=true )
 quarantine records in
 .B \-\-restore
@@ -2506,8 +2506,9 @@ The path accepts the same
 .BR $XDG_DATA_HOME ,
 and
 .B $XDG_STATE_HOME
-placeholders as configuration targets. A path outside
-.BR $HOME
+placeholders as configuration targets. A path resolving to or outside
+.BR $HOME ,
+or to an existing directory,
 is refused and logging is disabled.
 .TP
 .B LINUX_CLEANER_LOG_MAX_SIZE
@@ -3006,12 +3007,19 @@ The
 .B CUSTOM_ACTION
 field also accepts
 .BR filter:cxx_build ,
-which keeps an expanded wildcard match only when the directory holds a build-system
-marker
+which keeps an expanded wildcard match only when it is a directory holding a
+regular-file or directory build-system marker
 .RB ( CMakeCache.txt ", " CMakeFiles ", " build.ninja ", " meson-info ,
 .BR compile_commands.json ", or " .qmake.stash )
 directly or one level below, so a source directory whose name merely begins with
 "build" is excluded.
+Symlinked markers are refused, as are source roots
+.RB ( CMakeLists.txt
+or
+.B meson.build
+at the target directory or in the marker's directory) and any
+.B .git
+entry within two levels.
 The same filter applies to literal paths without wildcards; surrounding whitespace
 in the field is ignored and never disables the filter.
 When a
@@ -3019,12 +3027,14 @@ When a
 target has a positive
 .BR MIN_AGE_DAYS ,
 that age is an idle threshold for the directory as a whole: if anything under the
-target was modified within
+target (other than files matched by global exclusions) was modified within
 .B MIN_AGE_DAYS
 days, the target is treated as clean
 .RB ( "active within " \fIN\fR " days" )
-and left untouched; otherwise the whole directory is sized and removed at once
-.RB ( "(idle > " \fIN\fR " days)"
+and left untouched; otherwise the whole directory is sized and removed at once,
+or cleaned file by file when global exclusions apply (preserving excluded entries
+and the target directory; shown as
+.B "(idle > " \fIN\fR " days)"
 in the plan report).
 .PP
 The field also accepts
@@ -3265,10 +3275,21 @@ with
 .B PREFIX=/usr
 (mode 0644). Install does not enable them. The clean unit runs
 .B cleaner \-\-clean \-\-force
-and deletes permanently unless
+and deletes ordinary rows permanently unless
 .B LINUX_CLEANER_TRASH=1
 is set in
-.IR ~/.config/linux-cleaner/env .
+.IR ~/.config/linux-cleaner/env
+or a config row sets field 8
+.RB ( TRASH_POLICY )
+to
+.BR quarantine ;
+enable
+.B linux\-cleaner\-retention.timer
+whenever quarantine is used without inline retention
+.RB ( LINUX_CLEANER_TRASH_KEEP_DAYS ,
+.BR LINUX_CLEANER_TRASH_MAX_SIZE ,
+or
+.BR LINUX_CLEANER_TRASH_KEEP_LATEST ).
 Before uninstalling or removing the package, each user who enabled the timers
 should run
 .B systemctl \-\-user disable \-\-now linux\-cleaner\-clean.timer linux\-cleaner\-retention.timer linux\-cleaner\-monitor.timer
