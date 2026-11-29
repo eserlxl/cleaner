@@ -35237,5 +35237,38 @@ DOCTOR_RETRY_FAILED_PY
 fi
 echo -e "${GREEN}PASS: --doctor detects truthy LINUX_CLEANER_RETRY_FAILED without failed targets in env and monitor.env.${NC}"
 
+# An empty .git directory above a target is not a repository (git ignores it; another
+# process can create one under /tmp at any moment), so it must not refuse the target,
+# while a .git holding HEAD (a broken repository) still does.
+echo -e "\n${BOLD}Test Case: Empty Ancestor .git Is Not A Repository Marker${NC}"
+setup_mock_env
+eg_empty="$MOCK_HOME/eg_empty"
+eg_head="$MOCK_HOME/eg_head"
+mkdir -p "$eg_empty/.git" "$eg_empty/cache/sub" "$eg_head/.git" "$eg_head/cache/sub"
+printf 'payload\n' > "$eg_empty/cache/sub/f"
+printf 'payload\n' > "$eg_head/cache/sub/f"
+printf 'ref: refs/heads/main\n' > "$eg_head/.git/HEAD"
+cat > "$TEST_ENV_DIR/empty_git.conf" <<EOF
+safe|Empty Git Ancestor|$eg_empty/cache|empty .git above|0||
+safe|Head Git Ancestor|$eg_head/cache|.git with HEAD above|0||
+EOF
+eg_json="$TEST_ENV_DIR/empty_git.json"
+if ! GIT_CEILING_DIRECTORIES="$TEST_ENV_DIR" HOME="$MOCK_HOME" PATH="$TEST_ENV_DIR/bin:$PATH" \
+     "$CLEANER_SH" --config "$TEST_ENV_DIR/empty_git.conf" --dry-run --json > "$eg_json" 2>/dev/null \
+   || ! python3 - "$eg_json" <<'EMPTY_GIT_PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+by = {t["name"]: t for t in d["targets"]}
+assert by["Empty Git Ancestor"]["status"] == "found", by["Empty Git Ancestor"]
+assert by["Head Git Ancestor"]["status"] == "skipped", by["Head Git Ancestor"]
+assert by["Head Git Ancestor"].get("reason") == "git-tracked check failed", by["Head Git Ancestor"]
+EMPTY_GIT_PY
+then
+  echo -e "${RED}FAIL: an empty ancestor .git refused a target, or a .git holding HEAD did not.${NC}"
+  cat "$eg_json" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: an empty ancestor .git is ignored while a .git holding HEAD still fails closed.${NC}"
+
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0

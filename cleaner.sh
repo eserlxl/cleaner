@@ -6858,9 +6858,21 @@ _has_ancestor_git_marker() {
     start_dev=$(stat -c '%d' "$probe" 2>/dev/null) || start_dev=""
     [[ -n "$start_dev" ]] || check_fs=false
   fi
+  local dotgit="" first_line=""
   while true; do
-    if [[ -e "${probe%/}/.git" || -L "${probe%/}/.git" ]] \
-       || { [[ -e "${probe%/}/HEAD" || -L "${probe%/}/HEAD" ]] && [[ -d "${probe%/}/objects" ]]; }; then
+    # A .git counts only in a shape git treats as a repository: a directory holding
+    # HEAD, a gitdir: file, or a symlink. An empty .git directory (another process
+    # creating one under /tmp, say) is not a repository and must not refuse targets.
+    dotgit="${probe%/}/.git"
+    if [[ -L "$dotgit" ]] || [[ -d "$dotgit" && ( -e "$dotgit/HEAD" || -L "$dotgit/HEAD" ) ]]; then
+      return 0
+    fi
+    if [[ -f "$dotgit" ]]; then
+      first_line=""
+      IFS= read -r first_line < "$dotgit" 2>/dev/null || true
+      [[ "$first_line" == gitdir:* ]] && return 0
+    fi
+    if { [[ -e "${probe%/}/HEAD" || -L "${probe%/}/HEAD" ]] && [[ -d "${probe%/}/objects" ]]; }; then
       return 0
     fi
     [[ "$probe" == "/" || "$probe" != */* ]] && return 1
