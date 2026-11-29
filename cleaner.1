@@ -236,6 +236,13 @@ an unknown level exits 1 before anything is created.
 .TP
 .BR \-e ", " \-\-exclude " " \fIPATTERNS\fR
 Comma-separated glob patterns to exclude from cleanup.
+Does not narrow
+.B action:*
+rows (external commands and built-in actions act on their target directly; use
+.B \-\-skip\-actions
+or
+.B \-\-exclude\-target
+to skip them).
 .TP
 .B \-\-exclude\-from \fIFILE\fR
 Read literal glob patterns to exclude from cleanup, one per line
@@ -249,7 +256,16 @@ and the file adds to
 .BR \-e / \-\-exclude
 and per-target
 .B exclude:
-rows. Repeatable; the last occurrence wins and overrides
+rows.
+Like
+.BR \-\-exclude ,
+does not narrow
+.B action:*
+rows (use
+.B \-\-skip\-actions
+or
+.B \-\-exclude\-target
+to skip them). Repeatable; the last occurrence wins and overrides
 .BR LINUX_CLEANER_EXCLUDE_FROM .
 Validates that the file is a readable regular file without carriage returns
 before taking the mutation lock on cleanup runs, and ignores inherited

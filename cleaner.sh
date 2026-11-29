@@ -3539,9 +3539,17 @@ build_exclude_find_args() {
 }
 
 # Rebuild from the global list each time so row exclusions never leak.
+# External and built-in actions cannot apply file-level exclusions, so leave
+# them off on action:* rows to keep preview sizing and credited bytes aligned.
 set_target_exclusions() {
+  if [[ "${1:-}" == action:* ]]; then
+    TARGET_EXCLUDE_PATTERNS=""
+    EXCLUDE_FIND_ARGS=()
+    TARGET_EXCLUDE_ACTIVE=false
+    return 0
+  fi
   TARGET_EXCLUDE_PATTERNS="${EXCLUDE_PATTERNS:-}"
-  if [[ "$1" == exclude:* ]]; then
+  if [[ "${1:-}" == exclude:* ]]; then
     TARGET_EXCLUDE_PATTERNS+="${TARGET_EXCLUDE_PATTERNS:+,}${1#exclude:}"
   fi
   build_exclude_find_args "$TARGET_EXCLUDE_PATTERNS"
@@ -6694,42 +6702,83 @@ check_path_safety() {
 # Count tracked files without exposing filenames or querying Git with privileges.
 # The scanned repository is untrusted: its .git/config can name a core.fsmonitor
 # command that ls-files would run, so fsmonitor is forced off on every call.
-# Strip repository-selecting environment variables (set by hooks or git rebase
-# --exec) so git always inspects the target's own repository and index.
+# Strip repository-selecting and config-injecting environment variables and isolate
+# git from global/system config so broken user/system configs cannot blind the guard.
 # Returns 1 when a work tree's tracked files cannot be listed, or when git
-# refuses the repository, so the caller fails closed.
+# refuses or fails to inspect the repository, so the caller fails closed.
 git_isolated() {
   env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE \
     -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
-    -u GIT_COMMON_DIR -u GIT_NAMESPACE git "$@"
+    -u GIT_COMMON_DIR -u GIT_NAMESPACE \
+    -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS \
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 LC_ALL=C \
+    git "$@"
+}
+
+_git_err_is_not_a_repo() {
+  [[ "$1" == "fatal: not a git repository"* || "$1" == "fatal: Not a git repository"* ]]
+}
+
+# True when a .git entry or bare-repo HEAD+objects marker exists at or above $1,
+# honoring GIT_CEILING_DIRECTORIES the same way git discovery does.
+_has_ancestor_git_marker() {
+  local probe="$1" parent="" ceiling=""
+  local -a ceilings=()
+  strip_trailing_slashes_to probe "$probe"
+  if [[ -n "${GIT_CEILING_DIRECTORIES:-}" ]]; then
+    IFS=':' read -r -a ceilings <<< "$GIT_CEILING_DIRECTORIES"
+  fi
+  while true; do
+    if [[ -e "${probe%/}/.git" || -L "${probe%/}/.git" ]] \
+       || { [[ -e "${probe%/}/HEAD" || -L "${probe%/}/HEAD" ]] && [[ -d "${probe%/}/objects" ]]; }; then
+      return 0
+    fi
+    [[ "$probe" == "/" || "$probe" != */* ]] && return 1
+    parent="${probe%/*}"
+    parent="${parent:-/}"
+    if [[ ${#ceilings[@]} -gt 0 ]]; then
+      for ceiling in "${ceilings[@]}"; do
+        [[ -z "$ceiling" ]] && continue
+        strip_trailing_slashes_to ceiling "$ceiling"
+        [[ "$parent" == "$ceiling" ]] && return 1
+      done
+    fi
+    probe="$parent"
+  done
 }
 
 # Returns 2 for repository metadata itself: a .git directory or worktree/submodule
 # .git file, anything inside a git directory, or a bare repository. ls-files counts
 # none of those as tracked, so they would otherwise look safe to delete.
 count_git_tracked() {
-  local target_path="$1" git_dir="$1" pathspec=. count=0 inside_work_tree inside_git_dir
+  local target_path="$1" git_dir="$1" pathspec=. count=0 inside_work_tree="" inside_git_dir="" fallback_out=""
   # By name first, so the refusal holds where git cannot run (root, no git, a corrupt
   # config): the path is a .git entry or lies inside one.
   [[ "/${target_path%/}/" == */.git/* ]] && return 2
   if [[ "$EUID" -ne 0 ]] && command -v git >/dev/null 2>&1; then
-    if inside_git_dir=$(git_isolated -c core.fsmonitor=false -c safe.directory='*' -C "$( [[ -d "$target_path" ]] && printf '%s' "$target_path" || dirname -- "$target_path")" rev-parse --is-inside-git-dir 2>/dev/null) \
-       && [[ "$inside_git_dir" == true ]]; then
-      return 2
-    fi
     if [[ ! -d "$target_path" ]]; then
-      git_dir=$(dirname "$target_path")
+      git_dir=$(dirname -- "$target_path")
       pathspec=${target_path##*/}
     fi
-    # rev-parse exits non-zero both for a refused repository and for a path
-    # that is not a repository. Fail closed only when the same probe succeeds
-    # with safe.directory='*' (git refused a real repository).
-    if inside_work_tree=$(git_isolated -c core.fsmonitor=false -C "$git_dir" rev-parse --is-inside-work-tree 2>/dev/null); then
+    if inside_git_dir=$(git_isolated -c core.fsmonitor=false -c safe.directory='*' -C "$git_dir" rev-parse --is-inside-git-dir 2>&1); then
+      [[ "$inside_git_dir" == true ]] && return 2
+    elif ! _git_err_is_not_a_repo "$inside_git_dir"; then
+      return 1
+    fi
+    # rev-parse exits non-zero both for a refused/broken repository and for a path
+    # that is not a repository. Fail closed unless git reports "not a git repository"
+    # and no ancestor .git or bare-repo HEAD+objects marker exists.
+    if inside_work_tree=$(git_isolated -c core.fsmonitor=false -C "$git_dir" rev-parse --is-inside-work-tree 2>&1); then
       if [[ "$inside_work_tree" == true ]]; then
         count=$(git_isolated -c core.fsmonitor=false --literal-pathspecs -C "$git_dir" ls-files -z -- "$pathspec" 2>/dev/null \
           | tr -cd '\000' | wc -c) || return 1
       fi
-    elif git_isolated -c core.fsmonitor=false -c safe.directory='*' -C "$git_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    elif ! _git_err_is_not_a_repo "$inside_work_tree"; then
+      return 1
+    elif fallback_out=$(git_isolated -c core.fsmonitor=false -c safe.directory='*' -C "$git_dir" rev-parse --is-inside-work-tree 2>&1) \
+         || ! _git_err_is_not_a_repo "$fallback_out"; then
+      return 1
+    elif _has_ancestor_git_marker "$git_dir"; then
       return 1
     fi
   fi

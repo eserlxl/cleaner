@@ -33702,5 +33702,198 @@ if val2_run "$TEST_ENV_DIR/val2_aur_env.log" \
 fi
 echo -e "${GREEN}PASS: runbook validator rejects lowercase env typos, non-ENVIRONMENT man mentions, and invalid flags/env keys in aur/aurgen.install.yaml.${NC}"
 
+# Git-tracked guard fails closed on malformed repo config, broken worktree gitdir,
+# malformed bare repo config, and corrupt HEAD, and isolates global/env git config.
+echo -e "\n${BOLD}Test Case: Git-Tracked Guard Fails Closed On Broken Config/Gitdir And Isolates Global Config${NC}"
+setup_mock_env
+mkdir -p "$MOCK_HOME/badcfg/build" "$MOCK_HOME/brokenwt/build" "$MOCK_HOME/corrupt_head/build" "$MOCK_HOME/plain-build"
+printf 'source\n' > "$MOCK_HOME/badcfg/build/tracked.c"
+printf 'source\n' > "$MOCK_HOME/brokenwt/build/tracked.c"
+printf 'source\n' > "$MOCK_HOME/corrupt_head/build/tracked.c"
+printf 'output\n' > "$MOCK_HOME/plain-build/output.bin"
+(
+  export HOME="$MOCK_HOME" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+  git init -q "$MOCK_HOME/badcfg"
+  git -C "$MOCK_HOME/badcfg" config user.name 'Cleaner Test'
+  git -C "$MOCK_HOME/badcfg" config user.email 'cleaner-test@example.invalid'
+  git -C "$MOCK_HOME/badcfg" add -- build/tracked.c
+  git -C "$MOCK_HOME/badcfg" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm 'Track file'
+  git init -q --bare "$MOCK_HOME/bare_bad.git"
+  git init -q "$MOCK_HOME/corrupt_head"
+  git -C "$MOCK_HOME/corrupt_head" config user.name 'Cleaner Test'
+  git -C "$MOCK_HOME/corrupt_head" config user.email 'cleaner-test@example.invalid'
+  git -C "$MOCK_HOME/corrupt_head" add -- build/tracked.c
+  git -C "$MOCK_HOME/corrupt_head" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm 'Track file'
+)
+printf '[broken\n' > "$MOCK_HOME/badcfg/.git/config"
+printf 'gitdir: /nonexistent/worktree\n' > "$MOCK_HOME/brokenwt/.git"
+printf '[broken\n' > "$MOCK_HOME/bare_bad.git/config"
+printf 'not-a-valid-head\n' > "$MOCK_HOME/corrupt_head/.git/HEAD"
+cat > "$TEST_ENV_DIR/git_failclosed.conf" <<'GIT_FAILCLOSED'
+safe|Bad Repo Config Dir|$HOME/badcfg/build|Repo with malformed .git/config|0||
+safe|Bad Repo Config File|$HOME/badcfg/build/tracked.c|File in repo with malformed .git/config|0||
+safe|Broken Gitdir WT|$HOME/brokenwt/build|Worktree with broken gitdir file|0||
+safe|Bad Bare Repo|$HOME/bare_bad.git|Bare repo with malformed config|0||
+safe|Corrupt Head Repo|$HOME/corrupt_head/build|Repo with corrupt HEAD|0||
+safe|Plain Non-Repo|$HOME/plain-build|Outside any repository|0||
+GIT_FAILCLOSED
+export GIT_CEILING_DIRECTORIES="$TEST_ENV_DIR"
+if ! run_test_case "Git-Tracked Guard Broken Config/Gitdir JSON" 0 "git_failclosed_json.log" \
+     --config "$TEST_ENV_DIR/git_failclosed.conf" --json --dry-run \
+   || ! python3 - "$TEST_ENV_DIR/git_failclosed_json.log" "$MOCK_HOME" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+home = sys.argv[2]
+targets = {t["path"]: t for t in data["targets"]}
+for rel in ("/badcfg/build", "/badcfg/build/tracked.c", "/brokenwt/build", "/bare_bad.git", "/corrupt_head/build"):
+    t = targets[home + rel]
+    assert t["status"] == "skipped", t
+    assert t["reason"] == "git-tracked check failed", t
+    assert t["bytes"] == 0, t
+assert targets[home + "/plain-build"]["status"] == "found", targets[home + "/plain-build"]
+PY
+then
+  unset GIT_CEILING_DIRECTORIES
+  echo -e "${RED}FAIL: Broken repo config/gitdir/bare/HEAD targets did not fail closed in JSON dry-run.${NC}"
+  cat "$TEST_ENV_DIR/git_failclosed_json.log"
+  exit 1
+fi
+if ! run_test_case "Git-Tracked Guard Broken Config/Gitdir Force" 0 "git_failclosed_force.log" \
+     --config "$TEST_ENV_DIR/git_failclosed.conf" --force \
+   || ! grep -qF "[SKIP] Bad Repo Config Dir: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_failclosed_force.log" \
+   || ! grep -qF "[SKIP] Bad Repo Config File: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_failclosed_force.log" \
+   || ! grep -qF "[SKIP] Broken Gitdir WT: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_failclosed_force.log" \
+   || ! grep -qF "[SKIP] Bad Bare Repo: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_failclosed_force.log" \
+   || ! grep -qF "[SKIP] Corrupt Head Repo: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_failclosed_force.log" \
+   || [[ ! -f "$MOCK_HOME/badcfg/build/tracked.c" || ! -f "$MOCK_HOME/brokenwt/build/tracked.c" \
+      || ! -d "$MOCK_HOME/bare_bad.git/objects" || ! -f "$MOCK_HOME/corrupt_head/build/tracked.c" \
+      || -e "$MOCK_HOME/plain-build" ]]; then
+  unset GIT_CEILING_DIRECTORIES
+  echo -e "${RED}FAIL: Broken repo config/gitdir/bare/HEAD target was deleted or did not report skip.${NC}"
+  cat "$TEST_ENV_DIR/git_failclosed_force.log"
+  exit 1
+fi
+
+# Malformed $HOME/.gitconfig (and bogus GIT_CONFIG_COUNT/GIT_CONFIG_PARAMETERS) must not
+# blind the guard or block cleanup of unrelated non-repo targets.
+bad_home="$TEST_ENV_DIR/bad_gitconfig_home"
+mkdir -p "$bad_home/repo/build" "$bad_home/plain-build"
+printf 'source\n' > "$bad_home/repo/build/tracked.c"
+printf 'output\n' > "$bad_home/plain-build/output.bin"
+(
+  export HOME="$bad_home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+  git init -q "$bad_home/repo"
+  git -C "$bad_home/repo" config user.name 'Cleaner Test'
+  git -C "$bad_home/repo" config user.email 'cleaner-test@example.invalid'
+  git -C "$bad_home/repo" add -- build/tracked.c
+  git -C "$bad_home/repo" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm 'Track file'
+)
+printf '[broken\n' > "$bad_home/.gitconfig"
+cat > "$TEST_ENV_DIR/git_bad_home.conf" <<'GIT_BAD_HOME'
+safe|Bad Home Repo|$HOME/repo/build|Valid repo under malformed HOME/.gitconfig|0||
+safe|Bad Home Plain|$HOME/plain-build|Non-repo under malformed HOME/.gitconfig|0||
+GIT_BAD_HOME
+bad_home_ec=0
+GIT_CONFIG_COUNT=bad GIT_CONFIG_PARAMETERS='broken' \
+  PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$bad_home" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/git_bad_home.conf" --force \
+  < /dev/null > "$TEST_ENV_DIR/git_bad_home.log" 2>&1 || bad_home_ec=$?
+unset GIT_CEILING_DIRECTORIES
+if [[ "$bad_home_ec" -ne 0 ]] \
+   || ! grep -qF "[SKIP] Bad Home Repo: skipped: contains 1 git-tracked file(s) under '$bad_home/repo/build'." "$TEST_ENV_DIR/git_bad_home.log" \
+   || [[ ! -f "$bad_home/repo/build/tracked.c" || -e "$bad_home/plain-build" ]]; then
+  echo -e "${RED}FAIL: Malformed HOME/.gitconfig or env git config broke git-tracked guard or plain cleanup (ec=$bad_home_ec).${NC}"
+  cat "$TEST_ENV_DIR/git_bad_home.log"
+  exit 1
+fi
+echo -e "${GREEN}PASS: Broken repo config, broken gitdir, bare config, corrupt HEAD fail closed, and malformed HOME/.gitconfig is isolated.${NC}"
+
+# action:* rows ignore --exclude/--exclude-from so preview sizing and credited bytes agree,
+# while subsequent ordinary rows still apply file-level exclusions.
+echo -e "\n${BOLD}Test Case: Action Rows Ignore File-Level Exclusions So Preview And Run Agree${NC}"
+setup_mock_env
+mkdir -p "$TEST_ENV_DIR/bin_act_excl" "$MOCK_HOME/act_apt" "$MOCK_HOME/act_pac" "$MOCK_HOME/ord_after" \
+  "$MOCK_HOME/act_trash/files" "$MOCK_HOME/act_trash/info"
+cat > "$TEST_ENV_DIR/bin_act_excl/apt-get" <<'MOCK_APT_EXCL'
+#!/usr/bin/env bash
+rm -rf -- "$MOCK_ACT_APT_DIR"
+exit 0
+MOCK_APT_EXCL
+cat > "$TEST_ENV_DIR/bin_act_excl/paccache" <<'MOCK_PAC_EXCL'
+#!/usr/bin/env bash
+rm -f -- "$MOCK_ACT_PAC_DIR"/old.pkg.tar.zst
+exit 0
+MOCK_PAC_EXCL
+chmod +x "$TEST_ENV_DIR/bin_act_excl/apt-get" "$TEST_ENV_DIR/bin_act_excl/paccache"
+
+dd if=/dev/zero of="$MOCK_HOME/act_apt/old.pkg.tar.zst" bs=1024 count=8 2>/dev/null
+printf 'keep\n' > "$MOCK_HOME/act_apt/meta.txt"
+dd if=/dev/zero of="$MOCK_HOME/act_pac/old.pkg.tar.zst" bs=1024 count=8 2>/dev/null
+dd if=/dev/zero of="$MOCK_HOME/act_pac/keep.pkg.tar.zst" bs=1024 count=4 2>/dev/null
+dd if=/dev/zero of="$MOCK_HOME/ord_after/keep.pkg.tar.zst" bs=1024 count=8 2>/dev/null
+printf 'clean\n' > "$MOCK_HOME/ord_after/drop.tmp"
+dd if=/dev/zero of="$MOCK_HOME/act_trash/files/old.pkg.tar.zst" bs=1024 count=2 2>/dev/null
+printf '[Trash Info]\nPath=/tmp/old.pkg.tar.zst\nDeletionDate=2020-01-01T00:00:00\n' \
+  > "$MOCK_HOME/act_trash/info/old.pkg.tar.zst.trashinfo"
+printf '*.pkg.tar.zst\n' > "$TEST_ENV_DIR/act_excl.patterns"
+
+cat > "$TEST_ENV_DIR/act_excl.conf" <<'ACT_EXCL_CONF'
+medium|Mock Apt Action|$HOME/act_apt|Mock apt clean|0||action:apt_clean
+medium|Mock Pac Action|$HOME/act_pac|Mock paccache keep1|0||action:paccache_keep1
+safe|Mock Trash Action|$HOME/act_trash|Mock trash expire|30||action:trash_expire
+safe|Ordinary After Action|$HOME/ord_after|Ordinary sibling target|0||
+ACT_EXCL_CONF
+
+act_excl_run() {
+  local out_file="$1"
+  shift
+  local rc=0
+  MOCK_ACT_APT_DIR="$MOCK_HOME/act_apt" MOCK_ACT_PAC_DIR="$MOCK_HOME/act_pac" \
+    PATH="$TEST_ENV_DIR/bin_act_excl:$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+    "$CLEANER_SH" --config "$TEST_ENV_DIR/act_excl.conf" --risk medium "$@" \
+    < /dev/null > "$out_file" 2>"${out_file}.err" || rc=$?
+  return "$rc"
+}
+
+if ! act_excl_run "$TEST_ENV_DIR/act_excl_base.json" --dry-run --json \
+   || ! act_excl_run "$TEST_ENV_DIR/act_excl_cli.json" --dry-run --json --exclude '*.pkg.tar.zst' \
+   || ! act_excl_run "$TEST_ENV_DIR/act_excl_from.json" --dry-run --json --exclude-from "$TEST_ENV_DIR/act_excl.patterns" \
+   || ! act_excl_run "$TEST_ENV_DIR/act_excl_apt_run.json" --force --json --only-target-exact 'Mock Apt Action' --exclude '*.pkg.tar.zst' \
+   || ! act_excl_run "$TEST_ENV_DIR/act_excl_pac_run.json" --force --json --only-target-exact 'Mock Pac Action' --exclude-from "$TEST_ENV_DIR/act_excl.patterns" \
+   || ! act_excl_run "$TEST_ENV_DIR/act_excl_trash_run.json" --force --json --only-target-exact 'Mock Trash Action' --exclude '*.pkg.tar.zst' \
+   || ! python3 - "$TEST_ENV_DIR/act_excl_base.json" "$TEST_ENV_DIR/act_excl_cli.json" \
+        "$TEST_ENV_DIR/act_excl_from.json" "$TEST_ENV_DIR/act_excl_apt_run.json" \
+        "$TEST_ENV_DIR/act_excl_pac_run.json" "$TEST_ENV_DIR/act_excl_trash_run.json" <<'PY'
+import json, sys
+base = {t["name"]: t for t in json.load(open(sys.argv[1]))["targets"]}
+cli = {t["name"]: t for t in json.load(open(sys.argv[2]))["targets"]}
+frm = {t["name"]: t for t in json.load(open(sys.argv[3]))["targets"]}
+apt_run = json.load(open(sys.argv[4]))
+pac_run = json.load(open(sys.argv[5]))
+trash_run = json.load(open(sys.argv[6]))
+
+for name in ("Mock Apt Action", "Mock Pac Action", "Mock Trash Action"):
+    assert base[name]["status"] == "found", base[name]
+    assert cli[name]["bytes"] == base[name]["bytes"] and cli[name]["bytes"] >= 2048, (name, cli[name], base[name])
+    assert frm[name]["bytes"] == base[name]["bytes"], (name, frm[name], base[name])
+
+# Full-dir mock action credits the exact dry-run --json bytes under the same --exclude.
+assert apt_run["permanent_bytes"] == cli["Mock Apt Action"]["bytes"], (apt_run, cli["Mock Apt Action"])
+# Partial-prune mock paccache credits the exact 8192-byte pruned file instead of 0.
+assert pac_run["permanent_bytes"] == 8192, pac_run
+# Built-in action:trash_expire credits the exact dry-run --json bytes under --exclude.
+assert trash_run["permanent_bytes"] == cli["Mock Trash Action"]["bytes"], (trash_run, cli["Mock Trash Action"])
+# Ordinary target right after action:* rows still applies --exclude and --exclude-from.
+assert cli["Ordinary After Action"]["bytes"] == 6, cli["Ordinary After Action"]
+assert frm["Ordinary After Action"]["bytes"] == 6, frm["Ordinary After Action"]
+assert cli["Ordinary After Action"]["bytes"] < base["Ordinary After Action"]["bytes"]
+PY
+then
+  echo -e "${RED}FAIL: action:* rows did not ignore --exclude/--exclude-from consistently between preview and run.${NC}"
+  head -n 40 "$TEST_ENV_DIR"/act_excl_*.json "$TEST_ENV_DIR"/act_excl_*.json.err
+  exit 1
+fi
+echo -e "${GREEN}PASS: action:* rows ignore --exclude/--exclude-from so dry-run sizing and credited bytes agree while ordinary rows still exclude.${NC}"
+
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0
