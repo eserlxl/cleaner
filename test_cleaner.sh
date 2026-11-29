@@ -16843,7 +16843,16 @@ if [[ "$EUID" -ne 0 ]] && command -v timeout >/dev/null 2>&1; then
 Path=/tmp/locked_dir
 DeletionDate=${te_guard_old_date}
 EOF
-  chmod 555 "$te_to_trash/files/locked_dir"
+  # Force the trash removal to fail; a read-only directory no longer does (it is unlocked first).
+  cat > "$TEST_ENV_DIR/bin/rm" <<'TRASH_TO_RM'
+#!/usr/bin/env bash
+for arg; do
+  [[ "$arg" == */TrashAfterTimeout/files/locked_dir ]] && exit 1
+done
+real_rm=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v rm)
+exec "$real_rm" "$@"
+TRASH_TO_RM
+  chmod +x "$TEST_ENV_DIR/bin/rm"
   cat > "$TEST_ENV_DIR/bin/uv" <<'SLOW_UV'
 #!/usr/bin/env bash
 sleep 3
@@ -16858,7 +16867,7 @@ EOF
   PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
     --config "$TEST_ENV_DIR/trash_after_timeout.conf" --risk medium --action-timeout 1 --clean --force \
     < /dev/null > "$TEST_ENV_DIR/trash_after_timeout.log" 2>&1 || te_to_ec=$?
-  chmod 755 "$te_to_trash/files/locked_dir"
+  rm -f "$TEST_ENV_DIR/bin/rm"
   if [[ "$te_to_ec" -ne 1 ]] \
      || ! grep -qF "Action 'action:uv_cache_prune' for 'Slow UV' timed out after 1 seconds." "$TEST_ENV_DIR/trash_after_timeout.log" \
      || ! grep -qF "Action 'action:trash_expire' for 'System Trash' failed." "$TEST_ENV_DIR/trash_after_timeout.log" \
@@ -31261,12 +31270,12 @@ try:
         "LINUX_CLEANER_QUIET=0\n"
         "LINUX_CLEANER_DEBUG=false\n"
         "LINUX_CLEANER_NOTIFY=FALSE\n"
-        "LINUX_CLEANER_FAIL_FAST=no\n"
+        "LINUX_CLEANER_FAIL_FAST=yes\n"
         "LINUX_CLEANER_SKIP_ACTIONS=NO\n"
         "LINUX_CLEANER_NO_SUDO=1\n"
         "LINUX_CLEANER_SKIP_IF_LOCKED=true\n"
         "LINUX_CLEANER_JSON=TRUE\n"
-        "LINUX_CLEANER_RETRY_FAILED=yes\n"
+        "LINUX_CLEANER_RETRY_FAILED=no\n"
         "LINUX_CLEANER_TRASH=on\n"
         "LINUX_CLEANER_TRASH = \"  YES  \"\n"
         "LINUX_CLEANER_FORCE=''\n"
@@ -31322,6 +31331,7 @@ try:
         assert r_tr.returncode == 1, (r_tr.returncode, r_tr.stdout, r_tr.stderr)
         d_tr = json.loads(r_tr.stdout)
         assert d_tr["daily_timer_plan"]["problems"] == [
+            "retry-failed has no failed targets",
             "unknown key LINUX_CLEANER_INVAL_KEY",
             "invalid boolean LINUX_CLEANER_SKIP_IF_LOCKED",
         ], d_tr["daily_timer_plan"]
@@ -34659,26 +34669,41 @@ if [[ "$ro_r_retry_ok" != true ]] \
 fi
 echo -e "${GREEN}PASS: restore_quarantine unlocks and removes a 0555 partial copy so --backup-conflicts rollback and retry succeed.${NC}"
 
-# 3. Pre-move cross-filesystem guard: an unprivileged whole-target cross-fs move of a
-# source holding a non-empty unwritable directory must be refused before mv runs (leaving
-# the source untouched and reporting the target), while an empty 0555 dir / external link
-# on cross-fs and a non-empty 0555 dir on the same fs still quarantine cleanly.
+# 3. Pre-move cross-filesystem guard: an unprivileged whole-target cross-fs or cross-mount
+# (bind mount: same %d, different %m) move of a source holding a non-empty unwritable
+# directory, or an unreadable writable (0300) directory (find_rc != 0 fail-closed), must
+# be refused before mv runs (leaving the source untouched and reporting the target), while
+# an empty 0555 dir / external link on cross-fs and a non-empty 0555 dir on the same fs
+# still quarantine cleanly.
 echo -e "\n${BOLD}Test Case: Cross-Filesystem Quarantine Refuses Non-Empty Read-Only Directory${NC}"
 setup_mock_env
 xro_nonempty="$OUTSIDE_DIR/xro_nonempty"
+xro_bind="$OUTSIDE_DIR/xro_bind"
+xro_unreadable="$OUTSIDE_DIR/xro_unreadable"
 xro_empty="$OUTSIDE_DIR/xro_empty"
 xro_samefs="$MOCK_HOME/.cache/xro_samefs"
 xro_ext="$OUTSIDE_DIR/xro_ext_ro"
-mkdir -p "$xro_nonempty/ro_sub" "$xro_empty/ro_empty_sub" "$xro_samefs/ro_sub" "$xro_ext"
+mkdir -p "$xro_nonempty/ro_sub" "$xro_bind/ro_sub" "$xro_unreadable/unreadable_sub" "$xro_empty/ro_empty_sub" "$xro_samefs/ro_sub" "$xro_ext"
 printf 'writable-untouched\n' > "$xro_nonempty/writable.txt"
 printf 'ro-untouched\n' > "$xro_nonempty/ro_sub/keep.txt"
+printf 'bind-writable-untouched\n' > "$xro_bind/writable.txt"
+printf 'bind-ro-untouched\n' > "$xro_bind/ro_sub/keep.txt"
+printf 'unreadable-writable-untouched\n' > "$xro_unreadable/writable.txt"
+printf 'hidden-entry\n' > "$xro_unreadable/unreadable_sub/hidden.txt"
 printf 'empty-ok\n' > "$xro_empty/ok.txt"
 printf 'ext-ro\n' > "$xro_ext/ext.txt"
 ln -s "$xro_ext" "$xro_empty/ext_link"
 printf 'samefs-ro\n' > "$xro_samefs/ro_sub/keep.txt"
-chmod 0555 "$xro_nonempty/ro_sub" "$xro_empty/ro_empty_sub" "$xro_samefs/ro_sub" "$xro_ext"
+chmod 0555 "$xro_nonempty/ro_sub" "$xro_bind/ro_sub" "$xro_empty/ro_empty_sub" "$xro_samefs/ro_sub" "$xro_ext"
+chmod 0300 "$xro_unreadable/unreadable_sub"
 cat > "$TEST_ENV_DIR/xro_nonempty.conf" <<EOF
 safe|XFS ReadOnly|$xro_nonempty|Cross-fs target holding non-empty 0555 dir|0||
+EOF
+cat > "$TEST_ENV_DIR/xro_bind.conf" <<EOF
+safe|Bind ReadOnly|$xro_bind|Same-device different-mount target holding non-empty 0555 dir|0||
+EOF
+cat > "$TEST_ENV_DIR/xro_unreadable.conf" <<EOF
+safe|XFS Unreadable|$xro_unreadable|Cross-fs target holding unreadable writable 0300 dir|0||
 EOF
 cat > "$TEST_ENV_DIR/xro_empty.conf" <<EOF
 safe|XFS EmptyRO|$xro_empty|Cross-fs target holding empty 0555 dir and symlink|0||
@@ -34691,8 +34716,12 @@ cat > "$TEST_ENV_DIR/bin/stat" <<'XRO_STAT'
 real_stat=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v stat)
 if [[ "${1:-}" == "-c" && ( "${2:-}" == "%d" || "${2:-}" == "%d %m" ) ]]; then
   case "${3:-}" in
-    *xro_nonempty*|*xro_empty*)
+    *xro_nonempty*|*xro_unreadable*|*xro_empty*)
       if [[ "${2:-}" == "%d %m" ]]; then echo "999991 /mnt/xro"; else echo 999991; fi
+      exit 0
+      ;;
+    *xro_bind*)
+      if [[ "${2:-}" == "%d %m" ]]; then echo "999992 /mnt/xro_bind"; else echo 999992; fi
       exit 0
       ;;
     */.cache/linux-cleaner/quarantine*)
@@ -34741,9 +34770,48 @@ if [[ "$xro_ok" != true ]] \
    || ! grep -qx 'ro-untouched' "$xro_nonempty/ro_sub/keep.txt" \
    || [[ -n "$(find "$xro_qbase" -mindepth 2 -print -quit 2>/dev/null)" ]]; then
   rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df" "$TEST_ENV_DIR/bin/mv"
-  chmod -R u+rwx "$xro_nonempty" "$xro_empty" "$xro_samefs" "$xro_ext" "$xro_qbase" 2>/dev/null || true
+  chmod -R u+rwx "$xro_nonempty" "$xro_bind" "$xro_unreadable" "$xro_empty" "$xro_samefs" "$xro_ext" "$xro_qbase" 2>/dev/null || true
   echo -e "${RED}FAIL: cross-fs quarantine did not refuse non-empty 0555 dir before mv or modified source.${NC}"
   cat "$TEST_ENV_DIR/xro_nonempty.log" "$xro_mv_log" 2>/dev/null || true
+  exit 1
+fi
+
+# Same device (%d), different mount point (%m) (bind mount): must also refuse before mv.
+xro_bind_ok=true
+run_test_case "Cross-Mount Same-Device Read-Only Dir Refused" 1 "xro_bind.log" \
+  --config "$TEST_ENV_DIR/xro_bind.conf" --clean --trash --force || xro_bind_ok=false
+if [[ "$xro_bind_ok" != true ]] \
+   || ! grep -qF "non-empty read-only directory in a cross-filesystem move" "$TEST_ENV_DIR/xro_bind.log" \
+   || ! grep -q '^Result: cleaned=0 skipped=0 failed=1 ' "$TEST_ENV_DIR/xro_bind.log" \
+   || ! grep -qx 'Failed targets: Bind ReadOnly' "$TEST_ENV_DIR/xro_bind.log" \
+   || grep -qF 'xro_bind' "$xro_mv_log" \
+   || ! grep -qx 'bind-writable-untouched' "$xro_bind/writable.txt" \
+   || ! grep -qx 'bind-ro-untouched' "$xro_bind/ro_sub/keep.txt" \
+   || [[ -n "$(find "$xro_qbase" -mindepth 2 -print -quit 2>/dev/null)" ]]; then
+  rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df" "$TEST_ENV_DIR/bin/mv"
+  chmod -R u+rwx "$xro_nonempty" "$xro_bind" "$xro_unreadable" "$xro_empty" "$xro_samefs" "$xro_ext" "$xro_qbase" 2>/dev/null || true
+  echo -e "${RED}FAIL: cross-mount same-device (bind mount) quarantine did not refuse non-empty 0555 dir before mv.${NC}"
+  cat "$TEST_ENV_DIR/xro_bind.log" "$xro_mv_log" 2>/dev/null || true
+  exit 1
+fi
+
+# Cross-fs target with writable file and unreadable writable (0300) subdir: find exits non-zero
+# without a hit, so _cross_fs_has_unwritable_dir must fail closed before mv runs.
+xro_unreadable_ok=true
+run_test_case "Cross-FS Unreadable Writable Dir Refused" 1 "xro_unreadable.log" \
+  --config "$TEST_ENV_DIR/xro_unreadable.conf" --clean --trash --force || xro_unreadable_ok=false
+if [[ "$xro_unreadable_ok" != true ]] \
+   || ! grep -qF "non-empty read-only directory in a cross-filesystem move" "$TEST_ENV_DIR/xro_unreadable.log" \
+   || ! grep -q '^Result: cleaned=0 skipped=0 failed=1 ' "$TEST_ENV_DIR/xro_unreadable.log" \
+   || ! grep -qx 'Failed targets: XFS Unreadable' "$TEST_ENV_DIR/xro_unreadable.log" \
+   || grep -qF 'xro_unreadable' "$xro_mv_log" \
+   || ! grep -qx 'unreadable-writable-untouched' "$xro_unreadable/writable.txt" \
+   || [[ ! -d "$xro_unreadable/unreadable_sub" ]] \
+   || [[ -n "$(find "$xro_qbase" -mindepth 2 -print -quit 2>/dev/null)" ]]; then
+  rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df" "$TEST_ENV_DIR/bin/mv"
+  chmod -R u+rwx "$xro_nonempty" "$xro_bind" "$xro_unreadable" "$xro_empty" "$xro_samefs" "$xro_ext" "$xro_qbase" 2>/dev/null || true
+  echo -e "${RED}FAIL: cross-fs quarantine did not fail closed on unreadable writable (0300) dir before mv.${NC}"
+  cat "$TEST_ENV_DIR/xro_unreadable.log" "$xro_mv_log" 2>/dev/null || true
   exit 1
 fi
 
@@ -34756,7 +34824,7 @@ if [[ "$xro_empty_ok" != true ]] \
    || ! grep -q '^Result: cleaned=1 skipped=0 failed=0 ' "$TEST_ENV_DIR/xro_empty.log" \
    || [[ "$(stat -c '%a' "$xro_ext")" != "555" ]]; then
   rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df" "$TEST_ENV_DIR/bin/mv"
-  chmod -R u+rwx "$xro_nonempty" "$xro_empty" "$xro_samefs" "$xro_ext" "$xro_qbase" 2>/dev/null || true
+  chmod -R u+rwx "$xro_nonempty" "$xro_bind" "$xro_unreadable" "$xro_empty" "$xro_samefs" "$xro_ext" "$xro_qbase" 2>/dev/null || true
   echo -e "${RED}FAIL: cross-fs quarantine wrongly refused empty 0555 dir or followed symlink.${NC}"
   cat "$TEST_ENV_DIR/xro_empty.log" 2>/dev/null || true
   exit 1
@@ -34767,7 +34835,7 @@ rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df" "$TEST_ENV_DIR/bin/mv"
 xro_same_ok=true
 run_test_case "Same-FS Non-Empty 0555 Dir Allowed" 0 "xro_samefs.log" \
   --config "$TEST_ENV_DIR/xro_samefs.conf" --clean --trash --force || xro_same_ok=false
-chmod -R u+rwx "$xro_nonempty" "$xro_samefs" "$xro_ext" "$xro_qbase" 2>/dev/null || true
+chmod -R u+rwx "$xro_nonempty" "$xro_bind" "$xro_unreadable" "$xro_samefs" "$xro_ext" "$xro_qbase" 2>/dev/null || true
 if [[ "$xro_same_ok" != true ]] \
    || [[ -e "$xro_samefs" ]] \
    || ! grep -q '^Result: cleaned=1 skipped=0 failed=0 ' "$TEST_ENV_DIR/xro_samefs.log"; then
@@ -34775,7 +34843,394 @@ if [[ "$xro_same_ok" != true ]] \
   cat "$TEST_ENV_DIR/xro_samefs.log" 2>/dev/null || true
   exit 1
 fi
-echo -e "${GREEN}PASS: cross-filesystem quarantine refuses non-empty unwritable dirs before mv while allowing empty 0555 dirs, symlinks, and same-fs moves.${NC}"
+echo -e "${GREEN}PASS: cross-filesystem and bind-mount quarantine refuse non-empty unwritable and unreadable (0300) dirs before mv while allowing empty 0555 dirs, symlinks, and same-fs moves.${NC}"
+
+# 4. Unprivileged whole-target permanent deletion (delete_path_full, including an idle
+# filter:cxx_build tree) unlocks user-owned 0555 subdirectories without following
+# symlinks or running _unlock_user_dirs on the sudo path. Aged/excluded file-by-file
+# cleanup deliberately leaves read-only subtrees alone (see the best-effort prune test).
+echo -e "\n${BOLD}Test Case: Permanent Deletion Unlocks User-Owned 0555 Directories${NC}"
+setup_mock_env
+perm_ro_full="$MOCK_HOME/.cache/perm_ro_full"
+perm_ro_cxx="$MOCK_HOME/proj_cxx/build"
+perm_ro_ext="$OUTSIDE_DIR/perm_ro_ext"
+perm_ro_sudo="$OUTSIDE_DIR/perm_ro_sudo"
+mkdir -p "$perm_ro_full/ro_sub/deep" \
+  "$perm_ro_cxx/ro_sub" \
+  "$perm_ro_ext" "$perm_ro_sudo"
+
+printf 'writable\n' > "$perm_ro_full/writable.txt"
+printf 'ro-deep\n' > "$perm_ro_full/ro_sub/deep/keep.txt"
+ln -s "$perm_ro_ext" "$perm_ro_full/ext_link"
+printf 'ext\n' > "$perm_ro_ext/ext.txt"
+
+printf 'CMAKE_PROJECT_NAME:STATIC=demo\n' > "$perm_ro_cxx/CMakeCache.txt"
+printf 'obj\n' > "$perm_ro_cxx/ro_sub/demo.o"
+touch -d "10 days ago" "$perm_ro_cxx/CMakeCache.txt" "$perm_ro_cxx/ro_sub/demo.o" "$perm_ro_cxx/ro_sub" "$perm_ro_cxx"
+
+printf 'sudo-item\n' > "$perm_ro_sudo/item.txt"
+
+chmod 0555 "$perm_ro_full/ro_sub/deep" "$perm_ro_full/ro_sub" \
+  "$perm_ro_cxx/ro_sub" \
+  "$perm_ro_ext" "$perm_ro_sudo"
+
+cat > "$TEST_ENV_DIR/perm_ro.conf" <<EOF
+safe|Perm RO Full|$perm_ro_full|Full delete with 0555 subdir|0||
+safe|Perm RO Cxx|$perm_ro_cxx|Idle C++ build with 0555 subdir|5||filter:cxx_build
+EOF
+cat > "$TEST_ENV_DIR/perm_ro_sudo.conf" <<EOF
+safe|Perm RO Sudo|$perm_ro_sudo|Privileged delete must not run _unlock_user_dirs|0||
+EOF
+
+perm_ro_ok=true
+run_test_case "Permanent Deletion Unlocks 0555 Targets" 0 "perm_ro.log" \
+  --config "$TEST_ENV_DIR/perm_ro.conf" --clean --force || perm_ro_ok=false
+if [[ "$perm_ro_ok" != true ]] \
+   || ! grep -q '^Result: cleaned=2 skipped=0 failed=0 ' "$TEST_ENV_DIR/perm_ro.log" \
+   || [[ -e "$perm_ro_full" ]] \
+   || [[ -e "$perm_ro_cxx" ]] \
+   || [[ "$(stat -c '%a' "$perm_ro_ext")" != "555" ]]; then
+  chmod -R u+rwx "$perm_ro_full" "$perm_ro_cxx" "$perm_ro_ext" "$perm_ro_sudo" 2>/dev/null || true
+  echo -e "${RED}FAIL: whole-target permanent deletion failed on a 0555 dir or followed a symlink.${NC}"
+  cat "$TEST_ENV_DIR/perm_ro.log" 2>/dev/null || true
+  exit 1
+fi
+
+# Sudo delete_path_full must never call _unlock_user_dirs (chmod).
+perm_chmod_log="$TEST_ENV_DIR/perm_sudo_chmod.log"
+: > "$perm_chmod_log"
+cat > "$TEST_ENV_DIR/bin/chmod" <<PERM_CHMOD
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$perm_chmod_log"
+exec /usr/bin/chmod "\$@"
+PERM_CHMOD
+chmod +x "$TEST_ENV_DIR/bin/chmod"
+cat > "$TEST_ENV_DIR/perm_sudo_before.sh" <<PERM_SUDO_BEFORE
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "rm" ]]; then
+  /usr/bin/chmod u+rwx -- "$perm_ro_sudo" 2>/dev/null || true
+fi
+PERM_SUDO_BEFORE
+chmod +x "$TEST_ENV_DIR/perm_sudo_before.sh"
+perm_sudo_ok=true
+MOCK_SUDO_BEFORE="$TEST_ENV_DIR/perm_sudo_before.sh" run_test_case "Sudo delete_path_full Skips _unlock_user_dirs" 0 "perm_ro_sudo.log" \
+  --config "$TEST_ENV_DIR/perm_ro_sudo.conf" --clean --force || perm_sudo_ok=false
+rm -f "$TEST_ENV_DIR/bin/chmod" "$TEST_ENV_DIR/perm_sudo_before.sh"
+chmod -R u+rwx "$perm_ro_ext" "$perm_ro_sudo" 2>/dev/null || true
+if [[ "$perm_sudo_ok" != true ]] \
+   || [[ -e "$perm_ro_sudo" ]] \
+   || ! grep -q '^Result: cleaned=1 skipped=0 failed=0 ' "$TEST_ENV_DIR/perm_ro_sudo.log" \
+   || ! grep -qF "with sudo" "$TEST_ENV_DIR/perm_ro_sudo.log" \
+   || grep -qF "perm_ro_sudo" "$perm_chmod_log"; then
+  echo -e "${RED}FAIL: sudo delete_path_full failed or called chmod via _unlock_user_dirs.${NC}"
+  cat "$TEST_ENV_DIR/perm_ro_sudo.log" "$perm_chmod_log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: whole-target permanent deletion (plain and idle filter:cxx_build) unlocks user-owned 0555 dirs without following symlinks, and the sudo path never runs chmod.${NC}"
+
+# 5. action:trash_expire (trash_expire_run) unlocks user-owned 0555 subdirectories in
+# expired Trash payloads before rm -rf without following symlinks or touching non-expired entries.
+echo -e "\n${BOLD}Test Case: action:trash_expire Unlocks User-Owned 0555 Directories In Expired Payloads${NC}"
+setup_mock_env
+te_ro_trash="$MOCK_HOME/.local/share/TrashRO"
+te_ro_ext="$OUTSIDE_DIR/trash_ro_ext"
+mkdir -p "$te_ro_trash/files/expired_ro/ro_sub/deep" "$te_ro_trash/files/fresh_ro/ro_sub" "$te_ro_trash/info" "$te_ro_ext"
+printf 'expired-deep\n' > "$te_ro_trash/files/expired_ro/ro_sub/deep/item.txt"
+ln -s "$te_ro_ext" "$te_ro_trash/files/expired_ro/ext_link"
+printf 'ext-keep\n' > "$te_ro_ext/keep.txt"
+printf 'fresh-stay\n' > "$te_ro_trash/files/fresh_ro/ro_sub/stay.txt"
+chmod 0555 "$te_ro_trash/files/expired_ro/ro_sub/deep" "$te_ro_trash/files/expired_ro/ro_sub" \
+  "$te_ro_trash/files/fresh_ro/ro_sub" "$te_ro_ext"
+
+te_ro_old_date=$(date -d "40 days ago" +%Y-%m-%dT%H:%M:%S)
+te_ro_new_date=$(date -d "2 days ago" +%Y-%m-%dT%H:%M:%S)
+cat > "$te_ro_trash/info/expired_ro.trashinfo" <<EOF
+[Trash Info]
+Path=/tmp/expired_ro
+DeletionDate=${te_ro_old_date}
+EOF
+cat > "$te_ro_trash/info/fresh_ro.trashinfo" <<EOF
+[Trash Info]
+Path=/tmp/fresh_ro
+DeletionDate=${te_ro_new_date}
+EOF
+cat > "$TEST_ENV_DIR/trash_ro.conf" <<EOF
+medium|Trash RO|$te_ro_trash|Expired Trash holding 0555 subdir|30||action:trash_expire
+EOF
+
+te_ro_ok=true
+run_test_case "action:trash_expire Removes Expired 0555 Payload" 0 "trash_ro.log" \
+  --config "$TEST_ENV_DIR/trash_ro.conf" --risk medium --clean --force || te_ro_ok=false
+te_ro_fresh_mode=$(stat -c '%a' "$te_ro_trash/files/fresh_ro/ro_sub" 2>/dev/null || echo "")
+te_ro_ext_mode=$(stat -c '%a' "$te_ro_ext" 2>/dev/null || echo "")
+chmod -R u+rwx "$te_ro_trash" "$te_ro_ext" 2>/dev/null || true
+if [[ "$te_ro_ok" != true ]] \
+   || ! grep -q '^Result: cleaned=1 skipped=0 failed=0 ' "$TEST_ENV_DIR/trash_ro.log" \
+   || [[ -e "$te_ro_trash/files/expired_ro" || -e "$te_ro_trash/info/expired_ro.trashinfo" ]] \
+   || [[ ! -f "$te_ro_trash/files/fresh_ro/ro_sub/stay.txt" || ! -f "$te_ro_trash/info/fresh_ro.trashinfo" ]] \
+   || [[ "$te_ro_fresh_mode" != "555" || "$te_ro_ext_mode" != "555" ]]; then
+  echo -e "${RED}FAIL: action:trash_expire failed on expired 0555 payload, kept .trashinfo, followed symlink, or unlocked fresh entry.${NC}"
+  cat "$TEST_ENV_DIR/trash_ro.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: action:trash_expire unlocks and removes expired 0555 payloads along with .trashinfo without following symlinks or touching non-expired entries.${NC}"
+
+# _has_ancestor_git_marker stops at stat -c %d device boundaries unless GIT_DISCOVERY_ACROSS_FILESYSTEM
+# is truthy, so targets on a separate mount under a dotfiles-repo HOME clean normally while a
+# same-device broken .git (or cross-device walk with GIT_DISCOVERY_ACROSS_FILESYSTEM=1) still fails closed.
+echo -e "\n${BOLD}Test Case: Git Ancestor Marker Honors Filesystem Boundaries And GIT_DISCOVERY_ACROSS_FILESYSTEM${NC}"
+setup_mock_env
+(
+  export HOME="$MOCK_HOME" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+  git init -q "$MOCK_HOME"
+)
+mkdir -p "$MOCK_HOME/mnt_cache/target"
+printf 'cache\n' > "$MOCK_HOME/mnt_cache/target/item.tmp"
+cat > "$TEST_ENV_DIR/git_fs_boundary.conf" <<'GIT_FS_CONF'
+safe|Mount Cache|$HOME/mnt_cache/target|Separate mount under dotfiles HOME|0||
+GIT_FS_CONF
+real_git_fs_bin=$(command -v git)
+cat > "$TEST_ENV_DIR/bin/stat" <<'GIT_FS_STAT'
+#!/usr/bin/env bash
+real_stat=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v stat)
+if [[ "${1:-}" == "-c" && "${2:-}" == "%d" ]]; then
+  case "${3:-}" in
+    */mnt_cache|*/mnt_cache/*) echo 999901; exit 0 ;;
+    *) echo 999900; exit 0 ;;
+  esac
+fi
+exec "$real_stat" "$@"
+GIT_FS_STAT
+chmod +x "$TEST_ENV_DIR/bin/stat"
+cat > "$TEST_ENV_DIR/bin/git" <<EOF
+#!/usr/bin/env bash
+across=true
+case "\${GIT_DISCOVERY_ACROSS_FILESYSTEM:-}" in
+  ""|[fF][aA][lL][sS][eE]|[nN][oO]|[oO][fF][fF]) across=false ;;
+esac
+if [[ "\${GIT_DISCOVERY_ACROSS_FILESYSTEM:-}" =~ ^[+-]?0+([xX]0+)?[kKmMgG]?\$ ]]; then
+  across=false
+fi
+if [[ "\$across" == false ]]; then
+  for arg in "\$@"; do
+    case "\$arg" in
+      *"$MOCK_HOME/mnt_cache"|*"$MOCK_HOME/mnt_cache/"*)
+        printf 'fatal: not a git repository (or any parent up to mount point %s)\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n' "$MOCK_HOME/mnt_cache" >&2
+        exit 128
+        ;;
+    esac
+  done
+fi
+exec "$real_git_fs_bin" "\$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin/git"
+export GIT_CEILING_DIRECTORIES="$TEST_ENV_DIR"
+
+# 1. Separate device under a dotfiles-repo HOME cleans normally when GIT_DISCOVERY_ACROSS_FILESYSTEM is unset or falsy.
+fs_cross_rc=0
+env -u GIT_DISCOVERY_ACROSS_FILESYSTEM \
+  PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/git_fs_boundary.conf" --force \
+  < /dev/null > "$TEST_ENV_DIR/git_fs_cross.log" 2>&1 || fs_cross_rc=$?
+if [[ "$fs_cross_rc" -ne 0 ]] \
+   || grep -qF "git-tracked check failed" "$TEST_ENV_DIR/git_fs_cross.log" \
+   || [[ -e "$MOCK_HOME/mnt_cache/target" ]]; then
+  rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/git"
+  unset GIT_CEILING_DIRECTORIES
+  echo -e "${RED}FAIL: separate-mount target under dotfiles HOME was falsely refused (rc=$fs_cross_rc).${NC}"
+  cat "$TEST_ENV_DIR/git_fs_cross.log"
+  exit 1
+fi
+
+mkdir -p "$MOCK_HOME/mnt_cache/target"
+printf 'cache\n' > "$MOCK_HOME/mnt_cache/target/item.tmp"
+fs_false_rc=0
+GIT_DISCOVERY_ACROSS_FILESYSTEM=false \
+  PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/git_fs_boundary.conf" --force \
+  < /dev/null > "$TEST_ENV_DIR/git_fs_false.log" 2>&1 || fs_false_rc=$?
+if [[ "$fs_false_rc" -ne 0 ]] \
+   || grep -qF "git-tracked check failed" "$TEST_ENV_DIR/git_fs_false.log" \
+   || [[ -e "$MOCK_HOME/mnt_cache/target" ]]; then
+  rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/git"
+  unset GIT_CEILING_DIRECTORIES
+  echo -e "${RED}FAIL: separate-mount target was refused when GIT_DISCOVERY_ACROSS_FILESYSTEM=false (rc=$fs_false_rc).${NC}"
+  cat "$TEST_ENV_DIR/git_fs_false.log"
+  exit 1
+fi
+
+# 2. Same layout with broken .git on the same device still fails closed.
+rm -rf "$MOCK_HOME/.git"
+mkdir -p "$MOCK_HOME/.git" "$MOCK_HOME/same_dev/target" "$MOCK_HOME/mnt_cache/target"
+printf 'keep\n' > "$MOCK_HOME/same_dev/target/item.tmp"
+printf 'cross\n' > "$MOCK_HOME/mnt_cache/target/item.tmp"
+cat > "$TEST_ENV_DIR/git_fs_same.conf" <<'GIT_FS_SAME_CONF'
+safe|Same Dev Target|$HOME/same_dev/target|Same-device target under broken .git|0||
+GIT_FS_SAME_CONF
+fs_same_rc=0
+env -u GIT_DISCOVERY_ACROSS_FILESYSTEM \
+  PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/git_fs_same.conf" --force \
+  < /dev/null > "$TEST_ENV_DIR/git_fs_same.log" 2>&1 || fs_same_rc=$?
+if [[ "$fs_same_rc" -ne 0 ]] \
+   || ! grep -qF "[SKIP] Same Dev Target: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_fs_same.log" \
+   || [[ ! -f "$MOCK_HOME/same_dev/target/item.tmp" ]]; then
+  rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/git"
+  unset GIT_CEILING_DIRECTORIES
+  echo -e "${RED}FAIL: same-device target under broken .git did not fail closed (rc=$fs_same_rc).${NC}"
+  cat "$TEST_ENV_DIR/git_fs_same.log"
+  exit 1
+fi
+
+# 3. With GIT_DISCOVERY_ACROSS_FILESYSTEM=1, the ancestor walk crosses the device boundary like git and fails closed on broken .git.
+fs_across_rc=0
+GIT_DISCOVERY_ACROSS_FILESYSTEM=1 \
+  PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/git_fs_boundary.conf" --force \
+  < /dev/null > "$TEST_ENV_DIR/git_fs_across.log" 2>&1 || fs_across_rc=$?
+rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/git"
+unset GIT_CEILING_DIRECTORIES
+if [[ "$fs_across_rc" -ne 0 ]] \
+   || ! grep -qF "[SKIP] Mount Cache: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_fs_across.log" \
+   || [[ ! -f "$MOCK_HOME/mnt_cache/target/item.tmp" ]]; then
+  echo -e "${RED}FAIL: GIT_DISCOVERY_ACROSS_FILESYSTEM=1 did not cross device boundary to fail closed on broken .git (rc=$fs_across_rc).${NC}"
+  cat "$TEST_ENV_DIR/git_fs_across.log"
+  exit 1
+fi
+echo -e "${GREEN}PASS: git ancestor marker walk stops at filesystem boundaries unless GIT_DISCOVERY_ACROSS_FILESYSTEM is truthy and still fails closed on same-device broken .git.${NC}"
+
+# --doctor catches truthy LINUX_CLEANER_RETRY_FAILED in timer env and monitor.env when last-report.txt has no failed targets.
+echo -e "\n${BOLD}Test Case: Doctor Flags Truthy LINUX_CLEANER_RETRY_FAILED Without Failed Targets${NC}"
+if ! python3 - "$CLEANER_SH" <<'DOCTOR_RETRY_FAILED_PY'; then
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+cleaner = sys.argv[1]
+root = pathlib.Path(tempfile.mkdtemp(prefix="test_doc_retry_failed_"))
+try:
+    home = root / "home"
+    cfg_dir = home / ".config/linux-cleaner"
+    state_dir = root / "state/linux-cleaner"
+    bin_dir = root / "bin"
+    cfg_dir.mkdir(parents=True)
+    state_dir.mkdir(parents=True)
+    bin_dir.mkdir()
+
+    cfg = root / "cleaner.conf"
+    cfg.write_text(f"safe|Dummy|{home}/dummy|Dummy target|0||\n", encoding="utf-8")
+
+    for tool in ("pgrep", "flock", "git", "notify-send"):
+        tb = bin_dir / tool
+        tb.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        tb.chmod(0o755)
+    tb_timeout = bin_dir / "timeout"
+    tb_timeout.write_text("#!/usr/bin/env bash\nshift\nexec \"$@\"\n", encoding="utf-8")
+    tb_timeout.chmod(0o755)
+
+    sc = bin_dir / "systemctl"
+    sc.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "${1:-}" == "--user" && "${2:-}" == "is-enabled" ]]; then\n'
+        '  case "${3:-}" in\n'
+        "    linux-cleaner-clean.timer) echo enabled; exit 0 ;;\n"
+        "    *) echo disabled; exit 1 ;;\n"
+        "  esac\n"
+        "fi\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    sc.chmod(0o755)
+
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("LINUX_CLEANER_", "XDG_", "JOURNAL_STREAM"))
+    }
+    base_env.update({
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_STATE_HOME": str(root / "state"),
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "NO_COLOR": "1",
+    })
+
+    def run_doc(*args):
+        return subprocess.run(
+            ["bash", cleaner, "--config", str(cfg), "--doctor", *args],
+            env=base_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+    env_file = cfg_dir / "env"
+    mon_file = cfg_dir / "monitor.env"
+    report_file = state_dir / "last-report.txt"
+
+    # 1. Missing last-report.txt with truthy LINUX_CLEANER_RETRY_FAILED fails --strict in both env and monitor.env.
+    env_file.write_text("LINUX_CLEANER_RETRY_FAILED=1\n", encoding="utf-8")
+    mon_file.write_text("LINUX_CLEANER_RETRY_FAILED=YES\n", encoding="utf-8")
+    r_txt = run_doc()
+    assert r_txt.returncode == 0, (r_txt.returncode, r_txt.stdout, r_txt.stderr)
+    assert "WARN: daily timer plan:" in r_txt.stdout and "; retry-failed has no failed targets" in r_txt.stdout, r_txt.stdout
+    assert "WARN: monitor env:" in r_txt.stdout and "(retry-failed has no failed targets)" in r_txt.stdout, r_txt.stdout
+
+    r_miss = run_doc("--strict", "--json")
+    assert r_miss.returncode == 1, (r_miss.returncode, r_miss.stdout, r_miss.stderr)
+    d_miss = json.loads(r_miss.stdout)
+    assert d_miss["ready"] is False and d_miss["exit_code"] == 1, d_miss
+    assert d_miss["daily_timer_plan"]["status"] == "warn", d_miss["daily_timer_plan"]
+    assert d_miss["daily_timer_plan"]["problems"] == ["retry-failed has no failed targets"], d_miss["daily_timer_plan"]
+    assert d_miss["monitor_env"]["status"] == "warn", d_miss["monitor_env"]
+    assert d_miss["monitor_env"]["problems"] == ["retry-failed has no failed targets"], d_miss["monitor_env"]
+
+    # 2. Report with zero failed targets still flags retry-failed has no failed targets.
+    report_file.write_text(
+        "Saved: 2026-11-29 12:00:00\n"
+        "Result: cleaned=1 skipped=0 failed=0 elapsed=1s\n",
+        encoding="utf-8",
+    )
+    r_zero = run_doc("--strict", "--json")
+    assert r_zero.returncode == 1, (r_zero.returncode, r_zero.stdout, r_zero.stderr)
+    d_zero = json.loads(r_zero.stdout)
+    assert d_zero["daily_timer_plan"]["problems"] == ["retry-failed has no failed targets"], d_zero["daily_timer_plan"]
+    assert d_zero["monitor_env"]["problems"] == ["retry-failed has no failed targets"], d_zero["monitor_env"]
+
+    # 3. Report with a recorded failed target clears the retry-failed problem in both env files.
+    report_file.write_text(
+        "Saved: 2026-11-29 12:00:00\n"
+        "Result: cleaned=0 skipped=0 failed=1 elapsed=1s\n"
+        "Failed target: Dummy\n",
+        encoding="utf-8",
+    )
+    r_has = run_doc("--json")
+    assert r_has.returncode == 0, (r_has.returncode, r_has.stdout, r_has.stderr)
+    d_has = json.loads(r_has.stdout)
+    assert d_has["daily_timer_plan"]["status"] == "ok" and d_has["daily_timer_plan"]["problems"] == [], d_has["daily_timer_plan"]
+    assert d_has["monitor_env"]["status"] == "ok" and d_has["monitor_env"]["problems"] == [], d_has["monitor_env"]
+
+    # 4. Falsy LINUX_CLEANER_RETRY_FAILED with no report passes --strict cleanly.
+    report_file.unlink()
+    env_file.write_text("LINUX_CLEANER_RETRY_FAILED=0\n", encoding="utf-8")
+    mon_file.write_text("LINUX_CLEANER_RETRY_FAILED=false\n", encoding="utf-8")
+    r_off = run_doc("--strict", "--json")
+    assert r_off.returncode == 0, (r_off.returncode, r_off.stdout, r_off.stderr)
+    d_off = json.loads(r_off.stdout)
+    assert d_off["ready"] is True and d_off["daily_timer_plan"]["problems"] == [] and d_off["monitor_env"]["problems"] == [], d_off
+finally:
+    shutil.rmtree(root, ignore_errors=True)
+DOCTOR_RETRY_FAILED_PY
+  echo -e "${RED}FAIL: Doctor retry-failed env check failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --doctor detects truthy LINUX_CLEANER_RETRY_FAILED without failed targets in env and monitor.env.${NC}"
 
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0

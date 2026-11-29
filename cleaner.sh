@@ -5467,9 +5467,12 @@ delete_path_full() {
       total_deleted_bytes=$((total_deleted_bytes + bytes))
       return 0
     fi
-  elif with_sudo false rm -rf "$target"; then
-    total_deleted_bytes=$((total_deleted_bytes + bytes))
-    return 0
+  else
+    _unlock_user_dirs "$target"
+    if with_sudo false rm -rf "$target"; then
+      total_deleted_bytes=$((total_deleted_bytes + bytes))
+      return 0
+    fi
   fi
   printf "  %sError: Failed to delete '%s'%s%s\n" "$RED" "$target" "$via" "$NC" >&2
   OPERATION_FAILED=true
@@ -6828,14 +6831,32 @@ _git_err_is_not_a_repo() {
   [[ "$err" == *$'\nfatal: not a git repository'* || "$err" == *$'\nfatal: Not a git repository'* ]]
 }
 
+# Match git's boolean parsing for GIT_DISCOVERY_ACROSS_FILESYSTEM (git_isolated passes it through).
+_git_discovery_across_fs() {
+  local val="${GIT_DISCOVERY_ACROSS_FILESYSTEM:-}"
+  case "$val" in
+    ""|[fF][aA][lL][sS][eE]|[nN][oO]|[oO][fF][fF]) return 1 ;;
+  esac
+  if [[ "$val" =~ ^[+-]?0+([xX]0+)?[kKmMgG]?$ ]]; then
+    return 1
+  fi
+  return 0
+}
+
 # True when a .git entry or bare-repo HEAD+objects marker exists at or above $1,
-# honoring GIT_CEILING_DIRECTORIES the same way git discovery does.
+# honoring GIT_CEILING_DIRECTORIES and filesystem boundaries like git discovery.
 _has_ancestor_git_marker() {
-  local probe="$1" parent="" ceiling=""
+  local probe="$1" parent="" ceiling="" start_dev="" parent_dev="" check_fs=true
   local -a ceilings=()
   strip_trailing_slashes_to probe "$probe"
   if [[ -n "${GIT_CEILING_DIRECTORIES:-}" ]]; then
     IFS=':' read -r -a ceilings <<< "$GIT_CEILING_DIRECTORIES"
+  fi
+  if _git_discovery_across_fs; then
+    check_fs=false
+  else
+    start_dev=$(stat -c '%d' "$probe" 2>/dev/null) || start_dev=""
+    [[ -n "$start_dev" ]] || check_fs=false
   fi
   while true; do
     if [[ -e "${probe%/}/.git" || -L "${probe%/}/.git" ]] \
@@ -6851,6 +6872,10 @@ _has_ancestor_git_marker() {
         strip_trailing_slashes_to ceiling "$ceiling"
         [[ "$parent" == "$ceiling" ]] && return 1
       done
+    fi
+    if [[ "$check_fs" == true ]]; then
+      parent_dev=$(stat -c '%d' "$parent" 2>/dev/null) || parent_dev=""
+      [[ -n "$parent_dev" && "$parent_dev" != "$start_dev" ]] && return 1
     fi
     probe="$parent"
   done
@@ -8464,6 +8489,7 @@ trash_expire_run() {
         continue
       fi
     elif [[ -e "$payload" ]]; then
+      _unlock_user_dirs "$payload"
       if ! rm -rf -- "$payload"; then
         had_error=true
         continue
@@ -8693,6 +8719,14 @@ _collect_scheduler_env_problems() {
         ;;
     esac
   fi
+  case "$_retry_failed" in
+    1|true|TRUE|yes|YES)
+      # Scheduled runs exit 1 when retry-failed is left on without a failed target.
+      if ! (load_retry_failed_targets >/dev/null 2>&1); then
+        _out_problems+=("retry-failed has no failed targets")
+      fi
+      ;;
+  esac
   if [[ -n "$_only_tgt" ]] && ! _split_name_patterns_status "$_only_tgt" _sched_pats; then
     _out_problems+=("invalid only-target")
   fi

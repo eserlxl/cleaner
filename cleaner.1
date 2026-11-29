@@ -1231,6 +1231,8 @@ when LINUX_CLEANER_EXCLUDE_FROM does not resolve to a readable regular file;
 when that exclusion file contains invalid line endings such as CR;
 .B "; conflicting only-target"
 when the file sets both LINUX_CLEANER_ONLY_TARGET and LINUX_CLEANER_ONLY_TARGET_EXACT, or combines a truthy LINUX_CLEANER_RETRY_FAILED with either key;
+.B "; retry-failed has no failed targets"
+when LINUX_CLEANER_RETRY_FAILED is truthy and the saved last cleanup report is missing, symlinked, unreadable, or records no failed targets;
 .B "; invalid only-target"
 when LINUX_CLEANER_ONLY_TARGET contains an empty comma-separated pattern;
 .B "; conflicting exclude-target"
