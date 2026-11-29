@@ -18714,11 +18714,12 @@ setup_retention_report() {
 for arg; do
   case "$MOCK_RETENTION_MODE" in
     completed|nothing|min-reclaim|min-free|standalone)
-      [[ "$arg" == "$MOCK_RETENTION_OLD" ]] && exit 1 ;;
+      # Purge removes the payload entries before the session directory itself.
+      [[ "$arg" == "$MOCK_RETENTION_OLD" || "$arg" == "$MOCK_RETENTION_OLD"/* ]] && exit 1 ;;
     target-failed)
       [[ "$arg" == "$MOCK_RETENTION_TARGET" ]] && exit 1 ;;
     interrupted)
-      if [[ "$arg" == "$MOCK_RETENTION_OLD" ]]; then kill -TERM "$PPID"; exit 1; fi ;;
+      if [[ "$arg" == "$MOCK_RETENTION_OLD" || "$arg" == "$MOCK_RETENTION_OLD"/* ]]; then kill -TERM "$PPID"; exit 1; fi ;;
   esac
 done
 real_rm=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v rm)
@@ -20527,7 +20528,8 @@ export MOCK_NOTIFY_RET_OLD="$notify_ret_old"
 cat > "$TEST_ENV_DIR/bin/rm" <<'NOTIFY_RET_RM'
 #!/usr/bin/env bash
 for arg; do
-  [[ "$arg" == "$MOCK_NOTIFY_RET_OLD" ]] && exit 1
+  # Purge removes the payload entries before the session directory itself.
+  [[ "$arg" == "$MOCK_NOTIFY_RET_OLD" || "$arg" == "$MOCK_NOTIFY_RET_OLD"/* ]] && exit 1
 done
 real_rm=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v rm)
 exec "$real_rm" "$@"
@@ -34252,6 +34254,287 @@ if ! env -u COVERAGE_MATRIX CHANGELOG="$rnm_cl" "$rnm_sh" roll 1.10.2 2026-12-01
   exit 1
 fi
 echo -e "${GREEN}PASS: release-notes.sh roll updates COVERAGE_MATRIX atomically alongside CHANGELOG, skips empty matrices, and fails closed without touching real repo files.${NC}"
+
+# Git-tracked guard isolates GIT_TRACE*/GIT_REDIRECT_STDERR, separates rev-parse stdout/stderr,
+# ignores stderr warning lines when classifying non-repos, and fails closed on non-boolean stdout.
+echo -e "\n${BOLD}Test Case: Git-Tracked Guard Isolates GIT_TRACE* And Separates Rev-Parse Stdout/Stderr${NC}"
+setup_mock_env
+mkdir -p "$MOCK_HOME/trace_repo/build" "$MOCK_HOME/trace_plain"
+printf 'source\n' > "$MOCK_HOME/trace_repo/build/tracked.c"
+printf 'cache\n' > "$MOCK_HOME/trace_plain/cache.tmp"
+(
+  export HOME="$MOCK_HOME" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+  git init -q "$MOCK_HOME/trace_repo"
+  git -C "$MOCK_HOME/trace_repo" config user.name 'Cleaner Test'
+  git -C "$MOCK_HOME/trace_repo" config user.email 'cleaner-test@example.invalid'
+  git -C "$MOCK_HOME/trace_repo" add -- build/tracked.c
+  git -C "$MOCK_HOME/trace_repo" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm 'Track file'
+  git init -q --bare "$MOCK_HOME/trace_bare.git"
+)
+cat > "$TEST_ENV_DIR/git_trace.conf" <<'GIT_TRACE_CONF'
+safe|Trace Tracked|$HOME/trace_repo/build/tracked.c|Tracked worktree file|0||
+safe|Trace Bare|$HOME/trace_bare.git|Bare repository|0||
+safe|Trace Plain|$HOME/trace_plain|Plain non-repo cache|0||
+GIT_TRACE_CONF
+export GIT_CEILING_DIRECTORIES="$TEST_ENV_DIR"
+
+# 1. GIT_TRACE=1 + GIT_TRACE_PERFORMANCE=1 + GIT_REDIRECT_STDERR=2>&1
+trace_rc=0
+GIT_TRACE=1 GIT_TRACE_PERFORMANCE=1 GIT_REDIRECT_STDERR='2>&1' \
+  PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/git_trace.conf" --force \
+  < /dev/null > "$TEST_ENV_DIR/git_trace1.log" 2>&1 || trace_rc=$?
+if [[ "$trace_rc" -ne 0 ]] \
+   || ! grep -qF "[SKIP] Trace Tracked: skipped: contains 1 git-tracked file(s) under '$MOCK_HOME/trace_repo/build/tracked.c'." "$TEST_ENV_DIR/git_trace1.log" \
+   || ! grep -qF "[SKIP] Trace Bare: skipped: '$MOCK_HOME/trace_bare.git' is git repository metadata." "$TEST_ENV_DIR/git_trace1.log" \
+   || grep -qF "[SKIP] Trace Plain:" "$TEST_ENV_DIR/git_trace1.log" \
+   || [[ ! -f "$MOCK_HOME/trace_repo/build/tracked.c" || ! -d "$MOCK_HOME/trace_bare.git/objects" || -e "$MOCK_HOME/trace_plain" ]]; then
+  unset GIT_CEILING_DIRECTORIES
+  echo -e "${RED}FAIL: GIT_TRACE=1 broke git-tracked protection or refused plain non-repo cache (rc=$trace_rc).${NC}"
+  cat "$TEST_ENV_DIR/git_trace1.log"
+  exit 1
+fi
+
+# 2. GIT_TRACE2_EVENT (both stdout/stderr and file target must be unset in git_isolated)
+mkdir -p "$MOCK_HOME/trace_plain"
+printf 'cache\n' > "$MOCK_HOME/trace_plain/cache.tmp"
+trace2_rc=0
+GIT_TRACE2_EVENT=1 GIT_TRACE2=1 \
+  PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/git_trace.conf" --force \
+  < /dev/null > "$TEST_ENV_DIR/git_trace2.log" 2>&1 || trace2_rc=$?
+if [[ "$trace2_rc" -ne 0 ]] \
+   || ! grep -qF "[SKIP] Trace Tracked: skipped: contains 1 git-tracked file(s) under '$MOCK_HOME/trace_repo/build/tracked.c'." "$TEST_ENV_DIR/git_trace2.log" \
+   || ! grep -qF "[SKIP] Trace Bare: skipped: '$MOCK_HOME/trace_bare.git' is git repository metadata." "$TEST_ENV_DIR/git_trace2.log" \
+   || grep -qF "[SKIP] Trace Plain:" "$TEST_ENV_DIR/git_trace2.log" \
+   || [[ ! -f "$MOCK_HOME/trace_repo/build/tracked.c" || ! -d "$MOCK_HOME/trace_bare.git/objects" || -e "$MOCK_HOME/trace_plain" ]]; then
+  unset GIT_CEILING_DIRECTORIES
+  echo -e "${RED}FAIL: GIT_TRACE2_EVENT=1 broke git-tracked protection or refused plain non-repo cache (rc=$trace2_rc).${NC}"
+  cat "$TEST_ENV_DIR/git_trace2.log"
+  exit 1
+fi
+
+mkdir -p "$MOCK_HOME/trace_plain"
+printf 'cache\n' > "$MOCK_HOME/trace_plain/cache.tmp"
+trace2_file="$TEST_ENV_DIR/trace2_should_not_exist.log"
+trace2f_rc=0
+GIT_TRACE2_EVENT="$trace2_file" \
+  PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/git_trace.conf" --force \
+  < /dev/null > "$TEST_ENV_DIR/git_trace2f.log" 2>&1 || trace2f_rc=$?
+if [[ "$trace2f_rc" -ne 0 || -e "$trace2_file" || -e "$MOCK_HOME/trace_plain" \
+      || ! -f "$MOCK_HOME/trace_repo/build/tracked.c" || ! -d "$MOCK_HOME/trace_bare.git/objects" ]]; then
+  unset GIT_CEILING_DIRECTORIES
+  echo -e "${RED}FAIL: GIT_TRACE2_EVENT file variable was not unset by git_isolated (rc=$trace2f_rc).${NC}"
+  cat "$TEST_ENV_DIR/git_trace2f.log"
+  exit 1
+fi
+
+# 3. Warning lines on git stderr must neither pollute stdout nor break non-repo classification.
+real_git_bin=$(command -v git)
+mkdir -p "$TEST_ENV_DIR/bin_git_warn" "$MOCK_HOME/trace_plain"
+printf 'cache\n' > "$MOCK_HOME/trace_plain/cache.tmp"
+cat > "$TEST_ENV_DIR/bin_git_warn/git" <<EOF
+#!/usr/bin/env bash
+printf 'warning: mock ambient git warning\n' >&2
+exec "$real_git_bin" "\$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin_git_warn/git"
+warn_rc=0
+PATH="$TEST_ENV_DIR/bin_git_warn:$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/git_trace.conf" --force \
+  < /dev/null > "$TEST_ENV_DIR/git_warn.log" 2>&1 || warn_rc=$?
+if [[ "$warn_rc" -ne 0 ]] \
+   || ! grep -qF "[SKIP] Trace Tracked: skipped: contains 1 git-tracked file(s) under '$MOCK_HOME/trace_repo/build/tracked.c'." "$TEST_ENV_DIR/git_warn.log" \
+   || ! grep -qF "[SKIP] Trace Bare: skipped: '$MOCK_HOME/trace_bare.git' is git repository metadata." "$TEST_ENV_DIR/git_warn.log" \
+   || grep -qF "[SKIP] Trace Plain:" "$TEST_ENV_DIR/git_warn.log" \
+   || [[ ! -f "$MOCK_HOME/trace_repo/build/tracked.c" || ! -d "$MOCK_HOME/trace_bare.git/objects" || -e "$MOCK_HOME/trace_plain" ]]; then
+  unset GIT_CEILING_DIRECTORIES
+  echo -e "${RED}FAIL: git stderr warning broke rev-parse stdout/stderr separation or non-repo classification (rc=$warn_rc).${NC}"
+  cat "$TEST_ENV_DIR/git_warn.log"
+  exit 1
+fi
+
+# 4. Unexpected non-boolean stdout on rev-parse exit 0 must fail closed.
+mkdir -p "$TEST_ENV_DIR/bin_git_bogus" "$MOCK_HOME/trace_plain"
+printf 'cache\n' > "$MOCK_HOME/trace_plain/cache.tmp"
+cat > "$TEST_ENV_DIR/bin_git_bogus/git" <<'EOF'
+#!/usr/bin/env bash
+printf 'unexpected-rev-parse-output\n'
+exit 0
+EOF
+chmod +x "$TEST_ENV_DIR/bin_git_bogus/git"
+bogus_rc=0
+PATH="$TEST_ENV_DIR/bin_git_bogus:$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/git_trace.conf" --force \
+  < /dev/null > "$TEST_ENV_DIR/git_bogus.log" 2>&1 || bogus_rc=$?
+unset GIT_CEILING_DIRECTORIES
+if [[ "$bogus_rc" -ne 0 ]] \
+   || ! grep -qF "[SKIP] Trace Tracked: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_bogus.log" \
+   || ! grep -qF "[SKIP] Trace Bare: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_bogus.log" \
+   || ! grep -qF "[SKIP] Trace Plain: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_bogus.log" \
+   || [[ ! -f "$MOCK_HOME/trace_repo/build/tracked.c" || ! -d "$MOCK_HOME/trace_bare.git/objects" || ! -f "$MOCK_HOME/trace_plain/cache.tmp" ]]; then
+  echo -e "${RED}FAIL: non-boolean rev-parse stdout did not fail closed (rc=$bogus_rc).${NC}"
+  cat "$TEST_ENV_DIR/git_bogus.log"
+  exit 1
+fi
+echo -e "${GREEN}PASS: git-tracked guard isolates GIT_TRACE*/GIT_REDIRECT_STDERR, separates stdout/stderr across warnings, and fails closed on non-boolean rev-parse stdout.${NC}"
+
+# Bare repo with valid config and objects/ but corrupt HEAD exercises the HEAD+objects
+# branch of _has_ancestor_git_marker for both the repo root and a subdirectory inside it.
+echo -e "\n${BOLD}Test Case: Bare Repo With Corrupt HEAD Skips Root And Subdir Keeping objects/${NC}"
+setup_mock_env
+mkdir -p "$MOCK_HOME/bare_corrupt_plain"
+printf 'cache\n' > "$MOCK_HOME/bare_corrupt_plain/cache.tmp"
+(
+  export HOME="$MOCK_HOME" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+  git init -q --bare "$MOCK_HOME/bare_corrupt.git"
+)
+mkdir -p "$MOCK_HOME/bare_corrupt.git/sub"
+printf 'payload\n' > "$MOCK_HOME/bare_corrupt.git/sub/item.dat"
+printf 'not-a-valid-head\n' > "$MOCK_HOME/bare_corrupt.git/HEAD"
+cat > "$TEST_ENV_DIR/bare_corrupt_head.conf" <<'BARE_CORRUPT_CONF'
+safe|Bare Corrupt Root|$HOME/bare_corrupt.git|Bare repo root with corrupt HEAD|0||
+safe|Bare Corrupt Sub|$HOME/bare_corrupt.git/sub|Subdir inside bare repo with corrupt HEAD|0||
+safe|Bare Corrupt Plain|$HOME/bare_corrupt_plain|Plain sibling outside repo|0||
+BARE_CORRUPT_CONF
+export GIT_CEILING_DIRECTORIES="$TEST_ENV_DIR"
+if ! run_test_case "Bare Corrupt HEAD JSON" 0 "bare_corrupt_json.log" \
+     --config "$TEST_ENV_DIR/bare_corrupt_head.conf" --json --dry-run \
+   || ! python3 - "$TEST_ENV_DIR/bare_corrupt_json.log" "$MOCK_HOME" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+home = sys.argv[2]
+targets = {t["path"]: t for t in data["targets"]}
+for rel in ("/bare_corrupt.git", "/bare_corrupt.git/sub"):
+    t = targets[home + rel]
+    assert t["status"] == "skipped", t
+    assert t["reason"] == "git-tracked check failed", t
+    assert t["bytes"] == 0, t
+assert targets[home + "/bare_corrupt_plain"]["status"] == "found", targets[home + "/bare_corrupt_plain"]
+PY
+then
+  unset GIT_CEILING_DIRECTORIES
+  echo -e "${RED}FAIL: Bare repo with corrupt HEAD root/subdir did not fail closed in JSON dry-run.${NC}"
+  cat "$TEST_ENV_DIR/bare_corrupt_json.log"
+  exit 1
+fi
+if ! run_test_case "Bare Corrupt HEAD Force" 0 "bare_corrupt_force.log" \
+     --config "$TEST_ENV_DIR/bare_corrupt_head.conf" --force \
+   || ! grep -qF "[SKIP] Bare Corrupt Root: skipped: git-tracked check failed." "$TEST_ENV_DIR/bare_corrupt_force.log" \
+   || ! grep -qF "[SKIP] Bare Corrupt Sub: skipped: git-tracked check failed." "$TEST_ENV_DIR/bare_corrupt_force.log" \
+   || [[ ! -d "$MOCK_HOME/bare_corrupt.git/objects" || ! -f "$MOCK_HOME/bare_corrupt.git/sub/item.dat" || -e "$MOCK_HOME/bare_corrupt_plain" ]]; then
+  unset GIT_CEILING_DIRECTORIES
+  echo -e "${RED}FAIL: Bare repo with corrupt HEAD root/subdir was deleted or did not skip.${NC}"
+  cat "$TEST_ENV_DIR/bare_corrupt_force.log"
+  exit 1
+fi
+unset GIT_CEILING_DIRECTORIES
+echo -e "${GREEN}PASS: Bare repo with valid config and objects/ but corrupt HEAD skips root and subdir while keeping objects/.${NC}"
+
+# purge_quarantine_sessions makes user-owned 0555 directories writable without following
+# symlinks, removes payload before quarantine.meta, and keeps quarantine.meta on failure.
+echo -e "\n${BOLD}Test Case: Purge Sessions Handles 0555 Dirs For Manual And Retention Purges And Keeps Meta On Failure${NC}"
+setup_mock_env
+qbase_ro="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+ext_ro_dir="$TEST_ENV_DIR/ext_ro_target"
+mkdir -p "$ext_ro_dir"
+printf 'keep\n' > "$ext_ro_dir/keep.txt"
+chmod 0555 "$ext_ro_dir"
+
+make_ro_session() {
+  local sdir="$1"
+  mkdir -p "$sdir/0_rodir/sub"
+  printf 'payload\n' > "$sdir/0_rodir/sub/file.txt"
+  ln -s "$ext_ro_dir" "$sdir/1_extlink"
+  printf 'full|0_rodir|%s/orig_ro|false|%s|%s\n' "$MOCK_HOME" "$(id -u)" "$(id -g)" > "$sdir/quarantine.meta"
+  chmod 0555 "$sdir/0_rodir/sub" "$sdir/0_rodir"
+}
+
+# 1. Manual --purge-sessions all --force removes the 0555 session cleanly without chmod'ing symlink target.
+sess_manual="$qbase_ro/2026-01-01_00-00-00"
+make_ro_session "$sess_manual"
+if ! run_test_case "Purge 0555 Session Manual" 0 "purge_ro_manual.log" \
+     --config "$TEST_ENV_DIR/test_cleaner.conf" --purge-sessions all --force \
+   || ! grep -qF "Purged 1 session(s)." "$TEST_ENV_DIR/purge_ro_manual.log" \
+   || [[ -e "$sess_manual" || ! -f "$ext_ro_dir/keep.txt" || "$(stat -c '%a' "$ext_ro_dir")" != "555" ]]; then
+  chmod u+rwx "$ext_ro_dir" 2>/dev/null || true
+  chmod -R u+rwx "$sess_manual" 2>/dev/null || true
+  echo -e "${RED}FAIL: --purge-sessions all --force failed on 0555 dir or followed symlink.${NC}"
+  cat "$TEST_ENV_DIR/purge_ro_manual.log"
+  exit 1
+fi
+
+# 2. Inline retention (--trash-keep-days) purges an expired session holding a non-empty 0555 dir.
+sess_ret="$qbase_ro/2026-01-02_00-00-00"
+make_ro_session "$sess_ret"
+touch -d "10 days ago" "$sess_ret"
+cat > "$TEST_ENV_DIR/purge_ro_ret.conf" <<'PURGE_RO_RET'
+safe|Empty Cache|$HOME/.cache/empty_ro_ret|Nothing to clean|0||
+PURGE_RO_RET
+if ! run_test_case "Purge 0555 Session Retention" 0 "purge_ro_ret.log" \
+     --config "$TEST_ENV_DIR/purge_ro_ret.conf" --force --trash --trash-keep-days 7 \
+   || ! grep -qF "Retention failed: false" "$TEST_ENV_DIR/purge_ro_ret.log" \
+   || [[ -e "$sess_ret" || "$(stat -c '%a' "$ext_ro_dir")" != "555" ]]; then
+  chmod u+rwx "$ext_ro_dir" 2>/dev/null || true
+  chmod -R u+rwx "$sess_ret" 2>/dev/null || true
+  echo -e "${RED}FAIL: --trash-keep-days retention failed to purge 0555 session cleanly.${NC}"
+  cat "$TEST_ENV_DIR/purge_ro_ret.log"
+  exit 1
+fi
+
+# 3. Forced failure (entry user cannot chmod/remove) leaves quarantine.meta intact in both manual and retention purges.
+real_chmod_bin=$(command -v chmod)
+mkdir -p "$TEST_ENV_DIR/bin_chmod_block"
+cat > "$TEST_ENV_DIR/bin_chmod_block/chmod" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  if [[ "\$arg" == *0_stuck* ]]; then
+    exit 1
+  fi
+done
+exec "$real_chmod_bin" "\$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin_chmod_block/chmod"
+
+sess_fail="$qbase_ro/2026-01-03_00-00-00"
+mkdir -p "$sess_fail/0_ok" "$sess_fail/0_stuck"
+printf 'ok\n' > "$sess_fail/0_ok/ok.txt"
+printf 'stuck\n' > "$sess_fail/0_stuck/file.txt"
+printf 'full|0_stuck|%s/orig_stuck|false|%s|%s\n' "$MOCK_HOME" "$(id -u)" "$(id -g)" > "$sess_fail/quarantine.meta"
+cp "$sess_fail/quarantine.meta" "$TEST_ENV_DIR/sess_fail_meta.snap"
+chmod 0555 "$sess_fail/0_stuck"
+touch -d "10 days ago" "$sess_fail"
+
+fail_manual_rc=0
+PATH="$TEST_ENV_DIR/bin_chmod_block:$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/test_cleaner.conf" --purge-sessions all --force \
+  < /dev/null > "$TEST_ENV_DIR/purge_ro_fail_manual.log" 2>&1 || fail_manual_rc=$?
+if [[ "$fail_manual_rc" -ne 1 ]] \
+   || ! grep -qF "Error: Failed to purge '$sess_fail'." "$TEST_ENV_DIR/purge_ro_fail_manual.log" \
+   || [[ ! -f "$sess_fail/quarantine.meta" || ! -f "$sess_fail/0_stuck/file.txt" ]] \
+   || ! cmp -s "$sess_fail/quarantine.meta" "$TEST_ENV_DIR/sess_fail_meta.snap"; then
+  chmod u+rwx "$sess_fail/0_stuck" "$ext_ro_dir" 2>/dev/null || true
+  echo -e "${RED}FAIL: failed manual purge removed quarantine.meta or did not exit 1 (rc=$fail_manual_rc).${NC}"
+  cat "$TEST_ENV_DIR/purge_ro_fail_manual.log"
+  exit 1
+fi
+
+touch -d "10 days ago" "$sess_fail"
+fail_ret_rc=0
+PATH="$TEST_ENV_DIR/bin_chmod_block:$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/purge_ro_ret.conf" --force --trash --trash-keep-days 7 \
+  < /dev/null > "$TEST_ENV_DIR/purge_ro_fail_ret.log" 2>&1 || fail_ret_rc=$?
+chmod u+rwx "$sess_fail/0_stuck" "$ext_ro_dir" 2>/dev/null || true
+if [[ "$fail_ret_rc" -ne 1 ]] \
+   || ! grep -qF "Retention failed: true" "$TEST_ENV_DIR/purge_ro_fail_ret.log" \
+   || [[ ! -f "$sess_fail/quarantine.meta" || ! -f "$sess_fail/0_stuck/file.txt" ]] \
+   || ! cmp -s "$sess_fail/quarantine.meta" "$TEST_ENV_DIR/sess_fail_meta.snap"; then
+  echo -e "${RED}FAIL: failed retention purge removed quarantine.meta or did not exit 1 (rc=$fail_ret_rc).${NC}"
+  cat "$TEST_ENV_DIR/purge_ro_fail_ret.log"
+  exit 1
+fi
+echo -e "${GREEN}PASS: purge_quarantine_sessions cleans 0555 dirs in manual and retention purges without following symlinks and preserves quarantine.meta on failure.${NC}"
 
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0

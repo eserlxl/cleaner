@@ -4529,6 +4529,40 @@ list_quarantine_sessions() {
   done
 }
 
+# Make user-owned directories inside a session writable without following symlinks
+# (quarantining preserves e.g. 0555 modes), then delete payload entries before
+# quarantine.meta so a failed purge keeps its metadata instead of corrupting the session.
+_purge_quarantine_session_dir() {
+  local session_dir="$1"
+  [[ ! -L "$session_dir" && -d "$session_dir" ]] || return 1
+
+  find -P "$session_dir" -type d -user "$(id -u)" ! -perm -u+rwx \
+    -exec chmod u+rwx -- {} \; 2>/dev/null || true
+
+  local entry="" stream_rc="" payload_failed=false
+  local -a payload_entries=()
+  while IFS= read -r -d '' entry; do
+    if [[ -z "$entry" ]]; then
+      IFS= read -r -d '' stream_rc || true
+      break
+    fi
+    payload_entries+=("$entry")
+  done < <(print0_with_status find -P "$session_dir" -mindepth 1 -maxdepth 1 ! -name quarantine.meta -print0 2>/dev/null)
+  [[ "$stream_rc" == 0 ]] || return 1
+
+  for entry in "${payload_entries[@]}"; do
+    if ! rm -rf -- "$entry"; then
+      payload_failed=true
+    fi
+  done
+  [[ "$payload_failed" == true ]] && return 1
+
+  if [[ -e "$session_dir/quarantine.meta" || -L "$session_dir/quarantine.meta" ]]; then
+    rm -rf -- "$session_dir/quarantine.meta" || return 1
+  fi
+  rmdir -- "$session_dir"
+}
+
 # Purge (permanently delete) quarantine sessions to reclaim the disk space that
 # trash mode holds. Irreversible: purged sessions can no longer be restored. Only
 # ever removes directories under the tool-owned quarantine base -- never a path
@@ -4782,7 +4816,7 @@ purge_quarantine_sessions() {
     if [[ "${LOG_ENABLED:-false}" == true ]]; then
       purge_bytes=$(quarantine_size_bytes "$d" 2>/dev/null || true)
     fi
-    if rm -rf "$d"; then
+    if _purge_quarantine_session_dir "$d"; then
       echo "${GREEN}Purged $(basename "$d")${NC}"
       purged=$((purged + 1))
       log_operation_event --mode purge --session "$(basename "$d")" --bytes "$purge_bytes" --outcome success
@@ -6707,16 +6741,51 @@ check_path_safety() {
 # Returns 1 when a work tree's tracked files cannot be listed, or when git
 # refuses or fails to inspect the repository, so the caller fails closed.
 git_isolated() {
-  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE \
-    -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
-    -u GIT_COMMON_DIR -u GIT_NAMESPACE \
-    -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS \
+  local -a unset_args=(
+    -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE
+    -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES
+    -u GIT_COMMON_DIR -u GIT_NAMESPACE
+    -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS
+    -u GIT_REDIRECT_STDERR -u GIT_REDIRECT_STDOUT
+  )
+  local var
+  for var in "${!GIT_TRACE@}"; do
+    unset_args+=(-u "$var")
+  done
+  env "${unset_args[@]}" \
     GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 LC_ALL=C \
     git "$@"
 }
 
+# Capture stdout and stderr of git_isolated separately without temporary files,
+# returning git's exit status so trace/warning lines on stderr never pollute stdout.
+_git_isolated_capture() {
+  local -n _gic_out="$1" _gic_err="$2"
+  shift 2
+  local _gic_rc=""
+  _gic_out=""
+  _gic_err=""
+  {
+    IFS= read -r -d '' _gic_out || true
+    IFS= read -r -d '' _gic_rc || true
+    IFS= read -r -d '' _gic_err || true
+  } < <(
+    exec 3>&1
+    _e=$(
+      exec 4>&1
+      _r=0
+      _o=$(git_isolated "$@" 2>&4 4>&- 3>&-) || _r=$?
+      printf '%s\0%d\0' "$_o" "$_r" >&3
+    ) || true
+    printf '%s\0' "$_e" >&3
+  )
+  [[ "$_gic_rc" =~ ^[0123456789]+$ ]] || return 1
+  return "$_gic_rc"
+}
+
 _git_err_is_not_a_repo() {
-  [[ "$1" == "fatal: not a git repository"* || "$1" == "fatal: Not a git repository"* ]]
+  local err=$'\n'"$1"
+  [[ "$err" == *$'\nfatal: not a git repository'* || "$err" == *$'\nfatal: Not a git repository'* ]]
 }
 
 # True when a .git entry or bare-repo HEAD+objects marker exists at or above $1,
@@ -6751,7 +6820,7 @@ _has_ancestor_git_marker() {
 # .git file, anything inside a git directory, or a bare repository. ls-files counts
 # none of those as tracked, so they would otherwise look safe to delete.
 count_git_tracked() {
-  local target_path="$1" git_dir="$1" pathspec=. count=0 inside_work_tree="" inside_git_dir="" fallback_out=""
+  local target_path="$1" git_dir="$1" pathspec=. count=0 git_out="" git_err=""
   # By name first, so the refusal holds where git cannot run (root, no git, a corrupt
   # config): the path is a .git entry or lies inside one.
   [[ "/${target_path%/}/" == */.git/* ]] && return 2
@@ -6760,23 +6829,31 @@ count_git_tracked() {
       git_dir=$(dirname -- "$target_path")
       pathspec=${target_path##*/}
     fi
-    if inside_git_dir=$(git_isolated -c core.fsmonitor=false -c safe.directory='*' -C "$git_dir" rev-parse --is-inside-git-dir 2>&1); then
-      [[ "$inside_git_dir" == true ]] && return 2
-    elif ! _git_err_is_not_a_repo "$inside_git_dir"; then
+    if _git_isolated_capture git_out git_err -c core.fsmonitor=false -c safe.directory='*' -C "$git_dir" rev-parse --is-inside-git-dir; then
+      case "$git_out" in
+        true) return 2 ;;
+        false) ;;
+        *) return 1 ;;
+      esac
+    elif ! _git_err_is_not_a_repo "$git_err"; then
       return 1
     fi
     # rev-parse exits non-zero both for a refused/broken repository and for a path
     # that is not a repository. Fail closed unless git reports "not a git repository"
     # and no ancestor .git or bare-repo HEAD+objects marker exists.
-    if inside_work_tree=$(git_isolated -c core.fsmonitor=false -C "$git_dir" rev-parse --is-inside-work-tree 2>&1); then
-      if [[ "$inside_work_tree" == true ]]; then
-        count=$(git_isolated -c core.fsmonitor=false --literal-pathspecs -C "$git_dir" ls-files -z -- "$pathspec" 2>/dev/null \
-          | tr -cd '\000' | wc -c) || return 1
-      fi
-    elif ! _git_err_is_not_a_repo "$inside_work_tree"; then
+    if _git_isolated_capture git_out git_err -c core.fsmonitor=false -C "$git_dir" rev-parse --is-inside-work-tree; then
+      case "$git_out" in
+        true)
+          count=$(git_isolated -c core.fsmonitor=false --literal-pathspecs -C "$git_dir" ls-files -z -- "$pathspec" 2>/dev/null \
+            | tr -cd '\000' | wc -c) || return 1
+          ;;
+        false) ;;
+        *) return 1 ;;
+      esac
+    elif ! _git_err_is_not_a_repo "$git_err"; then
       return 1
-    elif fallback_out=$(git_isolated -c core.fsmonitor=false -c safe.directory='*' -C "$git_dir" rev-parse --is-inside-work-tree 2>&1) \
-         || ! _git_err_is_not_a_repo "$fallback_out"; then
+    elif _git_isolated_capture git_out git_err -c core.fsmonitor=false -c safe.directory='*' -C "$git_dir" rev-parse --is-inside-work-tree \
+         || ! _git_err_is_not_a_repo "$git_err"; then
       return 1
     elif _has_ancestor_git_marker "$git_dir"; then
       return 1
