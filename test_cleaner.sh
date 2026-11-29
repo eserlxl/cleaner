@@ -5258,11 +5258,17 @@ else
   exit 1
 fi
 
-if grep -q -- '--trash' "$SCRIPT_DIR/examples/systemd/linux-cleaner-clean.service"; then
-  echo -e "${RED}FAIL: examples/systemd/linux-cleaner-clean.service passes --trash.${NC}"
+clean_unit="$SCRIPT_DIR/examples/systemd/linux-cleaner-clean.service"
+if grep -q -- '--trash' "$clean_unit" \
+   || [[ "$(grep -c '^ExecStart=' "$clean_unit")" -ne 1 ]] \
+   || [[ "$(grep -cxF 'ExecStart=/usr/bin/env cleaner --clean --force' "$clean_unit")" -ne 1 ]] \
+   || [[ "$(grep -c '^EnvironmentFile=' "$clean_unit")" -ne 1 ]] \
+   || [[ "$(grep -cxF 'EnvironmentFile=-%h/.config/linux-cleaner/env' "$clean_unit")" -ne 1 ]] \
+   || grep -qE '^Environment=.*LINUX_CLEANER_' "$clean_unit"; then
+  echo -e "${RED}FAIL: examples/systemd/linux-cleaner-clean.service does not match expected ExecStart, EnvironmentFile, and clean environment contract.${NC}"
   exit 1
 fi
-echo -e "${GREEN}PASS: examples/systemd/linux-cleaner-clean.service does not pass --trash.${NC}"
+echo -e "${GREEN}PASS: examples/systemd/linux-cleaner-clean.service has exact ExecStart, EnvironmentFile, and no LINUX_CLEANER_ Environment= line.${NC}"
 
 # Every unit tags its journal output, so `journalctl --user -t linux-cleaner` finds all three.
 for unit_file in "$SCRIPT_DIR"/examples/systemd/*.service; do
@@ -10414,10 +10420,12 @@ python3 - "$CLEANER_SH" "$SCRIPT_DIR/examples/systemd/linux-cleaner-monitor.serv
 import hashlib, json, os, pathlib, shlex, stat, subprocess, sys, tempfile
 cleaner, unit_path = sys.argv[1:]
 unit = pathlib.Path(unit_path).read_text().splitlines()
-command = shlex.split(next(line.removeprefix("ExecStart=") for line in unit if line.startswith("ExecStart=")))
-profile_spec = next(line.removeprefix("EnvironmentFile=") for line in unit if line.startswith("EnvironmentFile="))
-assert profile_spec == "-%h/.config/linux-cleaner/monitor.env"
-assert command == ["/usr/bin/env", "cleaner", "--quiet", "--dry-run", "--json"]
+exec_starts = [line.removeprefix("ExecStart=") for line in unit if line.startswith("ExecStart=")]
+env_files = [line.removeprefix("EnvironmentFile=") for line in unit if line.startswith("EnvironmentFile=")]
+assert exec_starts == ["/usr/bin/env cleaner --quiet --dry-run --json"], exec_starts
+assert env_files == ["-%h/.config/linux-cleaner/monitor.env"], env_files
+command = shlex.split(exec_starts[0])
+profile_spec = env_files[0]
 assert not any(line.startswith("Environment=LINUX_CLEANER_JSON=") for line in unit)
 with tempfile.TemporaryDirectory(prefix="cleaner-monitor-profile-", dir="/tmp") as directory:
     root = pathlib.Path(directory)
@@ -12879,11 +12887,12 @@ echo -e "${GREEN}PASS: process guard token is not glob-expanded against the work
 setup_mock_env
 validator_bin="$TEST_ENV_DIR/validator-bin"
 validator_copy="$TEST_ENV_DIR/validator-copy"
-mkdir -p "$validator_bin" "$validator_copy/scripts"
+mkdir -p "$validator_bin" "$validator_copy/scripts" "$validator_copy/aur"
 for tool in bash dirname basename cat grep sort; do
   ln -s "$(type -P "$tool")" "$validator_bin/$tool"
 done
 cp -r "$SCRIPT_DIR/cleaner.sh" "$SCRIPT_DIR/cleaner.1" "$SCRIPT_DIR/RUNBOOK.md" "$SCRIPT_DIR/examples" "$validator_copy/"
+cp "$SCRIPT_DIR/aur/aurgen.install.yaml" "$validator_copy/aur/"
 cp "$SCRIPT_DIR/scripts/validate-runbook-examples.sh" "$validator_copy/scripts/"
 validator_rc=0
 env -i HOME="$MOCK_HOME" PATH="$validator_bin" bash "$SCRIPT_DIR/scripts/validate-runbook-examples.sh" \
@@ -13989,13 +13998,26 @@ echo -e "${GREEN}PASS: aged quarantine chown failure is recorded and later targe
 # timer it names must be a unit this repository ships, and upgrades stay quiet.
 echo -e "\n${BOLD}Test Case: Package Install Scriptlet Is Hint Only${NC}"
 install_yaml="$SCRIPT_DIR/aur/aurgen.install.yaml"
-install_msgs=$(awk '
-  /^  install_messages:/ { on = 1; next }
-  on && /^  [^[:space:]]/ { exit }
+install_pkg=$(awk '
+  /^package:[[:space:]]*(#.*)?$/ { on = 1; next }
+  on && /^[^[:space:]#]/ { exit }
   on { print }
 ' "$install_yaml")
-install_timers=$(printf '%s\n' "$install_msgs" | grep -oE 'linux-cleaner[-a-z0-9]*\.timer' | sort -u || true)
+install_msgs=$(awk '
+  /^  install_messages:[[:space:]]*(#.*)?$/ { on = 1; next }
+  on && /^  [^[:space:]#]/ { exit }
+  on { print }
+' <<<"$install_pkg")
+install_pre_remove=$(awk '
+  /^    pre_remove:[[:space:]]*(#.*)?$/ { on = 1; next }
+  on && /^    [^[:space:]#]/ { exit }
+  on { print }
+' <<<"$install_msgs")
+install_timers=$(printf '%s\n' "$install_msgs" | LC_ALL=C grep -oE "[^[:space:]'\"(),;:]+\.timer" | sort -u || true)
 install_missing=""
+if printf '%s\n' "$install_pkg" | grep -qE '^  install:([[:space:]]|$)'; then
+  install_missing+=" package.install"
+fi
 if ! printf '%s\n' "$install_timers" | grep -qx 'linux-cleaner-clean.timer'; then
   install_missing+=" linux-cleaner-clean.timer"
 fi
@@ -14005,14 +14027,20 @@ fi
 if ! printf '%s\n' "$install_msgs" | grep -qF 'nothing was enabled'; then
   install_missing+=" hint"
 fi
+if ! printf '%s\n' "$install_pre_remove" | grep -qF 'systemctl --user disable --now linux-cleaner-clean.timer linux-cleaner-retention.timer linux-cleaner-monitor.timer'; then
+  install_missing+=" pre_remove.disable"
+fi
+if ! printf '%s\n' "$install_pre_remove" | grep -qF 'systemctl --user daemon-reload'; then
+  install_missing+=" pre_remove.daemon-reload"
+fi
 while IFS= read -r unit; do
   [[ -n "$unit" ]] || continue
-  if [[ ! -f "$SCRIPT_DIR/examples/systemd/$unit" ]]; then
+  if [[ "$unit" == */* || ! -f "$SCRIPT_DIR/examples/systemd/$unit" ]]; then
     install_missing+=" $unit"
   fi
 done <<<"$install_timers"
 if [[ -z "$install_missing" ]]; then
-  echo -e "${GREEN}PASS: install messages name shipped timer units and do not define post_upgrade.${NC}"
+  echo -e "${GREEN}PASS: install messages name shipped timer units, include pre_remove timer cleanup, and omit post_upgrade and package.install.${NC}"
 else
   echo -e "${RED}FAIL: install messages in aur/aurgen.install.yaml:$install_missing${NC}"
   printf '%s\n' "$install_msgs"
@@ -33555,6 +33583,124 @@ PY
   exit 1
 fi
 echo -e "${GREEN}PASS: --doctor treats pre-1970 negative report mtime as stale when clean timer is enabled and warns with '; cannot read report age' on stat failure.${NC}"
+
+# Runbook validator: lowercase env typos, .SH ENVIRONMENT-only man matching, and aur/aurgen.install.yaml coverage.
+echo -e "\n${BOLD}Test Case: Runbook Validator Lowercase Env, ENVIRONMENT Scope, And AUR Install Messages${NC}"
+setup_mock_env
+val2_bin="$TEST_ENV_DIR/val2-bin"
+val2_copy="$TEST_ENV_DIR/val2-copy"
+mkdir -p "$val2_bin" "$val2_copy/scripts" "$val2_copy/aur"
+for tool in bash dirname basename cat grep sort; do
+  ln -s "$(type -P "$tool")" "$val2_bin/$tool"
+done
+cp -r "$SCRIPT_DIR/cleaner.sh" "$SCRIPT_DIR/cleaner.1" "$SCRIPT_DIR/RUNBOOK.md" "$SCRIPT_DIR/examples" "$val2_copy/"
+cp "$SCRIPT_DIR/aur/aurgen.install.yaml" "$val2_copy/aur/"
+cp "$SCRIPT_DIR/scripts/validate-runbook-examples.sh" "$val2_copy/scripts/"
+
+val2_reset() {
+  cp "$SCRIPT_DIR/RUNBOOK.md" "$val2_copy/RUNBOOK.md"
+  cp "$SCRIPT_DIR/cleaner.1" "$val2_copy/cleaner.1"
+  cp "$SCRIPT_DIR/aur/aurgen.install.yaml" "$val2_copy/aur/aurgen.install.yaml"
+}
+
+val2_run() {
+  local log_file="$1"
+  local extra_locale="${2:-}"
+  local rc=0
+  if [[ -n "$extra_locale" ]]; then
+    env -i HOME="$MOCK_HOME" PATH="$val2_bin" LC_ALL="$extra_locale" \
+      bash "$val2_copy/scripts/validate-runbook-examples.sh" > "$log_file" 2>&1 || rc=$?
+  else
+    env -i HOME="$MOCK_HOME" PATH="$val2_bin" \
+      bash "$val2_copy/scripts/validate-runbook-examples.sh" > "$log_file" 2>&1 || rc=$?
+  fi
+  return "$rc"
+}
+
+# Baseline clean copy passes.
+val2_reset
+if ! val2_run "$TEST_ENV_DIR/val2_ok.log"; then
+  echo -e "${RED}FAIL: runbook validator failed on clean repository copy.${NC}"
+  cat "$TEST_ENV_DIR/val2_ok.log"
+  exit 1
+fi
+
+# 1. Lowercase env key must fail rather than being silently dropped.
+val2_reset
+printf '\n    LINUX_CLEANER_trash=1 cleaner --dry-run\n' >> "$val2_copy/RUNBOOK.md"
+if val2_run "$TEST_ENV_DIR/val2_lower.log" \
+   || ! grep -qxF 'missing in cleaner.1: LINUX_CLEANER_trash' "$TEST_ENV_DIR/val2_lower.log"; then
+  echo -e "${RED}FAIL: runbook validator did not reject LINUX_CLEANER_trash.${NC}"
+  cat "$TEST_ENV_DIR/val2_lower.log"
+  exit 1
+fi
+
+# 2. Trailing lowercase letter must fail rather than truncating to LINUX_CLEANER_TRASH.
+val2_reset
+printf '\n    LINUX_CLEANER_TRASHs=1 cleaner --dry-run\n' >> "$val2_copy/RUNBOOK.md"
+if val2_run "$TEST_ENV_DIR/val2_suffix.log" \
+   || ! grep -qxF 'missing in cleaner.1: LINUX_CLEANER_TRASHs' "$TEST_ENV_DIR/val2_suffix.log"; then
+  echo -e "${RED}FAIL: runbook validator truncated LINUX_CLEANER_TRASHs.${NC}"
+  cat "$TEST_ENV_DIR/val2_suffix.log"
+  exit 1
+fi
+if locale -a 2>/dev/null | grep -qiE '^tr_TR\.utf-?8$'; then
+  if val2_run "$TEST_ENV_DIR/val2_suffix_tr.log" "tr_TR.UTF-8" \
+     || ! grep -qxF 'missing in cleaner.1: LINUX_CLEANER_TRASHs' "$TEST_ENV_DIR/val2_suffix_tr.log"; then
+    echo -e "${RED}FAIL: runbook validator truncated LINUX_CLEANER_TRASHs under tr_TR.UTF-8.${NC}"
+    cat "$TEST_ENV_DIR/val2_suffix_tr.log"
+    exit 1
+  fi
+fi
+
+# 3. Env name appearing only outside .SH ENVIRONMENT must not satisfy the man check.
+val2_reset
+awk '
+  /^\.SH OPTIONS$/ { print; print ".B LINUX_CLEANER_OPTIONS_ONLY"; next }
+  { print }
+' "$SCRIPT_DIR/cleaner.1" > "$val2_copy/cleaner.1"
+printf '\n    LINUX_CLEANER_OPTIONS_ONLY=1 cleaner --dry-run\n' >> "$val2_copy/RUNBOOK.md"
+if val2_run "$TEST_ENV_DIR/val2_outside_env.log" \
+   || ! grep -qxF 'missing in cleaner.1: LINUX_CLEANER_OPTIONS_ONLY' "$TEST_ENV_DIR/val2_outside_env.log"; then
+  echo -e "${RED}FAIL: runbook validator accepted env name mentioned outside .SH ENVIRONMENT.${NC}"
+  cat "$TEST_ENV_DIR/val2_outside_env.log"
+  exit 1
+fi
+
+# 4. Env name appearing inside .SH ENVIRONMENT only in prose (not a .B LINUX_CLEANER_ line) must fail.
+val2_reset
+awk '
+  /^\.SH ENVIRONMENT$/ { print; print ".BR LINUX_CLEANER_PROSE_ONLY"; next }
+  { print }
+' "$SCRIPT_DIR/cleaner.1" > "$val2_copy/cleaner.1"
+printf '\n    LINUX_CLEANER_PROSE_ONLY=1 cleaner --dry-run\n' >> "$val2_copy/RUNBOOK.md"
+if val2_run "$TEST_ENV_DIR/val2_prose_env.log" \
+   || ! grep -qxF 'missing in cleaner.1: LINUX_CLEANER_PROSE_ONLY' "$TEST_ENV_DIR/val2_prose_env.log"; then
+  echo -e "${RED}FAIL: runbook validator accepted non-.B env mention inside .SH ENVIRONMENT.${NC}"
+  cat "$TEST_ENV_DIR/val2_prose_env.log"
+  exit 1
+fi
+
+# 5. Mistyped flag in aur/aurgen.install.yaml must fail.
+val2_reset
+printf "      - '    Preview: cleaner --no-such-aur-flag'\n" >> "$val2_copy/aur/aurgen.install.yaml"
+if val2_run "$TEST_ENV_DIR/val2_aur_flag.log" \
+   || ! grep -qxF 'missing in help: --no-such-aur-flag' "$TEST_ENV_DIR/val2_aur_flag.log"; then
+  echo -e "${RED}FAIL: runbook validator did not reject mistyped flag in aur/aurgen.install.yaml.${NC}"
+  cat "$TEST_ENV_DIR/val2_aur_flag.log"
+  exit 1
+fi
+
+# 6. Mistyped env key in aur/aurgen.install.yaml must fail.
+val2_reset
+printf "      - '    Set LINUX_CLEANER_TRASHs=1 before enabling.'\n" >> "$val2_copy/aur/aurgen.install.yaml"
+if val2_run "$TEST_ENV_DIR/val2_aur_env.log" \
+   || ! grep -qxF 'missing in cleaner.1: LINUX_CLEANER_TRASHs' "$TEST_ENV_DIR/val2_aur_env.log"; then
+  echo -e "${RED}FAIL: runbook validator did not reject mistyped env key in aur/aurgen.install.yaml.${NC}"
+  cat "$TEST_ENV_DIR/val2_aur_env.log"
+  exit 1
+fi
+echo -e "${GREEN}PASS: runbook validator rejects lowercase env typos, non-ENVIRONMENT man mentions, and invalid flags/env keys in aur/aurgen.install.yaml.${NC}"
 
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0

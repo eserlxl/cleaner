@@ -137,3 +137,8 @@ package:
       - '    ~/.config/linux-cleaner/env (see man cleaner). If you set it, also enable'
       - '    linux-cleaner-retention.timer (or LINUX_CLEANER_TRASH_KEEP_DAYS) so the'
       - '    quarantine stays bounded; cleaner --doctor checks this.'
+    pre_remove:
+      - '==> linux-cleaner: disable any enabled user timers before removal:'
+      - '      systemctl --user disable --now linux-cleaner-clean.timer linux-cleaner-retention.timer linux-cleaner-monitor.timer'
+      - '    After removal, reload the user systemd daemon:'
+      - '      systemctl --user daemon-reload'
