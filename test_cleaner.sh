@@ -3756,38 +3756,161 @@ else
   exit 1
 fi
 
-# 33. Test Case: the man page documents every --help option (drift guard)
+# 33. Test Case: the man page and CLI reference document every show_usage short and long option (drift guard)
 setup_mock_env
 help_out="$TEST_ENV_DIR/help_flags.txt"
 HOME="$MOCK_HOME" PATH="$TEST_ENV_DIR/bin:$PATH" "$CLEANER_SH" --help > "$help_out" 2>&1
-man_stripped="$TEST_ENV_DIR/man_stripped.txt"
-sed 's/\\-/-/g' "$SCRIPT_DIR/cleaner.1" > "$man_stripped"   # unescape roff hyphens
-missing_flags=""
-while IFS= read -r flag; do
-  [[ -z "$flag" ]] && continue
-  grep -qE -- "(^|[^[:alnum:]-])${flag}(\$|[^[:alnum:]-])" "$man_stripped" || missing_flags="$missing_flags $flag"
-done < <(grep -oE -- '--[[:lower:]][[:lower:]-]*' "$help_out" | sort -u)
 echo -e "\n${BOLD}Test Case: Man Page Option Consistency${NC}"
-if [[ -z "$missing_flags" ]]; then
-  echo -e "${GREEN}PASS: The man page documents every --help long option.${NC}"
+if opt_drift=$(python3 - "$help_out" "$SCRIPT_DIR/cleaner.1" "$SCRIPT_DIR/docs/cli-reference.md" << 'OPTPY'
+import re, sys
+
+help_file, man_file, ref_file = sys.argv[1:]
+LOW = "abcdefghijklmnopqrstuvwxyz"
+LET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+FLAG_RE = re.compile(rf'(?:^|[\s",])(--[{LOW}][{LOW}-]*|-[{LET}])(?=$|[\s",])')
+USAGE_RE = re.compile(rf'^  (?:(-[{LET}]), )?(--[{LOW}][{LOW}-]*)(?:$| )')
+
+usage_opts = set()
+in_usage_opts = False
+for line in open(help_file, encoding="utf-8"):
+    if line.strip() == "Options:":
+        in_usage_opts = True
+        continue
+    if in_usage_opts:
+        m = USAGE_RE.match(line)
+        if m:
+            if m.group(1):
+                usage_opts.add(m.group(1))
+            usage_opts.add(m.group(2))
+
+man_lines = open(man_file, encoding="utf-8").read().splitlines()
+man_opts = set()
+in_man_opts = False
+for i, line in enumerate(man_lines):
+    if line == ".SH OPTIONS":
+        in_man_opts = True
+        continue
+    if in_man_opts and line.startswith(".SH "):
+        break
+    if in_man_opts and i > 0 and man_lines[i - 1] == ".TP":
+        unesc = line.replace(r"\-", "-")
+        if re.match(r"^\.B[RI]?\s", unesc):
+            for tok in FLAG_RE.findall(unesc):
+                man_opts.add(tok)
+
+ref_opts = set()
+in_ref_opts = False
+for line in open(ref_file, encoding="utf-8"):
+    s = line.rstrip("\n")
+    if s == "## Options":
+        in_ref_opts = True
+        continue
+    if in_ref_opts and s.startswith("## "):
+        break
+    if in_ref_opts:
+        m = re.match(r"^- \*\*`([^`]+)`\*\*:", s)
+        if m:
+            for tok in FLAG_RE.findall(m.group(1)):
+                ref_opts.add(tok)
+
+errors = []
+if not usage_opts:
+    errors.append("no options parsed from --help")
+for label, got in (("cleaner.1 .SH OPTIONS", man_opts), ("docs/cli-reference.md ## Options", ref_opts)):
+    missing = sorted(usage_opts - got)
+    extra = sorted(got - usage_opts)
+    if missing:
+        errors.append(f"{label} missing: {' '.join(missing)}")
+    if extra:
+        errors.append(f"{label} extra: {' '.join(extra)}")
+if errors:
+    print("\n".join(errors))
+    sys.exit(1)
+OPTPY
+); then
+  echo -e "${GREEN}PASS: cleaner.1 (.SH OPTIONS) and docs/cli-reference.md (## Options) match every short and long --help option.${NC}"
 else
-  echo -e "${RED}FAIL: Options in --help but missing from the man page:$missing_flags${NC}"
+  echo -e "${RED}FAIL: Option documentation drifted from --help:${NC}"
+  echo "$opt_drift"
   exit 1
 fi
 
-# Man page documents every LINUX_CLEANER_* env var named in the README or the CLI reference.
+# Set equality between CLEANER_KNOWN_ENV_KEYS in cleaner.sh, .TP/.B entries in cleaner.1's
+# ENVIRONMENT section, and the env tables of docs/cli-reference.md and docs/env-automation-contract.md.
 echo -e "\n${BOLD}Test Case: Man Page Env Var Parity${NC}"
-missing_env_vars=""
-while IFS= read -r env_name; do
-  [[ -z "$env_name" ]] && continue
-  if ! grep -qxF ".B $env_name" "$SCRIPT_DIR/cleaner.1"; then
-    missing_env_vars+=" $env_name"
-  fi
-done < <(grep -ohE 'LINUX_CLEANER_[[:upper:]_]+' "$SCRIPT_DIR/README.md" "$SCRIPT_DIR/docs/cli-reference.md" | sort -u)
-if [[ -z "$missing_env_vars" ]]; then
-  echo -e "${GREEN}PASS: cleaner.1 documents every LINUX_CLEANER_* env var in README.md and docs/cli-reference.md.${NC}"
+if env_drift=$(python3 - "$CLEANER_SH" "$SCRIPT_DIR/cleaner.1" "$SCRIPT_DIR/docs/cli-reference.md" "$SCRIPT_DIR/docs/env-automation-contract.md" "$SCRIPT_DIR/README.md" << 'ENVPY'
+import re, sys
+
+cleaner_file, man_file, ref_file, contract_file, readme_file = sys.argv[1:]
+ENV_CLS = "[ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]+"
+ENV_RE = re.compile(rf"LINUX_CLEANER_{ENV_CLS}")
+
+cleaner_text = open(cleaner_file, encoding="utf-8").read()
+m = re.search(r"^readonly -a CLEANER_KNOWN_ENV_KEYS=\((.*?)\)", cleaner_text, re.M | re.S)
+known_keys = set(ENV_RE.findall(m.group(1))) if m else set()
+
+man_lines = open(man_file, encoding="utf-8").read().splitlines()
+man_keys = set()
+in_env = False
+for i, line in enumerate(man_lines):
+    if line == ".SH ENVIRONMENT":
+        in_env = True
+        continue
+    if in_env and line.startswith(".SH "):
+        break
+    if in_env and i > 0 and man_lines[i - 1] == ".TP":
+        mm = re.match(rf"^\.B (LINUX_CLEANER_{ENV_CLS})$", line)
+        if mm:
+            man_keys.add(mm.group(1))
+
+ref_keys = set()
+in_ref_env = False
+for line in open(ref_file, encoding="utf-8"):
+    s = line.rstrip("\n")
+    if s == "## Environment variables":
+        in_ref_env = True
+        continue
+    if in_ref_env and s.startswith("## "):
+        break
+    if in_ref_env:
+        mm = re.match(rf"^\|\s*`(LINUX_CLEANER_{ENV_CLS})`\s*\|", s)
+        if mm:
+            ref_keys.add(mm.group(1))
+
+contract_keys = set()
+for line in open(contract_file, encoding="utf-8"):
+    mm = re.match(rf"^\|\s*`(LINUX_CLEANER_{ENV_CLS})`\s*\|", line)
+    if mm:
+        contract_keys.add(mm.group(1))
+
+readme_keys = set(ENV_RE.findall(open(readme_file, encoding="utf-8").read()))
+
+errors = []
+if not known_keys:
+    errors.append("no keys parsed from CLEANER_KNOWN_ENV_KEYS")
+for label, got in (
+    ("cleaner.1 .SH ENVIRONMENT", man_keys),
+    ("docs/cli-reference.md env table", ref_keys),
+    ("docs/env-automation-contract.md env table", contract_keys),
+):
+    missing = sorted(known_keys - got)
+    extra = sorted(got - known_keys)
+    if missing:
+        errors.append(f"{label} missing: {' '.join(missing)}")
+    if extra:
+        errors.append(f"{label} extra: {' '.join(extra)}")
+unknown_readme = sorted(readme_keys - known_keys)
+if unknown_readme:
+    errors.append(f"README.md unknown env vars: {' '.join(unknown_readme)}")
+if errors:
+    print("\n".join(errors))
+    sys.exit(1)
+ENVPY
+); then
+  echo -e "${GREEN}PASS: CLEANER_KNOWN_ENV_KEYS, cleaner.1 ENVIRONMENT, docs/cli-reference.md, and docs/env-automation-contract.md match exactly.${NC}"
 else
-  echo -e "${RED}FAIL: documented env vars missing from cleaner.1:$missing_env_vars${NC}"
+  echo -e "${RED}FAIL: Environment variable documentation drifted from CLEANER_KNOWN_ENV_KEYS:${NC}"
+  echo "$env_drift"
   exit 1
 fi
 
@@ -11257,16 +11380,21 @@ fi
 # 58c. Test Case: every "Cannot be combined with" list for a mode flag, in docs/cli-reference.md and
 # cleaner.1, names the partners cleaner.sh refuses. These lists have drifted
 # three times as guards gained partners; running every pair keeps them honest.
-# shortcut: --json is left out of the pair matrix (its gate depends on the mode, not on
-# a partner); extend the matrix if a mode-specific --json rule needs pinning.
 echo -e "\n${BOLD}Test Case: Mode Flag Exclusion Docs Parity${NC}"
+mkdir -p "$TEST_ENV_DIR/mx_path" "$TEST_ENV_DIR/mx_home" "$TEST_ENV_DIR/mx_xdg" "$TEST_ENV_DIR/mx_state"
 : > "$TEST_ENV_DIR/mx_empty.excl"
 : > "$TEST_ENV_DIR/mx_empty.env"
+cat > "$TEST_ENV_DIR/mx_cleaner.conf" << 'MXCONF'
+# RISK|NAME|PATH|DESCRIPTION|MIN_AGE_DAYS|CHECK_PROCESSES|ACTION
+safe|NPM Cache|$HOME/.npm/_cacache|Mock NPM cache|0||
+safe|Other Cache|$HOME/.cache/other|Mock other cache|0||
+MXCONF
 mx_flags=(--restore --purge-sessions --list-sessions --hold-session --release-session --list-targets --check-config --report --check-health
-  --init-config --init-env --doctor --exclude-from --skip-actions --no-sudo --only-target --only-target-exact --retry-failed --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --min-interval --min-age --action-timeout --max-duration --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --show-matches --exit-code)
+  --init-config --init-env --doctor --exclude-from --skip-actions --no-sudo --only-target --only-target-exact --retry-failed --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --min-interval --min-age --action-timeout --max-duration --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --show-matches --exit-code
+  --clean --force --interactive --dry-run --json --yes-danger)
 mx_args() {
   case "$1" in
-    --config) echo "--config $TEST_ENV_DIR/test_cleaner.conf" ;;
+    --config) echo "--config $TEST_ENV_DIR/mx_cleaner.conf" ;;
     --env-file) echo "--env-file $TEST_ENV_DIR/mx_empty.env" ;;
     --exclude) echo "--exclude *.tmp" ;;
     --lock-wait) echo "--lock-wait 5" ;;
@@ -11278,11 +11406,11 @@ mx_args() {
     --purge-sessions) echo "--purge-sessions all" ;;
     --exclude-from) echo "--exclude-from $TEST_ENV_DIR/mx_empty.excl" ;;
     --only-target|--only-target-exact|--exclude-target|--exclude-target-exact) echo "$1 NPM" ;;
-    --only-path|--exclude-path) echo "$1 $MOCK_HOME" ;;
+    --only-path|--exclude-path) echo "$1 $TEST_ENV_DIR/mx_path" ;;
     --min-reclaim) echo "--min-reclaim 1G" ;;
     --max-reclaim) echo "--max-reclaim 10G" ;;
     --min-free) echo "--min-free 1G" ;;
-    --min-free-path) echo "--min-free-path $MOCK_HOME --min-free 1G" ;;
+    --min-free-path) echo "--min-free-path $TEST_ENV_DIR/mx_path --min-free 1G" ;;
     --min-interval) echo "--min-interval 3600" ;;
     --min-age) echo "--min-age 30" ;;
     --action-timeout) echo "--action-timeout 60" ;;
@@ -11300,30 +11428,47 @@ mx_subjects=(--exclude-from --skip-actions --no-sudo --only-target --only-target
 for mx_s in "${mx_subjects[@]}"; do
   mx_refused=""
   mx_partners=("${mx_flags[@]}")
-  [[ "$mx_s" == --init-env ]] && mx_partners+=(--env-file --config --exclude --lock-wait --skip-if-locked --log --log-max-size --log-format)
+  [[ "$mx_s" == --init-env ]] && mx_partners+=(--env-file --config --exclude --lock-wait --skip-if-locked --log --log-max-size --log-format --overlay)
   for mx_p in "${mx_partners[@]}"; do
     [[ "$mx_p" == "$mx_s" ]] && continue
     mx_ec=0
-    # --init-env accepts --no-sudo, --min-free, --notify, --skip-actions, --trash-keep-days,
-    # --trash-max-size, and --trash-keep-latest and then writes
-    # HOME/.config/linux-cleaner/env: run those pairs in a fresh throwaway HOME so
-    # MOCK_HOME never gains a timer env file and every pair starts without one.
+    # Run every pair in throwaway HOME/XDG dirs with an empty-target config so
+    # --clean/--force/--init-config/--init-env pairs never mutate MOCK_HOME or state.
     # Omit the harness --config on --init-env pairs because CLI -c/--config is refused by --init-env.
-    mx_home="$MOCK_HOME"
-    mx_cfg=(--config "$TEST_ENV_DIR/test_cleaner.conf")
+    mx_home="$TEST_ENV_DIR/mx_home"
+    mx_xdg="$TEST_ENV_DIR/mx_xdg"
+    mx_state="$TEST_ENV_DIR/mx_state"
+    mx_cfg=(--config "$TEST_ENV_DIR/mx_cleaner.conf")
+    if [[ "$mx_s" == --init-env || "$mx_p" == --init-env || "$mx_s" == --init-config || "$mx_p" == --init-config ]]; then
+      rm -rf "$mx_home" "$mx_xdg" "$mx_state"
+      mkdir -p "$mx_home" "$mx_xdg" "$mx_state"
+    fi
     if [[ "$mx_s" == --init-env || "$mx_p" == --init-env ]]; then
-      mx_home="$TEST_ENV_DIR/mx_init_env_home"
-      rm -rf "$mx_home"
-      mkdir -p "$mx_home"
       mx_cfg=()
     fi
     # shellcheck disable=SC2046  # mx_args output is intentionally word-split into flag + value
-    LINUX_CLEANER_CONFIG="$TEST_ENV_DIR/test_cleaner.conf" \
-      PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$mx_home" XDG_CONFIG_HOME="$TEST_ENV_DIR/mx_xdg" \
+    LINUX_CLEANER_CONFIG="$TEST_ENV_DIR/mx_cleaner.conf" \
+      PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$mx_home" XDG_CONFIG_HOME="$mx_xdg" XDG_STATE_HOME="$mx_state" \
       "$CLEANER_SH" "${mx_cfg[@]}" $(mx_args "$mx_s") $(mx_args "$mx_p") \
       < /dev/null > "$TEST_ENV_DIR/mx_pair.log" 2>&1 || mx_ec=$?
     if [[ $mx_ec -ne 0 ]] && grep -qiE 'cannot be combined|applies only to' "$TEST_ENV_DIR/mx_pair.log"; then
       mx_refused+=" $mx_p"
+    elif [[ "$mx_s" == --init-env && "$mx_p" == --overlay && $mx_ec -ne 0 ]] \
+        && grep -qiF 'requires --init-config' "$TEST_ENV_DIR/mx_pair.log"; then
+      mx_refused+=" $mx_p"
+    elif [[ "$mx_p" == --json && $mx_ec -ne 0 ]] \
+        && grep -qiF 'is valid only with' "$TEST_ENV_DIR/mx_pair.log"; then
+      # --restore and --purge-sessions allow --json with --dry-run; count --json as
+      # unconditionally excluded only when --dry-run --json is still refused by the same gate.
+      mx_ec2=0
+      # shellcheck disable=SC2046  # mx_args output is intentionally word-split into flag + value
+      LINUX_CLEANER_CONFIG="$TEST_ENV_DIR/mx_cleaner.conf" \
+        PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$mx_home" XDG_CONFIG_HOME="$mx_xdg" XDG_STATE_HOME="$mx_state" \
+        "$CLEANER_SH" "${mx_cfg[@]}" $(mx_args "$mx_s") --dry-run --json \
+        < /dev/null > "$TEST_ENV_DIR/mx_pair.log" 2>&1 || mx_ec2=$?
+      if [[ $mx_ec2 -ne 0 ]] && grep -qiF 'is valid only with' "$TEST_ENV_DIR/mx_pair.log"; then
+        mx_refused+=" $mx_p"
+      fi
     fi
   done
   echo "$mx_s$mx_refused" >> "$TEST_ENV_DIR/mx_refused.txt"
@@ -11332,7 +11477,15 @@ if mx_drift=$(python3 - "$TEST_ENV_DIR/mx_refused.txt" "$SCRIPT_DIR/docs/cli-ref
 import re, sys
 refused_file, readme, man, gov, *universe = sys.argv[1:]
 universe = set(universe)
-init_env_only = {'--env-file', '--config', '--exclude', '--lock-wait', '--skip-if-locked', '--log', '--log-max-size', '--log-format'}
+init_env_only = {'--env-file', '--config', '--exclude', '--lock-wait', '--skip-if-locked', '--log', '--log-max-size', '--log-format', '--overlay'}
+FLAG_PAT = r'`(--[abcdefghijklmnopqrstuvwxyz-]+)`'
+MAN_FLAG_RE = re.compile(r'\.BR? (\\-\\-[abcdefghijklmnopqrstuvwxyz\\-]+)')
+def strip_parens(text):
+    while True:
+        new_text = re.sub(r'\([^()]*\)', '', text)
+        if new_text == text:
+            return text
+        text = new_text
 refused = {}
 for line in open(refused_file):
     subj, *parts = line.split()
@@ -11345,13 +11498,9 @@ for line in open(gov).read().splitlines():
         continue
     lhs, rhs = line[2:].split(' vs ', 1)
     # Strip trailing/inline parenthetical notes listing compatible partners or examples.
-    while True:
-        new_rhs = re.sub(r'\([^()]*\)', '', rhs)
-        if new_rhs == rhs:
-            break
-        rhs = new_rhs
-    rhs_flags = set(re.findall(r'`(--[a-z-]+)`', rhs))
-    for lhs_flag in re.findall(r'`(--[a-z-]+)`', lhs):
+    rhs = strip_parens(rhs)
+    rhs_flags = set(re.findall(FLAG_PAT, rhs))
+    for lhs_flag in re.findall(FLAG_PAT, lhs):
         gov_bullets[lhs_flag] = rhs_flags
 # Six mode entries in cli-reference.md and cleaner.1 name only the refused mode flags
 # (and --check-health) while each filter documents its own restriction; the remaining
@@ -11368,8 +11517,8 @@ def ok(subj, got, want, exhaustive):
 drift = []
 for subj, want in refused.items():
     subj_universe = universe | init_env_only if subj == '--init-env' else universe
-    m = re.search(r'^- \*\*`' + re.escape(subj) + r'[ `].*?Cannot be combined with (.*)$', readme_text, re.M)
-    got = set(re.findall(r'`(--[a-z-]+)`', m.group(1))) & subj_universe if m else None
+    m = re.search(r'^- \*\*`' + re.escape(subj) + r'[ `].*?Cannot be combined with ([^.]+)\.', readme_text, re.M)
+    got = set(re.findall(FLAG_PAT, strip_parens(m.group(1)))) & subj_universe if m else None
     if not ok(subj, got, want, False):
         drift.append(f"docs/cli-reference.md {subj}: documents {sorted(got) if got is not None else 'nothing'}, refuses {sorted(want)}")
     man_flag = subj.replace('-', r'\-')
@@ -11383,11 +11532,17 @@ for subj, want in refused.items():
                 j += 1
             if j < len(man_lines) and man_lines[j] != '.TP':
                 got = set()
+                paren_depth = 0
                 k = j + 1
-                while k < len(man_lines) and man_lines[k] != '.TP':
-                    mm = re.match(r'\.BR? (\\-\\-[a-z\\-]+)', man_lines[k])
-                    if mm:
-                        got.add(mm.group(1).replace('\\-', '-'))
+                while k < len(man_lines) and man_lines[k] != '.TP' and not man_lines[k].startswith('.SH '):
+                    line_k = man_lines[k]
+                    if paren_depth == 0:
+                        mm = MAN_FLAG_RE.match(line_k)
+                        if mm:
+                            got.add(mm.group(1).replace('\\-', '-'))
+                    paren_depth += line_k.count('(') - line_k.count(')')
+                    if paren_depth < 0:
+                        paren_depth = 0
                     k += 1
                 got &= subj_universe
             break
@@ -19482,15 +19637,28 @@ if command -v fish > /dev/null 2>&1 && ! fish -n "$fish_comp_file"; then
 fi
 comp_help_out="$TEST_ENV_DIR/comp_help_flags.txt"
 HOME="$MOCK_HOME" PATH="$TEST_ENV_DIR/bin:$PATH" bash "$CLEANER_SH" --help > "$comp_help_out" 2>&1
+bash_comp_opts="$TEST_ENV_DIR/bash_comp_opts.txt"
+if ! (
+  # The completion file is syntax-checked with bash -n above.
+  # shellcheck source=/dev/null
+  source "$comp_file"
+  COMP_WORDS=(cleaner --)
+  COMP_CWORD=1
+  HOME="$MOCK_HOME" _cleaner
+  printf '%s\n' "${COMPREPLY[@]}" > "$bash_comp_opts"
+); then
+  echo -e "${RED}FAIL: completions/cleaner.bash failed to complete 'cleaner --'.${NC}"
+  exit 1
+fi
 comp_missing_flags=""
 zsh_comp_missing_flags=""
 fish_comp_missing_flags=""
 while IFS= read -r flag; do
   [[ -z "$flag" ]] && continue
-  grep -qE -- "(^|[[:space:]])${flag}($|[[:space:]])" "$comp_file" || comp_missing_flags+=" $flag"
+  grep -qxF -- "$flag" "$bash_comp_opts" || comp_missing_flags+=" $flag"
   grep -qE -- "^[[:space:]]*(('\([^']*\)')?\*?\{([^}]*,)?${flag}(,[^}]*)?\}'[-+=]?\[|'(\([^']*\))?\*?${flag}([-+=]?\[|'))" "$zsh_comp_file" || zsh_comp_missing_flags+=" $flag"
   grep -qE -- "(^|[[:space:]])-l[[:space:]]+${flag#--}($|[[:space:]])" "$fish_comp_file" || fish_comp_missing_flags+=" $flag"
-done < <(grep -oE -- '--[a-z][a-z-]*' "$comp_help_out" | sort -u)
+done < <(grep -oE -- '--[abcdefghijklmnopqrstuvwxyz][abcdefghijklmnopqrstuvwxyz-]*' "$comp_help_out" | sort -u)
 if [[ -n "$comp_missing_flags" ]]; then
   echo -e "${RED}FAIL: completions/cleaner.bash lacks --help options:$comp_missing_flags.${NC}"
   exit 1
@@ -19538,9 +19706,15 @@ if ! (
   [[ "${COMPREPLY[*]}" == "latest all older-than: max-size: keep-latest:" ]] || exit 1
 
   echo -e "\n${BOLD}Test Case: Bash Quarantine Session Completion${NC}"
-  mkdir -p "$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-10-18_12-34-56/nested"
+  mkdir -p "$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-10-18_12-34-56/nested" "$TEST_ENV_DIR/bash_sym_session_target"
   touch "$MOCK_HOME/.cache/linux-cleaner/quarantine/not-a-session"
+  ln -s "$TEST_ENV_DIR/bash_sym_session_target" "$MOCK_HOME/.cache/linux-cleaner/quarantine/sym-session"
+  bash_sym_home="$TEST_ENV_DIR/bash_sym_quarantine_home"
+  rm -rf "$bash_sym_home"
+  mkdir -p "$bash_sym_home/.cache/linux-cleaner"
+  ln -s "$MOCK_HOME/.cache/linux-cleaner/quarantine" "$bash_sym_home/.cache/linux-cleaner/quarantine"
   for session_option in --restore --purge-sessions --hold-session --release-session; do
+    COMP_CWORD=2
     COMP_WORDS=(cleaner "$session_option" "")
     HOME="$MOCK_HOME" _cleaner
     if [[ "$session_option" != --purge-sessions ]]; then
@@ -19551,10 +19725,23 @@ if ! (
     COMP_WORDS=(cleaner "$session_option" 2026-)
     HOME="$MOCK_HOME" _cleaner
     [[ "${COMPREPLY[*]}" == "2026-10-18_12-34-56" ]] || exit 1
-    COMP_WORDS=(cleaner "$session_option" missing)
-    HOME="$MOCK_HOME" _cleaner
+    for skipped_prefix in missing not- sym-; do
+      COMP_WORDS=(cleaner "$session_option" "$skipped_prefix")
+      HOME="$MOCK_HOME" _cleaner
+      [[ ${#COMPREPLY[@]} -eq 0 ]] || exit 1
+    done
+    COMP_WORDS=(cleaner "$session_option" "")
+    HOME="$bash_sym_home" _cleaner
+    if [[ "$session_option" != --purge-sessions ]]; then
+      [[ "${COMPREPLY[*]}" == "latest" ]] || exit 1
+    else
+      [[ "${COMPREPLY[*]}" == "latest all older-than: max-size: keep-latest:" ]] || exit 1
+    fi
+    COMP_WORDS=(cleaner "$session_option" 2026-)
+    HOME="$bash_sym_home" _cleaner
     [[ ${#COMPREPLY[@]} -eq 0 ]] || exit 1
   done
+  rm -rf "$bash_sym_home" "$TEST_ENV_DIR/bash_sym_session_target" "$MOCK_HOME/.cache/linux-cleaner/quarantine/sym-session"
   (
     shopt -s failglob
     failglob_home="$TEST_ENV_DIR/failglob_empty_home"
@@ -19857,8 +20044,13 @@ ZSH_PROBE
   fi
   echo -e "${GREEN}PASS: zsh completes the --purge-sessions selectors, without a space after older-than:, max-size:, and keep-latest:.${NC}"
   echo -e "\n${BOLD}Test Case: Zsh Quarantine Session Completion${NC}"
-  mkdir -p "$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-10-18_12-34-56/nested"
+  mkdir -p "$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-10-18_12-34-56/nested" "$TEST_ENV_DIR/zsh_sym_session_target"
   touch "$MOCK_HOME/.cache/linux-cleaner/quarantine/not-a-session"
+  ln -s "$TEST_ENV_DIR/zsh_sym_session_target" "$MOCK_HOME/.cache/linux-cleaner/quarantine/sym-session"
+  zsh_sym_home="$TEST_ENV_DIR/zsh_sym_quarantine_home"
+  rm -rf "$zsh_sym_home"
+  mkdir -p "$zsh_sym_home/.cache/linux-cleaner"
+  ln -s "$MOCK_HOME/.cache/linux-cleaner/quarantine" "$zsh_sym_home/.cache/linux-cleaner/quarantine"
   for session_option in --restore --purge-sessions --hold-session --release-session; do
     rm -f "$TEST_ENV_DIR/zsh_comp.out"
     if ! HOME="$MOCK_HOME" timeout 20 zsh -f "$TEST_ENV_DIR/zsh_comp_probe.zsh" "$TEST_ENV_DIR/comp_fn" "$TEST_ENV_DIR/zsh_comp.out" \
@@ -19867,18 +20059,40 @@ ZSH_PROBE
       echo -e "${RED}FAIL: zsh did not complete a quarantine session name for $session_option.${NC}"
       exit 1
     fi
+    for skipped_prefix in not- sym-; do
+      rm -f "$TEST_ENV_DIR/zsh_comp.out"
+      if ! HOME="$MOCK_HOME" timeout 20 zsh -f "$TEST_ENV_DIR/zsh_comp_probe.zsh" "$TEST_ENV_DIR/comp_fn" "$TEST_ENV_DIR/zsh_comp.out" \
+             "cleaner $session_option $skipped_prefix" > /dev/null 2>&1 \
+         || [[ "$(cat "$TEST_ENV_DIR/zsh_comp.out")" != "<cleaner $session_option $skipped_prefix>" ]]; then
+        echo -e "${RED}FAIL: zsh completed non-session entry ($skipped_prefix) for $session_option: $(cat "$TEST_ENV_DIR/zsh_comp.out" 2>/dev/null).${NC}"
+        exit 1
+      fi
+    done
+    rm -f "$TEST_ENV_DIR/zsh_comp.out"
+    if ! HOME="$zsh_sym_home" timeout 20 zsh -f "$TEST_ENV_DIR/zsh_comp_probe.zsh" "$TEST_ENV_DIR/comp_fn" "$TEST_ENV_DIR/zsh_comp.out" \
+           "cleaner $session_option 2026-" > /dev/null 2>&1 \
+       || [[ "$(cat "$TEST_ENV_DIR/zsh_comp.out")" != "<cleaner $session_option 2026->" ]]; then
+      echo -e "${RED}FAIL: zsh followed symlinked quarantine base for $session_option: $(cat "$TEST_ENV_DIR/zsh_comp.out" 2>/dev/null).${NC}"
+      exit 1
+    fi
   done
-  echo -e "${GREEN}PASS: zsh completes quarantine session names for --restore, --purge-sessions, --hold-session, and --release-session.${NC}"
+  rm -rf "$zsh_sym_home" "$TEST_ENV_DIR/zsh_sym_session_target"
+  echo -e "${GREEN}PASS: zsh completes real quarantine session directories only and refuses symlinked bases/sessions.${NC}"
 else
   echo -e "${GREEN}PASS (skipped): zsh is not installed; cannot run the zsh completion check.${NC}"
 fi
 if command -v fish > /dev/null 2>&1; then
   echo -e "\n${BOLD}Test Case: Fish Quarantine Session Completion${NC}"
-  rm -rf "$MOCK_HOME/.cache/linux-cleaner/quarantine"
-  for session_layout in absent present; do
+  rm -rf "$MOCK_HOME/.cache/linux-cleaner/quarantine" "$TEST_ENV_DIR/fish_sym_session_target" "$TEST_ENV_DIR/fish_real_quarantine"
+  for session_layout in absent present symlink_base; do
     if [[ "$session_layout" == present ]]; then
-      mkdir -p "$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-10-18_12-34-56/nested"
+      mkdir -p "$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-10-18_12-34-56/nested" "$TEST_ENV_DIR/fish_sym_session_target"
       touch "$MOCK_HOME/.cache/linux-cleaner/quarantine/not-a-session"
+      ln -s "$TEST_ENV_DIR/fish_sym_session_target" "$MOCK_HOME/.cache/linux-cleaner/quarantine/sym-session"
+    elif [[ "$session_layout" == symlink_base ]]; then
+      rm -rf "$MOCK_HOME/.cache/linux-cleaner/quarantine"
+      mkdir -p "$TEST_ENV_DIR/fish_real_quarantine/2026-10-18_12-34-56/nested" "$MOCK_HOME/.cache/linux-cleaner"
+      ln -s "$TEST_ENV_DIR/fish_real_quarantine" "$MOCK_HOME/.cache/linux-cleaner/quarantine"
     fi
     # The single-quoted script is expanded by fish.
     # shellcheck disable=SC2016
@@ -19901,6 +20115,10 @@ if command -v fish > /dev/null 2>&1; then
         if test "$argv[2]" = present
           set candidates (string split -f 1 \t -- (complete -C "cleaner $option 2026-"))
           test "$candidates" = 2026-10-18_12-34-56; or exit 1
+          test (count (complete -C "cleaner $option not-")) -eq 0; or exit 1
+          test (count (complete -C "cleaner $option sym-")) -eq 0; or exit 1
+        else if test "$argv[2]" = symlink_base
+          test (count (complete -C "cleaner $option 2026-")) -eq 0; or exit 1
         end
       end
     ' -- "$fish_comp_file" "$session_layout"; then
@@ -19908,7 +20126,8 @@ if command -v fish > /dev/null 2>&1; then
       exit 1
     fi
   done
-  echo -e "${GREEN}PASS: fish completes only immediate quarantine directories and preserves selectors with no quarantine directory.${NC}"
+  rm -rf "$MOCK_HOME/.cache/linux-cleaner/quarantine" "$TEST_ENV_DIR/fish_sym_session_target" "$TEST_ENV_DIR/fish_real_quarantine"
+  echo -e "${GREEN}PASS: fish completes only real immediate quarantine directories and refuses symlinked bases/sessions.${NC}"
   fish_comp_failed=""
   for fcase in --exclude --only --only-exact --only-target --only-target-exact --exclude-target --exclude-target-exact --lock-wait \
                --min-reclaim --max-reclaim --min-free --min-interval --min-age --action-timeout --max-duration --trash-keep-days --trash-max-size --trash-keep-latest --log-max-size; do
