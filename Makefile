@@ -13,9 +13,11 @@ SYSTEMDUSERUNITDIR ?= $(PREFIX)/lib/systemd/user
 BINNAME    ?= cleaner
 PKGNAME    ?= linux-cleaner
 
-# Every tracked shell file; make lint, the pre-release gate and CI read only this list.
-SHELLCHECK_FILES = cleaner.sh test_cleaner.sh install.sh release-notes.sh \
+# Every non-test tracked shell file; make lint also lints the split test suite
+# one file per process via SHELLCHECK_TEST_FILES.
+SHELLCHECK_FILES = cleaner.sh install.sh release-notes.sh \
 	scripts/validate-runbook-examples.sh completions/cleaner.bash
+SHELLCHECK_TEST_FILES = test_cleaner.sh tests/lib/harness.sh tests/cases/*.sh
 
 .PHONY: all help install uninstall install-man check-binname check-pkgname check-paths check check-package lint clean pre-release check-runbook-examples
 
@@ -139,6 +141,7 @@ clean:
 
 lint:
 	shellcheck $(SHELLCHECK_FILES)
+	@for f in $(SHELLCHECK_TEST_FILES); do shellcheck -x "$$f" || exit 1; done
 
 pre-release: check-runbook-examples lint
 	bash test_cleaner.sh

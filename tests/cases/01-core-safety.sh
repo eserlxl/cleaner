@@ -1,0 +1,726 @@
+# shellcheck shell=bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# shellcheck source=tests/lib/harness.sh
+[[ -n "${CLEANER_TEST_HARNESS_LOADED:-}" ]] || source "$(dirname "${BASH_SOURCE[0]}")/../lib/harness.sh"
+
+# --- Executing Test Cases ---
+
+# Tracked files protect the entire target, including untracked build output.
+for git_target in "\$HOME/proj/build" "\$HOME/proj/build*"; do
+  setup_mock_env
+  mkdir -p "$MOCK_HOME/proj/build" "$MOCK_HOME/proj/build2" "$MOCK_HOME/plain-build"
+  printf 'cache\n' > "$MOCK_HOME/proj/build/CMakeCache.txt"
+  printf 'old output\n' > "$MOCK_HOME/proj/build/old.bin"
+  touch -d '30 days ago' "$MOCK_HOME/proj/build/old.bin"
+  printf 'source\n' > "$MOCK_HOME/proj/build/tracked.c"
+  git_newline_file="$MOCK_HOME/proj/build/"$'tracked\nsource.c'
+  printf 'source\n' > "$git_newline_file"
+  printf 'cache\n' > "$MOCK_HOME/proj/build2/CMakeCache.txt"
+  printf 'ignored output\n' > "$MOCK_HOME/proj/build2/output.bin"
+  printf 'output\n' > "$MOCK_HOME/plain-build/output.bin"
+  printf 'build2/\n' > "$MOCK_HOME/proj/.gitignore"
+  (
+    export HOME="$MOCK_HOME"
+    git init -q "$MOCK_HOME/proj"
+    git -C "$MOCK_HOME/proj" config user.name 'Cleaner Test'
+    git -C "$MOCK_HOME/proj" config user.email 'cleaner-test@example.invalid'
+    git -C "$MOCK_HOME/proj" add -- build/tracked.c "$git_newline_file"
+    git -C "$MOCK_HOME/proj" -c commit.gpgsign=false -c core.hooksPath=/dev/null \
+      commit -qm 'Track source in build tree'
+    # An untrusted repository config must never run a command during the scan.
+    git -C "$MOCK_HOME/proj" config core.fsmonitor "touch '$TEST_ENV_DIR/fsmonitor_ran'; false"
+  )
+  rm -f "$TEST_ENV_DIR/fsmonitor_ran"
+  cat > "$TEST_ENV_DIR/git_guard.conf" <<GIT_GUARD
+safe|Tracked Build|$git_target|Build tree with source|0||filter:cxx_build
+safe|Tracked File|\$HOME/proj/build/tracked.c|Single source file|0||
+safe|Plain Build|\$HOME/plain-build|Outside any repository|0||
+GIT_GUARD
+  if [[ "$git_target" != *'*' ]]; then
+    printf '%s\n' "safe|Ignored Build|\$HOME/proj/build2|Ignored output|0||filter:cxx_build" \
+      >> "$TEST_ENV_DIR/git_guard.conf"
+  fi
+  if ! run_test_case "Git-Tracked Target Guard JSON ($git_target)" 0 "git_guard_json.log" \
+       --config "$TEST_ENV_DIR/git_guard.conf" --json --dry-run \
+     || ! python3 - "$TEST_ENV_DIR/git_guard_json.log" "$MOCK_HOME" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+home = sys.argv[2]
+targets = {target["path"]: target for target in data["targets"]}
+for path in (home + "/proj/build", home + "/proj/build/tracked.c"):
+    assert targets[path]["status"] == "skipped", targets[path]
+    assert targets[path]["bytes"] == 0, targets[path]
+for path in (home + "/proj/build2", home + "/plain-build"):
+    assert targets[path]["status"] == "found", targets[path]
+assert data["total_reclaimable_bytes"] == sum(target["bytes"] for target in targets.values())
+PY
+  then
+    echo -e "${RED}FAIL: Git-tracked targets were not skipped with zero reclaimable bytes.${NC}"
+    cat "$TEST_ENV_DIR/git_guard_json.log"
+    exit 1
+  fi
+  if ! run_test_case "Git-Tracked Target Guard ($git_target)" 0 "git_guard.log" \
+       --config "$TEST_ENV_DIR/git_guard.conf" --force \
+     || ! grep -qF "[SKIP] Tracked Build: skipped: contains 2 git-tracked file(s) under '$MOCK_HOME/proj/build'." \
+       "$TEST_ENV_DIR/git_guard.log" \
+     || ! grep -qF "[SKIP] Tracked File: skipped: contains 1 git-tracked file(s)" "$TEST_ENV_DIR/git_guard.log" \
+     || [[ ! -f "$MOCK_HOME/proj/build/tracked.c" || ! -f "$git_newline_file" \
+        || ! -f "$MOCK_HOME/proj/build/CMakeCache.txt" || ! -f "$MOCK_HOME/proj/build/old.bin" \
+        || -e "$MOCK_HOME/proj/build2" || -e "$MOCK_HOME/plain-build" \
+        || -e "$TEST_ENV_DIR/fsmonitor_ran" ]]; then
+    echo -e "${RED}FAIL: Git-tracked content or its untracked siblings were cleaned, or output controls were preserved.${NC}"
+    cat "$TEST_ENV_DIR/git_guard.log"
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: Git-tracked targets and all contents survive --force; ignored and non-repo output is cleaned.${NC}"
+done
+
+# Inherited GIT_DIR / GIT_INDEX_FILE from hooks or rebase --exec must not blind the guard.
+setup_mock_env
+mkdir -p "$MOCK_HOME/proj/build" "$MOCK_HOME/plain-build" "$TEST_ENV_DIR/empty_git_dir"
+printf 'cache\n' > "$MOCK_HOME/proj/build/CMakeCache.txt"
+printf 'source\n' > "$MOCK_HOME/proj/build/tracked.c"
+printf 'output\n' > "$MOCK_HOME/plain-build/output.bin"
+HOME="$MOCK_HOME" git init -q "$MOCK_HOME/proj"
+HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" config user.name 'Cleaner Test'
+HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" config user.email 'cleaner-test@example.invalid'
+HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" add -- build/tracked.c
+HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" -c commit.gpgsign=false -c core.hooksPath=/dev/null \
+  commit -qm 'Track source in build tree'
+cat > "$TEST_ENV_DIR/git_guard_env.conf" <<'GIT_GUARD_ENV'
+safe|Tracked Build|$HOME/proj/build|Build tree with source|0||filter:cxx_build
+safe|Tracked File|$HOME/proj/build/tracked.c|Single source file|0||
+safe|Plain Build|$HOME/plain-build|Outside any repository|0||
+GIT_GUARD_ENV
+export GIT_INDEX_FILE="$TEST_ENV_DIR/missing_index" GIT_DIR="$TEST_ENV_DIR/empty_git_dir"
+if ! run_test_case "Git-Tracked Target Guard Inherited Git Env" 0 "git_guard_env.log" \
+     --config "$TEST_ENV_DIR/git_guard_env.conf" --force \
+   || ! grep -qF "[SKIP] Tracked Build: skipped: contains 1 git-tracked file(s) under '$MOCK_HOME/proj/build'." \
+     "$TEST_ENV_DIR/git_guard_env.log" \
+   || ! grep -qF "[SKIP] Tracked File: skipped: contains 1 git-tracked file(s)" "$TEST_ENV_DIR/git_guard_env.log" \
+   || [[ ! -f "$MOCK_HOME/proj/build/tracked.c" || ! -f "$MOCK_HOME/proj/build/CMakeCache.txt" \
+      || -e "$MOCK_HOME/plain-build" ]]; then
+  unset GIT_INDEX_FILE GIT_DIR
+  echo -e "${RED}FAIL: Inherited GIT_DIR/GIT_INDEX_FILE blinded the git-tracked guard or preserved plain output.${NC}"
+  cat "$TEST_ENV_DIR/git_guard_env.log"
+  exit 1
+fi
+unset GIT_INDEX_FILE GIT_DIR
+echo -e "${GREEN}PASS: Git-tracked guard ignores inherited GIT_DIR and GIT_INDEX_FILE and preserves tracked targets.${NC}"
+
+# A work tree whose index cannot be read fails closed and skips the target.
+setup_mock_env
+mkdir -p "$MOCK_HOME/proj/build" "$MOCK_HOME/plain-build"
+printf 'cache\n' > "$MOCK_HOME/proj/build/CMakeCache.txt"
+printf 'source\n' > "$MOCK_HOME/proj/build/tracked.c"
+printf 'output\n' > "$MOCK_HOME/plain-build/output.bin"
+HOME="$MOCK_HOME" git init -q "$MOCK_HOME/proj"
+HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" config user.name 'Cleaner Test'
+HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" config user.email 'cleaner-test@example.invalid'
+HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" add -- build/tracked.c
+HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" -c commit.gpgsign=false -c core.hooksPath=/dev/null \
+  commit -qm 'Track source in build tree'
+printf 'corrupt index\n' > "$MOCK_HOME/proj/.git/index"
+cat > "$TEST_ENV_DIR/git_guard_corrupt.conf" <<'GIT_GUARD_CORRUPT'
+safe|Corrupt Repo Build|$HOME/proj/build|Build tree in repo with corrupt index|0||filter:cxx_build
+safe|Corrupt Repo File|$HOME/proj/build/tracked.c|Single file in repo with corrupt index|0||
+safe|Plain Build|$HOME/plain-build|Outside any repository|0||
+GIT_GUARD_CORRUPT
+if ! run_test_case "Git-Tracked Target Guard Corrupt Index JSON" 0 "git_guard_corrupt_json.log" \
+     --config "$TEST_ENV_DIR/git_guard_corrupt.conf" --json --dry-run \
+   || ! python3 - "$TEST_ENV_DIR/git_guard_corrupt_json.log" "$MOCK_HOME" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+home = sys.argv[2]
+targets = {target["path"]: target for target in data["targets"]}
+for path in (home + "/proj/build", home + "/proj/build/tracked.c"):
+    assert targets[path]["status"] == "skipped", targets[path]
+    assert targets[path]["reason"] == "git-tracked check failed", targets[path]
+    assert targets[path]["bytes"] == 0, targets[path]
+assert targets[home + "/plain-build"]["status"] == "found", targets[home + "/plain-build"]
+PY
+then
+  echo -e "${RED}FAIL: Corrupt git index targets were not skipped with 'git-tracked check failed' in JSON dry-run.${NC}"
+  cat "$TEST_ENV_DIR/git_guard_corrupt_json.log"
+  exit 1
+fi
+if ! run_test_case "Git-Tracked Target Guard Corrupt Index" 0 "git_guard_corrupt.log" \
+     --config "$TEST_ENV_DIR/git_guard_corrupt.conf" --force \
+   || ! grep -qF "[SKIP] Corrupt Repo Build: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_guard_corrupt.log" \
+   || ! grep -qF "[SKIP] Corrupt Repo File: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_guard_corrupt.log" \
+   || [[ ! -f "$MOCK_HOME/proj/build/tracked.c" || ! -f "$MOCK_HOME/proj/build/CMakeCache.txt" \
+      || -e "$MOCK_HOME/plain-build" ]]; then
+  echo -e "${RED}FAIL: Corrupt git index target was cleaned or plain target was preserved.${NC}"
+  cat "$TEST_ENV_DIR/git_guard_corrupt.log"
+  exit 1
+fi
+echo -e "${GREEN}PASS: Corrupt git index fails closed with [SKIP] and preserves work-tree targets.${NC}"
+
+# A repository git refuses (dubious ownership) fails closed and skips the target.
+setup_mock_env
+mkdir -p "$MOCK_HOME/proj/build" "$MOCK_HOME/plain-build"
+printf 'cache\n' > "$MOCK_HOME/proj/build/CMakeCache.txt"
+printf 'source\n' > "$MOCK_HOME/proj/build/tracked.c"
+printf 'output\n' > "$MOCK_HOME/plain-build/output.bin"
+HOME="$MOCK_HOME" git init -q "$MOCK_HOME/proj"
+HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" config user.name 'Cleaner Test'
+HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" config user.email 'cleaner-test@example.invalid'
+HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" add -- build/tracked.c
+HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" -c commit.gpgsign=false -c core.hooksPath=/dev/null \
+  commit -qm 'Track source in build tree'
+cat > "$TEST_ENV_DIR/git_guard_dubious.conf" <<'GIT_GUARD_DUBIOUS'
+safe|Dubious Repo Build|$HOME/proj/build|Build tree in repo git refuses|0||filter:cxx_build
+safe|Dubious Repo File|$HOME/proj/build/tracked.c|Single file in repo git refuses|0||
+safe|Plain Build|$HOME/plain-build|Outside any repository|0||
+GIT_GUARD_DUBIOUS
+# Stop repository discovery at the test directory: the suite may run inside a
+# checkout, and the refused-owner switch would otherwise refuse that outer repo too.
+export GIT_TEST_ASSUME_DIFFERENT_OWNER=1 GIT_CEILING_DIRECTORIES="$TEST_ENV_DIR"
+if ! run_test_case "Git-Tracked Target Guard Dubious Ownership JSON" 0 "git_guard_dubious_json.log" \
+     --config "$TEST_ENV_DIR/git_guard_dubious.conf" --json --dry-run \
+   || ! python3 - "$TEST_ENV_DIR/git_guard_dubious_json.log" "$MOCK_HOME" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+home = sys.argv[2]
+targets = {target["path"]: target for target in data["targets"]}
+for path in (home + "/proj/build", home + "/proj/build/tracked.c"):
+    assert targets[path]["status"] == "skipped", targets[path]
+    assert targets[path]["reason"] == "git-tracked check failed", targets[path]
+    assert targets[path]["bytes"] == 0, targets[path]
+assert targets[home + "/plain-build"]["status"] == "found", targets[home + "/plain-build"]
+PY
+then
+  unset GIT_TEST_ASSUME_DIFFERENT_OWNER GIT_CEILING_DIRECTORIES
+  echo -e "${RED}FAIL: Dubious-ownership targets were not skipped with 'git-tracked check failed' in JSON dry-run.${NC}"
+  cat "$TEST_ENV_DIR/git_guard_dubious_json.log"
+  exit 1
+fi
+if ! run_test_case "Git-Tracked Target Guard Dubious Ownership" 0 "git_guard_dubious.log" \
+     --config "$TEST_ENV_DIR/git_guard_dubious.conf" --dry-run \
+   || ! grep -qF "[SKIP] Dubious Repo Build: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_guard_dubious.log" \
+   || ! grep -qF "[SKIP] Dubious Repo File: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_guard_dubious.log" \
+   || ! grep -qF "Targets: found=1 " "$TEST_ENV_DIR/git_guard_dubious.log" \
+   || [[ ! -f "$MOCK_HOME/proj/build/tracked.c" || ! -f "$MOCK_HOME/proj/build/CMakeCache.txt" \
+      || ! -e "$MOCK_HOME/plain-build" ]]; then
+  unset GIT_TEST_ASSUME_DIFFERENT_OWNER GIT_CEILING_DIRECTORIES
+  echo -e "${RED}FAIL: Dubious-ownership dry-run did not skip the refused repository or skipped the non-repo target.${NC}"
+  cat "$TEST_ENV_DIR/git_guard_dubious.log"
+  exit 1
+fi
+unset GIT_TEST_ASSUME_DIFFERENT_OWNER GIT_CEILING_DIRECTORIES
+echo -e "${GREEN}PASS: Dubious ownership fails closed with [SKIP]; a non-repo target stays found.${NC}"
+
+# A readable outside-HOME target under an unwritable parent still runs the unprivileged git-tracked guard.
+setup_mock_env
+mkdir -p "$OUTSIDE_DIR/proj/sub/build"
+printf 'source\n' > "$OUTSIDE_DIR/proj/sub/build/tracked.c"
+HOME="$MOCK_HOME" git init -q "$OUTSIDE_DIR/proj"
+HOME="$MOCK_HOME" git -C "$OUTSIDE_DIR/proj" config user.name 'Cleaner Test'
+HOME="$MOCK_HOME" git -C "$OUTSIDE_DIR/proj" config user.email 'cleaner-test@example.invalid'
+HOME="$MOCK_HOME" git -C "$OUTSIDE_DIR/proj" add -- sub/build/tracked.c
+HOME="$MOCK_HOME" git -C "$OUTSIDE_DIR/proj" -c commit.gpgsign=false -c core.hooksPath=/dev/null \
+  commit -qm 'Track source under unwritable parent'
+chmod 555 "$OUTSIDE_DIR/proj/sub"
+cat > "$TEST_ENV_DIR/git_guard_sudo_readable.conf" <<GIT_GUARD_SUDO_READABLE
+safe|Readable Sudo Repo Build|$OUTSIDE_DIR/proj/sub/build|Readable build under unwritable parent|0||
+GIT_GUARD_SUDO_READABLE
+if ! run_test_case "Git-Tracked Target Guard Readable Sudo Target" 0 "git_guard_sudo_readable.log" \
+     --config "$TEST_ENV_DIR/git_guard_sudo_readable.conf" --force \
+   || ! grep -qF "[SKIP] Readable Sudo Repo Build: skipped: contains 1 git-tracked file(s) under '$OUTSIDE_DIR/proj/sub/build'." \
+     "$TEST_ENV_DIR/git_guard_sudo_readable.log" \
+   || [[ ! -f "$OUTSIDE_DIR/proj/sub/build/tracked.c" ]]; then
+  chmod 755 "$OUTSIDE_DIR/proj/sub" 2>/dev/null || true
+  echo -e "${RED}FAIL: Readable sudo target with git-tracked file was not skipped or tracked file was removed.${NC}"
+  cat "$TEST_ENV_DIR/git_guard_sudo_readable.log"
+  exit 1
+fi
+chmod 755 "$OUTSIDE_DIR/proj/sub"
+echo -e "${GREEN}PASS: Readable sudo target under an unwritable parent preserves git-tracked files.${NC}"
+
+# Old transcripts and durable memory share a tree and cannot be separated by age.
+assert_row_exclusion() {
+  local age="$1" mode="$2" global_source="${3:-none}"
+  local target second test_name
+  local -a mode_args=() global_args=()
+  setup_mock_env
+  target="$MOCK_HOME/projects"
+  second="$MOCK_HOME/other-projects"
+  test_name="Row Exclusion Age $age ($mode, $global_source)"
+  mkdir -p "$target/p1/memory/empty" "$target/p1/uuid" "$second/p2/memory"
+  printf 'old transcript\n' > "$target/p1/old.jsonl"
+  printf 'nested transcript\n' > "$target/p1/uuid/old.jsonl"
+  printf 'new transcript\n' > "$target/p1/new.jsonl"
+  printf 'durable memory\n' > "$target/p1/memory/MEMORY.md"
+  printf 'durable note\n' > "$target/p1/memory/note.md"
+  printf 'disposable memory\n' > "$second/p2/memory/old.md"
+  touch -d '30 days ago' "$target/p1/old.jsonl" "$target/p1/uuid/old.jsonl" \
+    "$target/p1/memory/MEMORY.md" "$target/p1/memory/note.md" "$second/p2/memory/old.md"
+  cat > "$TEST_ENV_DIR/row_exclusion.conf" <<'ROW_EXCLUSION'
+medium|T|$HOME/projects|session transcripts|AGE||exclude:memory
+medium|Next|$HOME/other-projects|no row exclusion|7||
+ROW_EXCLUSION
+  sed -i "s/|AGE|/|$age|/" "$TEST_ENV_DIR/row_exclusion.conf"
+  [[ "$mode" == trash ]] && mode_args=(--trash)
+  case "$global_source" in
+    cli) global_args=(--exclude '*.keep') ;;
+    env) export LINUX_CLEANER_EXCLUDE='*.keep' ;;
+  esac
+  if [[ "$global_source" != none ]]; then
+    printf 'global exclusion\n' > "$target/p1/global.keep"
+    printf 'global exclusion\n' > "$second/p2/global.keep"
+    touch -d '30 days ago' "$target/p1/global.keep" "$second/p2/global.keep"
+  fi
+  if ! run_test_case "$test_name" 0 "row_exclusion.log" --config "$TEST_ENV_DIR/row_exclusion.conf" \
+       --risk medium --force "${mode_args[@]}" "${global_args[@]}" \
+     || [[ ! -d "$target" || ! -d "$target/p1/memory/empty" \
+           || -e "$target/p1/old.jsonl" || -e "$target/p1/uuid/old.jsonl" \
+           || -e "$second/p2/memory/old.md" ]] \
+     || ! cmp -s "$target/p1/memory/MEMORY.md" <(printf 'durable memory\n') \
+     || ! cmp -s "$target/p1/memory/note.md" <(printf 'durable note\n') \
+     || { [[ "$age" == 7 ]] && [[ ! -f "$target/p1/new.jsonl" ]]; } \
+     || { [[ "$age" == 0 ]] && [[ -e "$target/p1/new.jsonl" ]]; } \
+     || { [[ "$global_source" != none ]] && \
+          [[ ! -f "$target/p1/global.keep" || ! -f "$second/p2/global.keep" ]]; } \
+     || grep -qE 'Executing action|Requires sudo|predefined action' "$TEST_ENV_DIR/row_exclusion.log"; then
+    echo -e "${RED}FAIL: $test_name lost protected data, kept transcripts, or leaked exclusions.${NC}"
+    cat "$TEST_ENV_DIR/row_exclusion.log"
+    return 1
+  fi
+  unset LINUX_CLEANER_EXCLUDE
+  echo -e "${GREEN}PASS: $test_name preserves memory and prunes the next target independently.${NC}"
+}
+
+assert_row_exclusion 7 permanent || exit 1
+assert_row_exclusion 0 permanent || exit 1
+assert_row_exclusion 7 trash || exit 1
+assert_row_exclusion 0 trash || exit 1
+assert_row_exclusion 7 permanent cli || exit 1
+assert_row_exclusion 0 trash env || exit 1
+
+setup_mock_env
+mkdir -p "$MOCK_HOME/projects/p1/memory"
+printf 'old jsonl\n' > "$MOCK_HOME/projects/p1/old.jsonl"
+printf 'new jsonl\n' > "$MOCK_HOME/projects/p1/new.jsonl"
+printf 'large durable memory that must not count\n' > "$MOCK_HOME/projects/p1/memory/MEMORY.md"
+touch -d '30 days ago' "$MOCK_HOME/projects/p1/old.jsonl" "$MOCK_HOME/projects/p1/memory/MEMORY.md"
+for row_age in 7 0; do
+  printf "medium|T|\$HOME/projects|size test|%s||exclude:memory\n" "$row_age" > "$TEST_ENV_DIR/row_size.conf"
+  expected_bytes=$(stat -c %s "$MOCK_HOME/projects/p1/old.jsonl")
+  if [[ "$row_age" == 0 ]]; then
+    expected_bytes=$((expected_bytes + $(stat -c %s "$MOCK_HOME/projects/p1/new.jsonl")))
+  fi
+  if ! run_test_case "Row Exclusion Dry Run Size (age $row_age)" 0 "row_size.log" \
+       --config "$TEST_ENV_DIR/row_size.conf" --risk medium --dry-run --json \
+     || ! python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["total_reclaimable_bytes"] == int(sys.argv[2])' \
+       "$TEST_ENV_DIR/row_size.log" "$expected_bytes"; then
+    echo -e "${RED}FAIL: row exclusion size included memory or ignored age.${NC}"
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: row exclusion dry-run size counts only eligible jsonl bytes.${NC}"
+done
+
+# Complete global lists must retain later patterns and appended row protection.
+python3 - "$CLEANER_SH" <<'EXCLUSION_LIST_PY'
+import hashlib, json, os, pathlib, stat, subprocess, sys, tempfile, time
+cleaner = sys.argv[1]
+with tempfile.TemporaryDirectory(prefix="cleaner-exclusion-list-", dir="/tmp") as directory:
+    root = pathlib.Path(directory)
+    home = root / "home"
+    first, second = home / "first", home / "second"
+    first.mkdir(parents=True)
+    second.mkdir()
+    for parent, files in ((first, {"keep-a": 19, "keep-b": 29, "row.keep": 41, "eligible": 7,
+                                  "keep-a\nkeep-b": 13, "fresh": 5}),
+                          (second, {"row.keep": 43, "eligible": 3})):
+        for name, size in files.items():
+            path = parent / name
+            path.write_bytes(b"p" * size)
+            if name != "fresh":
+                os.utime(path, (time.time() - 30 * 86400,) * 2)
+    state = home / "state/linux-cleaner"
+    state.mkdir(parents=True)
+    (state / "last-report.txt").write_text("keep report metadata\n")
+    quarantine = home / ".cache/linux-cleaner/quarantine/2099-01-01_00-00-00"
+    quarantine.mkdir(parents=True)
+    (quarantine / "quarantine.meta").write_text("keep recovery metadata\n")
+    (quarantine / "payload").write_text("keep recovery payload\n")
+    config = root / "exclusion.conf"
+    bindir = root / "bin"
+    bindir.mkdir()
+    trace = root / "forbidden-calls"
+    for command in ("rm", "mv", "flock", "sudo", "uv", "pnpm", "hf", "pacman"):
+        stub = bindir / command
+        stub.write_text('#!/bin/sh\nprintf "%s\\n" "$0" >> "$EXCLUSION_TRACE"\nexit 99\n')
+        stub.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("LINUX_CLEANER_", "XDG_"))}
+    env.update(HOME=str(home), XDG_STATE_HOME=str(home / "state"), NO_COLOR="1",
+               PATH=str(bindir) + ":" + env["PATH"], EXCLUSION_TRACE=str(trace))
+    def snapshot():
+        return {str(p.relative_to(home)): (stat.S_IMODE(p.stat().st_mode), p.stat().st_mtime_ns,
+                hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None)
+                for p in home.rglob("*")}
+    before = snapshot()
+    # Expected first-target sizes include the fresh 5 bytes only at age zero.
+    cases = [
+        ("CLI control", ["--exclude", "keep-a,keep-b"], {}, 20),
+        ("CLI comma LF", ["--exclude", "keep-a,\nkeep-b"], {}, 20),
+        ("environment comma LF", [], {"LINUX_CLEANER_EXCLUDE": "keep-a,\nkeep-b"}, 20),
+        ("CLI internal LF literal", ["--exclude", "keep-a\nkeep-b"], {}, 55),
+        ("environment internal LF literal", [], {"LINUX_CLEANER_EXCLUDE": "keep-a\nkeep-b"}, 55),
+        ("later comma fields", ["--exclude", "absent,\nkeep-a,keep-b"], {}, 20),
+        ("empty entries ignored", ["--exclude", ",keep-a,\n,,keep-b,,"], {}, 20),
+        ("all empty entries ignored", ["--exclude", ",\n,,"], {}, 68),
+        ("CLI overrides environment", ["--exclude", "keep-a,\nkeep-b"], {"LINUX_CLEANER_EXCLUDE": "keep-a\nkeep-b"}, 20),
+    ]
+    for age in (0, 7):
+        config.write_text("safe|Row Protected|$HOME/first|row composition|" + str(age) + "||exclude:row.keep\n"
+                          "safe|Next Target|$HOME/second|row reset|" + str(age) + "||\n")
+        for label, args, overrides, old_bytes in cases:
+            print("Test Case: Complete Exclusion List " + label + " age " + str(age), flush=True)
+            result = subprocess.run([cleaner, "--config", str(config), "--dry-run", "--json"] + args,
+                                    env=env | overrides, capture_output=True, text=True, timeout=20)
+            assert result.returncode == 0, (label, age, result)
+            data = json.loads(result.stdout)
+            expected = old_bytes + (5 if age == 0 else 0)
+            targets = data["targets"]
+            assert [(t["name"], t["bytes"], t["status"]) for t in targets] == [
+                ("Row Protected", expected, "found"), ("Next Target", 46, "found")], (label, age, targets)
+            assert data["total_reclaimable_bytes"] == expected + 46, (label, age, data)
+            assert snapshot() == before and not trace.exists(), "preview changed data/metadata or invoked mutation tools"
+            print("PASS: Complete Exclusion List " + label + " age " + str(age), flush=True)
+EXCLUSION_LIST_PY
+
+# Wildcard inventory must retain the token and ordinary ancestor pruning.
+mkdir -p "$MOCK_HOME/projects/p1/nested"
+printf "medium|T|\$HOME/projects/**|inventory|7||exclude:memory\n" > "$TEST_ENV_DIR/row_inventory.conf"
+for row_output in text json; do
+  row_output_args=()
+  [[ "$row_output" == json ]] && row_output_args=(--json)
+  if ! run_test_case "Row Exclusion Wildcard Inventory ($row_output)" 0 "row_inventory.log" \
+       --config "$TEST_ENV_DIR/row_inventory.conf" --list-targets "${row_output_args[@]}" \
+     || { [[ "$row_output" == json ]] && ! grep -q 'exclude:memory' "$TEST_ENV_DIR/row_inventory.log"; } \
+     || grep -q '/p1/nested' "$TEST_ENV_DIR/row_inventory.log"; then
+    echo -e "${RED}FAIL: row exclusion changed wildcard pruning or inventory token.${NC}"
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: row exclusion inventory retains its token and wildcard pruning.${NC}"
+done
+
+for row_token in 'exclude:' 'exclude:a,,b' 'exclude:a,' 'exclude: ,b' 'exclude:a, ,b' \
+                 'exclude:a|b' $'exclude:a\nb' 'exclude:memory' 'exclude:memory,cache'; do
+  row_expected_exit=1
+  case "$row_token" in
+    exclude:memory|exclude:memory,cache) row_expected_exit=0 ;;
+  esac
+  printf "medium|T|\$HOME/projects|validation|7||%s\n" "$row_token" > "$TEST_ENV_DIR/row_validation.conf"
+  if ! run_test_case "Row Exclusion Validation ($row_token)" "$row_expected_exit" "row_validation.log" \
+       --config "$TEST_ENV_DIR/row_validation.conf" --check-config \
+     || { [[ "$row_expected_exit" == 1 ]] && \
+          ! grep -qE 'row_validation.conf:[12]:' "$TEST_ENV_DIR/row_validation.log"; }; then
+    echo -e "${RED}FAIL: row exclusion validation returned the wrong result or omitted its source line.${NC}"
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: row exclusion validation reports the expected result.${NC}"
+done
+
+# An action row runs its own command over the whole cache, so a file age it cannot honor is refused.
+for action_age in 0 00 7 18446744073709551616; do
+  action_age_exit=1
+  [[ "$action_age" == 0 || "$action_age" == 00 ]] && action_age_exit=0
+  printf "safe|UV Cache|\$HOME/.cache/uv|validation|%s|uv|action:uv_cache_prune\n" "$action_age" > "$TEST_ENV_DIR/action_age.conf"
+  if ! run_test_case "Action Row Age Validation ($action_age)" "$action_age_exit" "action_age.log" \
+       --config "$TEST_ENV_DIR/action_age.conf" --check-config \
+     || { [[ "$action_age_exit" == 1 ]] && \
+          ! grep -qF 'action_age.conf:1: MIN_AGE_DAYS must be 0 for action:uv_cache_prune' "$TEST_ENV_DIR/action_age.log"; }; then
+    echo -e "${RED}FAIL: an action row with MIN_AGE_DAYS ${action_age} was validated wrongly.${NC}"
+    exit 1
+  fi
+done
+echo -e "${GREEN}PASS: action rows refuse a positive MIN_AGE_DAYS.${NC}"
+
+setup_mock_env
+
+# 1. Test Case: Dry Run Mode (Default without flags)
+  if run_test_case "Dry Run Mode (Default)" 0 "dry_run.log" --debug --config "$TEST_ENV_DIR/test_cleaner.conf"; then
+  # Verify that no files were deleted
+  if [[ -f "$MOCK_HOME/.npm/_cacache/cache1.txt" ]] && \
+     [[ -f "$MOCK_HOME/.gemini/tmp/old_file.tmp" ]] && \
+     [[ -f "$OUTSIDE_DIR/outside.txt" ]]; then
+    echo -e "${GREEN}PASS: Dry run (default mode) completed and no files were deleted.${NC}"
+  else
+    echo -e "${RED}FAIL: Dry run default mode deleted files!${NC}"
+    exit 1
+  fi
+  
+  # Assertions on dry_run.log outputs
+  # A. Symlink danger check
+  if grep -q "SYMLINK.*Symlink Danger: Refusing to delete symlink target" "$TEST_ENV_DIR/dry_run.log"; then
+    echo -e "${GREEN}PASS: Symlink danger guard block detected and logged.${NC}"
+  else
+    echo -e "${RED}FAIL: Symlink was not recognized or blocked.${NC}"
+    cat "$TEST_ENV_DIR/dry_run.log"
+    exit 1
+  fi
+  
+  # B. Running process check
+  if grep -q "BLOCKED.*Yarn Cache: Skip cleanup because process 'mock_running_proc' is active." "$TEST_ENV_DIR/dry_run.log"; then
+    echo -e "${GREEN}PASS: Running process 'mock_running_proc' blocked Yarn Cache cleanup.${NC}"
+  else
+    echo -e "${RED}FAIL: Process check did not block cleanup.${NC}"
+    cat "$TEST_ENV_DIR/dry_run.log"
+    exit 1
+  fi
+  
+  # C. Outside HOME is FOUND without a special flag
+  if grep -q "FOUND.*Outside HOME Target.*(outside HOME)$" "$TEST_ENV_DIR/dry_run.log"; then
+    echo -e "${GREEN}PASS: Target outside HOME was listed as FOUND.${NC}"
+  else
+    echo -e "${RED}FAIL: Outside HOME target was not listed as FOUND.${NC}"
+    cat "$TEST_ENV_DIR/dry_run.log"
+    exit 1
+  fi
+
+  # D. Size formatting check (2 MB)
+  if grep -q "NPM Cache (2 MB)" "$TEST_ENV_DIR/dry_run.log"; then
+    echo -e "${GREEN}PASS: Size formatting verified (2 MB).${NC}"
+  else
+    echo -e "${RED}FAIL: Size formatting assertion failed (could not find 'NPM Cache (2 MB)').${NC}"
+    cat "$TEST_ENV_DIR/dry_run.log"
+    exit 1
+  fi
+else
+  exit 1
+fi
+
+# Targets above the risk ceiling are named without contributing reclaimable bytes.
+mkdir -p "$MOCK_HOME/.cache"
+truncate -s 32 "$MOCK_HOME/.cache/risk-safe.bin"
+truncate -s 64 "$MOCK_HOME/.cache/risk-medium.bin"
+truncate -s 128 "$MOCK_HOME/.cache/risk-danger.bin"
+mkdir -p "$MOCK_HOME/.cache/risk-wild-a" "$MOCK_HOME/.cache/risk-wild-b"
+cat > "$TEST_ENV_DIR/hidden_risk.conf" <<'EOF'
+safe|Visible Cache|$HOME/.cache/risk-safe.bin|safe cache|0||
+medium|Hidden Cache|$HOME/.cache/risk-medium.bin|medium cache|0||
+medium|Wild Cache|$HOME/.cache/risk-wild-*|wildcard row named once|0||
+medium|Browser, GPU|$HOME/.cache/risk-browser-gpu|name holding the separator|0||
+medium|GPU|$HOME/.cache/risk-gpu|distinct name inside another|0||
+danger|Danger Cache|$HOME/.cache/risk-danger.bin|danger cache|0||
+EOF
+# case#args#expected Above line#expected Hidden line (empty Above = neither line)
+while IFS='#' read -r hidden_risk_case hidden_risk_arg hidden_risk_above hidden_risk_names; do
+  hidden_risk_args=()
+  case "$hidden_risk_arg" in
+    risk-medium) hidden_risk_args=(--risk medium) ;;
+    no-danger) hidden_risk_args=(--exclude-target 'Danger Cache') ;;
+    only-safe) hidden_risk_args=(--only-target 'Visible Cache') ;;
+    risk-danger) hidden_risk_args=(--risk danger) ;;
+  esac
+  if ! run_test_case "Hidden Risk ($hidden_risk_case)" 0 "hidden_risk.log" \
+       --config "$TEST_ENV_DIR/hidden_risk.conf" --dry-run "${hidden_risk_args[@]}"; then
+    echo -e "${RED}FAIL: hidden risk dry run ($hidden_risk_case) failed.${NC}"
+    exit 1
+  fi
+  if [[ -n "$hidden_risk_above" ]]; then
+    if ! grep -qFx "Above --risk $hidden_risk_above" "$TEST_ENV_DIR/hidden_risk.log" \
+       || ! grep -qFx "Hidden by risk: $hidden_risk_names" "$TEST_ENV_DIR/hidden_risk.log" \
+       || ! grep -q '^Reclaimable by risk: .* danger=0 B$' "$TEST_ENV_DIR/hidden_risk.log" \
+       || { [[ "$hidden_risk_above" == safe* ]] && ! grep -q ' medium=0 B danger' "$TEST_ENV_DIR/hidden_risk.log"; }; then
+      echo -e "${RED}FAIL: hidden risk lines wrong ($hidden_risk_case).${NC}"
+      cat "$TEST_ENV_DIR/hidden_risk.log"
+      exit 1
+    fi
+  elif grep -qE '^(Above --risk |Hidden by risk:)' "$TEST_ENV_DIR/hidden_risk.log"; then
+    echo -e "${RED}FAIL: hidden risk lines appeared with nothing above the ceiling ($hidden_risk_case).${NC}"
+    exit 1
+  fi
+done <<'HIDDEN_RISK_CASES'
+default##safe (not analysed): medium=5 danger=1; preview with --risk danger#Hidden Cache, Wild Cache, Browser, GPU, GPU, Danger Cache
+medium#risk-medium#medium (not analysed): medium=0 danger=1; preview with --risk danger#Danger Cache
+no-danger#no-danger#safe (not analysed): medium=5 danger=0; preview with --risk medium#Hidden Cache, Wild Cache, Browser, GPU, GPU
+only-safe#only-safe##
+danger#risk-danger##
+HIDDEN_RISK_CASES
+echo -e "${GREEN}PASS: the plan names targets above the risk ceiling without sizing them.${NC}"
+
+# Blocked targets report an in-use size without adding it to the savings total.
+mkdir -p "$MOCK_HOME/.cache"
+truncate -s 2M "$MOCK_HOME/.cache/in-use-held.bin"
+cat > "$TEST_ENV_DIR/in_use_held.conf" <<'EOF'
+safe|Held Cache|$HOME/.cache/in-use-held.bin|cache held by a running process|0|mock_running_proc|
+EOF
+if run_test_case "Blocked Target In-Use Size Dry Run" 0 "in_use_held.log" \
+     --config "$TEST_ENV_DIR/in_use_held.conf" --dry-run; then
+  if grep -qF "Skip cleanup because process 'mock_running_proc' is active; 2 MB would be reclaimable otherwise." "$TEST_ENV_DIR/in_use_held.log" \
+     && grep -qF "Held by active processes: 2 MB (not counted above)" "$TEST_ENV_DIR/in_use_held.log" \
+     && grep -qF "Blocked (process 'mock_running_proc' is active): Held Cache (2 MB)" "$TEST_ENV_DIR/in_use_held.log" \
+     && grep -qF "In use: blocked=1 would_reclaim=2 MB" "$TEST_ENV_DIR/in_use_held.log" \
+     && grep -qF "Total potential space savings: 0 B" "$TEST_ENV_DIR/in_use_held.log" \
+     && awk '
+          /Reclaimable by risk:/ { risk=NR }
+          /In use: blocked=1 would_reclaim=2 MB/ && !seen { inuse=NR; seen=1 }
+          END { exit !(risk && inuse && inuse > risk) }
+        ' "$TEST_ENV_DIR/in_use_held.log"; then
+    echo -e "${GREEN}PASS: blocked target shows its in-use size and leaves it out of the savings total.${NC}"
+  else
+    echo -e "${RED}FAIL: blocked in-use size missing from the status line, held line, or plan report.${NC}"
+    cat "$TEST_ENV_DIR/in_use_held.log"
+    exit 1
+  fi
+else
+  exit 1
+fi
+if run_test_case "Blocked Target In-Use Size JSON Unchanged" 0 "in_use_held.json" \
+     --config "$TEST_ENV_DIR/in_use_held.conf" --dry-run --json \
+   && python3 - "$TEST_ENV_DIR/in_use_held.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+assert data["total_reclaimable_bytes"] == 0, data
+target = data["targets"][0]
+assert target["name"] == "Held Cache" and target["status"] == "blocked", target
+assert target["bytes"] == 0, target
+PY
+then
+  echo -e "${GREEN}PASS: blocked in-use size stays out of JSON bytes and total_reclaimable_bytes.${NC}"
+else
+  echo -e "${RED}FAIL: blocked in-use size changed the JSON bytes contract.${NC}"
+  cat "$TEST_ENV_DIR/in_use_held.json"
+  exit 1
+fi
+
+# A missing path and an action row are not measurable, so they add no in-use size.
+mkdir -p "$MOCK_HOME/.cache/in-use-action"
+truncate -s 2M "$MOCK_HOME/.cache/in-use-action/blob.bin"
+cat > "$TEST_ENV_DIR/in_use_unmeasurable.conf" <<'EOF'
+safe|Missing Blocked|$HOME/.cache/in-use-missing|path does not exist|0|mock_running_proc|
+safe|Action Blocked|$HOME/.cache/in-use-action|user action|0|mock_running_proc|action:uv_cache_prune
+EOF
+if run_test_case "Blocked Target Unmeasurable In-Use Size" 0 "in_use_unmeasurable.log" \
+     --config "$TEST_ENV_DIR/in_use_unmeasurable.conf" --dry-run; then
+  if grep -qF "Missing Blocked: Skip cleanup because process 'mock_running_proc' is active." "$TEST_ENV_DIR/in_use_unmeasurable.log" \
+     && grep -qF "Action Blocked: Skip cleanup because process 'mock_running_proc' is active." "$TEST_ENV_DIR/in_use_unmeasurable.log" \
+     && grep -qF "Blocked (process 'mock_running_proc' is active): Missing Blocked, Action Blocked" "$TEST_ENV_DIR/in_use_unmeasurable.log" \
+     && ! grep -q "would be reclaimable otherwise" "$TEST_ENV_DIR/in_use_unmeasurable.log" \
+     && ! grep -qF "Held by active processes:" "$TEST_ENV_DIR/in_use_unmeasurable.log" \
+     && ! grep -q '^In use:' "$TEST_ENV_DIR/in_use_unmeasurable.log"; then
+    echo -e "${GREEN}PASS: missing and action blocked targets show no in-use size.${NC}"
+  else
+    echo -e "${RED}FAIL: unmeasurable blocked target showed an in-use size.${NC}"
+    cat "$TEST_ENV_DIR/in_use_unmeasurable.log"
+    exit 1
+  fi
+else
+  exit 1
+fi
+
+# A real run records the plan-blocked in-use size in the result report and --report.
+truncate -s 2M "$MOCK_HOME/.cache/in-use-held.bin"
+printf 'sibling\n' > "$MOCK_HOME/.cache/in-use-sibling.bin"
+cat > "$TEST_ENV_DIR/in_use_result.conf" <<'EOF'
+safe|Held Cache|$HOME/.cache/in-use-held.bin|cache held by a running process|0|mock_running_proc|
+safe|Sibling Cache|$HOME/.cache/in-use-sibling.bin|cleaned sibling|0||
+EOF
+cat > "$TEST_ENV_DIR/bin/notify-send" <<'NOTIFY_STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" > "$TEST_ENV_DIR/in_use_notify.log"
+exit 0
+NOTIFY_STUB
+chmod +x "$TEST_ENV_DIR/bin/notify-send"
+export LINUX_CLEANER_METRICS_FILE="$TEST_ENV_DIR/in_use_blocked.prom"
+if run_test_case "Blocked Target In-Use Result Report" 0 "in_use_result.log" \
+     --config "$TEST_ENV_DIR/in_use_result.conf" --clean --force --notify; then
+  in_use_result_ok=0
+  if grep -qF "In use: blocked=1 would_reclaim=2 MB" "$TEST_ENV_DIR/in_use_result.log" \
+     && awk '
+          /^Reclaimed:/ { seen=1 }
+          seen && /^In use: blocked=1 would_reclaim=2 MB$/ { found=1 }
+          END { exit !found }
+        ' "$TEST_ENV_DIR/in_use_result.log" \
+     && [[ -f "$MOCK_HOME/.cache/in-use-held.bin" ]] \
+     && [[ ! -f "$MOCK_HOME/.cache/in-use-sibling.bin" ]] \
+     && grep -qF 'linux_cleaner_targets{result="cleaned"} 1' "$TEST_ENV_DIR/in_use_blocked.prom" \
+     && ! grep -q 'In use:' "$TEST_ENV_DIR/in_use_notify.log" \
+     && grep -q '^Reclaimed: ' "$TEST_ENV_DIR/in_use_notify.log"; then
+    in_use_result_ok=1
+  fi
+else
+  in_use_result_ok=0
+fi
+unset LINUX_CLEANER_METRICS_FILE
+rm -f "$TEST_ENV_DIR/bin/notify-send"
+if [[ "$in_use_result_ok" -ne 1 ]] \
+   || ! run_test_case "Blocked Target In-Use Saved Report" 0 "in_use_report.log" --report \
+   || ! awk '
+        /^Reclaimed:/ { seen=1 }
+        seen && /^In use: blocked=1 would_reclaim=2 MB$/ { found=1 }
+        END { exit !found }
+      ' "$TEST_ENV_DIR/in_use_report.log" \
+   || ! run_test_case "Blocked Target In-Use Report JSON" 0 "in_use_report.json" --report --json \
+   || ! python3 - "$TEST_ENV_DIR/in_use_report.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+assert data["result"] == "completed", data
+assert data["cleaned"] == 1, data
+assert "would_reclaim" not in data, data
+PY
+then
+  echo -e "${RED}FAIL: plan-blocked in-use size missing from the result report or --report.${NC}"
+  cat "$TEST_ENV_DIR/in_use_result.log" "$TEST_ENV_DIR/in_use_report.log" "$TEST_ENV_DIR/in_use_notify.log" "$TEST_ENV_DIR/in_use_blocked.prom" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: plan-blocked in-use size is in the result report and saved --report, and parsers ignore it.${NC}"
+
+# 2. Test Case: Risk Levels Filter
+# Default --risk safe: Medium Risk Target should NOT be in dry_run.log as FOUND or WARNING
+if grep -v '^Hidden by risk:' "$TEST_ENV_DIR/dry_run.log" | grep -q "Medium Risk Target"; then
+  echo -e "${RED}FAIL: Medium Risk Target was included in default risk run.${NC}"
+  exit 1
+else
+  echo -e "${GREEN}PASS: Medium risk targets successfully filtered out in default safe mode.${NC}"
+fi
+
+# Dry run with --risk medium
+if run_test_case "Dry Run with Risk Medium" 0 "dry_run_medium.log" --debug --config "$TEST_ENV_DIR/test_cleaner.conf" --risk medium --dry-run; then
+  if grep -q "Medium Risk Target" "$TEST_ENV_DIR/dry_run_medium.log" \
+     && ! grep -v '^Hidden by risk:' "$TEST_ENV_DIR/dry_run_medium.log" | grep -q "Danger Risk Target"; then
+    echo -e "${GREEN}PASS: Medium risk target was included, danger risk target was excluded.${NC}"
+  else
+    echo -e "${RED}FAIL: Risk level filtering logic failed for medium/danger.${NC}"
+    cat "$TEST_ENV_DIR/dry_run_medium.log"
+    exit 1
+  fi
+else
+  exit 1
+fi
+
+# 3. Test Case: Tilde Expansion safety
+# Verify tilde~test folder backup.txt size is detected (meaning it resolved the path literally and did not map ~ to HOME in the middle of the string)
+if grep -q "Tilde Tilde Test" "$TEST_ENV_DIR/dry_run.log"; then
+  # The path was $HOME/tilde~test. Check if it was resolved correctly (not as $HOME/tilde<expanded-HOME>test)
+  if [[ -f "$MOCK_HOME/tilde~test/backup.txt" ]]; then
+    echo -e "${GREEN}PASS: Path containing internal ~ did not undergo unsafe expansion.${NC}"
+  else
+    echo -e "${RED}FAIL: Unsafe tilde expansion affected literal tilde files.${NC}"
+    exit 1
+  fi
+else
+  echo -e "${RED}FAIL: Tilde Tilde Test target was skipped or errored.${NC}"
+  exit 1
+fi
+
+# 4. Test Case: deprecated --allow-outside-home is a no-op warning; outside HOME stays FOUND.
+if run_test_case "Outside HOME with --allow-outside-home" 0 "outside_home.log" --debug --config "$TEST_ENV_DIR/test_cleaner.conf" --allow-outside-home --dry-run; then
+  if grep -q "FOUND.*Outside HOME Target.*(outside HOME)$" "$TEST_ENV_DIR/outside_home.log" \
+     && grep -qF "Warning: --allow-outside-home is deprecated and has no effect; targets outside HOME are always allowed." "$TEST_ENV_DIR/outside_home.log" \
+     && ! grep -q "WARNING.*Outside HOME Target" "$TEST_ENV_DIR/outside_home.log"; then
+    echo -e "${GREEN}PASS: --allow-outside-home warns once and outside HOME stays FOUND.${NC}"
+  else
+    echo -e "${RED}FAIL: --allow-outside-home did not warn, or the outside HOME target was not FOUND.${NC}"
+    cat "$TEST_ENV_DIR/outside_home.log"
+    exit 1
+  fi
+else
+  exit 1
+fi
+
+# Deprecated env mirror: one warning, the run still succeeds, outside HOME stays FOUND.
+setup_mock_env

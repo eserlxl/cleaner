@@ -173,7 +173,7 @@ make lint                             # shellcheck every tracked shell file (SHE
 make check                            # runbook example validation + full safety suite (test_cleaner.sh)
 ```
 
-The test suite (`test_cleaner.sh`) is hermetic: it stubs `sudo`, the package managers, and the user-level prune tools (full list in [docs/hermetic-test-guards.md](docs/hermetic-test-guards.md)) and builds a mock `$HOME`, requiring only `bash`, GNU `coreutils`, GNU `findutils`, and `shellcheck` (no root, network, or Arch-specific tooling). After cutting a release tag, verify it on the tagged HEAD; see [RELEASING.md](RELEASING.md#post-tag-local-verification).
+The test suite (`test_cleaner.sh`) is hermetic: it stubs `sudo`, the package managers, and the user-level prune tools (full list in [docs/hermetic-test-guards.md](docs/hermetic-test-guards.md)) and builds a mock `$HOME`, requiring only `bash`, GNU `coreutils`, GNU `findutils`, and `shellcheck` (no root, network, or Arch-specific tooling). Its shared harness lives in `tests/lib/harness.sh` and its per-area test cases in `tests/cases/`, all sourced in order by `test_cleaner.sh`. After cutting a release tag, verify it on the tagged HEAD; see [RELEASING.md](RELEASING.md#post-tag-local-verification).
 
 ---
 

@@ -251,7 +251,7 @@ Rows below moved here after the 1.5.0 release; add new unreleased rows only whil
 |--------------|-----------|---------------|
 | Man Page Option Consistency | help options in man | cleaner.sh, cleaner.1 |
 | Man Page Env Var Parity | env vars in man | cleaner.sh, cleaner.1, README.md, docs/cli-reference.md |
-| Stranded [Unreleased] Entries Are Detected | no stranded changelog | CHANGELOG.md, test_cleaner.sh |
+| Stranded [Unreleased] Entries Are Detected | no stranded changelog | CHANGELOG.md, tests/cases/ |
 | Release Notes Extraction | release-notes.sh contract | release-notes.sh, .github/workflows/release.yml |
 | Changelog/Version Consistency | version sync | cleaner.sh, cleaner.1, CHANGELOG.md |
 | Package Install Scriptlet Is Hint Only | install messages name shipped timer units and define no post_upgrade | aur/aurgen.install.yaml, examples/systemd |

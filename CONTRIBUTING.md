@@ -56,7 +56,7 @@ Threat model: [docs/threat-model.md](docs/threat-model.md) (maps invariants to s
 Field-change checklist (see [config-field-governance.md](docs/config-field-governance.md)):
 
 1. Update parser and line-numbered errors in `cleaner.sh`.
-2. Add malformed and positive `run_test_case` entries in `test_cleaner.sh`.
+2. Add malformed and positive `run_test_case` entries in the relevant `tests/cases/` file (shared harness in `tests/lib/harness.sh`, run via `test_cleaner.sh`).
 3. Update the field list in `docs/configuration.md` and shipped `cleaner.conf` if user-facing.
 4. Classify SemVer bump via [contract-semver-taxonomy.md](docs/contract-semver-taxonomy.md).
 5. Roll CHANGELOG `[Unreleased]` under the correct heading.
@@ -77,10 +77,11 @@ Field-change checklist (see [config-field-governance.md](docs/config-field-gover
 
 ## Adding tests
 
-New behavior needs a test. Follow the existing `run_test_case` pattern in
-`test_cleaner.sh`: write a target into a config heredoc, run the tool against a
-mock `$HOME`, and assert on the exit code and the captured log. Never target a
-real absolute system path from a test.
+New behavior needs a test. Follow the existing `run_test_case` pattern under
+`tests/cases/` (shared harness and `setup_mock_env` live in `tests/lib/harness.sh`,
+sourced by `test_cleaner.sh`): write a target into a config heredoc, run the tool
+against a mock `$HOME`, and assert on the exit code and the captured log. Never
+target a real absolute system path from a test.
 
 
 ## Contract evolution

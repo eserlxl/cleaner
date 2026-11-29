@@ -1,0 +1,1928 @@
+# shellcheck shell=bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# shellcheck source=tests/lib/harness.sh
+[[ -n "${CLEANER_TEST_HARNESS_LOADED:-}" ]] || source "$(dirname "${BASH_SOURCE[0]}")/../lib/harness.sh"
+# Bash completion drift and functional test: completions/cleaner.bash must
+# pass bash -n, include every --long option from --help, and complete options
+# and value grammars in plain bash without bash-completion helpers.
+echo -e "\n${BOLD}Test Case: Bash Completion Drift and Functional Check${NC}"
+setup_mock_env
+comp_file="$SCRIPT_DIR/completions/cleaner.bash"
+zsh_comp_file="$SCRIPT_DIR/completions/_cleaner"
+fish_comp_file="$SCRIPT_DIR/completions/cleaner.fish"
+if [[ ! -f "$comp_file" ]] || ! bash -n "$comp_file"; then
+  echo -e "${RED}FAIL: completions/cleaner.bash is missing or failed bash -n.${NC}"
+  exit 1
+fi
+if [[ ! -f "$zsh_comp_file" ]]; then
+  echo -e "${RED}FAIL: completions/_cleaner is missing.${NC}"
+  exit 1
+fi
+if command -v zsh > /dev/null 2>&1 && ! zsh -n "$zsh_comp_file"; then
+  echo -e "${RED}FAIL: completions/_cleaner failed zsh -n.${NC}"
+  exit 1
+fi
+if [[ ! -f "$fish_comp_file" ]]; then
+  echo -e "${RED}FAIL: completions/cleaner.fish is missing.${NC}"
+  exit 1
+fi
+if command -v fish > /dev/null 2>&1 && ! fish -n "$fish_comp_file"; then
+  echo -e "${RED}FAIL: completions/cleaner.fish failed fish -n.${NC}"
+  exit 1
+fi
+comp_help_out="$TEST_ENV_DIR/comp_help_flags.txt"
+HOME="$MOCK_HOME" PATH="$TEST_ENV_DIR/bin:$PATH" bash "$CLEANER_SH" --help > "$comp_help_out" 2>&1
+bash_comp_opts="$TEST_ENV_DIR/bash_comp_opts.txt"
+if ! (
+  # The completion file is syntax-checked with bash -n above.
+  # shellcheck source=/dev/null
+  source "$comp_file"
+  COMP_WORDS=(cleaner --)
+  COMP_CWORD=1
+  HOME="$MOCK_HOME" _cleaner
+  printf '%s\n' "${COMPREPLY[@]}" > "$bash_comp_opts"
+); then
+  echo -e "${RED}FAIL: completions/cleaner.bash failed to complete 'cleaner --'.${NC}"
+  exit 1
+fi
+comp_missing_flags=""
+zsh_comp_missing_flags=""
+fish_comp_missing_flags=""
+while IFS= read -r flag; do
+  [[ -z "$flag" ]] && continue
+  grep -qxF -- "$flag" "$bash_comp_opts" || comp_missing_flags+=" $flag"
+  grep -qE -- "^[[:space:]]*(('\([^']*\)')?\*?\{([^}]*,)?${flag}(,[^}]*)?\}'[-+=]?\[|'(\([^']*\))?\*?${flag}([-+=]?\[|'))" "$zsh_comp_file" || zsh_comp_missing_flags+=" $flag"
+  grep -qE -- "(^|[[:space:]])-l[[:space:]]+${flag#--}($|[[:space:]])" "$fish_comp_file" || fish_comp_missing_flags+=" $flag"
+done < <(grep -oE -- '--[abcdefghijklmnopqrstuvwxyz][abcdefghijklmnopqrstuvwxyz-]*' "$comp_help_out" | sort -u)
+if [[ -n "$comp_missing_flags" ]]; then
+  echo -e "${RED}FAIL: completions/cleaner.bash lacks --help options:$comp_missing_flags.${NC}"
+  exit 1
+fi
+if [[ -n "$zsh_comp_missing_flags" ]]; then
+  echo -e "${RED}FAIL: completions/_cleaner lacks --help options:$zsh_comp_missing_flags.${NC}"
+  exit 1
+fi
+if [[ -n "$fish_comp_missing_flags" ]]; then
+  echo -e "${RED}FAIL: completions/cleaner.fish lacks --help options:$fish_comp_missing_flags.${NC}"
+  exit 1
+fi
+if ! (
+  # The completion file is syntax-checked with bash -n above.
+  # shellcheck source=/dev/null
+  source "$comp_file"
+  COMP_WORDS=(cleaner -r "")
+  COMP_CWORD=2
+  HOME="$MOCK_HOME" _cleaner
+  [[ "${COMPREPLY[*]}" == "safe medium danger" ]] || exit 1
+
+  COMP_WORDS=(cleaner --log-format "")
+  COMP_CWORD=2
+  HOME="$MOCK_HOME" _cleaner
+  [[ "${COMPREPLY[*]}" == "text json" ]] || exit 1
+
+  COMP_WORDS=(cleaner --log-format j)
+  COMP_CWORD=2
+  HOME="$MOCK_HOME" _cleaner
+  [[ "${COMPREPLY[*]}" == "json" ]] || exit 1
+
+  COMP_WORDS=(cleaner --ri)
+  COMP_CWORD=1
+  HOME="$MOCK_HOME" _cleaner
+  [[ "${COMPREPLY[*]}" == "--risk" ]] || exit 1
+
+  COMP_WORDS=(cleaner --restore "")
+  COMP_CWORD=2
+  HOME="$MOCK_HOME" _cleaner
+  [[ "${COMPREPLY[*]}" == "latest" ]] || exit 1
+
+  COMP_WORDS=(cleaner --purge-sessions "")
+  COMP_CWORD=2
+  HOME="$MOCK_HOME" _cleaner
+  [[ "${COMPREPLY[*]}" == "latest all older-than: max-size: keep-latest:" ]] || exit 1
+
+  echo -e "\n${BOLD}Test Case: Bash Quarantine Session Completion${NC}"
+  mkdir -p "$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-10-18_12-34-56/nested" "$TEST_ENV_DIR/bash_sym_session_target"
+  touch "$MOCK_HOME/.cache/linux-cleaner/quarantine/not-a-session"
+  ln -s "$TEST_ENV_DIR/bash_sym_session_target" "$MOCK_HOME/.cache/linux-cleaner/quarantine/sym-session"
+  bash_sym_home="$TEST_ENV_DIR/bash_sym_quarantine_home"
+  rm -rf "$bash_sym_home"
+  mkdir -p "$bash_sym_home/.cache/linux-cleaner"
+  ln -s "$MOCK_HOME/.cache/linux-cleaner/quarantine" "$bash_sym_home/.cache/linux-cleaner/quarantine"
+  for session_option in --restore --purge-sessions --hold-session --release-session; do
+    COMP_CWORD=2
+    COMP_WORDS=(cleaner "$session_option" "")
+    HOME="$MOCK_HOME" _cleaner
+    if [[ "$session_option" != --purge-sessions ]]; then
+      [[ "${COMPREPLY[*]}" == "latest 2026-10-18_12-34-56" ]] || exit 1
+    else
+      [[ "${COMPREPLY[*]}" == "latest all older-than: max-size: keep-latest: 2026-10-18_12-34-56" ]] || exit 1
+    fi
+    COMP_WORDS=(cleaner "$session_option" 2026-)
+    HOME="$MOCK_HOME" _cleaner
+    [[ "${COMPREPLY[*]}" == "2026-10-18_12-34-56" ]] || exit 1
+    for skipped_prefix in missing not- sym-; do
+      COMP_WORDS=(cleaner "$session_option" "$skipped_prefix")
+      HOME="$MOCK_HOME" _cleaner
+      [[ ${#COMPREPLY[@]} -eq 0 ]] || exit 1
+    done
+    COMP_WORDS=(cleaner "$session_option" "")
+    HOME="$bash_sym_home" _cleaner
+    if [[ "$session_option" != --purge-sessions ]]; then
+      [[ "${COMPREPLY[*]}" == "latest" ]] || exit 1
+    else
+      [[ "${COMPREPLY[*]}" == "latest all older-than: max-size: keep-latest:" ]] || exit 1
+    fi
+    COMP_WORDS=(cleaner "$session_option" 2026-)
+    HOME="$bash_sym_home" _cleaner
+    [[ ${#COMPREPLY[@]} -eq 0 ]] || exit 1
+  done
+  rm -rf "$bash_sym_home" "$TEST_ENV_DIR/bash_sym_session_target" "$MOCK_HOME/.cache/linux-cleaner/quarantine/sym-session"
+  (
+    shopt -s failglob
+    shopt -u dotglob nullglob
+    failglob_before=$(shopt -p failglob dotglob nullglob || true)
+    failglob_home="$TEST_ENV_DIR/failglob_empty_home"
+    mkdir -p "$failglob_home"
+    COMP_WORDS=(cleaner --restore "")
+    COMP_CWORD=2
+    HOME="$failglob_home" _cleaner
+    [[ "${COMPREPLY[*]}" == "latest" ]] || exit 1
+    [[ "$(shopt -p failglob dotglob nullglob || true)" == "$failglob_before" ]] || exit 1
+
+    # An existing empty quarantine directory triggers the literal glob under failglob:
+    # selectors must still be offered and caller shopts must remain unchanged.
+    mkdir -p "$failglob_home/.cache/linux-cleaner/quarantine"
+    COMP_WORDS=(cleaner --restore "")
+    COMP_CWORD=2
+    HOME="$failglob_home" _cleaner
+    [[ "${COMPREPLY[*]}" == "latest" ]] || exit 1
+    [[ "$(shopt -p failglob dotglob nullglob || true)" == "$failglob_before" ]] || exit 1
+
+    COMP_WORDS=(cleaner --purge-sessions "")
+    COMP_CWORD=2
+    HOME="$failglob_home" _cleaner
+    [[ "${COMPREPLY[*]}" == "latest all older-than: max-size: keep-latest:" ]] || exit 1
+    [[ "$(shopt -p failglob dotglob nullglob || true)" == "$failglob_before" ]] || exit 1
+
+    COMP_WORDS=(cleaner --restore "")
+    COMP_CWORD=2
+    HOME="$MOCK_HOME" _cleaner
+    [[ "${COMPREPLY[*]}" == "latest 2026-10-18_12-34-56" ]] || exit 1
+    [[ "$(shopt -p failglob dotglob nullglob || true)" == "$failglob_before" ]] || exit 1
+    rm -rf "$failglob_home"
+  ) || exit 1
+  echo -e "${GREEN}PASS: bash completes immediate quarantine session names and preserves selectors with no quarantine directory.${NC}"
+
+  COMP_WORDBREAKS=$' \t\n"\'><=;|&(:'
+  COMP_WORDS=(cleaner --purge-sessions older-than :)
+  COMP_CWORD=3
+  HOME="$MOCK_HOME" _cleaner
+  [[ ${#COMPREPLY[@]} -eq 0 ]] || exit 1
+
+  COMP_WORDS=(cleaner --log --qu)
+  COMP_CWORD=2
+  HOME="$MOCK_HOME" _cleaner
+  [[ "${COMPREPLY[*]}" == "--quiet" ]] || exit 1
+
+  COMP_WORDS=(cleaner --log "$comp_file")
+  COMP_CWORD=2
+  HOME="$MOCK_HOME" _cleaner
+  [[ "${COMPREPLY[*]}" == "$comp_file" ]] || exit 1
+
+  COMP_WORDS=(cleaner --only-path "$comp_file")
+  COMP_CWORD=2
+  HOME="$MOCK_HOME" _cleaner
+  [[ "${COMPREPLY[*]}" == "$comp_file" ]] || exit 1
+
+  COMP_WORDS=(cleaner --min-age "")
+  COMP_CWORD=2
+  HOME="$MOCK_HOME" _cleaner
+  [[ ${#COMPREPLY[@]} -eq 0 ]] || exit 1
+
+  COMP_WORDS=(cleaner --action-timeout "")
+  COMP_CWORD=2
+  HOME="$MOCK_HOME" _cleaner
+  [[ ${#COMPREPLY[@]} -eq 0 ]] || exit 1
+
+  COMP_WORDS=(cleaner --max-duration "")
+  COMP_CWORD=2
+  HOME="$MOCK_HOME" _cleaner
+  [[ ${#COMPREPLY[@]} -eq 0 ]] || exit 1
+
+  COMP_WORDS=(cleaner --min-interval "")
+  COMP_CWORD=2
+  HOME="$MOCK_HOME" _cleaner
+  [[ ${#COMPREPLY[@]} -eq 0 ]] || exit 1
+
+  # File-valued options must ask readline to treat replies as filenames, so a
+  # directory gets a trailing slash and special characters are quoted.
+  # shellcheck disable=SC2329  # invoked indirectly by _cleaner
+  compopt() { compopt_calls+=("$*"); }
+  for file_option in -c --config --env-file --exclude-from --log --only-path --exclude-path --min-free-path; do
+    compopt_calls=()
+    COMP_WORDS=(cleaner "$file_option" "$comp_file")
+    COMP_CWORD=2
+    HOME="$MOCK_HOME" _cleaner
+    [[ " ${compopt_calls[*]} " == *" -o filenames "* ]] || exit 1
+  done
+  for word_option in -r --restore --check-health --log-format; do
+    compopt_calls=()
+    COMP_WORDS=(cleaner "$word_option" "")
+    COMP_CWORD=2
+    HOME="$MOCK_HOME" _cleaner
+    [[ " ${compopt_calls[*]} " != *"filenames"* ]] || exit 1
+  done
+  # A seconds value follows --check-health: no option names, even after a dash.
+  for seconds_prefix in "" -; do
+    COMP_WORDS=(cleaner --report --check-health "$seconds_prefix")
+    COMP_CWORD=3
+    HOME="$MOCK_HOME" _cleaner
+    [[ ${#COMPREPLY[@]} -eq 0 ]] || exit 1
+  done
+  unset -f compopt
+); then
+  echo -e "${RED}FAIL: completions/cleaner.bash functional completion check failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: completions/cleaner.bash passes bash -n, covers all --help options, and completes flags and values.${NC}"
+
+echo -e "\n${BOLD}Test Case: Bash Completion Whitespace After Colon And IFS${NC}"
+if ! (
+  # shellcheck source=/dev/null
+  source "$comp_file"
+  COMP_WORDBREAKS=$' \t\n"\'><=;|&(:'
+
+  COMP_LINE="cleaner --only foo: --dr"
+  COMP_POINT=${#COMP_LINE}
+  COMP_WORDS=(cleaner --only foo : --dr)
+  COMP_CWORD=4
+  HOME="$MOCK_HOME" _cleaner
+  [[ "${COMPREPLY[*]}" == "--dry-run" ]] || exit 1
+
+  COMP_LINE="cleaner --purge-sessions older-than: --dr"
+  COMP_POINT=${#COMP_LINE}
+  COMP_WORDS=(cleaner --purge-sessions older-than : --dr)
+  COMP_CWORD=4
+  HOME="$MOCK_HOME" _cleaner
+  [[ "${COMPREPLY[*]}" == "--dry-run" ]] || exit 1
+
+  COMP_LINE="cleaner --only foo: "
+  COMP_POINT=${#COMP_LINE}
+  COMP_WORDS=(cleaner --only foo : "")
+  COMP_CWORD=4
+  HOME="$MOCK_HOME" _cleaner
+  [[ " ${COMPREPLY[*]} " == *" --dry-run "* ]] || exit 1
+
+  COMP_LINE="cleaner --only foo :"
+  COMP_POINT=${#COMP_LINE}
+  COMP_WORDS=(cleaner --only foo :)
+  COMP_CWORD=3
+  HOME="$MOCK_HOME" _cleaner
+  [[ ${#COMPREPLY[@]} -eq 0 ]] || exit 1
+
+  COMP_LINE="cleaner --only -c:val"
+  COMP_POINT=${#COMP_LINE}
+  COMP_WORDS=(cleaner --only -c : val)
+  COMP_CWORD=4
+  HOME="$MOCK_HOME" _cleaner
+  [[ ${#COMPREPLY[@]} -eq 0 ]] || exit 1
+
+  unset COMP_LINE COMP_POINT
+  for bad_ifs in ':' $'\n'; do
+    IFS="$bad_ifs"
+    COMP_WORDS=(cleaner --ri)
+    COMP_CWORD=1
+    HOME="$MOCK_HOME" _cleaner
+    [[ ${#COMPREPLY[@]} -eq 1 && "${COMPREPLY[0]}" == "--risk" ]] || exit 1
+
+    COMP_WORDS=(cleaner -r "")
+    COMP_CWORD=2
+    HOME="$MOCK_HOME" _cleaner
+    [[ ${#COMPREPLY[@]} -eq 3 && "${COMPREPLY[0]}" == "safe" && "${COMPREPLY[1]}" == "medium" && "${COMPREPLY[2]}" == "danger" ]] || exit 1
+
+    COMP_WORDS=(cleaner --purge-sessions ol)
+    COMP_CWORD=2
+    HOME="$MOCK_HOME" _cleaner
+    [[ ${#COMPREPLY[@]} -eq 1 && "${COMPREPLY[0]}" == "older-than:" ]] || exit 1
+  done
+); then
+  echo -e "${RED}FAIL: completions/cleaner.bash merged across whitespace after colon or failed under non-default IFS.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: completions/cleaner.bash respects whitespace boundaries after colons and isolates caller IFS.${NC}"
+
+echo -e "\n${BOLD}Test Case: Bash Completion Tilde Escaped And Quoted Colon Paths${NC}"
+if ! (
+  comp_tilde_home="$TEST_ENV_DIR/comp_tilde_home"
+  comp_colon_work="$TEST_ENV_DIR/comp_colon_work"
+  rm -rf "$comp_tilde_home" "$comp_colon_work"
+  mkdir -p "$comp_tilde_home/my:dir" "$comp_tilde_home/my dir:sub" "$comp_colon_work/dir with space" "$comp_colon_work/a:dir"
+  : > "$comp_colon_work/dir with space/x:y z.conf"
+  : > "$comp_colon_work/dir with space/x:y 2.conf"
+  : > "$comp_colon_work/a:b1.conf"
+  : > "$comp_colon_work/a:b2.conf"
+  : > "$comp_colon_work/a:b:c1.conf"
+
+  # Direct _cleaner check for tilde-prefixed colon directory trailing slash and nospace.
+  # shellcheck source=/dev/null
+  source "$comp_file"
+  COMP_WORDBREAKS=$' \t\n"\'><=;|&(:'
+  # shellcheck disable=SC2329  # invoked indirectly by _cleaner
+  compopt() { colon_compopt_calls+=("$*"); }
+  colon_compopt_calls=()
+  tilde_tok='~'
+  COMP_WORDS=(cleaner -c "${tilde_tok}/my" : d)
+  COMP_LINE="cleaner -c ${tilde_tok}/my:d"
+  COMP_POINT=${#COMP_LINE}
+  COMP_CWORD=4
+  HOME="$comp_tilde_home" _cleaner
+  [[ "${COMPREPLY[*]}" == "dir/" ]] || exit 1
+  [[ " ${colon_compopt_calls[*]} " == *" -o nospace "* ]] || exit 1
+  unset -f compopt
+
+  # Real interactive bash PTY check covering readline dequoting on escaped/quoted colons and ~/ dirs.
+  python3 - "$comp_file" "$comp_tilde_home" "$comp_colon_work" <<'BASH_COLON_PTY'
+import os, pathlib, pty, select, subprocess, sys, time
+
+comp_file, comp_home, comp_work = sys.argv[1:]
+master, slave = pty.openpty()
+env = os.environ.copy()
+env["TERM"] = "dumb"
+env["PS1"] = "P> "
+env["HOME"] = comp_home
+env["INPUTRC"] = "/dev/null"
+env["COMP_OUT"] = str(pathlib.Path(comp_work) / ".comp_out")
+env["OPT_OUT"] = str(pathlib.Path(comp_work) / ".opt_out")
+p = subprocess.Popen(
+    ["bash", "--norc", "--noprofile", "-i"],
+    cwd=comp_work,
+    stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+)
+os.close(slave)
+
+def drain(timeout=0.35):
+    end = time.time() + timeout
+    while time.time() < end:
+        r, _, _ = select.select([master], [], [], 0.05)
+        if r:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            end = time.time() + 0.05
+
+try:
+    drain(0.5)
+    os.write(master, f'source "{comp_file}"\n'.encode())
+    os.write(master, b'_wrap() { local _co=(); compopt() { _co+=("$*"); }; _cleaner; printf "%s\\n" "${_co[@]}" > "$OPT_OUT"; printf "%s\\n" "${COMPREPLY[@]}" > "$COMP_OUT"; }\ncomplete -F _wrap cleaner\n')
+    drain(0.3)
+
+    cases = [
+        (b"cleaner -c ~/my:d", ["dir/"], "-o nospace"),
+        (b"cleaner -c ~/my\\ dir:s", ["sub/"], "-o nospace"),
+        (b"cleaner -c dir\\ with\\ space/x:y\\ z", ["y z.conf"], None),
+        (b"cleaner -c dir\\ with\\ space/x:y", ["y 2.conf", "y z.conf"], None),
+        (b'cleaner -c "a":b1', ["b1.conf"], None),
+        (b'cleaner -c "dir with space/x:y', ["dir with space/x:y 2.conf", "dir with space/x:y z.conf"], None),
+        (b"cleaner -c a\\:d", ["a:dir"], None),
+        (b"cleaner -c a\\:b:c", ["c1.conf"], None),
+    ]
+    out_path = pathlib.Path(env["COMP_OUT"])
+    opt_path = pathlib.Path(env["OPT_OUT"])
+    for typed, exp_replies, exp_opt in cases:
+        out_path.unlink(missing_ok=True)
+        opt_path.unlink(missing_ok=True)
+        os.write(master, typed + b"\t")
+        deadline = time.time() + 5.0
+        while not out_path.exists() and time.time() < deadline:
+            drain(0.05)
+        assert out_path.exists(), f"Timed out waiting for completion output on {typed!r}"
+        replies = sorted(line for line in out_path.read_text(encoding="utf-8").splitlines() if line)
+        assert replies == sorted(exp_replies), (typed, replies, exp_replies)
+        if exp_opt:
+            opts = opt_path.read_text(encoding="utf-8") if opt_path.exists() else ""
+            assert exp_opt in opts, (typed, opts, exp_opt)
+        os.write(master, b"\x15")
+        drain(0.1)
+finally:
+    os.write(master, b"exit\n")
+    drain(0.2)
+    os.close(master)
+    p.wait(timeout=5)
+BASH_COLON_PTY
+); then
+  echo -e "${RED}FAIL: completions/cleaner.bash failed tilde, backslash-escaped, or quoted colon path completion.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: completions/cleaner.bash preserves directory slashes on ~/ colon paths and strips dequoted colon prefixes accurately.${NC}"
+
+# Zsh and fish completion functional test: the zsh --purge-sessions selectors must
+# complete (an unescaped ':' in the _arguments spec made zsh report a parse error and
+# offer nothing), the prefix selectors must not gain a trailing space, and fish must
+# not offer file names for options whose value is a pattern, size or number.
+echo -e "\n${BOLD}Test Case: Zsh and Fish Completion Functional Check${NC}"
+setup_mock_env
+mkdir -p "$TEST_ENV_DIR/comp_fn" "$TEST_ENV_DIR/comp_work"
+cp "$SCRIPT_DIR/completions/_cleaner" "$TEST_ENV_DIR/comp_fn/_cleaner"
+touch "$TEST_ENV_DIR/comp_work/comp_file.txt"
+if command -v zsh > /dev/null 2>&1; then
+  # Drive a real interactive zsh through zpty: type the line, press TAB, then a
+  # widget writes $BUFFER to a file, so the result does not depend on screen output.
+  cat > "$TEST_ENV_DIR/zsh_comp_probe.zsh" <<'ZSH_PROBE'
+fndir=$1 out=$2 line=$3
+zmodload zsh/zpty || exit 2
+zpty z zsh -f -i
+zpty -w z "fpath=($fndir \$fpath); autoload -U compinit; compinit -u -D 2>/dev/null"
+zpty -w z "dumpbuf() { print -r -- \"<\$BUFFER>\" > ${(q)out} }; zle -N dumpbuf; bindkey '^X' dumpbuf"
+zpty -w -n z "${line}"$'\t'$'\x18'
+for i in {1..100}; do [[ -s $out ]] && break; sleep 0.1; done
+zpty -d z
+[[ -s $out ]]
+ZSH_PROBE
+  zsh_comp_failed=""
+  for zcase in "ol|<cleaner --purge-sessions older-than:>" "ma|<cleaner --purge-sessions max-size:>" \
+               "ke|<cleaner --purge-sessions keep-latest:>" \
+               "la|<cleaner --purge-sessions latest >" "al|<cleaner --purge-sessions all >"; do
+    rm -f "$TEST_ENV_DIR/zsh_comp.out"
+    if ! HOME="$MOCK_HOME" timeout 20 zsh -f "$TEST_ENV_DIR/zsh_comp_probe.zsh" "$TEST_ENV_DIR/comp_fn" "$TEST_ENV_DIR/zsh_comp.out" \
+           "cleaner --purge-sessions ${zcase%%|*}" > /dev/null 2>&1 \
+       || [[ "$(cat "$TEST_ENV_DIR/zsh_comp.out")" != "${zcase#*|}" ]]; then
+      zsh_comp_failed+=" ${zcase%%|*}->'$(cat "$TEST_ENV_DIR/zsh_comp.out" 2>/dev/null)'"
+    fi
+  done
+  if [[ -n "$zsh_comp_failed" ]]; then
+    echo -e "${RED}FAIL: zsh did not complete the --purge-sessions selectors:$zsh_comp_failed.${NC}"
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: zsh completes the --purge-sessions selectors, without a space after older-than:, max-size:, and keep-latest:.${NC}"
+  echo -e "\n${BOLD}Test Case: Zsh Quarantine Session Completion${NC}"
+  mkdir -p "$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-10-18_12-34-56/nested" "$TEST_ENV_DIR/zsh_sym_session_target"
+  touch "$MOCK_HOME/.cache/linux-cleaner/quarantine/not-a-session"
+  ln -s "$TEST_ENV_DIR/zsh_sym_session_target" "$MOCK_HOME/.cache/linux-cleaner/quarantine/sym-session"
+  zsh_sym_home="$TEST_ENV_DIR/zsh_sym_quarantine_home"
+  rm -rf "$zsh_sym_home"
+  mkdir -p "$zsh_sym_home/.cache/linux-cleaner"
+  ln -s "$MOCK_HOME/.cache/linux-cleaner/quarantine" "$zsh_sym_home/.cache/linux-cleaner/quarantine"
+  for session_option in --restore --purge-sessions --hold-session --release-session; do
+    rm -f "$TEST_ENV_DIR/zsh_comp.out"
+    if ! HOME="$MOCK_HOME" timeout 20 zsh -f "$TEST_ENV_DIR/zsh_comp_probe.zsh" "$TEST_ENV_DIR/comp_fn" "$TEST_ENV_DIR/zsh_comp.out" \
+           "cleaner $session_option 2026-" > /dev/null 2>&1 \
+       || [[ "$(cat "$TEST_ENV_DIR/zsh_comp.out")" != "<cleaner $session_option 2026-10-18_12-34-56 >" ]]; then
+      echo -e "${RED}FAIL: zsh did not complete a quarantine session name for $session_option.${NC}"
+      exit 1
+    fi
+    for skipped_prefix in not- sym-; do
+      rm -f "$TEST_ENV_DIR/zsh_comp.out"
+      if ! HOME="$MOCK_HOME" timeout 20 zsh -f "$TEST_ENV_DIR/zsh_comp_probe.zsh" "$TEST_ENV_DIR/comp_fn" "$TEST_ENV_DIR/zsh_comp.out" \
+             "cleaner $session_option $skipped_prefix" > /dev/null 2>&1 \
+         || [[ "$(cat "$TEST_ENV_DIR/zsh_comp.out")" != "<cleaner $session_option $skipped_prefix>" ]]; then
+        echo -e "${RED}FAIL: zsh completed non-session entry ($skipped_prefix) for $session_option: $(cat "$TEST_ENV_DIR/zsh_comp.out" 2>/dev/null).${NC}"
+        exit 1
+      fi
+    done
+    rm -f "$TEST_ENV_DIR/zsh_comp.out"
+    if ! HOME="$zsh_sym_home" timeout 20 zsh -f "$TEST_ENV_DIR/zsh_comp_probe.zsh" "$TEST_ENV_DIR/comp_fn" "$TEST_ENV_DIR/zsh_comp.out" \
+           "cleaner $session_option 2026-" > /dev/null 2>&1 \
+       || [[ "$(cat "$TEST_ENV_DIR/zsh_comp.out")" != "<cleaner $session_option 2026->" ]]; then
+      echo -e "${RED}FAIL: zsh followed symlinked quarantine base for $session_option: $(cat "$TEST_ENV_DIR/zsh_comp.out" 2>/dev/null).${NC}"
+      exit 1
+    fi
+  done
+  rm -rf "$zsh_sym_home" "$TEST_ENV_DIR/zsh_sym_session_target"
+  echo -e "${GREEN}PASS: zsh completes real quarantine session directories only and refuses symlinked bases/sessions.${NC}"
+else
+  echo -e "${GREEN}PASS (skipped): zsh is not installed; cannot run the zsh completion check.${NC}"
+fi
+if command -v fish > /dev/null 2>&1; then
+  echo -e "\n${BOLD}Test Case: Fish Quarantine Session Completion${NC}"
+  rm -rf "$MOCK_HOME/.cache/linux-cleaner/quarantine" "$TEST_ENV_DIR/fish_sym_session_target" "$TEST_ENV_DIR/fish_real_quarantine"
+  for session_layout in absent present symlink_base; do
+    if [[ "$session_layout" == present ]]; then
+      mkdir -p "$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-10-18_12-34-56/nested" "$TEST_ENV_DIR/fish_sym_session_target"
+      touch "$MOCK_HOME/.cache/linux-cleaner/quarantine/not-a-session"
+      ln -s "$TEST_ENV_DIR/fish_sym_session_target" "$MOCK_HOME/.cache/linux-cleaner/quarantine/sym-session"
+    elif [[ "$session_layout" == symlink_base ]]; then
+      rm -rf "$MOCK_HOME/.cache/linux-cleaner/quarantine"
+      mkdir -p "$TEST_ENV_DIR/fish_real_quarantine/2026-10-18_12-34-56/nested" "$MOCK_HOME/.cache/linux-cleaner"
+      ln -s "$TEST_ENV_DIR/fish_real_quarantine" "$MOCK_HOME/.cache/linux-cleaner/quarantine"
+    fi
+    # The single-quoted script is expanded by fish.
+    # shellcheck disable=SC2016
+    if ! HOME="$MOCK_HOME" XDG_CONFIG_HOME="$TEST_ENV_DIR/fish_cfg" XDG_DATA_HOME="$TEST_ENV_DIR/fish_data" \
+         fish --no-config -c '
+      source "$argv[1]"
+      for option in --restore --purge-sessions --hold-session --release-session
+        set expected latest
+        if test "$option" = --purge-sessions
+          set -a expected all older-than: max-size: keep-latest:
+        end
+        if test "$argv[2]" = present
+          set -a expected 2026-10-18_12-34-56
+        end
+        set candidates (string split -f 1 \t -- (complete -C "cleaner $option "))
+        test (count $candidates) -eq (count $expected); or exit 1
+        for candidate in $expected
+          contains -- "$candidate" $candidates; or exit 1
+        end
+        if test "$argv[2]" = present
+          set candidates (string split -f 1 \t -- (complete -C "cleaner $option 2026-"))
+          test "$candidates" = 2026-10-18_12-34-56; or exit 1
+          test (count (complete -C "cleaner $option not-")) -eq 0; or exit 1
+          test (count (complete -C "cleaner $option sym-")) -eq 0; or exit 1
+        else if test "$argv[2]" = symlink_base
+          test (count (complete -C "cleaner $option 2026-")) -eq 0; or exit 1
+        end
+      end
+    ' -- "$fish_comp_file" "$session_layout"; then
+      echo -e "${RED}FAIL: fish quarantine session completion failed with $session_layout quarantine directory.${NC}"
+      exit 1
+    fi
+  done
+  rm -rf "$MOCK_HOME/.cache/linux-cleaner/quarantine" "$TEST_ENV_DIR/fish_sym_session_target" "$TEST_ENV_DIR/fish_real_quarantine"
+  echo -e "${GREEN}PASS: fish completes only real immediate quarantine directories and refuses symlinked bases/sessions.${NC}"
+  fish_comp_failed=""
+  for fcase in --exclude --only --only-exact --only-target --only-target-exact --exclude-target --exclude-target-exact --lock-wait \
+               --min-reclaim --max-reclaim --min-free --min-interval --min-age --action-timeout --max-duration --trash-keep-days --trash-max-size --trash-keep-latest --log-max-size; do
+    if [[ -n "$(cd "$TEST_ENV_DIR/comp_work" && XDG_CONFIG_HOME="$TEST_ENV_DIR/fish_cfg" XDG_DATA_HOME="$TEST_ENV_DIR/fish_data" \
+                 fish --no-config -c "set -p fish_complete_path $SCRIPT_DIR/completions; complete -C 'cleaner $fcase '" 2>&1)" ]]; then
+      fish_comp_failed+=" $fcase"
+    fi
+  done
+  # cleaner takes no positional arguments, so a bare word must not complete files.
+  if (cd "$TEST_ENV_DIR/comp_work" && XDG_CONFIG_HOME="$TEST_ENV_DIR/fish_cfg" XDG_DATA_HOME="$TEST_ENV_DIR/fish_data" \
+        fish --no-config -c "set -p fish_complete_path $SCRIPT_DIR/completions; complete -C 'cleaner '") \
+      | grep -q 'comp_file.txt'; then
+    fish_comp_failed+=" bare-argument(file offered)"
+  fi
+  for file_option in --config --env-file --exclude-from --log --min-free-path; do
+    if ! (cd "$TEST_ENV_DIR/comp_work" && XDG_CONFIG_HOME="$TEST_ENV_DIR/fish_cfg" XDG_DATA_HOME="$TEST_ENV_DIR/fish_data" \
+            fish --no-config -c "set -p fish_complete_path $SCRIPT_DIR/completions; complete -C 'cleaner $file_option '") \
+          | grep -qx 'comp_file.txt'; then
+      fish_comp_failed+=" $file_option(no file offered)"
+    fi
+  done
+  if ! (cd "$TEST_ENV_DIR/comp_work" && XDG_CONFIG_HOME="$TEST_ENV_DIR/fish_cfg" XDG_DATA_HOME="$TEST_ENV_DIR/fish_data" \
+          fish --no-config -c "set -p fish_complete_path $SCRIPT_DIR/completions; complete -C 'cleaner --only-path '") \
+        | grep -qx 'comp_file.txt'; then
+    fish_comp_failed+=" --only-path(no file offered)"
+  fi
+  # The flag-presence drift check cannot see a risk level dropped from the value list.
+  if [[ "$(XDG_CONFIG_HOME="$TEST_ENV_DIR/fish_cfg" XDG_DATA_HOME="$TEST_ENV_DIR/fish_data" \
+            fish --no-config -c "set -p fish_complete_path $SCRIPT_DIR/completions; complete -C 'cleaner --risk '" \
+          | cut -f1 | sort | tr '\n' ' ')" != "danger medium safe " ]]; then
+    fish_comp_failed+=" --risk(values)"
+  fi
+  if [[ "$(XDG_CONFIG_HOME="$TEST_ENV_DIR/fish_cfg" XDG_DATA_HOME="$TEST_ENV_DIR/fish_data" \
+            fish --no-config -c "set -p fish_complete_path $SCRIPT_DIR/completions; complete -C 'cleaner --log-format '" \
+          | cut -f1 | sort | tr '\n' ' ')" != "json text " ]]; then
+    fish_comp_failed+=" --log-format(values)"
+  fi
+  if [[ -n "$fish_comp_failed" ]]; then
+    echo -e "${RED}FAIL: fish completion offered file names for bare arguments or value options, none for --config/--log/--only-path, or the wrong --risk levels:$fish_comp_failed.${NC}"
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: fish offers no file names for bare arguments or pattern, size and number values, still offers files for --config, --log and --only-path, and completes every --risk level.${NC}"
+else
+  echo -e "${GREEN}PASS (skipped): fish is not installed; cannot run the fish completion check.${NC}"
+fi
+
+# Completion edge cases: bash quotes a session name that holds a space and still lists
+# sessions when HOME contains a quote; fish never suggests bundled short options, which
+# cleaner's exact-token parser rejects.
+echo -e "\n${BOLD}Test Case: Completion Quoting And Short Options${NC}"
+setup_mock_env
+cq_home="$TEST_ENV_DIR/o'q home"
+mkdir -p "$cq_home/.cache/linux-cleaner/quarantine/my session" "$cq_home/.cache/linux-cleaner/quarantine/20260101-000000-1"
+cq_out=$(HOME="$cq_home" bash -c 'source "$1"; for w in my "my\\ " 2026; do COMP_WORDS=(cleaner --restore "$w"); COMP_CWORD=2; COMP_LINE="cleaner --restore $w"; COMP_POINT=${#COMP_LINE}; _cleaner; printf "<%s>" "${COMPREPLY[@]}"; printf "\n"; done' _ "$SCRIPT_DIR/completions/cleaner.bash" 2>&1)
+cq_expected=$'<my\\ session>\n<my\\ session>\n<20260101-000000-1>'
+cq_fish_ok=true
+if command -v fish > /dev/null 2>&1; then
+  cq_fish=$(fish --no-config -c "set -p fish_complete_path $SCRIPT_DIR/completions; complete -C 'cleaner -d'" 2>&1 | cut -f1)
+  [[ "$cq_fish" == "-d" ]] || cq_fish_ok=false
+fi
+if [[ "$cq_out" != "$cq_expected" || "$cq_fish_ok" != true ]]; then
+  echo -e "${RED}FAIL: bash session completion quoting/HOME handling or fish short-option bundling is wrong.${NC}"
+  printf 'bash:\n%s\nfish:\n%s\n' "$cq_out" "${cq_fish:-skipped}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: bash quotes spaced session names and survives a quoted HOME; fish offers no bundled short options.${NC}"
+
+# zsh actions must hand _arguments' description options to compadd, or a matcher-list
+# (oh-my-zsh enables case-insensitive matching by default) and group formats skip them.
+echo -e "\n${BOLD}Test Case: Zsh Session Actions Pass Description Options${NC}"
+zsh_compadd_total=$(grep -o 'compadd ' "$SCRIPT_DIR/completions/_cleaner" | wc -l)
+# shellcheck disable=SC2016  # the literal ${expl[@]} text is what is searched for
+zsh_compadd_expl=$(grep -o 'compadd "${expl\[@\]}"' "$SCRIPT_DIR/completions/_cleaner" | wc -l)
+# shellcheck disable=SC2016  # the literal ${expl[@]} text is what is searched for
+if [[ "$zsh_compadd_total" -eq 0 || "$zsh_compadd_total" -ne "$zsh_compadd_expl" ]] \
+   || ! grep -q '{compadd "${expl\[@\]}" -- latest' "$SCRIPT_DIR/completions/_cleaner"; then
+  echo -e "${RED}FAIL: a zsh compadd action in completions/_cleaner drops \"\${expl[@]}\".${NC}"
+  printf 'compadd calls: %s, with expl: %s\n' "$zsh_compadd_total" "$zsh_compadd_expl"
+  exit 1
+fi
+echo -e "${GREEN}PASS: zsh session actions pass \"\${expl[@]}\" to every compadd.${NC}"
+
+# Match stderr directly: run_test_case merges it into stdout's log stream.
+echo -e "\n${BOLD}Test Case: Journal Error Priority Line${NC}"
+setup_mock_env
+mkdir -p "$MOCK_HOME/.cache/uv"
+printf 'safe|UV Cache|%s/.cache/uv|Journal priority fixture|0||action:uv_cache_prune\n' "$MOCK_HOME" > "$TEST_ENV_DIR/journal.conf"
+cat > "$TEST_ENV_DIR/bin/uv" <<'JOURNAL_UV'
+#!/usr/bin/env bash
+if [[ "${MOCK_JOURNAL_INTERRUPT:-false}" == true ]]; then
+  kill -TERM "$PPID"
+fi
+exit "${MOCK_JOURNAL_UV_EXIT:-1}"
+JOURNAL_UV
+chmod +x "$TEST_ENV_DIR/bin/uv"
+# stat_failure installs a failing stat stub, so it must stay the last case.
+for journal_case in failed unset mismatched success early interrupted preview_due_text preview_due_json preview_skip_text preview_skip_json preview_invalid stat_failure; do
+  journal_stderr="$TEST_ENV_DIR/journal_${journal_case}.err"
+  : > "$journal_stderr"
+  journal_stream=$(stat -L -c '%d:%i' "$journal_stderr")
+  journal_expected_exit=1
+  journal_expected_lines=1
+  journal_expected_text='Cleanup failed: failed=1; targets: UV Cache;'
+  journal_uv_exit=1
+  journal_risk=safe
+  journal_interrupt=false
+  journal_args=(--clean --force)
+  case "$journal_case" in
+    unset) journal_expected_lines=0 ;;
+    mismatched) journal_stream=0:0; journal_expected_lines=0 ;;
+    success) journal_uv_exit=0; journal_expected_exit=0; journal_expected_lines=0 ;;
+    early) journal_risk=bogus; journal_expected_text='Cleanup stopped with exit status 1' ;;
+    preview_due_*|preview_skip_*)
+      journal_args=(--exit-code)
+      [[ "$journal_case" == *_json ]] && journal_args+=(--json)
+      journal_expected_exit=2
+      journal_expected_lines=0
+      if [[ "$journal_case" == preview_skip_* ]]; then
+        journal_args+=(--min-reclaim 1G)
+        journal_expected_exit=0
+      fi
+      ;;
+    preview_invalid)
+      journal_args=(--exit-code)
+      journal_risk=bogus
+      journal_expected_text='Run stopped with exit status 1 before cleaning.'
+      ;;
+    interrupted)
+      journal_interrupt=true
+      journal_expected_exit=143
+      journal_expected_text='Cleanup interrupted: SIGTERM'
+      ;;
+    stat_failure)
+      journal_expected_lines=0
+      cat > "$TEST_ENV_DIR/bin/stat" <<'JOURNAL_STAT'
+#!/usr/bin/env bash
+if [[ "$*" == *'/dev/fd/3'* ]]; then
+  echo 'stat fixture failure' >&2
+  exit 1
+fi
+real_stat=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v stat)
+exec "$real_stat" "$@"
+JOURNAL_STAT
+      chmod +x "$TEST_ENV_DIR/bin/stat"
+      ;;
+  esac
+  journal_exit=0
+  (
+    export JOURNAL_STREAM="$journal_stream"
+    [[ "$journal_case" != unset ]] || unset JOURNAL_STREAM
+    PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+      LINUX_CLEANER_RISK="$journal_risk" MOCK_JOURNAL_UV_EXIT="$journal_uv_exit" \
+      MOCK_JOURNAL_INTERRUPT="$journal_interrupt" \
+      "$CLEANER_SH" --config "$TEST_ENV_DIR/journal.conf" "${journal_args[@]}"
+  ) < /dev/null > "$TEST_ENV_DIR/journal_${journal_case}.log" 2> "$journal_stderr" || journal_exit=$?
+  if [[ "$journal_exit" -ne "$journal_expected_exit" ]] \
+     || [[ "$(grep -c '^<3>linux-cleaner:' "$journal_stderr" || true)" -ne "$journal_expected_lines" ]] \
+     || { [[ "$journal_expected_lines" -eq 1 ]] && ! grep -Fq "<3>linux-cleaner: $journal_expected_text" "$journal_stderr"; } \
+     || grep -q 'stat fixture failure' "$journal_stderr"; then
+    echo -e "${RED}FAIL: journal priority case $journal_case (exit=$journal_exit).${NC}"
+    cat "$journal_stderr" "$TEST_ENV_DIR/journal_${journal_case}.log"
+    exit 1
+  fi
+done
+echo -e "${GREEN}PASS: journal errors match stderr, name failures once, and preserve exit statuses.${NC}"
+
+# --notify / LINUX_CLEANER_NOTIFY: send a desktop notification summarizing the
+# cleanup result via notify-send, pass --urgency=critical on failed targets,
+# ignore dry-runs and runs without the option, tolerate failing/missing
+# notifiers without changing exit status, and reject non-cleanup modes.
+echo -e "\n${BOLD}Test Case: Notify Cleanup Result${NC}"
+setup_mock_env
+notify_log="$TEST_ENV_DIR/notify_calls.log"
+export MOCK_NOTIFY_LOG="$notify_log"
+export MOCK_NOTIFY_EXIT=0
+# setup_mock_env rebuilds $TEST_ENV_DIR/bin, so each step reinstalls the stub.
+write_notify_stub() {
+  cat > "$TEST_ENV_DIR/bin/notify-send" <<'NOTIFY_STUB'
+#!/usr/bin/env bash
+printf '%s\n---\n' "$*" >> "${MOCK_NOTIFY_LOG:?}"
+exit "${MOCK_NOTIFY_EXIT:-0}"
+NOTIFY_STUB
+  chmod +x "$TEST_ENV_DIR/bin/notify-send"
+}
+write_notify_stub
+
+# 1. --clean --force --notify records one call whose body starts with "Result: cleaned=" and includes "Reclaimed:".
+: > "$notify_log"
+if ! run_test_case "Notify Cleanup Result (clean --notify)" 0 "notify_clean.log" \
+       --config "$TEST_ENV_DIR/test_cleaner.conf" --clean --force --notify \
+   || [[ "$(grep -c '^---$' "$notify_log" || true)" -ne 1 ]] \
+   || ! grep -q '^--app-name=linux-cleaner linux-cleaner Result: cleaned=' "$notify_log" \
+   || ! grep -q '^Reclaimed: ' "$notify_log" \
+   || grep -q -- '--urgency=critical' "$notify_log"; then
+  echo -e "${RED}FAIL: --clean --force --notify did not record exactly one normal notification with Result: cleaned= and Reclaimed:.${NC}"
+  cat "$notify_log" "$TEST_ENV_DIR/notify_clean.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 2. A run with a failing target passes --urgency=critical.
+setup_mock_env
+export MOCK_NOTIFY_LOG="$notify_log"
+export MOCK_NOTIFY_EXIT=0
+write_notify_stub
+cat > "$TEST_ENV_DIR/bin/uv" <<'FAIL_UV'
+#!/usr/bin/env bash
+exit 1
+FAIL_UV
+chmod +x "$TEST_ENV_DIR/bin/uv"
+mkdir -p "$MOCK_HOME/.cache/uv"
+printf 'safe|UV Cache|%s/.cache/uv|Failing UV cache|0||action:uv_cache_prune\n' "$MOCK_HOME" > "$TEST_ENV_DIR/notify_fail.conf"
+: > "$notify_log"
+if ! run_test_case "Notify Cleanup Result (failed target critical)" 1 "notify_fail.log" \
+       --config "$TEST_ENV_DIR/notify_fail.conf" --clean --force --notify \
+   || [[ "$(grep -c '^---$' "$notify_log" || true)" -ne 1 ]] \
+   || ! grep -q '^--app-name=linux-cleaner --urgency=critical linux-cleaner Result: cleaned=0 skipped=0 failed=1 ' "$notify_log" \
+   || ! grep -q '^Reclaimed: ' "$notify_log"; then
+  echo -e "${RED}FAIL: failing cleanup with --notify did not pass --urgency=critical.${NC}"
+  cat "$notify_log" "$TEST_ENV_DIR/notify_fail.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 3. --dry-run --notify and a run without the flag record nothing.
+setup_mock_env
+export MOCK_NOTIFY_LOG="$notify_log"
+export MOCK_NOTIFY_EXIT=0
+write_notify_stub
+: > "$notify_log"
+if ! run_test_case "Notify Cleanup Result (dry-run --notify)" 0 "notify_dry.log" \
+       --config "$TEST_ENV_DIR/test_cleaner.conf" --dry-run --notify \
+   || ! run_test_case "Notify Cleanup Result (clean without --notify)" 0 "notify_off.log" \
+       --config "$TEST_ENV_DIR/test_cleaner.conf" --clean --force \
+   || [[ -s "$notify_log" ]]; then
+  echo -e "${RED}FAIL: --dry-run --notify or a run without --notify invoked notify-send.${NC}"
+  cat "$notify_log" 2>/dev/null || true
+  exit 1
+fi
+
+# 4. LINUX_CLEANER_NOTIFY=1 behaves like --notify.
+setup_mock_env
+export MOCK_NOTIFY_LOG="$notify_log"
+export MOCK_NOTIFY_EXIT=0
+write_notify_stub
+: > "$notify_log"
+notify_env_ec=0
+LINUX_CLEANER_NOTIFY=1 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/test_cleaner.conf" --clean --force \
+  < /dev/null > "$TEST_ENV_DIR/notify_env.log" 2>&1 || notify_env_ec=$?
+if [[ "$notify_env_ec" -ne 0 ]] \
+   || [[ "$(grep -c '^---$' "$notify_log" || true)" -ne 1 ]] \
+   || ! grep -q '^--app-name=linux-cleaner linux-cleaner Result: cleaned=' "$notify_log"; then
+  echo -e "${RED}FAIL: LINUX_CLEANER_NOTIFY=1 did not send the expected notification (ec=$notify_env_ec).${NC}"
+  cat "$notify_log" "$TEST_ENV_DIR/notify_env.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 5. A notify-send stub that exits 1 leaves the exit status 0.
+setup_mock_env
+export MOCK_NOTIFY_LOG="$notify_log"
+export MOCK_NOTIFY_EXIT=1
+cat > "$TEST_ENV_DIR/bin/notify-send" <<'NOTIFY_STUB'
+#!/usr/bin/env bash
+echo "simulated notifier error" >&2
+printf '%s\n---\n' "$*" >> "${MOCK_NOTIFY_LOG:?}"
+exit "${MOCK_NOTIFY_EXIT:-0}"
+NOTIFY_STUB
+chmod +x "$TEST_ENV_DIR/bin/notify-send"
+: > "$notify_log"
+if ! run_test_case "Notify Cleanup Result (stub exits 1)" 0 "notify_stub_fail.log" \
+       --config "$TEST_ENV_DIR/test_cleaner.conf" --clean --force --notify \
+   || [[ "$(grep -c '^---$' "$notify_log" || true)" -ne 1 ]] \
+   || grep -q "simulated notifier error" "$TEST_ENV_DIR/notify_stub_fail.log"; then
+  echo -e "${RED}FAIL: a failing notify-send stub changed the exit status or leaked output.${NC}"
+  cat "$TEST_ENV_DIR/notify_stub_fail.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 6. --notify with --report exits 1.
+if ! run_test_case "Notify Cleanup Result (--notify with --report rejected)" 1 "notify_report.log" \
+       --notify --report \
+   || ! grep -q "notify applies only to cleanup" "$TEST_ENV_DIR/notify_report.log"; then
+  echo -e "${RED}FAIL: --notify with --report did not exit 1 with mode-exclusion error.${NC}"
+  cat "$TEST_ENV_DIR/notify_report.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 7. An inherited LINUX_CLEANER_NOTIFY is ignored by non-cleanup modes.
+: > "$notify_log"
+for notify_mode in --report --list-sessions; do
+  notify_mode_ec=0
+  LINUX_CLEANER_NOTIFY=1 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+    "$CLEANER_SH" "$notify_mode" < /dev/null > "$TEST_ENV_DIR/notify_mode.log" 2>&1 || notify_mode_ec=$?
+  if [[ "$notify_mode_ec" -ne 0 || -s "$notify_log" ]]; then
+    echo -e "${RED}FAIL: LINUX_CLEANER_NOTIFY=1 broke $notify_mode (ec=$notify_mode_ec) or notified.${NC}"
+    cat "$TEST_ENV_DIR/notify_mode.log" "$notify_log" 2>/dev/null || true
+    exit 1
+  fi
+done
+
+# 8. --clean --force --notify --trash --trash-keep-days 0 with failing retention purge records one critical notification with "Retention failed: true".
+setup_mock_env
+export MOCK_NOTIFY_LOG="$notify_log"
+export MOCK_NOTIFY_EXIT=0
+write_notify_stub
+notify_ret_old="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-01-01_00-00-00"
+notify_ret_target="$MOCK_HOME/.cache/notify_ret_target"
+mkdir -p "$notify_ret_old" "$notify_ret_target"
+printf 'old payload\n' > "$notify_ret_old/payload"
+printf 'full|payload|%s/prior|false|%s|%s\n' "$MOCK_HOME" "$(id -u)" "$(id -g)" > "$notify_ret_old/quarantine.meta"
+touch -d '10 days ago' "$notify_ret_old"
+printf 'target payload\n' > "$notify_ret_target/file"
+printf 'safe|Notify Retention Target|%s|notify retention fixture|0||\n' "$notify_ret_target" > "$TEST_ENV_DIR/notify_retention.conf"
+export MOCK_NOTIFY_RET_OLD="$notify_ret_old"
+cat > "$TEST_ENV_DIR/bin/rm" <<'NOTIFY_RET_RM'
+#!/usr/bin/env bash
+for arg; do
+  # Purge removes the payload entries before the session directory itself.
+  [[ "$arg" == "$MOCK_NOTIFY_RET_OLD" || "$arg" == "$MOCK_NOTIFY_RET_OLD"/* ]] && exit 1
+done
+real_rm=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v rm)
+exec "$real_rm" "$@"
+NOTIFY_RET_RM
+chmod +x "$TEST_ENV_DIR/bin/rm"
+: > "$notify_log"
+if ! run_test_case "Notify Cleanup Result (retention failure critical)" 1 "notify_retention.log" \
+       --config "$TEST_ENV_DIR/notify_retention.conf" --clean --force --notify --trash --trash-keep-days 0 \
+   || [[ "$(grep -c '^---$' "$notify_log" || true)" -ne 1 ]] \
+   || ! grep -q '^--app-name=linux-cleaner --urgency=critical linux-cleaner Result: cleaned=1 skipped=0 failed=0 ' "$notify_log" \
+   || ! grep -qx 'Retention failed: true' "$notify_log"; then
+  unset MOCK_NOTIFY_RET_OLD
+  echo -e "${RED}FAIL: --clean --force --notify --trash --trash-keep-days 0 with failing retention did not record one critical notification containing 'Retention failed: true'.${NC}"
+  cat "$notify_log" "$TEST_ENV_DIR/notify_retention.log" 2>/dev/null || true
+  exit 1
+fi
+unset MOCK_NOTIFY_RET_OLD
+
+# 9. An interrupted cleanup with --notify records one critical notification containing "Interrupted:".
+setup_mock_env
+export MOCK_NOTIFY_LOG="$notify_log"
+export MOCK_NOTIFY_EXIT=0
+write_notify_stub
+mkdir -p "$MOCK_HOME/.cache/notify_int_target"
+printf 'payload\n' > "$MOCK_HOME/.cache/notify_int_target/a.txt"
+printf 'safe|Notify Int Target|%s/.cache/notify_int_target|Interrupted notify fixture|0||\n' "$MOCK_HOME" > "$TEST_ENV_DIR/notify_int.conf"
+cat > "$TEST_ENV_DIR/bin/rm" <<'NOTIFY_INT_RM'
+#!/usr/bin/env bash
+real_rm=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v rm)
+for arg in "$@"; do
+  case "$arg" in
+    *notify_int_target*)
+      "$real_rm" "$@"
+      kill -TERM "$PPID"
+      exit 0
+      ;;
+  esac
+done
+exec "$real_rm" "$@"
+NOTIFY_INT_RM
+chmod +x "$TEST_ENV_DIR/bin/rm"
+: > "$notify_log"
+if ! run_test_case "Notify Cleanup Result (interrupted critical)" 143 "notify_int.log" \
+       --config "$TEST_ENV_DIR/notify_int.conf" --clean --force --notify \
+   || [[ "$(grep -c '^---$' "$notify_log" || true)" -ne 1 ]] \
+   || ! grep -q '^--app-name=linux-cleaner --urgency=critical linux-cleaner Result: cleaned=0 skipped=0 failed=0 ' "$notify_log" \
+   || ! grep -qx 'Interrupted: SIGTERM before all targets finished' "$notify_log"; then
+  echo -e "${RED}FAIL: interrupted cleanup with --notify did not record one critical notification containing 'Interrupted:'.${NC}"
+  cat "$notify_log" "$TEST_ENV_DIR/notify_int.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 10. A run with notify-send absent from PATH and --notify prints "notify-send is not installed" once on stderr and exits 0.
+setup_mock_env
+notify_missing_bin="$TEST_ENV_DIR/notify_missing_bin"
+mkdir -p "$notify_missing_bin"
+for tool in bash basename cat dirname realpath sed du df awk tr id sort find stat date rm mktemp pgrep mkdir mv cp chmod rmdir cut grep flock timeout; do
+  if command -v "$tool" >/dev/null 2>&1; then
+    ln -s "$(command -v "$tool")" "$notify_missing_bin/$tool"
+  fi
+done
+mkdir -p "$MOCK_HOME/.cache/notify_absent_target"
+printf 'payload\n' > "$MOCK_HOME/.cache/notify_absent_target/file"
+printf 'safe|Notify Absent Target|%s/.cache/notify_absent_target|Absent notify-send fixture|0||\n' "$MOCK_HOME" > "$TEST_ENV_DIR/notify_absent.conf"
+notify_absent_ec=0
+PATH="$notify_missing_bin" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$TEST_ENV_DIR/notify_absent.conf" --clean --force --notify \
+  < /dev/null > "$TEST_ENV_DIR/notify_absent.out" 2> "$TEST_ENV_DIR/notify_absent.err" || notify_absent_ec=$?
+if [[ "$notify_absent_ec" -ne 0 ]] \
+   || [[ "$(grep -c 'notify-send is not installed' "$TEST_ENV_DIR/notify_absent.err" || true)" -ne 1 ]] \
+   || grep -q 'notify-send is not installed' "$TEST_ENV_DIR/notify_absent.out"; then
+  echo -e "${RED}FAIL: --notify without notify-send on PATH did not print 'notify-send is not installed' once on stderr and exit 0 (ec=$notify_absent_ec).${NC}"
+  cat "$TEST_ENV_DIR/notify_absent.out" "$TEST_ENV_DIR/notify_absent.err" 2>/dev/null || true
+  exit 1
+fi
+
+# 11. An opted-in cleanup that exits non-zero before reporting records one critical failure notification; dry-run records nothing.
+setup_mock_env
+export MOCK_NOTIFY_LOG="$notify_log"
+export MOCK_NOTIFY_EXIT=0
+write_notify_stub
+: > "$notify_log"
+notify_early_ec=0
+LINUX_CLEANER_NOTIFY=1 LINUX_CLEANER_RISK=bogus PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/test_cleaner.conf" --clean --force \
+  < /dev/null > "$TEST_ENV_DIR/notify_early.log" 2>&1 || notify_early_ec=$?
+if [[ "$notify_early_ec" -ne 1 ]] \
+   || [[ "$(grep -c '^---$' "$notify_log" || true)" -ne 1 ]] \
+   || ! grep -q '^--app-name=linux-cleaner --urgency=critical linux-cleaner Cleanup stopped with exit status 1 before finishing; see journalctl --user -t linux-cleaner\.$' "$notify_log"; then
+  echo -e "${RED}FAIL: LINUX_CLEANER_NOTIFY=1 LINUX_CLEANER_RISK=bogus --clean --force did not exit 1 and record one critical notification containing 'exit status 1' (ec=$notify_early_ec).${NC}"
+  cat "$notify_log" "$TEST_ENV_DIR/notify_early.log" 2>/dev/null || true
+  exit 1
+fi
+: > "$notify_log"
+notify_early_dry_ec=0
+LINUX_CLEANER_NOTIFY=1 LINUX_CLEANER_RISK=bogus PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/test_cleaner.conf" --dry-run \
+  < /dev/null > "$TEST_ENV_DIR/notify_early_dry.log" 2>&1 || notify_early_dry_ec=$?
+if [[ "$notify_early_dry_ec" -ne 1 || -s "$notify_log" ]]; then
+  echo -e "${RED}FAIL: LINUX_CLEANER_NOTIFY=1 LINUX_CLEANER_RISK=bogus --dry-run did not exit 1 silently without notification (ec=$notify_early_dry_ec).${NC}"
+  cat "$notify_log" "$TEST_ENV_DIR/notify_early_dry.log" 2>/dev/null || true
+  exit 1
+fi
+unset MOCK_NOTIFY_LOG MOCK_NOTIFY_EXIT
+echo -e "${GREEN}PASS: --notify and LINUX_CLEANER_NOTIFY send result notifications safely and reject non-cleanup modes.${NC}"
+
+# Fail-fast stops only after a failed target is accounted and logged. All
+# payloads, retention sessions and command stubs stay in the disposable HOME.
+echo -e "\n${BOLD}Test Case: Fail Fast Cleanup${NC}"
+for ff_kind in delete move action; do
+  for ff_enabled in true false; do
+    setup_mock_env
+    ff_first="$MOCK_HOME/.cache/uv"
+    ff_later="$MOCK_HOME/.cache/fail_fast_later"
+    ff_old="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-01-01_00-00-00"
+    mkdir -p "$ff_first" "$ff_later" "$ff_old"
+    printf 'first payload\n' > "$ff_first/file"
+    printf 'later payload\n' > "$ff_later/file"
+    printf 'recovery payload\n' > "$ff_old/payload"
+    printf 'full|payload|%s/prior|false|%s|%s\n' "$MOCK_HOME" "$(id -u)" "$(id -g)" > "$ff_old/quarantine.meta"
+    touch -d '10 days ago' "$ff_old"
+    ff_cmd=""
+    ff_args=()
+    [[ "$ff_enabled" == true ]] && ff_args+=(--fail-fast)
+    case "$ff_kind" in
+      delete|move)
+        ff_bin="rm"
+        if [[ "$ff_kind" == move ]]; then
+          ff_bin="mv"
+          ff_args+=(--trash)
+        fi
+        # Fail only this target, leaving report writes and retention functional.
+        cat > "$TEST_ENV_DIR/bin/$ff_bin" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  [[ "\$arg" == "$ff_first" ]] && exit 1
+done
+exec /bin/$ff_bin "\$@"
+EOF
+        chmod +x "$TEST_ENV_DIR/bin/$ff_bin"
+        ;;
+      action)
+        ff_cmd=action:uv_cache_prune
+        printf '#!/usr/bin/env bash\nexit 1\n' > "$TEST_ENV_DIR/bin/uv"
+        chmod +x "$TEST_ENV_DIR/bin/uv"
+        ;;
+    esac
+    printf 'safe|First|%s|first fixture|0||%s\nsafe|Later|%s|later fixture|0||\n' \
+      "$ff_first" "$ff_cmd" "$ff_later" > "$TEST_ENV_DIR/fail_fast.conf"
+    LINUX_CLEANER_FAIL_FAST=0 run_test_case "Fail Fast Cleanup ($ff_kind enabled=$ff_enabled)" 1 "fail_fast.log" \
+      --config "$TEST_ENV_DIR/fail_fast.conf" --clean --force --trash-keep-days 1 \
+      --log "$MOCK_HOME/ff-operations.log" "${ff_args[@]}" || exit 1
+    ff_saved="$XDG_STATE_HOME/linux-cleaner/last-report.txt"
+    if [[ ! -f "$ff_first/file" ]] \
+       || ! grep -q "target='First'.*outcome=failed" "$MOCK_HOME/ff-operations.log" \
+       || ! grep -qx 'Failed target: First' "$ff_saved"; then
+      echo -e "${RED}FAIL: $ff_kind failure lost payload, log or exact failed-target accounting.${NC}"
+      exit 1
+    fi
+    if [[ "$ff_enabled" == true ]]; then
+      if [[ ! -f "$ff_later/file" || ! -f "$ff_old/payload" ]] \
+         || ! grep -q 'Result: cleaned=0 skipped=0 failed=1 ' "$ff_saved" \
+         || ! grep -qx 'Stopped early: --fail-fast after First; 1 targets not attempted' "$ff_saved" \
+         || ! grep -qx 'Stopped early: --fail-fast after First; 1 targets not attempted' "$TEST_ENV_DIR/fail_fast.log" \
+         || grep -q '^Retention failed:' "$ff_saved" \
+         || grep -q "target='Later'" "$MOCK_HOME/ff-operations.log"; then
+        echo -e "${RED}FAIL: --fail-fast after $ff_kind failure touched later work or lost the stop report.${NC}"
+        exit 1
+      fi
+    elif [[ -e "$ff_later" || -e "$ff_old" ]] \
+         || ! grep -q 'Result: cleaned=1 skipped=0 failed=1 ' "$ff_saved" \
+         || grep -q '^Stopped early:' "$ff_saved" \
+         || ! grep -qx 'Retention failed: false' "$ff_saved"; then
+      echo -e "${RED}FAIL: cleanup without --fail-fast no longer continues targets and retention.${NC}"
+      exit 1
+    fi
+    if ! run_test_case "Fail Fast Report JSON ($ff_kind enabled=$ff_enabled)" 0 "ff_report.json" --report --json \
+       || ! python3 - "$TEST_ENV_DIR/ff_report.json" "$ff_enabled" <<'FF_JSON'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+expected = True if sys.argv[2] == "true" else None
+assert d["fail_fast_stopped"] is expected, d
+assert d["budget_stopped"] is None, d
+FF_JSON
+    then
+      echo -e "${RED}FAIL: --report --json fail_fast_stopped drifted ($ff_kind enabled=$ff_enabled).${NC}"
+      exit 1
+    fi
+  done
+done
+
+# Match notify's exact truthy set, including uppercase values on Turkish hosts;
+# the inherited modifier also appears in the dry-run Next command.
+setup_mock_env
+for ff_value in 1 true TRUE yes YES 0 false; do
+  ff_ec=0
+  LINUX_CLEANER_FAIL_FAST="$ff_value" PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+    "$CLEANER_SH" --config "$TEST_ENV_DIR/test_cleaner.conf" --dry-run \
+    < /dev/null > "$TEST_ENV_DIR/ff_env_preview.log" 2>&1 || ff_ec=$?
+  ff_hint=false
+  grep -q '^  cleaner --clean .*--fail-fast' "$TEST_ENV_DIR/ff_env_preview.log" && ff_hint=true
+  ff_expected=true
+  case "$ff_value" in 0|false) ff_expected=false ;; esac
+  if [[ "$ff_ec" -ne 0 || "$ff_hint" != "$ff_expected" ]]; then
+    echo -e "${RED}FAIL: LINUX_CLEANER_FAIL_FAST=$ff_value preview hint drifted.${NC}"
+    exit 1
+  fi
+done
+run_test_case "Fail Fast Cleanup (CLI preview)" 0 "ff_preview.log" \
+  --config "$TEST_ENV_DIR/test_cleaner.conf" --dry-run --fail-fast || exit 1
+grep -q '^  cleaner --clean .*--fail-fast' "$TEST_ENV_DIR/ff_preview.log" || exit 1
+
+# The final target's failure still skips retention, with no remaining targets.
+ff_old="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-01-01_00-00-00"
+mkdir -p "$ff_old" "$MOCK_HOME/.cache/uv"
+printf 'recovery\n' > "$ff_old/payload"
+printf 'full|payload|%s/prior|false|%s|%s\n' "$MOCK_HOME" "$(id -u)" "$(id -g)" > "$ff_old/quarantine.meta"
+touch -d '10 days ago' "$ff_old"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$TEST_ENV_DIR/bin/uv"
+chmod +x "$TEST_ENV_DIR/bin/uv"
+cat > "$TEST_ENV_DIR/bin/notify-send" <<'FF_NOTIFY'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$TEST_ENV_DIR/ff_notification.log"
+FF_NOTIFY
+chmod +x "$TEST_ENV_DIR/bin/notify-send"
+printf 'safe|Last|%s/.cache/uv|last fixture|0||action:uv_cache_prune\n' "$MOCK_HOME" > "$TEST_ENV_DIR/ff_last.conf"
+LINUX_CLEANER_FAIL_FAST=1 LINUX_CLEANER_METRICS_FILE="$MOCK_HOME/ff.prom" \
+  run_test_case "Fail Fast Cleanup (inherited, final target)" 1 "ff_last.log" \
+  --config "$TEST_ENV_DIR/ff_last.conf" --clean --force --notify --trash-keep-days 1 || exit 1
+if [[ ! -f "$ff_old/payload" ]] \
+   || ! grep -qx 'Stopped early: --fail-fast after Last; 0 targets not attempted' "$TEST_ENV_DIR/ff_last.log" \
+   || [[ "$(grep -c '^--app-name=' "$TEST_ENV_DIR/ff_notification.log" || true)" -ne 1 ]] \
+   || ! grep -q '^--app-name=linux-cleaner --urgency=critical linux-cleaner Result: cleaned=0 skipped=0 failed=1 ' "$TEST_ENV_DIR/ff_notification.log" \
+   || ! grep -q '^Reclaimed:' "$TEST_ENV_DIR/ff_notification.log" \
+   || grep -q '^Stopped early:' "$TEST_ENV_DIR/ff_notification.log" \
+   || ! grep -qx 'linux_cleaner_last_run_success 0' "$MOCK_HOME/ff.prom" \
+   || ! grep -qx 'linux_cleaner_targets{result="failed"} 1' "$MOCK_HOME/ff.prom" \
+   || ! run_test_case "Fail Fast Cleanup (inherited, final target JSON)" 0 "ff_last_report.json" --report --json \
+   || ! python3 - "$TEST_ENV_DIR/ff_last_report.json" <<'FF_LAST_JSON'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d["fail_fast_stopped"] is True and d["budget_stopped"] is None, d
+FF_LAST_JSON
+then
+  echo -e "${RED}FAIL: inherited fail-fast lost retention protection, notification, JSON or metrics accounting.${NC}"
+  exit 1
+fi
+
+# Unsafe and process-blocked targets are skips; the later target still cleans.
+setup_mock_env
+mkdir -p "$MOCK_HOME/.cache/ff_blocked" "$MOCK_HOME/.cache/ff_safe"
+printf 'blocked\n' > "$MOCK_HOME/.cache/ff_blocked/file"
+printf 'cleanable\n' > "$MOCK_HOME/.cache/ff_safe/file"
+printf 'safe|Unsafe|/|unsafe fixture|0||\nsafe|Blocked|%s/.cache/ff_blocked|blocked fixture|0|mock_running_pr|\nsafe|Safe|%s/.cache/ff_safe|safe fixture|0||\n' \
+  "$MOCK_HOME" "$MOCK_HOME" > "$TEST_ENV_DIR/ff_skips.conf"
+run_test_case "Fail Fast Cleanup (safety skip and blocked target)" 0 "ff_skips.log" \
+  --config "$TEST_ENV_DIR/ff_skips.conf" --clean --force --fail-fast || exit 1
+if [[ ! -f "$MOCK_HOME/.cache/ff_blocked/file" || -e "$MOCK_HOME/.cache/ff_safe" ]] \
+   || ! grep -q 'Result: cleaned=1 skipped=.*failed=0 ' "$TEST_ENV_DIR/ff_skips.log" \
+   || grep -q '^Stopped early:' "$TEST_ENV_DIR/ff_skips.log" \
+   || ! run_test_case "Fail Fast Cleanup (safety skip report JSON)" 0 "ff_skips_report.json" --report --json \
+   || ! python3 - "$TEST_ENV_DIR/ff_skips_report.json" <<'FF_SKIPS_JSON'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d["fail_fast_stopped"] is None and d["budget_stopped"] is None, d
+FF_SKIPS_JSON
+then
+  echo -e "${RED}FAIL: --fail-fast stopped on a safety skip or blocked target.${NC}"
+  exit 1
+fi
+
+# Mutating --clean --force --fail-fast --json reports fail_fast_stopped: true
+# directly on stdout and matches --report --json while preserving later targets.
+setup_mock_env
+mkdir -p "$MOCK_HOME/.cache/uv" "$MOCK_HOME/.cache/ff_json_later"
+printf 'first payload\n' > "$MOCK_HOME/.cache/uv/file"
+printf 'later payload\n' > "$MOCK_HOME/.cache/ff_json_later/file"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$TEST_ENV_DIR/bin/uv"
+chmod +x "$TEST_ENV_DIR/bin/uv"
+printf 'safe|First|%s/.cache/uv|first fixture|0||action:uv_cache_prune\nsafe|Later|%s/.cache/ff_json_later|later fixture|0||\n' \
+  "$MOCK_HOME" "$MOCK_HOME" > "$TEST_ENV_DIR/ff_json.conf"
+ff_json_ec=0
+HOME="$MOCK_HOME" PATH="$TEST_ENV_DIR/bin:$PATH" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/ff_json.conf" --clean --force --fail-fast --json \
+  < /dev/null > "$TEST_ENV_DIR/ff_json.out" 2>"$TEST_ENV_DIR/ff_json.err" || ff_json_ec=$?
+if [[ "$ff_json_ec" -ne 1 || ! -f "$MOCK_HOME/.cache/ff_json_later/file" ]] \
+   || ! run_test_case "Fail Fast Mutating JSON Report Parity" 0 "ff_json_rep.json" --report --json \
+   || ! cmp -s "$TEST_ENV_DIR/ff_json.out" "$TEST_ENV_DIR/ff_json_rep.json" \
+   || ! python3 - "$TEST_ENV_DIR/ff_json.out" <<'FF_MUT_JSON'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d["result"] == "completed" and d["failed"] == 1 and d["failed_targets"] == ["First"], d
+assert d["fail_fast_stopped"] is True and d["budget_stopped"] is None, d
+FF_MUT_JSON
+then
+  echo -e "${RED}FAIL: mutating --fail-fast --json did not emit fail_fast_stopped: true matching --report --json.${NC}"
+  cat "$TEST_ENV_DIR/ff_json.out" "$TEST_ENV_DIR/ff_json.err" 2>/dev/null || true
+  exit 1
+fi
+
+# Inherited automation defaults must not reject non-cleanup commands, including
+# the hold/release guard; explicit combinations are covered by the pair matrix.
+for ff_mode in --check-config --list-targets --list-sessions --report; do
+  LINUX_CLEANER_FAIL_FAST=1 run_test_case "Fail Fast Cleanup (inherited $ff_mode)" 0 "ff_mode.log" \
+    --config "$TEST_ENV_DIR/test_cleaner.conf" "$ff_mode" || exit 1
+done
+ff_session=2020-01-01_00-00-00
+mkdir -p "$MOCK_HOME/.cache/linux-cleaner/quarantine/$ff_session"
+for ff_mode in --hold-session --release-session; do
+  LINUX_CLEANER_FAIL_FAST=1 run_test_case "Fail Fast Cleanup (inherited $ff_mode)" 0 "ff_hold.log" \
+    "$ff_mode" "$ff_session" || exit 1
+done
+echo -e "${GREEN}PASS: fail-fast preserves later targets and retention after failures and ignores skips.${NC}"
+
+# Confirmed manual cleanup prints a tip when linux-cleaner-clean.timer is
+# installed but disabled; forced, quiet, failed, timer-enabled, and
+# unit-absent/no-systemctl runs stay silent.
+echo -e "\n${BOLD}Test Case: Daily Timer Tip${NC}"
+setup_mock_env
+timer_tip_line="Tip: run this cleanup daily with 'systemctl --user enable --now linux-cleaner-clean.timer'."
+timer_tip_trash_line="The timer deletes permanently unless LINUX_CLEANER_TRASH=1 is set in ~/.config/linux-cleaner/env."
+write_timer_tip_fixture() {
+  mkdir -p "$MOCK_HOME/.cache/timer_tip_target"
+  printf 'payload\n' > "$MOCK_HOME/.cache/timer_tip_target/file.txt"
+  printf 'safe|Timer Tip Target|%s/.cache/timer_tip_target|Timer tip fixture|0||\n' "$MOCK_HOME" > "$TEST_ENV_DIR/timer_tip.conf"
+}
+write_systemctl_state_stub() {
+  local state="$1" rc="$2"
+  cat > "$TEST_ENV_DIR/bin/systemctl" <<EOF
+#!/usr/bin/env bash
+if [[ "\$*" == "--user is-enabled linux-cleaner-clean.timer" ]]; then
+  echo "$state"
+  exit $rc
+fi
+echo "unexpected: \$*" >&2
+exit 2
+EOF
+  chmod +x "$TEST_ENV_DIR/bin/systemctl"
+}
+
+# 1. Default setup_mock_env stub (not-found, exit 4) prints no tip on confirmed --clean.
+write_timer_tip_fixture
+tip_nf_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$TEST_ENV_DIR/timer_tip.conf" --clean \
+  < <(printf 'y\n') > "$TEST_ENV_DIR/timer_tip_nf.log" 2>&1 || tip_nf_ec=$?
+if [[ "$tip_nf_ec" -ne 0 ]] || grep -qF "$timer_tip_line" "$TEST_ENV_DIR/timer_tip_nf.log"; then
+  echo -e "${RED}FAIL: default not-found systemctl stub printed the daily timer tip or failed (ec=$tip_nf_ec).${NC}"
+  cat "$TEST_ENV_DIR/timer_tip_nf.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 2. Stub printing disabled on confirmed --clean prints the tip exactly once.
+write_systemctl_state_stub disabled 1
+write_timer_tip_fixture
+tip_dis_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$TEST_ENV_DIR/timer_tip.conf" --clean \
+  < <(printf 'y\n') > "$TEST_ENV_DIR/timer_tip_disabled.log" 2>&1 || tip_dis_ec=$?
+if [[ "$tip_dis_ec" -ne 0 ]] \
+   || [[ "$(grep -cxF "$timer_tip_line" "$TEST_ENV_DIR/timer_tip_disabled.log" || true)" -ne 1 ]] \
+   || grep -qF "$timer_tip_trash_line" "$TEST_ENV_DIR/timer_tip_disabled.log"; then
+  echo -e "${RED}FAIL: confirmed --clean with disabled timer did not print the daily timer tip once or printed the trash warning (ec=$tip_dis_ec).${NC}"
+  cat "$TEST_ENV_DIR/timer_tip_disabled.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 3. Stub printing enabled on confirmed --clean prints nothing.
+write_systemctl_state_stub enabled 0
+write_timer_tip_fixture
+tip_en_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$TEST_ENV_DIR/timer_tip.conf" --clean \
+  < <(printf 'y\n') > "$TEST_ENV_DIR/timer_tip_enabled.log" 2>&1 || tip_en_ec=$?
+if [[ "$tip_en_ec" -ne 0 ]] || grep -qF "$timer_tip_line" "$TEST_ENV_DIR/timer_tip_enabled.log"; then
+  echo -e "${RED}FAIL: confirmed --clean with enabled timer printed the daily timer tip or failed (ec=$tip_en_ec).${NC}"
+  cat "$TEST_ENV_DIR/timer_tip_enabled.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 4. With disabled stub, --clean --force and confirmed --clean --quiet print nothing.
+write_systemctl_state_stub disabled 1
+write_timer_tip_fixture
+if ! run_test_case "Daily Timer Tip (--force silent)" 0 "timer_tip_force.log" \
+       --config "$TEST_ENV_DIR/timer_tip.conf" --clean --force \
+   || grep -qF "$timer_tip_line" "$TEST_ENV_DIR/timer_tip_force.log"; then
+  echo -e "${RED}FAIL: --clean --force with disabled timer printed the daily timer tip.${NC}"
+  cat "$TEST_ENV_DIR/timer_tip_force.log" 2>/dev/null || true
+  exit 1
+fi
+write_timer_tip_fixture
+tip_quiet_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$TEST_ENV_DIR/timer_tip.conf" --clean --quiet \
+  < <(printf 'y\n') > "$TEST_ENV_DIR/timer_tip_quiet.log" 2>&1 || tip_quiet_ec=$?
+if [[ "$tip_quiet_ec" -ne 0 ]] || grep -qF "$timer_tip_line" "$TEST_ENV_DIR/timer_tip_quiet.log"; then
+  echo -e "${RED}FAIL: confirmed --clean --quiet with disabled timer printed the daily timer tip or failed (ec=$tip_quiet_ec).${NC}"
+  cat "$TEST_ENV_DIR/timer_tip_quiet.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 5. A failing target on confirmed --clean with disabled stub prints no tip.
+cat > "$TEST_ENV_DIR/bin/uv" <<'FAIL_TIMER_UV'
+#!/usr/bin/env bash
+exit 1
+FAIL_TIMER_UV
+chmod +x "$TEST_ENV_DIR/bin/uv"
+mkdir -p "$MOCK_HOME/.cache/uv"
+printf 'safe|UV Cache|%s/.cache/uv|Failing UV cache|0||action:uv_cache_prune\n' "$MOCK_HOME" > "$TEST_ENV_DIR/timer_tip_fail.conf"
+tip_fail_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$TEST_ENV_DIR/timer_tip_fail.conf" --clean \
+  < <(printf 'y\n') > "$TEST_ENV_DIR/timer_tip_fail.log" 2>&1 || tip_fail_ec=$?
+if [[ "$tip_fail_ec" -ne 1 ]] || grep -qF "$timer_tip_line" "$TEST_ENV_DIR/timer_tip_fail.log"; then
+  echo -e "${RED}FAIL: failing confirmed --clean with disabled timer printed the daily timer tip or returned unexpected exit code (ec=$tip_fail_ec).${NC}"
+  cat "$TEST_ENV_DIR/timer_tip_fail.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 6. Confirmed --clean --trash with disabled stub prints the tip and the env warning once each.
+write_systemctl_state_stub disabled 1
+write_timer_tip_fixture
+tip_trash_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$TEST_ENV_DIR/timer_tip.conf" --clean --trash \
+  < <(printf 'y\n') > "$TEST_ENV_DIR/timer_tip_trash.log" 2>&1 || tip_trash_ec=$?
+if [[ "$tip_trash_ec" -ne 0 ]] \
+   || [[ "$(grep -cxF "$timer_tip_line" "$TEST_ENV_DIR/timer_tip_trash.log" || true)" -ne 1 ]] \
+   || [[ "$(grep -cxF "$timer_tip_trash_line" "$TEST_ENV_DIR/timer_tip_trash.log" || true)" -ne 1 ]]; then
+  echo -e "${RED}FAIL: confirmed --clean --trash with disabled timer did not print the daily timer tip and trash warning once (ec=$tip_trash_ec).${NC}"
+  cat "$TEST_ENV_DIR/timer_tip_trash.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 7. Declining all targets with --interactive on disabled stub cleans nothing and prints no tip.
+write_systemctl_state_stub disabled 1
+write_timer_tip_fixture
+tip_interactive_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$TEST_ENV_DIR/timer_tip.conf" --clean --interactive \
+  < <(printf 'n\n') > "$TEST_ENV_DIR/timer_tip_interactive.log" 2>&1 || tip_interactive_ec=$?
+if [[ "$tip_interactive_ec" -ne 0 ]] || grep -qF "$timer_tip_line" "$TEST_ENV_DIR/timer_tip_interactive.log"; then
+  echo -e "${RED}FAIL: --interactive declining targets printed the daily timer tip or failed (ec=$tip_interactive_ec).${NC}"
+  cat "$TEST_ENV_DIR/timer_tip_interactive.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 8. Confirmed --clean with disabled stub but PATH lacking systemctl prints no tip.
+write_systemctl_state_stub disabled 1
+write_timer_tip_fixture
+tip_nosys_bin="$TEST_ENV_DIR/tip_nosys_bin"
+rm -rf "$tip_nosys_bin"
+mkdir -p "$tip_nosys_bin"
+for tool in bash basename cat dirname realpath sed du df awk tr id sort find stat date rm mktemp pgrep mkdir mv cp chmod rmdir cut grep flock timeout; do
+  if command -v "$tool" >/dev/null 2>&1; then
+    ln -s "$(command -v "$tool")" "$tip_nosys_bin/$tool"
+  fi
+done
+for f in "$TEST_ENV_DIR/bin"/*; do
+  if [[ -f "$f" && "$(basename "$f")" != "systemctl" && ! -e "$tip_nosys_bin/$(basename "$f")" ]]; then
+    ln -s "$f" "$tip_nosys_bin/$(basename "$f")"
+  fi
+done
+tip_nosys_ec=0
+PATH="$tip_nosys_bin" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$TEST_ENV_DIR/timer_tip.conf" --clean \
+  < <(printf 'y\n') > "$TEST_ENV_DIR/timer_tip_nosys.log" 2>&1 || tip_nosys_ec=$?
+if [[ "$tip_nosys_ec" -ne 0 ]] || grep -qF "$timer_tip_line" "$TEST_ENV_DIR/timer_tip_nosys.log"; then
+  echo -e "${RED}FAIL: confirmed --clean without systemctl on PATH printed the daily timer tip or failed (ec=$tip_nosys_ec).${NC}"
+  cat "$TEST_ENV_DIR/timer_tip_nosys.log" 2>/dev/null || true
+  exit 1
+fi
+rm -rf "$tip_nosys_bin"
+
+echo -e "${GREEN}PASS: confirmed manual cleanup suggests enabling linux-cleaner-clean.timer only when disabled and silent otherwise.${NC}"
+
+# Manual runs name the daily timer's state and the risk its env file sets; the
+# unit's own journal-bound runs, --quiet, and absent units stay silent.
+echo -e "\n${BOLD}Test Case: Daily Timer Note${NC}"
+setup_mock_env
+write_timer_tip_fixture
+tn_env="$MOCK_HOME/.config/linux-cleaner/env"
+rm -f "$tn_env"
+tn_fail() {
+  echo -e "${RED}FAIL: $1${NC}"
+  cat "$TEST_ENV_DIR/$2" 2>/dev/null || true
+  chmod 644 "$tn_env" 2>/dev/null || true
+  exit 1
+}
+tn_count() { grep -c '^Daily timer:' "$TEST_ENV_DIR/$1" || true; }
+
+# 1. Default not-found stub prints no note.
+run_test_case "Daily Timer Note (unit absent)" 0 "timer_note_nf.log" \
+  --config "$TEST_ENV_DIR/timer_tip.conf" --dry-run || exit 1
+[[ "$(tn_count timer_note_nf.log)" -eq 0 ]] || tn_fail "absent timer unit printed a daily timer note." timer_note_nf.log
+
+# 2. Disabled timer without an env file runs at the default risk.
+write_systemctl_state_stub disabled 1
+run_test_case "Daily Timer Note (disabled, no env)" 0 "timer_note_dis.log" \
+  --config "$TEST_ENV_DIR/timer_tip.conf" --dry-run || exit 1
+[[ "$(grep -cxF "Daily timer: disabled risk=safe env=none" "$TEST_ENV_DIR/timer_note_dis.log" || true)" -eq 1 ]] \
+  || tn_fail "disabled timer without env file did not print its note once." timer_note_dis.log
+
+# 3. Enabled timer: the last quoted assignment wins, as under EnvironmentFile=.
+write_systemctl_state_stub enabled 0
+mkdir -p "$(dirname "$tn_env")"
+printf '# LINUX_CLEANER_RISK=danger\nLINUX_CLEANER_RISK=safe\n  LINUX_CLEANER_RISK="medium"\n' > "$tn_env"
+run_test_case "Daily Timer Note (enabled, env risk)" 0 "timer_note_en.log" \
+  --config "$TEST_ENV_DIR/timer_tip.conf" --dry-run || exit 1
+[[ "$(grep -cxF "Daily timer: enabled risk=medium env=$tn_env" "$TEST_ENV_DIR/timer_note_en.log" || true)" -eq 1 ]] \
+  || tn_fail "enabled timer did not report the env file's last risk once." timer_note_en.log
+grep -qF "cleaner --env-file " "$TEST_ENV_DIR/timer_note_en.log" \
+  || tn_fail "enabled timer note did not suggest previewing with --env-file." timer_note_en.log
+grep -qxF "Plan: mode=dry-run risk=safe config=$TEST_ENV_DIR/timer_tip.conf" "$TEST_ENV_DIR/timer_note_en.log" \
+  || tn_fail "the manual run picked up the timer env file's risk." timer_note_en.log
+run_test_case "Daily Timer Note (enabled, with --env-file)" 0 "timer_note_envfile.log" \
+  --config "$TEST_ENV_DIR/timer_tip.conf" --env-file "$tn_env" --dry-run || exit 1
+[[ "$(grep -cxF "Daily timer: enabled risk=medium env=$tn_env" "$TEST_ENV_DIR/timer_note_envfile.log" || true)" -eq 1 ]] \
+  || tn_fail "enabled timer with --env-file did not print its daily timer note once." timer_note_envfile.log
+! grep -qF "preview with: cleaner --env-file" "$TEST_ENV_DIR/timer_note_envfile.log" \
+  || tn_fail "daily timer note still printed --env-file hint when --env-file was already passed." timer_note_envfile.log
+grep -qxF "Plan: mode=dry-run risk=medium config=$TEST_ENV_DIR/timer_tip.conf" "$TEST_ENV_DIR/timer_note_envfile.log" \
+  || tn_fail "--env-file did not apply timer env risk to the manual preview." timer_note_envfile.log
+
+# 4. An unreadable env file is reported, not guessed.
+chmod 000 "$tn_env"
+run_test_case "Daily Timer Note (unreadable env)" 0 "timer_note_unread.log" \
+  --config "$TEST_ENV_DIR/timer_tip.conf" --dry-run || exit 1
+chmod 644 "$tn_env"
+[[ "$(grep -cxF "Daily timer: enabled risk=unknown env=$tn_env (not readable)" "$TEST_ENV_DIR/timer_note_unread.log" || true)" -eq 1 ]] \
+  || tn_fail "unreadable env file was not reported in the daily timer note." timer_note_unread.log
+
+# 5. --quiet prints no note.
+run_test_case "Daily Timer Note (--quiet)" 0 "timer_note_quiet.log" \
+  --config "$TEST_ENV_DIR/timer_tip.conf" --dry-run --quiet || exit 1
+[[ "$(tn_count timer_note_quiet.log)" -eq 0 ]] || tn_fail "--quiet printed a daily timer note." timer_note_quiet.log
+
+# 6. stderr bound to the journal (JOURNAL_STREAM matches its device:inode) prints no
+# note; a JOURNAL_STREAM inherited by a terminal, naming another file, still does.
+: > "$TEST_ENV_DIR/timer_note_journal.log"
+tn_stream=$(stat -L -c '%d:%i' "$TEST_ENV_DIR/timer_note_journal.log")
+JOURNAL_STREAM="$tn_stream" run_test_case "Daily Timer Note (journal stderr)" 0 "timer_note_journal.log" \
+  --config "$TEST_ENV_DIR/timer_tip.conf" --dry-run || exit 1
+[[ "$(tn_count timer_note_journal.log)" -eq 0 ]] || tn_fail "journal-bound run printed a daily timer note." timer_note_journal.log
+JOURNAL_STREAM="$tn_stream" run_test_case "Daily Timer Note (inherited JOURNAL_STREAM)" 0 "timer_note_inherited.log" \
+  --config "$TEST_ENV_DIR/timer_tip.conf" --dry-run || exit 1
+[[ "$(tn_count timer_note_inherited.log)" -eq 1 ]] || tn_fail "terminal run with an inherited JOURNAL_STREAM lost the daily timer note." timer_note_inherited.log
+
+rm -f "$tn_env"
+echo -e "${GREEN}PASS: manual runs name the daily timer's state and env-file risk; unit, quiet, and unit-absent runs stay silent.${NC}"
+
+# Preview from a shared config suggests initializing user config when none exists.
+unset LINUX_CLEANER_CONFIG 2>/dev/null || true
+setup_mock_env
+tip_xdg="$TEST_ENV_DIR/init_tip_xdg"
+rm -rf "$tip_xdg"
+mkdir -p "$tip_xdg"
+expected_tip="Customize: run 'cleaner --init-config --overlay' to keep the packaged defaults and add your rows in $tip_xdg/linux-cleaner/cleaner.conf (or 'cleaner --init-config' for a full editable copy)."
+if XDG_CONFIG_HOME="$tip_xdg" run_test_case "Init Config Preview Tip" 0 "init_tip.log" \
+     --dry-run \
+   && [[ "$(grep -cxF "$expected_tip" "$TEST_ENV_DIR/init_tip.log" || true)" -eq 1 ]] \
+   && [[ "$(grep -c "Customize: run 'cleaner --init-config" "$TEST_ENV_DIR/init_tip.log" || true)" -eq 1 ]] \
+   && XDG_CONFIG_HOME="$tip_xdg" run_test_case "Init Config Preview Tip Explicit Config Control" 0 "init_tip_explicit.log" \
+     -c "$TEST_ENV_DIR/test_cleaner.conf" --dry-run \
+   && ! grep -qF "Customize: run 'cleaner --init-config" "$TEST_ENV_DIR/init_tip_explicit.log" \
+   && LINUX_CLEANER_CONFIG="$TEST_ENV_DIR/test_cleaner.conf" XDG_CONFIG_HOME="$tip_xdg" \
+     run_test_case "Init Config Preview Tip Env Config Control" 0 "init_tip_env.log" \
+     --dry-run \
+   && ! grep -qF "Customize: run 'cleaner --init-config" "$TEST_ENV_DIR/init_tip_env.log" \
+   && XDG_CONFIG_HOME="$tip_xdg" run_test_case "Init Config Preview Tip Quiet Control" 0 "init_tip_quiet.log" \
+     --dry-run --quiet \
+   && ! grep -qF "Customize: run 'cleaner --init-config" "$TEST_ENV_DIR/init_tip_quiet.log" \
+   && mkdir -p "$tip_xdg/linux-cleaner" \
+   && cp "$TEST_ENV_DIR/test_cleaner.conf" "$tip_xdg/linux-cleaner/cleaner.conf" \
+   && XDG_CONFIG_HOME="$tip_xdg" run_test_case "Init Config Preview Tip User Config Control" 0 "init_tip_user.log" \
+     --dry-run \
+   && ! grep -qF "Customize: run 'cleaner --init-config" "$TEST_ENV_DIR/init_tip_user.log"; then
+  echo -e "${GREEN}PASS: preview from shared config suggests --init-config; controls suppress the tip.${NC}"
+else
+  echo -e "${RED}FAIL: init-config preview tip did not appear once or controls printed the tip.${NC}"
+  cat "$TEST_ENV_DIR/init_tip.log" "$TEST_ENV_DIR/init_tip_explicit.log" "$TEST_ENV_DIR/init_tip_env.log" "$TEST_ENV_DIR/init_tip_quiet.log" "$TEST_ENV_DIR/init_tip_user.log" 2>/dev/null || true
+  exit 1
+fi
+rm -rf "$tip_xdg"
+
+# Preview metrics are opt-in, dry-run only, and keep last-cleanup metrics separate.
+echo -e "\n${BOLD}Test Case: Prometheus Preview Metrics Dry Run${NC}"
+setup_mock_env
+preview_dir="$TEST_ENV_DIR/preview-metrics"
+preview_file="$preview_dir/preview.prom"
+mkdir -p "$preview_dir" "$MOCK_HOME/.cache/preview_target"
+truncate -s 2049 "$MOCK_HOME/.cache/preview_target/file.txt"
+printf 'safe|Preview Target|%s/.cache/preview_target/file.txt|Preview metrics test|0||\n' "$MOCK_HOME" > "$TEST_ENV_DIR/preview.conf"
+
+for preview_format in text json; do
+  preview_args=(--dry-run)
+  [[ "$preview_format" == json ]] && preview_args+=(--json)
+  if ! LINUX_CLEANER_PREVIEW_METRICS_FILE="$preview_file" \
+       LINUX_CLEANER_METRICS_FILE="$preview_dir/cleanup.prom" \
+       run_test_case "Prometheus Preview Metrics $preview_format" 0 "preview_$preview_format.log" \
+         --config "$TEST_ENV_DIR/preview.conf" "${preview_args[@]}" \
+     || ! python3 - "$preview_file" "$TEST_ENV_DIR/preview_$preview_format.log" "$preview_format" <<'PREVIEW_PY'
+import json, pathlib, re, sys, time
+path = pathlib.Path(sys.argv[1])
+assert path.is_file() and not path.is_symlink()
+lines = path.read_text(encoding="utf-8").splitlines()
+gauges = dict(line.split() for line in lines if not line.startswith("#"))
+expected = {"linux_cleaner_preview_timestamp_seconds", "linux_cleaner_preview_reclaimable_bytes",
+            "linux_cleaner_preview_would_skip"}
+assert set(gauges) == expected, gauges
+for name in expected:
+    assert f"# TYPE {name} gauge" in lines, lines
+    assert any(line.startswith(f"# HELP {name} ") for line in lines), lines
+assert re.fullmatch(r"[1-9][0-9]*", gauges["linux_cleaner_preview_timestamp_seconds"])
+assert abs(time.time() - int(gauges["linux_cleaner_preview_timestamp_seconds"])) < 60
+assert gauges["linux_cleaner_preview_reclaimable_bytes"] == "2049", gauges
+assert gauges["linux_cleaner_preview_would_skip"] == "0", gauges
+if sys.argv[3] == "json":
+    report = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+    assert report["total_reclaimable_bytes"] == int(gauges["linux_cleaner_preview_reclaimable_bytes"])
+    assert report["would_skip"] is None, report
+assert not list(path.parent.glob(".linux-cleaner-metrics.*"))
+assert not (path.parent / "cleanup.prom").exists()
+PREVIEW_PY
+  then
+    echo -e "${RED}FAIL: $preview_format preview metrics did not match the dry run.${NC}"
+    exit 1
+  fi
+done
+
+# Threshold and nothing-to-clean verdicts must match the JSON preview.
+for preview_gate in reclaim free empty; do
+  # Each verdict must write its own file, never pass on the previous case's.
+  rm -f "$preview_file"
+  preview_args=(--config "$TEST_ENV_DIR/preview.conf" --dry-run --json)
+  preview_bytes=2049
+  case "$preview_gate" in
+    reclaim) preview_args+=(--min-reclaim 1G) ;;
+    free) preview_args+=(--min-free 1) ;;
+    empty)
+      printf '# No targets\n' > "$TEST_ENV_DIR/preview_empty.conf"
+      preview_args=(--config "$TEST_ENV_DIR/preview_empty.conf" --dry-run --json)
+      preview_bytes=0
+      ;;
+  esac
+  if ! LINUX_CLEANER_PREVIEW_METRICS_FILE="$preview_file" \
+       run_test_case "Prometheus Preview Skip $preview_gate" 0 "preview_skip.log" "${preview_args[@]}" \
+     || ! grep -qx "linux_cleaner_preview_reclaimable_bytes $preview_bytes" "$preview_file" \
+     || ! grep -qx 'linux_cleaner_preview_would_skip 1' "$preview_file" \
+     || ! python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["would_skip"] is not None' "$TEST_ENV_DIR/preview_skip.log"; then
+    echo -e "${RED}FAIL: preview skip metrics did not match $preview_gate verdict.${NC}"
+    exit 1
+  fi
+done
+rm -f "$preview_file"
+
+for preview_bad_path in "relative-preview.prom" "$preview_dir/line"$'\n'"feed.prom" "$preview_dir/missing/preview.prom" "$preview_dir"; do
+  if ! LINUX_CLEANER_PREVIEW_METRICS_FILE="$preview_bad_path" \
+       run_test_case "Prometheus Preview Invalid Path" 0 "preview_invalid.log" \
+         --config "$TEST_ENV_DIR/preview.conf" --dry-run \
+     || ! grep -q 'Warning:' "$TEST_ENV_DIR/preview_invalid.log" \
+     || [[ -e "$preview_file" ]] \
+     || { [[ "$preview_bad_path" != "$preview_dir" ]] && [[ -e "$preview_bad_path" ]]; }; then
+    echo -e "${RED}FAIL: invalid preview metrics path was not refused.${NC}"
+    exit 1
+  fi
+done
+
+printf 'keep target intact\n' > "$preview_dir/sentinel"
+ln -s "$preview_dir/sentinel" "$preview_file"
+ln -s "$preview_dir" "$TEST_ENV_DIR/preview-link"
+for preview_bad_path in "$preview_file" "$TEST_ENV_DIR/preview-link/parent.prom"; do
+  if ! LINUX_CLEANER_PREVIEW_METRICS_FILE="$preview_bad_path" \
+       run_test_case "Prometheus Preview Symlink Refused" 0 "preview_symlink.log" \
+         --config "$TEST_ENV_DIR/preview.conf" --dry-run \
+     || ! grep -q 'Warning:.*symlink' "$TEST_ENV_DIR/preview_symlink.log" \
+     || [[ ! -L "$preview_file" || -e "$preview_dir/parent.prom" ]] \
+     || [[ "$(cat "$preview_dir/sentinel")" != 'keep target intact' ]]; then
+    echo -e "${RED}FAIL: symlinked preview path was not refused safely.${NC}"
+    exit 1
+  fi
+done
+rm -f "$preview_file"
+for preview_collision in absent existing; do
+  [[ "$preview_collision" == existing ]] && cp "$preview_dir/sentinel" "$preview_file"
+  if ! LINUX_CLEANER_PREVIEW_METRICS_FILE="$preview_file" LINUX_CLEANER_METRICS_FILE="$preview_file" \
+       run_test_case "Prometheus Preview Collision $preview_collision" 0 "preview_collision.log" \
+         --config "$TEST_ENV_DIR/preview.conf" --dry-run \
+     || ! grep -q 'Warning:.*equals LINUX_CLEANER_METRICS_FILE' "$TEST_ENV_DIR/preview_collision.log" \
+     || { [[ "$preview_collision" == absent ]] && [[ -e "$preview_file" ]]; } \
+     || { [[ "$preview_collision" == existing ]] && ! cmp -s "$preview_file" "$preview_dir/sentinel"; }; then
+    echo -e "${RED}FAIL: colliding preview path was not refused safely.${NC}"
+    exit 1
+  fi
+done
+# A second spelling of the same cleanup file is the same collision, existing or not.
+for preview_alias in existing absent; do
+  rm -f "$preview_file"
+  [[ "$preview_alias" == existing ]] && cp "$preview_dir/sentinel" "$preview_file"
+  if ! LINUX_CLEANER_PREVIEW_METRICS_FILE="$(dirname -- "$preview_file")//$(basename -- "$preview_file")" \
+       LINUX_CLEANER_METRICS_FILE="$preview_file" \
+       run_test_case "Prometheus Preview Collision alias $preview_alias" 0 "preview_collision.log" \
+         --config "$TEST_ENV_DIR/preview.conf" --dry-run \
+     || ! grep -q 'Warning:.*equals LINUX_CLEANER_METRICS_FILE' "$TEST_ENV_DIR/preview_collision.log" \
+     || { [[ "$preview_alias" == existing ]] && ! cmp -s "$preview_file" "$preview_dir/sentinel"; } \
+     || { [[ "$preview_alias" == absent ]] && [[ -e "$preview_file" ]]; }; then
+    echo -e "${RED}FAIL: an aliased preview path ($preview_alias) overwrote the cleanup metrics file.${NC}"
+    exit 1
+  fi
+done
+rm -f "$preview_file"
+unset LINUX_CLEANER_PREVIEW_METRICS_FILE
+if ! run_test_case "Prometheus Preview Unset" 0 "preview_unset.log" --config "$TEST_ENV_DIR/preview.conf" --dry-run \
+   || ! LINUX_CLEANER_PREVIEW_METRICS_FILE="$preview_file" \
+     run_test_case "Prometheus Preview Force Ignored" 0 "preview_force.log" --config "$TEST_ENV_DIR/preview.conf" --force \
+   || [[ -e "$preview_file" ]]; then
+  echo -e "${RED}FAIL: unset preview variable or mutating cleanup wrote preview metrics.${NC}"
+  exit 1
+fi
+for preview_mode in --list-targets --list-sessions --report --check-config; do
+  if ! LINUX_CLEANER_PREVIEW_METRICS_FILE="$preview_file" \
+       run_test_case "Prometheus Preview Ignored $preview_mode" 0 "preview_mode.log" \
+         --config "$TEST_ENV_DIR/preview.conf" "$preview_mode" \
+     || [[ -e "$preview_file" ]]; then
+    echo -e "${RED}FAIL: $preview_mode wrote preview metrics.${NC}"
+    exit 1
+  fi
+done
+echo -e "${GREEN}PASS: preview metrics are dry-run only, match the plan, and reject unsafe or colliding paths.${NC}"
+
+# LINUX_CLEANER_METRICS_FILE: write an atomic Prometheus node_exporter textfile
+# at every cleanup exit matching last-report.txt, refuse relative/LF/symlinked
+# paths with a warning without failing the run, and write nothing on dry-run,
+# read-only modes, or when unset.
+echo -e "\n${BOLD}Test Case: Prometheus Textfile Metrics${NC}"
+setup_mock_env
+metrics_dir="$TEST_ENV_DIR/metrics"
+mkdir -p "$metrics_dir" "$MOCK_HOME/.cache/metrics_target"
+metrics_file="$metrics_dir/linux_cleaner.prom"
+metrics_quarantine="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+mkdir -p "$metrics_quarantine/2020-01-01_00-00-00" "$metrics_quarantine/2020-01-02_00-00-00"
+truncate -s 16385 "$metrics_quarantine/2020-01-01_00-00-00/expired.txt"
+truncate -s 8193 "$metrics_quarantine/2020-01-02_00-00-00/retained.txt"
+touch -d '10 days ago' "$metrics_quarantine/2020-01-01_00-00-00"
+truncate -s 2049 "$MOCK_HOME/.cache/metrics_target/file.txt"
+cat > "$TEST_ENV_DIR/metrics.conf" <<EOF
+safe|Metrics Target|$MOCK_HOME/.cache/metrics_target/file.txt|Metrics test target|0||
+EOF
+
+# 1. Completed run matches last-report.txt and measures all quarantine after retention.
+if ! LINUX_CLEANER_METRICS_FILE="$metrics_file" \
+     run_test_case "Prometheus Metrics Completed Run" 0 "metrics_completed.log" \
+       --config "$TEST_ENV_DIR/metrics.conf" --clean --trash --force --trash-keep-days 7 \
+   || ! run_test_case "Prometheus Metrics Completed Report JSON" 0 "metrics_completed.json" --report --json \
+   || [[ -e "$metrics_quarantine/2020-01-01_00-00-00" || ! -f "$metrics_quarantine/2020-01-02_00-00-00/retained.txt" ]] \
+   || ! python3 - "$metrics_file" "$TEST_ENV_DIR/metrics_completed.json" "$metrics_quarantine" <<'METRICS_PY'
+import json, pathlib, re, subprocess, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+report = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+lines = text.splitlines()
+assert "# HELP linux_cleaner_last_run_timestamp_seconds" in text
+assert "# TYPE linux_cleaner_last_run_timestamp_seconds gauge" in lines
+assert "# HELP linux_cleaner_last_run_success" in text
+assert "# TYPE linux_cleaner_last_run_success gauge" in lines
+assert "# HELP linux_cleaner_targets" in text
+assert "# TYPE linux_cleaner_targets gauge" in lines
+assert "# HELP linux_cleaner_reclaimed_bytes" in text
+assert "# TYPE linux_cleaner_reclaimed_bytes gauge" in lines
+assert "# HELP linux_cleaner_quarantine_bytes" in text
+assert "# TYPE linux_cleaner_quarantine_bytes gauge" in lines
+quarantine_bytes = int(subprocess.check_output(["du", "-sb", "--", sys.argv[3]]).split()[0])
+assert f"linux_cleaner_quarantine_bytes {quarantine_bytes}" in lines, lines
+assert quarantine_bytes > report["quarantined_bytes"], (quarantine_bytes, report)
+assert any(re.match(r"^linux_cleaner_last_run_timestamp_seconds [1-9][0-9]*$", l) for l in lines), lines
+assert "linux_cleaner_last_run_success 1" in lines, lines
+assert f'linux_cleaner_targets{{result="cleaned"}} {report["cleaned"]}' in lines, (lines, report)
+assert f'linux_cleaner_targets{{result="skipped"}} {report["skipped"]}' in lines, (lines, report)
+assert f'linux_cleaner_targets{{result="failed"}} {report["failed"]}' in lines, (lines, report)
+assert f'linux_cleaner_reclaimed_bytes{{kind="quarantined"}} {report["quarantined_bytes"]}' in lines, (lines, report)
+assert f'linux_cleaner_reclaimed_bytes{{kind="permanent"}} {report["permanent_bytes"]}' in lines, (lines, report)
+assert report["quarantined_bytes"] == 2049 and report["permanent_bytes"] == 0, report
+assert not list(pathlib.Path(sys.argv[1]).parent.glob(".linux-cleaner-metrics.*"))
+METRICS_PY
+then
+  echo -e "${RED}FAIL: completed cleanup did not write expected Prometheus metrics matching last-report.txt.${NC}"
+  cat "$metrics_file" "$TEST_ENV_DIR/metrics_completed.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: completed cleanup writes Prometheus metrics matching last-report.txt.${NC}"
+
+# 2. Nothing-to-clean exit writes 0 counts/bytes and success 1.
+metrics_quarantine_bytes=$(du -sb -- "$metrics_quarantine" | cut -f1)
+rm -f "$metrics_file"
+if ! LINUX_CLEANER_METRICS_FILE="$metrics_file" \
+     run_test_case "Prometheus Metrics Nothing To Clean" 0 "metrics_nothing.log" \
+       --config "$TEST_ENV_DIR/metrics.conf" --clean --force \
+   || ! grep -qx 'linux_cleaner_last_run_success 1' "$metrics_file" \
+   || ! grep -qx 'linux_cleaner_targets{result="cleaned"} 0' "$metrics_file" \
+   || ! grep -qx 'linux_cleaner_targets{result="skipped"} 0' "$metrics_file" \
+   || ! grep -qx 'linux_cleaner_targets{result="failed"} 0' "$metrics_file" \
+   || ! grep -qx 'linux_cleaner_reclaimed_bytes{kind="quarantined"} 0' "$metrics_file" \
+   || ! grep -qx 'linux_cleaner_reclaimed_bytes{kind="permanent"} 0' "$metrics_file" \
+   || ! grep -qx "linux_cleaner_quarantine_bytes $metrics_quarantine_bytes" "$metrics_file"; then
+  echo -e "${RED}FAIL: nothing-to-clean exit did not write zeroed Prometheus metrics with success 1.${NC}"
+  cat "$metrics_file" "$TEST_ENV_DIR/metrics_nothing.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: nothing-to-clean cleanup exit writes zeroed Prometheus metrics with success 1.${NC}"
+
+# 3. Failed target writes linux_cleaner_last_run_success 0 and failed=1.
+cat > "$TEST_ENV_DIR/bin/uv" <<'FAIL_METRICS_UV'
+#!/usr/bin/env bash
+exit 1
+FAIL_METRICS_UV
+chmod +x "$TEST_ENV_DIR/bin/uv"
+mkdir -p "$MOCK_HOME/.cache/uv"
+printf 'safe|UV Cache|%s/.cache/uv|Failing UV cache|0||action:uv_cache_prune\n' "$MOCK_HOME" > "$TEST_ENV_DIR/metrics_fail.conf"
+rm -f "$metrics_file"
+if ! LINUX_CLEANER_METRICS_FILE="$metrics_file" \
+     run_test_case "Prometheus Metrics Failed Target" 1 "metrics_failed.log" \
+       --config "$TEST_ENV_DIR/metrics_fail.conf" --clean --force \
+   || ! grep -qx 'linux_cleaner_last_run_success 0' "$metrics_file" \
+   || ! grep -qx 'linux_cleaner_targets{result="cleaned"} 0' "$metrics_file" \
+   || ! grep -qx 'linux_cleaner_targets{result="failed"} 1' "$metrics_file"; then
+  echo -e "${RED}FAIL: failed target cleanup did not write linux_cleaner_last_run_success 0 and failed=1.${NC}"
+  cat "$metrics_file" "$TEST_ENV_DIR/metrics_failed.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: failed target cleanup writes linux_cleaner_last_run_success 0 and failed=1.${NC}"
+
+# 4. Invalid relative path or line feed warns and does not fail the run or write a file.
+truncate -s 512 "$MOCK_HOME/.cache/metrics_target/file.txt"
+rm -f "$metrics_file"
+if ! LINUX_CLEANER_METRICS_FILE="relative/metrics.prom" \
+     run_test_case "Prometheus Metrics Relative Path Warning" 0 "metrics_rel.log" \
+       --config "$TEST_ENV_DIR/metrics.conf" --clean --force \
+   || ! grep -q "Warning: LINUX_CLEANER_METRICS_FILE must be a literal absolute file path without line feeds" "$TEST_ENV_DIR/metrics_rel.log" \
+   || [[ -e "relative/metrics.prom" ]]; then
+  echo -e "${RED}FAIL: relative LINUX_CLEANER_METRICS_FILE did not warn and succeed without writing.${NC}"
+  cat "$TEST_ENV_DIR/metrics_rel.log" 2>/dev/null || true
+  exit 1
+fi
+if ! LINUX_CLEANER_METRICS_FILE="$metrics_file"$'\n/evil' \
+     run_test_case "Prometheus Metrics Line Feed Warning" 0 "metrics_lf.log" \
+       --config "$TEST_ENV_DIR/metrics.conf" --clean --force \
+   || ! grep -q "Warning: LINUX_CLEANER_METRICS_FILE must be a literal absolute file path without line feeds" "$TEST_ENV_DIR/metrics_lf.log" \
+   || [[ -e "$metrics_file" ]]; then
+  echo -e "${RED}FAIL: line-feed LINUX_CLEANER_METRICS_FILE did not warn and succeed without writing.${NC}"
+  cat "$TEST_ENV_DIR/metrics_lf.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: invalid relative or line-feed LINUX_CLEANER_METRICS_FILE warns without failing the run.${NC}"
+
+# 5. Symlinked target path is refused with a warning without modifying the symlink destination.
+metrics_Real="$TEST_ENV_DIR/metrics_real_target.txt"
+printf 'keep target intact\n' > "$metrics_Real"
+ln -s "$metrics_Real" "$metrics_file"
+truncate -s 512 "$MOCK_HOME/.cache/metrics_target/file.txt"
+if ! LINUX_CLEANER_METRICS_FILE="$metrics_file" \
+     run_test_case "Prometheus Metrics Symlink Target Refused" 0 "metrics_symlink.log" \
+       --config "$TEST_ENV_DIR/metrics.conf" --clean --force \
+   || ! grep -q "Warning: refusing to write cleanup metrics; '$metrics_file' is a symlink" "$TEST_ENV_DIR/metrics_symlink.log" \
+   || [[ ! -L "$metrics_file" ]] \
+   || [[ "$(cat "$metrics_Real")" != "keep target intact" ]]; then
+  echo -e "${RED}FAIL: symlinked LINUX_CLEANER_METRICS_FILE was not refused or modified the target.${NC}"
+  cat "$TEST_ENV_DIR/metrics_symlink.log" "$metrics_Real" 2>/dev/null || true
+  exit 1
+fi
+rm -f "$metrics_file" "$metrics_Real"
+echo -e "${GREEN}PASS: symlinked LINUX_CLEANER_METRICS_FILE is refused with a warning and leaves the target untouched.${NC}"
+
+# 6. Without LINUX_CLEANER_METRICS_FILE, or in dry-run / read-only modes, nothing is written.
+truncate -s 512 "$MOCK_HOME/.cache/metrics_target/file.txt"
+if ! LINUX_CLEANER_METRICS_FILE="$metrics_file" \
+     run_test_case "Prometheus Metrics Dry Run Writes Nothing" 0 "metrics_dry.log" \
+       --config "$TEST_ENV_DIR/metrics.conf" --dry-run \
+   || ! LINUX_CLEANER_METRICS_FILE="$metrics_file" \
+     run_test_case "Prometheus Metrics Read Only Modes Write Nothing" 0 "metrics_ro.log" \
+       --report \
+   || ! run_test_case "Prometheus Metrics Unset Writes Nothing" 0 "metrics_unset.log" \
+       --config "$TEST_ENV_DIR/metrics.conf" --clean --force \
+   || [[ -e "$metrics_file" ]]; then
+  echo -e "${RED}FAIL: dry-run, read-only mode, or unset LINUX_CLEANER_METRICS_FILE wrote a metrics file.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: dry-run, read-only modes, and unset LINUX_CLEANER_METRICS_FILE write nothing.${NC}"
+
+# 7. Early non-zero cleanup exit before saving report (e.g. quarantine session creation failure) overwrites stale metrics with success 0 and a current timestamp while preserving exit status.
+mkdir -p "$MOCK_HOME/.cache/metrics_target"
+truncate -s 512 "$MOCK_HOME/.cache/metrics_target/file.txt"
+cat > "$metrics_file" <<'STALE_METRICS'
+# HELP linux_cleaner_last_run_timestamp_seconds Unix timestamp of the last cleanup run.
+# TYPE linux_cleaner_last_run_timestamp_seconds gauge
+linux_cleaner_last_run_timestamp_seconds 100
+# HELP linux_cleaner_last_run_success Whether the last cleanup run succeeded (1) or failed/was interrupted (0).
+# TYPE linux_cleaner_last_run_success gauge
+linux_cleaner_last_run_success 1
+# HELP linux_cleaner_targets Number of targets processed in the last cleanup run by result.
+# TYPE linux_cleaner_targets gauge
+linux_cleaner_targets{result="cleaned"} 5
+linux_cleaner_targets{result="skipped"} 0
+linux_cleaner_targets{result="failed"} 0
+# HELP linux_cleaner_reclaimed_bytes Accounted bytes reclaimed in the last cleanup run by kind.
+# TYPE linux_cleaner_reclaimed_bytes gauge
+linux_cleaner_reclaimed_bytes{kind="quarantined"} 2048
+linux_cleaner_reclaimed_bytes{kind="permanent"} 0
+STALE_METRICS
+rm -rf "$MOCK_HOME/.cache/linux-cleaner/quarantine"
+mkdir -p "$MOCK_HOME/.cache/linux-cleaner"
+printf 'not a directory\n' > "$MOCK_HOME/.cache/linux-cleaner/quarantine"
+early_metrics_before=$(date +%s)
+if ! LINUX_CLEANER_METRICS_FILE="$metrics_file" \
+     run_test_case "Prometheus Metrics Early Non-Zero Exit" 1 "metrics_early_fail.log" \
+       --config "$TEST_ENV_DIR/metrics.conf" --clean --trash --force \
+   || ! grep -qx 'linux_cleaner_last_run_success 0' "$metrics_file" \
+   || ! grep -qx 'linux_cleaner_targets{result="cleaned"} 0' "$metrics_file" \
+   || ! grep -qx 'linux_cleaner_targets{result="skipped"} 0' "$metrics_file" \
+   || ! grep -qx 'linux_cleaner_targets{result="failed"} 0' "$metrics_file" \
+   || ! grep -qx 'linux_cleaner_reclaimed_bytes{kind="quarantined"} 0' "$metrics_file" \
+   || ! grep -qx 'linux_cleaner_reclaimed_bytes{kind="permanent"} 0' "$metrics_file" \
+   || ! python3 - "$metrics_file" "$early_metrics_before" <<'EARLY_METRICS_PY'
+import pathlib, re, sys, time
+lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+before = int(sys.argv[2])
+after = int(time.time()) + 2
+ts_lines = [l for l in lines if l.startswith("linux_cleaner_last_run_timestamp_seconds ")]
+assert len(ts_lines) == 1, lines
+m = re.match(r"^linux_cleaner_last_run_timestamp_seconds ([1-9][0-9]*)$", ts_lines[0])
+assert m is not None, ts_lines
+ts = int(m.group(1))
+assert before <= ts <= after, (before, ts, after)
+EARLY_METRICS_PY
+then
+  rm -f "$MOCK_HOME/.cache/linux-cleaner/quarantine"
+  echo -e "${RED}FAIL: early non-zero cleanup exit did not record linux_cleaner_last_run_success 0 with a current timestamp.${NC}"
+  cat "$metrics_file" "$TEST_ENV_DIR/metrics_early_fail.log" 2>/dev/null || true
+  exit 1
+fi
+rm -f "$MOCK_HOME/.cache/linux-cleaner/quarantine"
+echo -e "${GREEN}PASS: early non-zero cleanup exit records linux_cleaner_last_run_success 0 with a current timestamp.${NC}"
+
+# 8. Absent quarantine is zero; failed measurements omit stale samples and preserve other gauges.
+setup_mock_env
+for metrics_size_case in absent failure partial malformed; do
+  metrics_dir="$TEST_ENV_DIR/metrics"
+  metrics_file="$metrics_dir/linux_cleaner.prom"
+  mkdir -p "$metrics_dir"
+  printf '# No targets\n' > "$TEST_ENV_DIR/metrics.conf"
+  printf 'linux_cleaner_quarantine_bytes 999\n' > "$metrics_file"
+  if [[ "$metrics_size_case" != absent ]]; then
+    mkdir -p "$MOCK_HOME/.cache/linux-cleaner/quarantine"
+    cat > "$TEST_ENV_DIR/bin/du" <<'METRICS_SIZE_DU'
+#!/usr/bin/env bash
+if [[ "${1:-}" == -sb && "${!#}" == "$HOME/.cache/linux-cleaner/quarantine" ]]; then
+  case "$METRICS_DU_FAILURE" in
+    partial) printf '12345\t%s\n' "${!#}" ;;
+    malformed) printf 'not-a-size\t%s\n' "${!#}"; exit 0 ;;
+  esac
+  exit 23
+fi
+real_du=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v du)
+exec "$real_du" "$@"
+METRICS_SIZE_DU
+    chmod +x "$TEST_ENV_DIR/bin/du"
+  fi
+  if ! METRICS_DU_FAILURE="$metrics_size_case" LINUX_CLEANER_METRICS_FILE="$metrics_file" \
+       run_test_case "Prometheus Quarantine Size $metrics_size_case" 0 "metrics_size.log" \
+         --config "$TEST_ENV_DIR/metrics.conf" --clean --force \
+     || ! python3 - "$metrics_file" "$TEST_ENV_DIR/metrics_size.log" "$metrics_size_case" <<'METRICS_SIZE_PY'
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+lines = text.splitlines()
+log = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
+assert any(re.fullmatch(r"linux_cleaner_last_run_timestamp_seconds [1-9][0-9]*", l) for l in lines), lines
+assert "linux_cleaner_last_run_success 1" in lines, lines
+for result in ("cleaned", "skipped", "failed"):
+    assert f'linux_cleaner_targets{{result="{result}"}} 0' in lines, lines
+for kind in ("quarantined", "permanent"):
+    assert f'linux_cleaner_reclaimed_bytes{{kind="{kind}"}} 0' in lines, lines
+if sys.argv[3] == "absent":
+    assert "# HELP linux_cleaner_quarantine_bytes" in text
+    assert "# TYPE linux_cleaner_quarantine_bytes gauge" in lines
+    assert "linux_cleaner_quarantine_bytes 0" in lines, lines
+    assert "omitting linux_cleaner_quarantine_bytes" not in log, log
+else:
+    assert not any(l.startswith("linux_cleaner_quarantine_bytes ") for l in lines), lines
+    assert "Warning: could not measure quarantine size" in log, log
+    assert "omitting linux_cleaner_quarantine_bytes" in log, log
+assert not list(pathlib.Path(sys.argv[1]).parent.glob(".linux-cleaner-metrics.*"))
+METRICS_SIZE_PY
+  then
+    echo -e "${RED}FAIL: quarantine size $metrics_size_case exported incorrect metrics or changed cleanup status.${NC}"
+    cat "$metrics_file" "$TEST_ENV_DIR/metrics_size.log" 2>/dev/null || true
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: quarantine size $metrics_size_case preserves cleanup status and existing gauges.${NC}"
+  setup_mock_env
+done
+
+# Last-run duration matches the report elapsed seconds. An early exit that still
+# writes metrics, before any result line, omits the sample.
+echo -e "\n${BOLD}Test Case: Prometheus Last Run Duration${NC}"
+setup_mock_env
+duration_dir="$TEST_ENV_DIR/duration_metrics"
+mkdir -p "$duration_dir" "$MOCK_HOME/.cache/duration_target"
+duration_file="$duration_dir/linux_cleaner.prom"
+truncate -s 2049 "$MOCK_HOME/.cache/duration_target/file.txt"
+cat > "$TEST_ENV_DIR/duration.conf" <<EOF
+safe|Duration Target|$MOCK_HOME/.cache/duration_target/file.txt|Duration test target|0||
+EOF
+if ! LINUX_CLEANER_METRICS_FILE="$duration_file" \
+     run_test_case "Prometheus Duration Completed Run" 0 "duration_completed.log" \
+       --config "$TEST_ENV_DIR/duration.conf" --clean --force \
+   || ! run_test_case "Prometheus Duration Report JSON" 0 "duration_completed.json" --report --json \
+   || ! python3 - "$duration_file" "$TEST_ENV_DIR/duration_completed.json" <<'DURATION_PY'
+import json, pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+report = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+lines = text.splitlines()
+elapsed = report["elapsed_seconds"]
+assert isinstance(elapsed, int) and elapsed >= 0, report
+sample = f"linux_cleaner_last_run_duration_seconds {elapsed}"
+perm = 'linux_cleaner_reclaimed_bytes{kind="permanent"} ' + str(report["permanent_bytes"])
+assert perm in lines, (perm, lines, report)
+perm_i = lines.index(perm)
+help_line = "# HELP linux_cleaner_last_run_duration_seconds Elapsed seconds of the last cleanup run."
+type_line = "# TYPE linux_cleaner_last_run_duration_seconds gauge"
+assert lines[perm_i + 1] == help_line, lines
+assert lines[perm_i + 2] == type_line, lines
+assert lines[perm_i + 3] == sample, (sample, lines, report)
+q_help = "# HELP linux_cleaner_quarantine_bytes Current quarantine size in bytes."
+assert lines[perm_i + 4] == q_help, lines
+assert "linux_cleaner_last_run_success 1" in lines, lines
+assert f'linux_cleaner_targets{{result="cleaned"}} {report["cleaned"]}' in lines, (lines, report)
+assert f'linux_cleaner_targets{{result="skipped"}} {report["skipped"]}' in lines, (lines, report)
+assert f'linux_cleaner_targets{{result="failed"}} {report["failed"]}' in lines, (lines, report)
+assert f'linux_cleaner_reclaimed_bytes{{kind="quarantined"}} {report["quarantined_bytes"]}' in lines, (lines, report)
+DURATION_PY
+then
+  echo -e "${RED}FAIL: completed cleanup duration did not match the report elapsed seconds.${NC}"
+  cat "$duration_file" "$TEST_ENV_DIR/duration_completed.log" "$TEST_ENV_DIR/duration_completed.json" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: completed cleanup duration matches the report elapsed seconds.${NC}"
+
+mkdir -p "$MOCK_HOME/.cache/duration_target"
+truncate -s 512 "$MOCK_HOME/.cache/duration_target/file.txt"
+rm -rf "$MOCK_HOME/.cache/linux-cleaner/quarantine"
+mkdir -p "$MOCK_HOME/.cache/linux-cleaner"
+printf 'not a directory\n' > "$MOCK_HOME/.cache/linux-cleaner/quarantine"
+rm -f "$duration_file"
+if ! LINUX_CLEANER_METRICS_FILE="$duration_file" \
+     run_test_case "Prometheus Duration Early Exit" 1 "duration_early.log" \
+       --config "$TEST_ENV_DIR/duration.conf" --clean --trash --force \
+   || ! grep -qx 'linux_cleaner_last_run_success 0' "$duration_file" \
+   || ! grep -qx 'linux_cleaner_targets{result="cleaned"} 0' "$duration_file" \
+   || ! grep -qx 'linux_cleaner_reclaimed_bytes{kind="permanent"} 0' "$duration_file" \
+   || grep -q 'linux_cleaner_last_run_duration_seconds' "$duration_file"; then
+  rm -f "$MOCK_HOME/.cache/linux-cleaner/quarantine"
+  echo -e "${RED}FAIL: early exit before a result line wrote a duration sample.${NC}"
+  cat "$duration_file" "$TEST_ENV_DIR/duration_early.log" 2>/dev/null || true
+  exit 1
+fi
+rm -f "$MOCK_HOME/.cache/linux-cleaner/quarantine"
+echo -e "${GREEN}PASS: early exit before a result line omits the duration sample.${NC}"
+

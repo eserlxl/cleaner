@@ -15,6 +15,10 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ## [Unreleased]
 
+### Changed
+
+- The test suite is split into tests/lib/harness.sh and per-area files under tests/cases/ (run it as before with make check or bash test_cleaner.sh), so shellcheck can lint it file by file.
+
 ## [1.10.0] - 2026-11-29
 
 ### Added
