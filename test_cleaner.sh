@@ -6,14 +6,15 @@
 set -euo pipefail
 umask 022
 
-# Preserve UTF-8 character encoding while keeping harness [a-z]/[A-Z] ranges and
-# sort order deterministic on hosts whose locale is e.g. tr_TR.UTF-8; explicit
-# LC_ALL=tr_TR.UTF-8 test cases below still override LC_COLLATE=C.
+# Preserve UTF-8 character encoding while keeping harness [a-z]/[A-Z] ranges,
+# sort order, and bash/coreutils diagnostics deterministic on hosts whose locale
+# is e.g. tr_TR.UTF-8; explicit LC_ALL=tr_TR.UTF-8 test cases below still override
+# LC_COLLATE=C and LC_MESSAGES=C.
 if [[ -n "${LC_ALL:-}" ]]; then
   export LANG="$LC_ALL" LC_CTYPE="$LC_ALL"
   unset LC_ALL
 fi
-export LC_COLLATE=C
+export LC_COLLATE=C LC_MESSAGES=C
 
 # Find absolute path of the cleaner.sh directory
 SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15342,7 +15343,7 @@ echo -e "\n${BOLD}Test Case: Process Check Matches A Multibyte Name By Bytes${NC
 setup_mock_env
 mb_locale=""
 for mb_try in tr_TR.UTF-8 C.UTF-8; do
-  if locale -a 2>/dev/null | grep -qix -- "${mb_try/UTF-8/utf8}"; then mb_locale="$mb_try"; break; fi
+  if locale -a 2>/dev/null | LC_ALL=C grep -qiE -- "^${mb_try%.UTF-8}\\.utf-?8$"; then mb_locale="$mb_try"; break; fi
 done
 if [[ -z "$mb_locale" ]]; then
   echo -e "${YELLOW:-}SKIP: no UTF-8 locale installed; the multibyte process name check did not run.${NC}"
@@ -15390,71 +15391,74 @@ echo -e "\n${BOLD}Test Case: Process Check Fails Closed On Non-ASCII Names Outsi
 setup_mock_env
 mb_fc_locale=""
 for mb_try in tr_TR.UTF-8 C.UTF-8; do
-  if locale -a 2>/dev/null | grep -qix -- "${mb_try/UTF-8/utf8}"; then mb_fc_locale="$mb_try"; break; fi
+  if locale -a 2>/dev/null | LC_ALL=C grep -qiE -- "^${mb_try%.UTF-8}\\.utf-?8$"; then mb_fc_locale="$mb_try"; break; fi
 done
+mb_fc_name='İndirici_servisi'
+mkdir -p "$TEST_ENV_DIR/mb_fc_bin" \
+  "$MOCK_HOME/.cache/mb_fc_plain" \
+  "$MOCK_HOME/.cache/mb_fc_cmd" \
+  "$MOCK_HOME/.cache/mb_fc_ascii" \
+  "$MOCK_HOME/.cache/mb_fc_empty"
+printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_plain/f"
+printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_cmd/f"
+printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_ascii/f"
+printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_empty/f"
+cp -- "$(command -v sleep)" "$TEST_ENV_DIR/mb_fc_bin/$mb_fc_name"
+"$TEST_ENV_DIR/mb_fc_bin/$mb_fc_name" 30 &
+mb_fc_pid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -r "/proc/$mb_fc_pid/comm" ]] && break; sleep 0.1; done
+{
+  printf 'safe|MB C Plain|%s/.cache/mb_fc_plain|non-ASCII plain under C|0|%s|\n' "$MOCK_HOME" "$mb_fc_name"
+  printf 'safe|MB C Cmdline|%s/.cache/mb_fc_cmd|non-ASCII cmdline under C|0|cmdline:/opt/%s/app|\n' "$MOCK_HOME" "$mb_fc_name"
+  printf 'safe|MB C ASCII|%s/.cache/mb_fc_ascii|ASCII idle under C|0|no_such_ascii_proc_w12|\n' "$MOCK_HOME"
+} > "$TEST_ENV_DIR/mb_fc_c.conf"
+mb_fc_c_out=$(LC_ALL=C PATH=/usr/bin:/bin HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/mb_fc_c.conf" --clean --force </dev/null 2>&1) || true
+printf 'safe|MB Empty Locale|%s/.cache/mb_fc_empty|non-ASCII under empty locale|0|%s|\n' "$MOCK_HOME" "$mb_fc_name" > "$TEST_ENV_DIR/mb_fc_empty.conf"
+mb_fc_empty_out=$(env -i PATH=/usr/bin:/bin HOME="$MOCK_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/mb_fc_empty.conf" --clean --force </dev/null 2>&1) || true
+if [[ -n "$mb_fc_locale" ]]; then
+  mkdir -p "$MOCK_HOME/.cache/mb_fc_sibling"
+  printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_sibling/f"
+  mb_fc_bad_time="zz_ZZ.UTF-8"
+  for mb_bad_try in zz_ZZ.UTF-8 fr_FR.UTF-8 xx_XX.UTF-8; do
+    if ! locale -a 2>/dev/null | LC_ALL=C grep -qiE -- "^${mb_bad_try%.UTF-8}\\.utf-?8$"; then mb_fc_bad_time="$mb_bad_try"; break; fi
+  done
+  printf 'safe|MB Sibling Locale|%s/.cache/mb_fc_sibling|non-ASCII under uninstalled LC_TIME|0|%s|\n' "$MOCK_HOME" "$mb_fc_name" > "$TEST_ENV_DIR/mb_fc_sibling.conf"
+  mb_fc_sibling_out=$(env -i PATH=/usr/bin:/bin HOME="$MOCK_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" LANG="$mb_fc_locale" LC_TIME="$mb_fc_bad_time" "$CLEANER_SH" --config "$TEST_ENV_DIR/mb_fc_sibling.conf" --clean --force </dev/null 2>&1) || true
+fi
+kill "$mb_fc_pid" 2>/dev/null || true
+wait "$mb_fc_pid" 2>/dev/null || true
+if [[ ! -f "$MOCK_HOME/.cache/mb_fc_plain/f" ]] || ! grep -q 'SKIP.*MB C Plain.*process check failed' <<< "$mb_fc_c_out"; then
+  echo -e "${RED}FAIL: non-ASCII plain token under LC_ALL=C did not fail closed and keep its target.${NC}"
+  printf '%s\n' "$mb_fc_c_out"
+  exit 1
+fi
+if [[ ! -f "$MOCK_HOME/.cache/mb_fc_cmd/f" ]] || ! grep -q 'SKIP.*MB C Cmdline.*process check failed' <<< "$mb_fc_c_out"; then
+  echo -e "${RED}FAIL: non-ASCII cmdline token under LC_ALL=C did not fail closed and keep its target.${NC}"
+  printf '%s\n' "$mb_fc_c_out"
+  exit 1
+fi
+if [[ -e "$MOCK_HOME/.cache/mb_fc_ascii/f" ]]; then
+  echo -e "${RED}FAIL: idle ASCII token under LC_ALL=C was not cleaned normally.${NC}"
+  printf '%s\n' "$mb_fc_c_out"
+  exit 1
+fi
+if [[ ! -f "$MOCK_HOME/.cache/mb_fc_empty/f" ]] || ! grep -q 'SKIP.*MB Empty Locale.*process check failed' <<< "$mb_fc_empty_out"; then
+  echo -e "${RED}FAIL: non-ASCII plain token under empty locale did not fail closed and keep its target.${NC}"
+  printf '%s\n' "$mb_fc_empty_out"
+  exit 1
+fi
 if [[ -z "$mb_fc_locale" ]]; then
-  echo -e "${YELLOW:-}SKIP: no UTF-8 locale installed; the non-ASCII fail-closed process check did not run.${NC}"
+  echo -e "${YELLOW:-}SKIP: no UTF-8 locale installed; UTF-8-locale non-ASCII process checks did not run.${NC}"
 else
-  mb_fc_name='İndirici_servisi'
-  mkdir -p "$TEST_ENV_DIR/mb_fc_bin" \
-    "$MOCK_HOME/.cache/mb_fc_plain" \
-    "$MOCK_HOME/.cache/mb_fc_cmd" \
-    "$MOCK_HOME/.cache/mb_fc_ascii" \
-    "$MOCK_HOME/.cache/mb_fc_empty" \
-    "$MOCK_HOME/.cache/mb_fc_sibling" \
+  mkdir -p \
     "$MOCK_HOME/.cache/mb_fc_tab" \
     "$MOCK_HOME/.cache/mb_fc_bad_plain" \
     "$MOCK_HOME/.cache/mb_fc_bad_iso" \
     "$MOCK_HOME/.cache/mb_fc_bad_cmd"
-  printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_plain/f"
-  printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_cmd/f"
-  printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_ascii/f"
-  printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_empty/f"
-  printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_sibling/f"
   printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_tab/f"
   printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_bad_plain/f"
   printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_bad_iso/f"
   printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_bad_cmd/f"
-  cp -- "$(command -v sleep)" "$TEST_ENV_DIR/mb_fc_bin/$mb_fc_name"
-  "$TEST_ENV_DIR/mb_fc_bin/$mb_fc_name" 30 &
-  mb_fc_pid=$!
-  for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -r "/proc/$mb_fc_pid/comm" ]] && break; sleep 0.1; done
-  {
-    printf 'safe|MB C Plain|%s/.cache/mb_fc_plain|non-ASCII plain under C|0|%s|\n' "$MOCK_HOME" "$mb_fc_name"
-    printf 'safe|MB C Cmdline|%s/.cache/mb_fc_cmd|non-ASCII cmdline under C|0|cmdline:/opt/%s/app|\n' "$MOCK_HOME" "$mb_fc_name"
-    printf 'safe|MB C ASCII|%s/.cache/mb_fc_ascii|ASCII idle under C|0|no_such_ascii_proc_w12|\n' "$MOCK_HOME"
-  } > "$TEST_ENV_DIR/mb_fc_c.conf"
-  mb_fc_c_out=$(LC_ALL=C PATH=/usr/bin:/bin HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/mb_fc_c.conf" --clean --force </dev/null 2>&1) || true
-  printf 'safe|MB Empty Locale|%s/.cache/mb_fc_empty|non-ASCII under empty locale|0|%s|\n' "$MOCK_HOME" "$mb_fc_name" > "$TEST_ENV_DIR/mb_fc_empty.conf"
-  mb_fc_empty_out=$(env -i PATH=/usr/bin:/bin HOME="$MOCK_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/mb_fc_empty.conf" --clean --force </dev/null 2>&1) || true
-  mb_fc_bad_time="zz_ZZ.UTF-8"
-  for mb_bad_try in zz_ZZ.UTF-8 fr_FR.UTF-8 xx_XX.UTF-8; do
-    if ! locale -a 2>/dev/null | grep -qix -- "${mb_bad_try/UTF-8/utf8}"; then mb_fc_bad_time="$mb_bad_try"; break; fi
-  done
-  printf 'safe|MB Sibling Locale|%s/.cache/mb_fc_sibling|non-ASCII under uninstalled LC_TIME|0|%s|\n' "$MOCK_HOME" "$mb_fc_name" > "$TEST_ENV_DIR/mb_fc_sibling.conf"
-  mb_fc_sibling_out=$(env -i PATH=/usr/bin:/bin HOME="$MOCK_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" LANG="$mb_fc_locale" LC_TIME="$mb_fc_bad_time" "$CLEANER_SH" --config "$TEST_ENV_DIR/mb_fc_sibling.conf" --clean --force </dev/null 2>&1) || true
-  kill "$mb_fc_pid" 2>/dev/null || true
-  wait "$mb_fc_pid" 2>/dev/null || true
-  if [[ ! -f "$MOCK_HOME/.cache/mb_fc_plain/f" ]] || ! grep -q 'SKIP.*MB C Plain.*process check failed' <<< "$mb_fc_c_out"; then
-    echo -e "${RED}FAIL: non-ASCII plain token under LC_ALL=C did not fail closed and keep its target.${NC}"
-    printf '%s\n' "$mb_fc_c_out"
-    exit 1
-  fi
-  if [[ ! -f "$MOCK_HOME/.cache/mb_fc_cmd/f" ]] || ! grep -q 'SKIP.*MB C Cmdline.*process check failed' <<< "$mb_fc_c_out"; then
-    echo -e "${RED}FAIL: non-ASCII cmdline token under LC_ALL=C did not fail closed and keep its target.${NC}"
-    printf '%s\n' "$mb_fc_c_out"
-    exit 1
-  fi
-  if [[ -e "$MOCK_HOME/.cache/mb_fc_ascii/f" ]]; then
-    echo -e "${RED}FAIL: idle ASCII token under LC_ALL=C was not cleaned normally.${NC}"
-    printf '%s\n' "$mb_fc_c_out"
-    exit 1
-  fi
-  if [[ ! -f "$MOCK_HOME/.cache/mb_fc_empty/f" ]] || ! grep -q 'SKIP.*MB Empty Locale.*process check failed' <<< "$mb_fc_empty_out"; then
-    echo -e "${RED}FAIL: non-ASCII plain token under empty locale did not fail closed and keep its target.${NC}"
-    printf '%s\n' "$mb_fc_empty_out"
-    exit 1
-  fi
   if [[ ! -f "$MOCK_HOME/.cache/mb_fc_sibling/f" ]] || ! grep -q 'BLOCKED.*MB Sibling Locale' <<< "$mb_fc_sibling_out"; then
     echo -e "${RED}FAIL: running multibyte process did not block its target under LANG=$mb_fc_locale LC_TIME=$mb_fc_bad_time.${NC}"
     printf '%s\n' "$mb_fc_sibling_out"
@@ -19357,6 +19361,38 @@ if [[ "$at_env_bad_ec" -ne 1 ]] \
     "$TEST_ENV_DIR/action_timeout_report.log" "$TEST_ENV_DIR/action_timeout_list.log" 2>/dev/null || true
   exit 1
 fi
+
+# Positive --action-timeout on a cleanup run must fail closed pre-lock when timeout(1)
+# is absent from PATH, without deleting targets, starting actions, or creating the lock.
+at_reset
+at_no_timeout_bin="$TEST_ENV_DIR/bin_no_timeout"
+rm -rf "$at_no_timeout_bin" "$MOCK_HOME/.cache/linux-cleaner/cleaner.lock"
+mkdir -p "$at_no_timeout_bin"
+for at_tool in awk bash basename cat chmod cp cut date df dirname du env find flock grep head id mkdir mktemp mv realpath rm rmdir sed sleep sort stat tail tr wc; do
+  at_tool_path=$(command -v "$at_tool" 2>/dev/null || true)
+  [[ -n "$at_tool_path" ]] && ln -s "$at_tool_path" "$at_no_timeout_bin/$at_tool"
+done
+ln -s "$TEST_ENV_DIR/bin/uv" "$at_no_timeout_bin/uv"
+at_missing_ec=0
+PATH="$at_no_timeout_bin" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/action_timeout.conf" --clean --force --action-timeout 5 \
+  < /dev/null > "$TEST_ENV_DIR/action_timeout_missing_bin.log" 2>&1 || at_missing_ec=$?
+at_missing_dry_ec=0
+PATH="$at_no_timeout_bin" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/action_timeout.conf" --dry-run --action-timeout 5 \
+  < /dev/null > "$TEST_ENV_DIR/action_timeout_missing_bin_dry.log" 2>&1 || at_missing_dry_ec=$?
+if [[ "$at_missing_ec" -ne 1 ]] \
+   || ! grep -qF "Error: --action-timeout requires timeout(1) for cleanup runs." "$TEST_ENV_DIR/action_timeout_missing_bin.log" \
+   || [[ ! -f "$at_later/later.txt" || ! -f "$at_old_sess/0_Old_Target/old.txt" ]] \
+   || [[ -e "$at_action_trace" || -e "$MOCK_HOME/.cache/linux-cleaner/cleaner.lock" ]] \
+   || [[ "$at_missing_dry_ec" -ne 0 ]]; then
+  echo -e "${RED}FAIL: --action-timeout without timeout(1) did not fail closed pre-lock or broke --dry-run (clean ec=$at_missing_ec dry ec=$at_missing_dry_ec).${NC}"
+  cat "$TEST_ENV_DIR/action_timeout_missing_bin.log" "$TEST_ENV_DIR/action_timeout_missing_bin_dry.log" 2>/dev/null || true
+  exit 1
+fi
+rm -rf "$at_no_timeout_bin"
+echo -e "${GREEN}PASS: --action-timeout without timeout(1) refuses cleanup runs pre-lock without deleting anything while --dry-run still works.${NC}"
+
 rm -f "$TEST_ENV_DIR/bin/uv" "$TEST_ENV_DIR/bin/timeout"
 echo -e "${GREEN}PASS: --action-timeout rejects invalid values and read-only modes from the CLI and the environment.${NC}"
 
@@ -19772,17 +19808,36 @@ if ! (
   rm -rf "$bash_sym_home" "$TEST_ENV_DIR/bash_sym_session_target" "$MOCK_HOME/.cache/linux-cleaner/quarantine/sym-session"
   (
     shopt -s failglob
+    shopt -u dotglob nullglob
+    failglob_before=$(shopt -p failglob dotglob nullglob || true)
     failglob_home="$TEST_ENV_DIR/failglob_empty_home"
     mkdir -p "$failglob_home"
     COMP_WORDS=(cleaner --restore "")
     COMP_CWORD=2
     HOME="$failglob_home" _cleaner
     [[ "${COMPREPLY[*]}" == "latest" ]] || exit 1
+    [[ "$(shopt -p failglob dotglob nullglob || true)" == "$failglob_before" ]] || exit 1
+
+    # An existing empty quarantine directory triggers the literal glob under failglob:
+    # selectors must still be offered and caller shopts must remain unchanged.
+    mkdir -p "$failglob_home/.cache/linux-cleaner/quarantine"
+    COMP_WORDS=(cleaner --restore "")
+    COMP_CWORD=2
+    HOME="$failglob_home" _cleaner
+    [[ "${COMPREPLY[*]}" == "latest" ]] || exit 1
+    [[ "$(shopt -p failglob dotglob nullglob || true)" == "$failglob_before" ]] || exit 1
+
+    COMP_WORDS=(cleaner --purge-sessions "")
+    COMP_CWORD=2
+    HOME="$failglob_home" _cleaner
+    [[ "${COMPREPLY[*]}" == "latest all older-than: max-size: keep-latest:" ]] || exit 1
+    [[ "$(shopt -p failglob dotglob nullglob || true)" == "$failglob_before" ]] || exit 1
 
     COMP_WORDS=(cleaner --restore "")
     COMP_CWORD=2
     HOME="$MOCK_HOME" _cleaner
     [[ "${COMPREPLY[*]}" == "latest 2026-10-18_12-34-56" ]] || exit 1
+    [[ "$(shopt -p failglob dotglob nullglob || true)" == "$failglob_before" ]] || exit 1
     rm -rf "$failglob_home"
   ) || exit 1
   echo -e "${GREEN}PASS: bash completes immediate quarantine session names and preserves selectors with no quarantine directory.${NC}"
@@ -21704,7 +21759,7 @@ printf 'LINUX_CLEANER_RISK= DaNgErOuS \n' > "$doc_plan_env"
 doc_plan_case risk_alias_spaces "INFO: daily timer plan: risk=DaNgErOuS deletion=permanent keep-days=none ($doc_plan_env)"
 printf 'LINUX_CLEANER_TRASH_KEEP_DAYS=14\nLINUX_CLEANER_ONLY_PATH=%s\n' "$MOCK_HOME/.cache" > "$doc_plan_env"
 doc_plan_case only_path_keep_days "WARN: daily timer plan: risk=safe deletion=permanent keep-days=14 ($doc_plan_env); only-path with keep-days"
-if locale -a 2>/dev/null | grep -qix 'tr_TR.utf8'; then
+if locale -a 2>/dev/null | LC_ALL=C grep -qiE '^tr_TR\.utf-?8$'; then
   # Under tr_TR, bash lowercases I to a dotless i; risk names must still match.
   printf 'LINUX_CLEANER_RISK=MEDIUM\n' > "$doc_plan_env"
   (export LC_ALL=tr_TR.UTF-8; doc_plan_case turkish_risk "INFO: daily timer plan: risk=MEDIUM deletion=permanent keep-days=none ($doc_plan_env)")
@@ -21747,7 +21802,7 @@ rm -f "$doc_plan_env"
 echo -e "${GREEN}PASS: --doctor shows configured and default daily timer plans only when enabled and preserves exit codes.${NC}"
 
 # Under tr_TR a bash regex A-Z range skips i: option names and long process names must still match.
-if locale -a 2>/dev/null | grep -qix 'tr_TR.utf8'; then
+if locale -a 2>/dev/null | LC_ALL=C grep -qiE '^tr_TR\.utf-?8$'; then
   setup_mock_env
   if ! LC_ALL=tr_TR.UTF-8 run_test_case "Turkish Locale Option As Value" 1 "turkish_option_value.log" \
        --config "$TEST_ENV_DIR/test_cleaner.conf" --exclude --interactive \
@@ -26685,7 +26740,7 @@ try:
 
     # Turkish locale check when available.
     locales = subprocess.run(["locale", "-a"], capture_output=True, text=True).stdout
-    if re.search(r"tr_TR\.utf8", locales, re.I):
+    if re.search(r"^tr_TR\.utf-?8$", locales, re.M | re.I):
         tr_res = run_cli(env1 | {"LC_ALL": "tr_TR.UTF-8"},
                          ["--config", str(cfg1), "--trash-max-size", "\u0661M", "--dry-run"])
         assert tr_res.returncode == 1 and "--trash-max-size expects a size" in tr_res.stderr
@@ -26927,7 +26982,7 @@ try:
     assert ovf_sz.returncode == 1 and "is too large" in ovf_sz.stderr
 
     locales = subprocess.run(["locale", "-a"], capture_output=True, text=True).stdout
-    if re.search(r"tr_TR\.utf8", locales, re.I):
+    if re.search(r"^tr_TR\.utf-?8$", locales, re.M | re.I):
         tr_res = run_cli(env1 | {"LC_ALL": "tr_TR.UTF-8"},
                          ["--config", str(cfg1), "--log", "--log-max-size", "\u0661M", "--dry-run"])
         assert tr_res.returncode == 1 and "--log-max-size expects a size" in tr_res.stderr
@@ -27026,7 +27081,7 @@ try:
     cfg2.write_text(f"safe|{special_name}|{special_file}|desc|0||\n", encoding="utf-8")
     env2 = base_env(h2, s2)
     locales = subprocess.run(["locale", "-a"], capture_output=True, text=True).stdout
-    if re.search(r"tr_TR\.utf8", locales, re.I):
+    if re.search(r"^tr_TR\.utf-?8$", locales, re.M | re.I):
         env2["LC_ALL"] = "tr_TR.UTF-8"
     log_j = h2 / "ops.jsonl"
     r_j = run_cli(env2, ["--config", str(cfg2), "--clean", "--force", "--log", str(log_j), "--log-format", "json"])
@@ -27199,14 +27254,17 @@ echo -e "\n${BOLD}Test Case: Doctor Quarantine Retention Keep-Days Validation An
 python3 - "$CLEANER_SH" <<'PY'
 import json
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
 
 cleaner = os.path.abspath(os.sys.argv[1])
-has_tr_locale = "tr_tr.utf8" in subprocess.run(
-    ["locale", "-a"], capture_output=True, text=True, check=False
-).stdout.lower()
+has_tr_locale = bool(re.search(
+    r"^tr_TR\.utf-?8$",
+    subprocess.run(["locale", "-a"], capture_output=True, text=True, check=False).stdout,
+    re.M | re.I,
+))
 
 with tempfile.TemporaryDirectory() as td:
     root = Path(td)
@@ -27297,14 +27355,17 @@ echo -e "\n${BOLD}Test Case: Doctor Validates Startup-Fatal Scheduler Env Settin
 python3 - "$CLEANER_SH" <<'PY'
 import json
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
 
 cleaner = os.path.abspath(os.sys.argv[1])
-has_tr_locale = "tr_tr.utf8" in subprocess.run(
-    ["locale", "-a"], capture_output=True, text=True, check=False
-).stdout.lower()
+has_tr_locale = bool(re.search(
+    r"^tr_TR\.utf-?8$",
+    subprocess.run(["locale", "-a"], capture_output=True, text=True, check=False).stdout,
+    re.M | re.I,
+))
 
 with tempfile.TemporaryDirectory() as td:
     root = Path(td)
@@ -28451,14 +28512,17 @@ echo -e "\n${BOLD}Test Case: Doctor Monitor Env Startup-Fatal Validation${NC}"
 python3 - "$CLEANER_SH" <<'PY'
 import json
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
 
 cleaner = os.path.abspath(os.sys.argv[1])
-has_tr_locale = "tr_tr.utf8" in subprocess.run(
-    ["locale", "-a"], capture_output=True, text=True, check=False
-).stdout.lower()
+has_tr_locale = bool(re.search(
+    r"^tr_TR\.utf-?8$",
+    subprocess.run(["locale", "-a"], capture_output=True, text=True, check=False).stdout,
+    re.M | re.I,
+))
 
 with tempfile.TemporaryDirectory() as td:
     root = Path(td)
@@ -28654,15 +28718,18 @@ echo -e "\n${BOLD}Test Case: Large Config Validation And List Targets In-Process
 python3 - "$CLEANER_SH" <<'PY'
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 
 cleaner = os.path.abspath(os.sys.argv[1])
-has_tr_locale = "tr_tr.utf8" in subprocess.run(
-    ["locale", "-a"], capture_output=True, text=True, check=False
-).stdout.lower()
+has_tr_locale = bool(re.search(
+    r"^tr_TR\.utf-?8$",
+    subprocess.run(["locale", "-a"], capture_output=True, text=True, check=False).stdout,
+    re.M | re.I,
+))
 
 with tempfile.TemporaryDirectory() as td:
     root = Path(td)

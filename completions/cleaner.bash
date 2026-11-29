@@ -87,13 +87,16 @@ _cleaner() {
       # session name with a space stays one argument; a typed escaped prefix matches too.
       local session quoted
       local -a session_dirs=()
-      local restore_nullglob restore_dotglob
-      restore_nullglob=$(shopt -p nullglob)
-      restore_dotglob=$(shopt -p dotglob)
+      local restore_nullglob restore_dotglob restore_failglob
+      restore_nullglob=$(shopt -p nullglob || true)
+      restore_dotglob=$(shopt -p dotglob || true)
+      restore_failglob=$(shopt -p failglob || true)
+      shopt -u failglob
       shopt -s nullglob dotglob
       session_dirs=("$quarantine_dir"/*)
       eval "$restore_nullglob"
       eval "$restore_dotglob"
+      eval "$restore_failglob"
       for session in "${session_dirs[@]}"; do
         [[ -d "$session" && ! -L "$session" ]] || continue
         session="${session##*/}"
