@@ -6843,6 +6843,23 @@ _git_discovery_across_fs() {
   return 0
 }
 
+# True when directory $1 is itself a repository in a shape git treats as one: a .git
+# directory holding HEAD, a gitdir: file, a .git symlink, or a bare repository's
+# HEAD+objects. An empty .git directory (another program creating one under /tmp,
+# say) is not a repository.
+_git_marker_at() {
+  local dir="${1%/}" dotgit="" first_line=""
+  dotgit="$dir/.git"
+  if [[ -L "$dotgit" ]] || [[ -d "$dotgit" && ( -e "$dotgit/HEAD" || -L "$dotgit/HEAD" ) ]]; then
+    return 0
+  fi
+  if [[ -f "$dotgit" ]]; then
+    IFS= read -r first_line < "$dotgit" 2>/dev/null || true
+    [[ "$first_line" == gitdir:* ]] && return 0
+  fi
+  [[ ( -e "$dir/HEAD" || -L "$dir/HEAD" ) && -d "$dir/objects" ]]
+}
+
 # True when a .git entry or bare-repo HEAD+objects marker exists at or above $1,
 # honoring GIT_CEILING_DIRECTORIES and filesystem boundaries like git discovery.
 _has_ancestor_git_marker() {
@@ -6858,23 +6875,8 @@ _has_ancestor_git_marker() {
     start_dev=$(stat -c '%d' "$probe" 2>/dev/null) || start_dev=""
     [[ -n "$start_dev" ]] || check_fs=false
   fi
-  local dotgit="" first_line=""
   while true; do
-    # A .git counts only in a shape git treats as a repository: a directory holding
-    # HEAD, a gitdir: file, or a symlink. An empty .git directory (another process
-    # creating one under /tmp, say) is not a repository and must not refuse targets.
-    dotgit="${probe%/}/.git"
-    if [[ -L "$dotgit" ]] || [[ -d "$dotgit" && ( -e "$dotgit/HEAD" || -L "$dotgit/HEAD" ) ]]; then
-      return 0
-    fi
-    if [[ -f "$dotgit" ]]; then
-      first_line=""
-      IFS= read -r first_line < "$dotgit" 2>/dev/null || true
-      [[ "$first_line" == gitdir:* ]] && return 0
-    fi
-    if { [[ -e "${probe%/}/HEAD" || -L "${probe%/}/HEAD" ]] && [[ -d "${probe%/}/objects" ]]; }; then
-      return 0
-    fi
+    _git_marker_at "$probe" && return 0
     [[ "$probe" == "/" || "$probe" != */* ]] && return 1
     parent="${probe%/*}"
     parent="${parent:-/}"
@@ -6901,7 +6903,13 @@ count_git_tracked() {
   # By name first, so the refusal holds where git cannot run (root, no git, a corrupt
   # config): the path is a .git entry or lies inside one.
   [[ "/${target_path%/}/" == */.git/* ]] && return 2
-  if [[ "$EUID" -ne 0 ]] && command -v git >/dev/null 2>&1; then
+  if [[ "$EUID" -eq 0 ]] || ! command -v git >/dev/null 2>&1; then
+    # Without a usable git (root runs do not consult it, or it is not installed) a
+    # target that is itself a repository cannot be checked for tracked files, so
+    # refuse it rather than delete a checkout. A build directory inside a repository
+    # holds no .git of its own and is unaffected.
+    [[ -d "$target_path" ]] && _git_marker_at "$target_path" && return 1
+  else
     if [[ ! -d "$target_path" ]]; then
       git_dir=$(dirname -- "$target_path")
       pathspec=${target_path##*/}

@@ -17,6 +17,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ### Changed
 
+- When run as root, or where `git` is not installed, a target that is itself a git repository (a `.git` directory with `HEAD`, a `gitdir:` file, a `.git` symlink, or a bare repository) is now skipped as `git-tracked check failed` instead of deleted, since its tracked files cannot be checked. Build directories inside a repository hold no `.git` of their own and are cleaned as before.
 - The test suite is split into tests/lib/harness.sh and per-area files under tests/cases/ (run it as before with make check or bash test_cleaner.sh), so shellcheck can lint it file by file.
 
 ## [1.10.0] - 2026-11-29

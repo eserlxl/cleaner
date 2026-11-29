@@ -2081,3 +2081,47 @@ then
 fi
 echo -e "${GREEN}PASS: an empty ancestor .git is ignored while a .git holding HEAD still fails closed.${NC}"
 
+
+echo -e "\n${BOLD}Test Case: Repository Target Is Refused As Root Without Git Checks${NC}"
+# As root (or without git) the tracked-file check cannot run, so a target that is
+# itself a repository is refused, while a build dir inside a repository still counts.
+if command -v fakeroot >/dev/null 2>&1; then
+  setup_mock_env
+  rg_base="$MOCK_HOME/rootgit"
+  mkdir -p "$rg_base/repo/.git" "$rg_base/linked" "$rg_base/bare/objects" "$rg_base/emptygit/.git" \
+    "$rg_base/proj/.git" "$rg_base/proj/build"
+  printf 'ref: refs/heads/main\n' > "$rg_base/repo/.git/HEAD"
+  printf 'gitdir: %s\n' "$rg_base/proj/.git" > "$rg_base/linked/.git"
+  printf 'ref: refs/heads/main\n' > "$rg_base/bare/HEAD"
+  printf 'ref: refs/heads/main\n' > "$rg_base/proj/.git/HEAD"
+  printf 'object\n' > "$rg_base/proj/build/a.o"
+  printf 'payload\n' > "$rg_base/emptygit/f"
+  cat > "$TEST_ENV_DIR/rootgit.conf" <<EOF
+safe|Repo Target|$rg_base/repo|work tree|0||
+safe|Linked Target|$rg_base/linked|gitdir file|0||
+safe|Bare Target|$rg_base/bare|bare repository|0||
+safe|Empty Git Target|$rg_base/emptygit|empty .git|0||
+safe|Build In Repo|$rg_base/proj/build|build output|0||
+EOF
+  rg_json="$TEST_ENV_DIR/rootgit.json"
+  if ! GIT_CEILING_DIRECTORIES="$TEST_ENV_DIR" HOME="$MOCK_HOME" PATH="$TEST_ENV_DIR/bin:$PATH" \
+       fakeroot -- "$CLEANER_SH" --config "$TEST_ENV_DIR/rootgit.conf" --dry-run --json > "$rg_json" 2>/dev/null \
+     || ! python3 - "$rg_json" <<'ROOT_GIT_PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+by = {t["name"]: t for t in d["targets"]}
+for name in ("Repo Target", "Linked Target", "Bare Target"):
+    assert by[name]["status"] == "skipped", by[name]
+    assert by[name].get("reason") == "git-tracked check failed", by[name]
+for name in ("Empty Git Target", "Build In Repo"):
+    assert by[name]["status"] == "found", by[name]
+ROOT_GIT_PY
+  then
+    echo -e "${RED}FAIL: as root a repository target was not refused, or a non-repository target was.${NC}"
+    cat "$rg_json" 2>/dev/null || true
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: as root a repository target is refused while a build dir inside a repository is still found.${NC}"
+else
+  echo -e "${YELLOW}SKIP: fakeroot is not installed; the root repository-target check did not run.${NC}"
+fi
