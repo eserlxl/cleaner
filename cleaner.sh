@@ -6248,7 +6248,7 @@ restore_quarantine() {
                 _rollback_aged_backups true "$dest_file" "$leaf_backup" "$dir_backup_target" "$dir_backup"
               fi
             else
-              local dest_parent check_dir="$clean_aged_orig" rel_dir part path_conflict=false
+              local dest_parent check_dir="$clean_aged_orig" rel_dir part path_conflict=false path_failed=false dir_mkdir_rc=0
               local -a missing_dirs=()
               # Parameter expansion keeps a trailing line feed that $(dirname) would strip.
               dest_parent="${dest_file%/*}"
@@ -6268,13 +6268,24 @@ restore_quarantine() {
                       dir_backup_rc=0
                       _backup_restore_conflict false "$check_dir" "$session_name" || dir_backup_rc=$?
                       if [[ "$dir_backup_rc" -ne 0 ]]; then
-                        path_conflict=true
+                        if [[ "$dir_backup_rc" -eq 2 ]]; then
+                          path_conflict=true
+                        else
+                          path_failed=true
+                        fi
                         break
                       fi
                       dir_backup="$RESTORE_BACKUP_PATH"
                       dir_backup_target="$check_dir"
-                      if ! _restore_mkdir_components false "$check_dir"; then
-                        path_conflict=true
+                      dir_mkdir_rc=0
+                      _restore_mkdir_components false "$check_dir" || dir_mkdir_rc=$?
+                      if [[ "$dir_mkdir_rc" -ne 0 ]]; then
+                        if [[ "$dir_mkdir_rc" -eq 2 ]]; then
+                          echo "${RED}Error: Restore destination path '$check_dir' or an ancestor ('$RESTORE_ANCESTOR_CONFLICT') is a symlink or not a directory. Conflict detected, skipping '$dest_file'.${NC}" >&2
+                          path_conflict=true
+                        else
+                          path_failed=true
+                        fi
                         break
                       fi
                       aged_new_dirs+=("$check_dir")
@@ -6290,9 +6301,9 @@ restore_quarantine() {
                   rel_dir="${rel_dir#*/}"
                 done
               fi
-              if [[ "$path_conflict" = true ]]; then
+              if [[ "$path_conflict" == true || "$path_failed" == true ]]; then
                 success=false
-                had_conflict=true
+                [[ "$path_conflict" == true ]] && had_conflict=true
                 _rollback_aged_backups false "$dest_file" "" "$dir_backup_target" "$dir_backup"
                 continue
               fi

@@ -25611,6 +25611,136 @@ try:
     assert not list((h10 / ".cache").glob("bc_mvfail.pre-restore-*"))
     log10_txt = log10.read_text(encoding="utf-8")
     assert f"mode=restore session='{sess10_name}' path='{t10}' outcome=failed" in log10_txt, log10_txt
+
+    # 11. Aged root _backup_restore_conflict .1-.999 cap fails cleanly, keeps payload/record, and logs outcome=failed.
+    h11, env11 = make_env("case11")
+    sess11_name = "2026-03-13_00-00-00"
+    sess11 = h11 / ".cache/linux-cleaner/quarantine" / sess11_name
+    t11 = h11 / ".cache/bc_aged_root_cap"
+    t11.parent.mkdir(parents=True, exist_ok=True)
+    t11.write_text("root-blocker-cap\n", encoding="utf-8")
+    (sess11 / "0_AgedRootCap").mkdir(parents=True)
+    (sess11 / "0_AgedRootCap/old.txt").write_text("quarantined-aged-root\n", encoding="utf-8")
+    meta11_line = f"aged|0_AgedRootCap|{t11}|false|{os.getuid()}|{os.getgid()}\n"
+    (sess11 / "quarantine.meta").write_text(meta11_line, encoding="utf-8")
+    (h11 / ".cache" / f"bc_aged_root_cap.pre-restore-{sess11_name}").touch()
+    for cap_i in range(1, 1000):
+        (h11 / ".cache" / f"bc_aged_root_cap.pre-restore-{sess11_name}.{cap_i}").touch()
+    log11 = h11 / "restore_aged_root_cap.log"
+    r11 = run_cli(env11, ["--restore", sess11_name, "--backup-conflicts", "--log", str(log11)])
+    assert r11.returncode == 1, (r11.returncode, r11.stdout, r11.stderr)
+    assert f"Error: Too many existing pre-restore backups beside '{t11}'." in r11.stderr, r11.stderr
+    assert t11.is_file() and t11.read_text(encoding="utf-8") == "root-blocker-cap\n"
+    assert (sess11 / "0_AgedRootCap/old.txt").read_text(encoding="utf-8") == "quarantined-aged-root\n"
+    assert (sess11 / "quarantine.meta").read_text(encoding="utf-8") == meta11_line
+    assert not (h11 / ".cache" / f"bc_aged_root_cap.pre-restore-{sess11_name}.1000").exists()
+    log11_txt = log11.read_text(encoding="utf-8")
+    assert f"mode=restore session='{sess11_name}' path='{t11}' outcome=failed" in log11_txt, log11_txt
+
+    # 12. Unprivileged aged intermediate directory operational failures (_backup_restore_conflict mv/cap and _restore_mkdir_components rc 1) log outcome=failed, not conflict.
+    h12a, env12a = make_env("case12a")
+    sess12a_name = "2026-03-14_00-00-00"
+    sess12a = h12a / ".cache/linux-cleaner/quarantine" / sess12a_name
+    t12a = h12a / ".cache/bc_aged_mid_mv"
+    t12a.mkdir(parents=True)
+    (t12a / "sub").write_text("dir-blocker-mv\n", encoding="utf-8")
+    (sess12a / "0_AgedMidMv/sub").mkdir(parents=True)
+    (sess12a / "0_AgedMidMv/sub/old.txt").write_text("quarantined-mid-mv\n", encoding="utf-8")
+    meta12a_line = f"aged|0_AgedMidMv|{t12a}|false|{os.getuid()}|{os.getgid()}\n"
+    (sess12a / "quarantine.meta").write_text(meta12a_line, encoding="utf-8")
+    env12a_wrap = dict(env12a)
+    env12a_wrap["PATH"] = f"{mvfail_bin}:{env12a['PATH']}"
+    log12a = h12a / "restore_aged_mid_mv.log"
+    r12a = run_cli(env12a_wrap, ["--restore", sess12a_name, "--backup-conflicts", "--log", str(log12a)])
+    assert r12a.returncode == 1, (r12a.returncode, r12a.stdout, r12a.stderr)
+    assert f"Error: Failed to back up existing restore conflict '{t12a}/sub' to '{t12a}/sub.pre-restore-{sess12a_name}'." in r12a.stderr, r12a.stderr
+    assert (t12a / "sub").is_file() and (t12a / "sub").read_text(encoding="utf-8") == "dir-blocker-mv\n"
+    assert (sess12a / "0_AgedMidMv/sub/old.txt").read_text(encoding="utf-8") == "quarantined-mid-mv\n"
+    assert (sess12a / "quarantine.meta").read_text(encoding="utf-8") == meta12a_line
+    assert not list(t12a.glob("sub.pre-restore-*"))
+    log12a_txt = log12a.read_text(encoding="utf-8")
+    assert f"mode=restore session='{sess12a_name}' path='{t12a}' outcome=failed" in log12a_txt, log12a_txt
+
+    h12b, env12b = make_env("case12b")
+    sess12b_name = "2026-03-14_00-00-01"
+    sess12b = h12b / ".cache/linux-cleaner/quarantine" / sess12b_name
+    t12b = h12b / ".cache/bc_aged_mid_cap"
+    t12b.mkdir(parents=True)
+    (t12b / "sub").write_text("dir-blocker-cap\n", encoding="utf-8")
+    (sess12b / "0_AgedMidCap/sub").mkdir(parents=True)
+    (sess12b / "0_AgedMidCap/sub/old.txt").write_text("quarantined-mid-cap\n", encoding="utf-8")
+    meta12b_line = f"aged|0_AgedMidCap|{t12b}|false|{os.getuid()}|{os.getgid()}\n"
+    (sess12b / "quarantine.meta").write_text(meta12b_line, encoding="utf-8")
+    (t12b / f"sub.pre-restore-{sess12b_name}").touch()
+    for cap_i in range(1, 1000):
+        (t12b / f"sub.pre-restore-{sess12b_name}.{cap_i}").touch()
+    log12b = h12b / "restore_aged_mid_cap.log"
+    r12b = run_cli(env12b, ["--restore", sess12b_name, "--backup-conflicts", "--log", str(log12b)])
+    assert r12b.returncode == 1, (r12b.returncode, r12b.stdout, r12b.stderr)
+    assert f"Error: Too many existing pre-restore backups beside '{t12b}/sub'." in r12b.stderr, r12b.stderr
+    assert (t12b / "sub").is_file() and (t12b / "sub").read_text(encoding="utf-8") == "dir-blocker-cap\n"
+    assert (sess12b / "0_AgedMidCap/sub/old.txt").read_text(encoding="utf-8") == "quarantined-mid-cap\n"
+    assert (sess12b / "quarantine.meta").read_text(encoding="utf-8") == meta12b_line
+    assert not (t12b / f"sub.pre-restore-{sess12b_name}.1000").exists()
+    log12b_txt = log12b.read_text(encoding="utf-8")
+    assert f"mode=restore session='{sess12b_name}' path='{t12b}' outcome=failed" in log12b_txt, log12b_txt
+
+    h12c, env12c = make_env("case12c")
+    sess12c_name = "2026-03-14_00-00-02"
+    sess12c = h12c / ".cache/linux-cleaner/quarantine" / sess12c_name
+    t12c = h12c / ".cache/bc_aged_mid_mkdir"
+    t12c.mkdir(parents=True)
+    (t12c / "sub").write_text("dir-blocker-mkdir\n", encoding="utf-8")
+    (sess12c / "0_AgedMidMkdir/sub").mkdir(parents=True)
+    (sess12c / "0_AgedMidMkdir/sub/old.txt").write_text("quarantined-mid-mkdir\n", encoding="utf-8")
+    meta12c_line = f"aged|0_AgedMidMkdir|{t12c}|false|{os.getuid()}|{os.getgid()}\n"
+    (sess12c / "quarantine.meta").write_text(meta12c_line, encoding="utf-8")
+    real_mkdir = shutil.which("mkdir")
+    mkdirfail_bin = tmp / "case12c_bin"
+    mkdirfail_bin.mkdir()
+    mkdirfail_wrap = mkdirfail_bin / "mkdir"
+    mkdirfail_wrap.write_text(
+        f"#!/usr/bin/env bash\n"
+        f"if [[ \"$*\" == *'{t12c}/sub'* ]]; then exit 1; fi\n"
+        f"exec {real_mkdir!r} \"$@\"\n",
+        encoding="utf-8",
+    )
+    mkdirfail_wrap.chmod(0o755)
+    env12c_wrap = dict(env12c)
+    env12c_wrap["PATH"] = f"{mkdirfail_bin}:{env12c['PATH']}"
+    log12c = h12c / "restore_aged_mid_mkdir.log"
+    r12c = run_cli(env12c_wrap, ["--restore", sess12c_name, "--backup-conflicts", "--log", str(log12c)])
+    assert r12c.returncode == 1, (r12c.returncode, r12c.stdout, r12c.stderr)
+    assert (t12c / "sub").is_file() and (t12c / "sub").read_text(encoding="utf-8") == "dir-blocker-mkdir\n"
+    assert not list(t12c.glob("sub.pre-restore-*"))
+    assert (sess12c / "0_AgedMidMkdir/sub/old.txt").read_text(encoding="utf-8") == "quarantined-mid-mkdir\n"
+    assert (sess12c / "quarantine.meta").read_text(encoding="utf-8") == meta12c_line
+    log12c_txt = log12c.read_text(encoding="utf-8")
+    assert f"mode=restore session='{sess12c_name}' path='{t12c}' outcome=failed" in log12c_txt, log12c_txt
+
+    # 13. Aged leaf _backup_restore_conflict backup mv failure exits 1, keeps payload/record, and logs outcome=failed.
+    h13, env13 = make_env("case13")
+    sess13_name = "2026-03-15_00-00-00"
+    sess13 = h13 / ".cache/linux-cleaner/quarantine" / sess13_name
+    t13 = h13 / ".cache/bc_aged_leaf_mv"
+    t13.mkdir(parents=True)
+    (t13 / "leaf.txt").write_text("live-leaf-mv\n", encoding="utf-8")
+    (sess13 / "0_AgedLeafMv").mkdir(parents=True)
+    (sess13 / "0_AgedLeafMv/leaf.txt").write_text("quarantined-leaf-mv\n", encoding="utf-8")
+    meta13_line = f"aged|0_AgedLeafMv|{t13}|false|{os.getuid()}|{os.getgid()}\n"
+    (sess13 / "quarantine.meta").write_text(meta13_line, encoding="utf-8")
+    env13_wrap = dict(env13)
+    env13_wrap["PATH"] = f"{mvfail_bin}:{env13['PATH']}"
+    log13 = h13 / "restore_aged_leaf_mv.log"
+    r13 = run_cli(env13_wrap, ["--restore", sess13_name, "--backup-conflicts", "--log", str(log13)])
+    assert r13.returncode == 1, (r13.returncode, r13.stdout, r13.stderr)
+    assert f"Error: Failed to back up existing restore conflict '{t13}/leaf.txt' to '{t13}/leaf.txt.pre-restore-{sess13_name}'." in r13.stderr, r13.stderr
+    assert (t13 / "leaf.txt").read_text(encoding="utf-8") == "live-leaf-mv\n"
+    assert (sess13 / "0_AgedLeafMv/leaf.txt").read_text(encoding="utf-8") == "quarantined-leaf-mv\n"
+    assert (sess13 / "quarantine.meta").read_text(encoding="utf-8") == meta13_line
+    assert not list(t13.glob("leaf.txt.pre-restore-*"))
+    log13_txt = log13.read_text(encoding="utf-8")
+    assert f"mode=restore session='{sess13_name}' path='{t13}' outcome=failed" in log13_txt, log13_txt
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 BACKUP_CONF_PY
@@ -25867,6 +25997,58 @@ if [[ "$priv_ok" != true ]] \
    || ! grep -qxF -- "mv -T -- $priv_ainner_rb/leaf.txt.pre-restore-2026-03-10_00-00-05 $priv_ainner_rb/leaf.txt" "$priv_sudo_log"; then
   echo -e "${RED}FAIL: privileged aged --backup-conflicts rollback on failing mv did not route through sudo.${NC}"
   cat "$TEST_ENV_DIR/priv_bc_aged_rb.log" "$priv_sudo_log" 2>/dev/null || true
+  exit 1
+fi
+
+# 7. Privileged aged intermediate directory and leaf _backup_restore_conflict mv failure exits 1, keeps payload/meta, and logs outcome=failed.
+setup_mock_env
+priv_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-10_00-00-06"
+priv_amid_fail="$OUTSIDE_DIR/priv_bc_aged_mid_fail"
+priv_aleaf_fail="$OUTSIDE_DIR/priv_bc_aged_leaf_fail"
+mkdir -p "$priv_sess/0_AgedMidFail/sub" "$priv_sess/1_AgedLeafFail" "$priv_amid_fail" "$priv_aleaf_fail"
+printf 'aged-mid-fail-q\n' > "$priv_sess/0_AgedMidFail/sub/item.txt"
+printf 'aged-leaf-fail-q\n' > "$priv_sess/1_AgedLeafFail/leaf.txt"
+printf 'dir-blocker-priv\n' > "$priv_amid_fail/sub"
+printf 'leaf-live-priv\n' > "$priv_aleaf_fail/leaf.txt"
+priv_meta7="aged|0_AgedMidFail|${priv_amid_fail}|true|${priv_uid}|${priv_gid}
+aged|1_AgedLeafFail|${priv_aleaf_fail}|true|${priv_uid}|${priv_gid}"
+printf '%s\n' "$priv_meta7" > "$priv_sess/quarantine.meta"
+priv_real_mv=$(command -v mv)
+cat > "$TEST_ENV_DIR/bin/mv" <<PRIV_MV_BAKFAIL_WRAP
+#!/usr/bin/env bash
+if [[ "\$*" == *'.pre-restore-'* ]]; then
+  exit 1
+fi
+exec "$priv_real_mv" "\$@"
+PRIV_MV_BAKFAIL_WRAP
+chmod +x "$TEST_ENV_DIR/bin/mv"
+priv_ops_log="$MOCK_HOME/priv_bc_aged_bakfail_ops.log"
+priv_sudo_log="$TEST_ENV_DIR/priv_bc_aged_bakfail.sudo"
+: > "$priv_sudo_log"
+export MOCK_SUDO_LOG="$priv_sudo_log"
+priv_ok=true
+run_test_case "Restore Backup Conflicts Privileged (aged intermediate and leaf backup mv failure)" 1 "priv_bc_aged_bakfail.log" \
+  --restore 2026-03-10_00-00-06 --backup-conflicts --log "$priv_ops_log" || priv_ok=false
+unset MOCK_SUDO_LOG
+rm -f "$TEST_ENV_DIR/bin/mv"
+if [[ "$priv_ok" != true ]] \
+   || ! grep -qF "Error: Failed to back up existing restore conflict '$priv_amid_fail/sub' to '$priv_amid_fail/sub.pre-restore-2026-03-10_00-00-06'." "$TEST_ENV_DIR/priv_bc_aged_bakfail.log" \
+   || ! grep -qF "Error: Failed to back up existing restore conflict '$priv_aleaf_fail/leaf.txt' to '$priv_aleaf_fail/leaf.txt.pre-restore-2026-03-10_00-00-06'." "$TEST_ENV_DIR/priv_bc_aged_bakfail.log" \
+   || [[ ! -f "$priv_amid_fail/sub" || -d "$priv_amid_fail/sub" ]] \
+   || ! grep -qx 'dir-blocker-priv' "$priv_amid_fail/sub" \
+   || [[ ! -f "$priv_aleaf_fail/leaf.txt" ]] \
+   || ! grep -qx 'leaf-live-priv' "$priv_aleaf_fail/leaf.txt" \
+   || [[ -n "$(find "$priv_amid_fail" "$priv_aleaf_fail" -maxdepth 1 -name '*.pre-restore-*')" ]] \
+   || ! grep -qx 'aged-mid-fail-q' "$priv_sess/0_AgedMidFail/sub/item.txt" \
+   || ! grep -qx 'aged-leaf-fail-q' "$priv_sess/1_AgedLeafFail/leaf.txt" \
+   || [[ "$(cat "$priv_sess/quarantine.meta")" != "$priv_meta7" ]] \
+   || ! grep -qF "mode=restore session='2026-03-10_00-00-06' path='$priv_amid_fail' outcome=failed" "$priv_ops_log" \
+   || ! grep -qF "mode=restore session='2026-03-10_00-00-06' path='$priv_aleaf_fail' outcome=failed" "$priv_ops_log" \
+   || ! grep -qxF -- '-n true' "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -T -- $priv_amid_fail/sub $priv_amid_fail/sub.pre-restore-2026-03-10_00-00-06" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -T -- $priv_aleaf_fail/leaf.txt $priv_aleaf_fail/leaf.txt.pre-restore-2026-03-10_00-00-06" "$priv_sudo_log"; then
+  echo -e "${RED}FAIL: privileged aged --backup-conflicts backup mv failure did not log outcome=failed cleanly.${NC}"
+  cat "$TEST_ENV_DIR/priv_bc_aged_bakfail.log" "$priv_ops_log" "$priv_sudo_log" 2>/dev/null || true
   exit 1
 fi
 echo -e "${GREEN}PASS: privileged full and aged --backup-conflicts back up, refuse symlinks, and roll back through sudo.${NC}"
@@ -28437,6 +28619,71 @@ try:
     assert r.returncode == 1, r
     assert (tgt / "sub").is_file() and (tgt / "sub").read_text(encoding="utf-8") == "BLOCK_FILE\n", r
     assert not (tgt / "sub.pre-restore-2026-01-01_00-00-00").exists(), r
+
+    # Privileged (use_sudo=true): nested mkdir inside _aged_restore_prepare_privileged exits 16
+    # after backing up the intermediate blocking file; empty dirs are removed and backup rolls back via sudo.
+    priv_home = root / "ph"
+    priv_home.mkdir()
+    priv_sess_name = "2026-01-01_00-00-01"
+    priv_sess = priv_home / ".cache" / "linux-cleaner" / "quarantine" / priv_sess_name
+    priv_tgt = root / ("u" * 200) / ("v" * 200)
+    priv_tgt.mkdir(parents=True)
+    (priv_tgt / "sub").write_text("PRIV_BLOCK_FILE\n", encoding="utf-8")
+
+    priv_deep = priv_sess / "t1" / "sub"
+    priv_deep.mkdir(parents=True)
+    os.chdir(priv_deep)
+    for _ in range(19):
+        os.mkdir(seg)
+        os.chdir(seg)
+    pathlib.Path("f.txt").write_text("px\n", encoding="utf-8")
+    os.chdir(orig_cwd)
+
+    priv_meta = f"aged|t1|{priv_tgt}|true|{os.getuid()}|{os.getgid()}\n"
+    (priv_sess / "quarantine.meta").write_text(priv_meta, encoding="utf-8")
+    priv_bin = root / "priv_bin"
+    priv_bin.mkdir()
+    mock_sudo = priv_bin / "sudo"
+    mock_sudo.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [[ -n \"${MOCK_SUDO_LOG:-}\" ]]; then printf '%s\\n' \"$*\" >> \"$MOCK_SUDO_LOG\"; fi\n"
+        "while [[ $# -gt 0 ]]; do\n"
+        "  case \"$1\" in -n|-v) exit 0 ;; *) break ;; esac\n"
+        "done\n"
+        "exec \"$@\"\n",
+        encoding="utf-8",
+    )
+    mock_sudo.chmod(0o755)
+    priv_sudo_log = root / "priv_nested_mkdir.sudo"
+    priv_sudo_log.write_text("", encoding="utf-8")
+    priv_ops_log = priv_home / "priv_nested_mkdir_ops.log"
+    r_priv = subprocess.run(
+        [cleaner, "--restore", priv_sess_name, "--backup-conflicts", "--log", str(priv_ops_log)],
+        env={
+            "PATH": f"{priv_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "HOME": str(priv_home),
+            "MOCK_SUDO_LOG": str(priv_sudo_log),
+            "NO_COLOR": "1",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_priv.returncode == 1, r_priv
+    assert (priv_tgt / "sub").is_file() and not (priv_tgt / "sub").is_dir(), r_priv
+    assert (priv_tgt / "sub").read_text(encoding="utf-8") == "PRIV_BLOCK_FILE\n", r_priv
+    assert not (priv_tgt / f"sub.pre-restore-{priv_sess_name}").exists(), r_priv
+    assert not list(priv_tgt.glob("sub.pre-restore-*")), r_priv
+    assert (priv_sess / "quarantine.meta").read_text(encoding="utf-8") == priv_meta, r_priv
+    priv_ops_txt = priv_ops_log.read_text(encoding="utf-8")
+    assert f"mode=restore session='{priv_sess_name}' path='{priv_tgt}' outcome=failed" in priv_ops_txt, priv_ops_txt
+    sudo_lines = priv_sudo_log.read_text(encoding="utf-8").splitlines()
+    assert "-n true" in sudo_lines, sudo_lines
+    assert f"mv -T -- {priv_tgt}/sub {priv_tgt}/sub.pre-restore-{priv_sess_name}" in sudo_lines, sudo_lines
+    assert f"find {priv_tgt}/sub -depth -type d -empty -delete" in sudo_lines, sudo_lines
+    assert f"mv -T -- {priv_tgt}/sub.pre-restore-{priv_sess_name} {priv_tgt}/sub" in sudo_lines, sudo_lines
+    assert sum(1 for ln in sudo_lines if "exit 16" in ln and f"{priv_tgt}/sub" in ln) >= 2, sudo_lines
+    assert not any(ln.startswith("mv -T -- ") and ln.endswith("/f.txt") for ln in sudo_lines), sudo_lines
 finally:
     os.chdir(orig_cwd)
     shutil.rmtree(root, ignore_errors=True)
