@@ -4529,6 +4529,16 @@ list_quarantine_sessions() {
   done
 }
 
+# Make user-owned directories under $1 readable, searchable, and writable
+# without following symlinks so unprivileged rm -rf can remove copies of
+# trees containing read-only (e.g. 0555) directories.
+_unlock_user_dirs() {
+  local dir="$1"
+  [[ -n "$dir" && ! -L "$dir" && -d "$dir" ]] || return 0
+  find -P "$dir" -type d -user "$(id -u)" ! -perm -u+rwx \
+    -exec chmod u+rwx -- {} \; 2>/dev/null || true
+}
+
 # Make user-owned directories inside a session writable without following symlinks
 # (quarantining preserves e.g. 0555 modes), then delete payload entries before
 # quarantine.meta so a failed purge keeps its metadata instead of corrupting the session.
@@ -4536,8 +4546,7 @@ _purge_quarantine_session_dir() {
   local session_dir="$1"
   [[ ! -L "$session_dir" && -d "$session_dir" ]] || return 1
 
-  find -P "$session_dir" -type d -user "$(id -u)" ! -perm -u+rwx \
-    -exec chmod u+rwx -- {} \; 2>/dev/null || true
+  _unlock_user_dirs "$session_dir"
 
   local entry="" stream_rc="" payload_failed=false
   local -a payload_entries=()
@@ -5294,6 +5303,23 @@ quarantine_privileged_aged_move() {
   with_sudo true bash -c "$script" _ "$clean_path" "$file" "$clean_q_target" "$dest_file"
 }
 
+# True when SRC and DEST_DIR sit on different filesystems or mounts and SRC is
+# a real directory holding a non-empty directory the current user cannot write
+# (without following symlinks). GNU mv would copy, unlink writable files from
+# SRC, and then fail on the read-only directory, leaving SRC half-deleted.
+_cross_fs_has_unwritable_dir() {
+  local src="$1" dest_dir="$2" src_stat="" dest_stat="" src_dev="" src_mnt="" dest_dev="" dest_mnt="" hit="" find_rc=0
+  [[ "$EUID" -ne 0 && ! -L "$src" && -d "$src" && -n "$dest_dir" ]] || return 1
+  src_stat=$(stat -c '%d %m' "$src" 2>/dev/null) || return 1
+  dest_stat=$(stat -c '%d %m' "$dest_dir" 2>/dev/null) || return 1
+  read -r src_dev src_mnt <<< "$src_stat"
+  read -r dest_dev dest_mnt <<< "$dest_stat"
+  [[ -n "$src_dev" && -n "$src_mnt" && -n "$dest_dev" && -n "$dest_mnt" ]] || return 1
+  [[ "$src_dev" == "$dest_dev" && "$src_mnt" == "$dest_mnt" ]] && return 1
+  hit=$(find -P "$src" -type d ! -writable ! -empty -print -quit 2>/dev/null) || find_rc=$?
+  [[ -n "$hit" || "$find_rc" -ne 0 ]]
+}
+
 # Move a whole target into quarantine and record it in quarantine.meta. The
 # record is written ONLY after the move actually succeeded: a record for a file
 # that never moved makes every later --restore of the session fail on a missing
@@ -5321,6 +5347,10 @@ quarantine_move_full() {
     fi
     with_sudo true mv -T -- "$src" "$dest" || mv_rc=$?
   else
+    if _cross_fs_has_unwritable_dir "$src" "$QUARANTINE_DIR"; then
+      echo "  ${RED}Error: Refusing to quarantine '$src': contains a non-empty read-only directory in a cross-filesystem move (clean without --trash or with sudo); left in place.${NC}" >&2
+      return 1
+    fi
     with_sudo false mv "$src" "$dest" || mv_rc=$?
   fi
 
@@ -5357,8 +5387,13 @@ quarantine_move_full() {
           echo "${YELLOW}Warning: kept partial quarantine copy '$dest': it holds files no longer present in '$src'.${NC}" >&2
         elif [[ "$use_sudo" == true ]] && ! _restore_cleanup_path_safe true "$dest"; then
           echo "${YELLOW}Warning: skipping cleanup of partial quarantine copy '$dest': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
-        elif ! with_sudo "$use_sudo" rm -rf -- "$dest"; then
-          echo "${YELLOW}Warning: could not remove partial quarantine copy '$dest'.${NC}" >&2
+        else
+          if [[ "$use_sudo" != true ]]; then
+            _unlock_user_dirs "$dest"
+          fi
+          if ! with_sudo "$use_sudo" rm -rf -- "$dest"; then
+            echo "${YELLOW}Warning: could not remove partial quarantine copy '$dest'.${NC}" >&2
+          fi
         fi
       fi
     fi
@@ -6074,8 +6109,13 @@ restore_quarantine() {
               echo "${YELLOW}Warning: kept partial restore copy '$clean_full_orig': it holds files no longer present in '$src_path'.${NC}" >&2
             elif [[ "$use_sudo" == true ]] && ! _restore_cleanup_path_safe true "$clean_full_orig"; then
               echo "${YELLOW}Warning: skipping cleanup of partial restore copy '$clean_full_orig': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
-            elif ! with_sudo "$use_sudo" rm -rf -- "$clean_full_orig"; then
-              echo "${YELLOW}Warning: could not remove partial restore copy '$clean_full_orig'.${NC}" >&2
+            else
+              if [[ "$use_sudo" != true ]]; then
+                _unlock_user_dirs "$clean_full_orig"
+              fi
+              if ! with_sudo "$use_sudo" rm -rf -- "$clean_full_orig"; then
+                echo "${YELLOW}Warning: could not remove partial restore copy '$clean_full_orig'.${NC}" >&2
+              fi
             fi
           fi
         fi

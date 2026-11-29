@@ -111,6 +111,13 @@ moves need no copy space. An unreadable device or free-space figure falls back t
 trying the move (`Restore Full Cross Filesystem Space Guard`,
 `Restore Aged Cross Filesystem Space Guard`, and their `Fits` cases).
 
+Before an unprivileged whole-target cross-filesystem (or cross-mount) quarantine move,
+`cleaner` also checks whether the source holds a non-empty directory the current user
+cannot write (without following symlinks) and refuses the target—leaving it in place
+and exiting `1`—rather than letting `mv` unlink writable files from the source before
+failing on the read-only directory. Clean such targets without `--trash` or with `sudo`;
+same-filesystem renames and empty read-only directories are unaffected.
+
 A named `SESSION` (anything other than `latest`) must be an immediate child of the quarantine base: path separators and `.`/`..` are rejected (`Restore Invalid Session`). The same rule applies to named `--purge-sessions` arguments (`Purge Invalid Session`).
 
 Selective substring restore: `--restore latest --only PATTERN` (`Restore Only One Target`, `Full Restore After Selective Restore`).
@@ -230,7 +237,7 @@ Troubleshooting: missing timestamp exits 1 (`Purge Missing Session`); distinguis
 ```
 file missing after cron? → list-sessions → restore latest [--only PATH]
 quarantine disk full? → older-than retention, purge-sessions max-size:SIZE budget, keep-latest:N count, or selective purge latest
-cross-filesystem target refused? → free space in HOME, or clean it without --trash
+cross-filesystem target refused? → free space in HOME, or clean it without --trash (or with sudo when it holds a non-empty read-only directory)
 wrong target cleaned? → selective restore --only
 retention too aggressive? → increase DAYS; restore from remaining sessions if any
 still resolving a partial restore? → hold-session SESSION; release-session SESSION when done

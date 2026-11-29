@@ -216,6 +216,14 @@ quarantine directory,
 .B cleaner
 checks free space on the quarantine filesystem first and refuses the target
 when its planned size exceeds available space, leaving it in place;
+for an unprivileged whole-target cross-filesystem move it also refuses a
+source holding a non-empty directory the user cannot write (leaving it in
+place so
+.B mv
+cannot half-delete the source; clean without
+.B \-\-trash
+or with
+.BR sudo );
 same-filesystem moves are renames and need no check.
 Without this flag, rows whose optional
 .B TRASH_POLICY

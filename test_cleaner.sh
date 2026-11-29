@@ -34536,5 +34536,246 @@ if [[ "$fail_ret_rc" -ne 1 ]] \
 fi
 echo -e "${GREEN}PASS: purge_quarantine_sessions cleans 0555 dirs in manual and retention purges without following symlinks and preserves quarantine.meta on failure.${NC}"
 
+# --- Cross-filesystem read-only directory partial-copy cleanup and pre-move guard ---
+# 1. quarantine_move_full: a failed unprivileged cross-mount move of a tree holding a
+# nested 0555 directory must unlock the redundant partial copy before rm -rf (without
+# following symlinks), leaving no unrecorded payload in the quarantine session.
+echo -e "\n${BOLD}Test Case: Failed Quarantine Move Removes 0555 Partial Copy${NC}"
+setup_mock_env
+ro_q_src="$MOCK_HOME/.cache/ro_partial_q_src"
+ro_q_ext="$OUTSIDE_DIR/ro_q_ext_link_target"
+mkdir -p "$ro_q_src/ro_sub/deep" "$ro_q_ext"
+printf 'top-keep\n' > "$ro_q_src/top.txt"
+printf 'deep-keep\n' > "$ro_q_src/ro_sub/deep/item.txt"
+printf 'ext-keep\n' > "$ro_q_ext/ext.txt"
+ln -s "$ro_q_ext" "$ro_q_src/ext_link"
+chmod 0555 "$ro_q_src/ro_sub/deep" "$ro_q_src/ro_sub" "$ro_q_ext"
+cat << 'RO_Q_CONF' > "$TEST_ENV_DIR/ro_partial_q.conf"
+safe|RO Partial Q|$HOME/.cache/ro_partial_q_src|Whole target with 0555 subdir whose copy fails|0||
+RO_Q_CONF
+cat << 'RO_Q_MV' > "$TEST_ENV_DIR/bin/mv"
+#!/usr/bin/env bash
+if [[ $# -eq 2 && "$1" != -* && "$2" == *"/.cache/linux-cleaner/quarantine/"*/* ]]; then
+  case "$1" in
+    */.cache/ro_partial_q_src)
+      cp -a -- "$1" "$2"
+      exit 1
+      ;;
+  esac
+fi
+exec /usr/bin/mv "$@"
+RO_Q_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+ro_q_ok=true
+run_test_case "Failed Quarantine Move Removes 0555 Partial Copy" 1 "ro_partial_q.log" \
+  --config "$TEST_ENV_DIR/ro_partial_q.conf" --clean --force --trash || ro_q_ok=false
+rm -f "$TEST_ENV_DIR/bin/mv"
+ro_q_base="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+ro_q_sess=""
+ro_q_left=""
+ro_q_meta=""
+if [[ -d "$ro_q_base" ]]; then
+  ro_q_sess=$(find "$ro_q_base" -mindepth 1 -maxdepth 1 -type d -print -quit)
+fi
+if [[ -n "$ro_q_sess" ]]; then
+  ro_q_left=$(find "$ro_q_sess" -mindepth 1 -maxdepth 1 ! -name quarantine.meta -print -quit)
+  if [[ -f "$ro_q_sess/quarantine.meta" ]]; then
+    ro_q_meta=$(grep -F 'ro_partial_q_src' "$ro_q_sess/quarantine.meta" || true)
+  fi
+fi
+ro_q_ext_mode=$(stat -c '%a' "$ro_q_ext")
+chmod u+rwx "$ro_q_src/ro_sub" "$ro_q_src/ro_sub/deep" "$ro_q_ext" 2>/dev/null || true
+if [[ "$ro_q_ok" != true ]] \
+   || [[ ! -f "$ro_q_src/top.txt" || ! -f "$ro_q_src/ro_sub/deep/item.txt" ]] \
+   || ! grep -qx 'top-keep' "$ro_q_src/top.txt" \
+   || ! grep -qx 'deep-keep' "$ro_q_src/ro_sub/deep/item.txt" \
+   || [[ -z "$ro_q_sess" || -n "$ro_q_left" || -n "$ro_q_meta" ]] \
+   || grep -qF "could not remove partial quarantine copy" "$TEST_ENV_DIR/ro_partial_q.log" \
+   || [[ "$ro_q_ext_mode" != "555" ]]; then
+  chmod -R u+rwx "$ro_q_base" 2>/dev/null || true
+  echo -e "${RED}FAIL: failed quarantine move left 0555 partial copy, modified source, or followed symlink (ext_mode=$ro_q_ext_mode).${NC}"
+  cat "$TEST_ENV_DIR/ro_partial_q.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: quarantine_move_full unlocks and removes a 0555 partial copy without following symlinks.${NC}"
+
+# 2. restore_quarantine: a failed unprivileged cross-mount full restore under
+# --backup-conflicts must unlock the redundant 0555 partial restore copy before rm -rf
+# (without following symlinks) so the pre-restore backup rolls back and a retry succeeds.
+echo -e "\n${BOLD}Test Case: Failed Full Restore Removes 0555 Partial Copy and Rolls Back${NC}"
+setup_mock_env
+ro_r_uid=$(id -u)
+ro_r_gid=$(id -g)
+ro_r_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-11_00-00-02"
+ro_r_orig="$MOCK_HOME/.cache/ro_partial_restore_full"
+ro_r_ext="$OUTSIDE_DIR/ro_r_ext_link_target"
+mkdir -p "$ro_r_sess/0_FullRoPartial/ro_sub/deep" "$ro_r_orig" "$ro_r_ext"
+printf 'q-ro-item\n' > "$ro_r_sess/0_FullRoPartial/ro_sub/deep/item.txt"
+printf 'live-original\n' > "$ro_r_orig/live.txt"
+printf 'ext-keep\n' > "$ro_r_ext/ext.txt"
+ln -s "$ro_r_ext" "$ro_r_sess/0_FullRoPartial/ext_link"
+chmod 0555 "$ro_r_sess/0_FullRoPartial/ro_sub/deep" "$ro_r_sess/0_FullRoPartial/ro_sub" "$ro_r_ext"
+printf 'full|0_FullRoPartial|%s|false|%s|%s\n' "$ro_r_orig" "$ro_r_uid" "$ro_r_gid" > "$ro_r_sess/quarantine.meta"
+cat << 'RO_R_MV' > "$TEST_ENV_DIR/bin/mv"
+#!/usr/bin/env bash
+if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */0_FullRoPartial ]]; then
+  cp -a -- "$3" "$4"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+RO_R_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+ro_r_ok=true
+run_test_case "Failed Full Restore Removes 0555 Partial Copy" 1 "ro_partial_r_fail.log" \
+  --restore 2026-03-11_00-00-02 --backup-conflicts || ro_r_ok=false
+rm -f "$TEST_ENV_DIR/bin/mv"
+ro_r_ext_mode=$(stat -c '%a' "$ro_r_ext")
+if [[ "$ro_r_ok" != true ]] \
+   || ! grep -qF "Rolled back pre-restore backup" "$TEST_ENV_DIR/ro_partial_r_fail.log" \
+   || grep -qF "could not remove partial restore copy" "$TEST_ENV_DIR/ro_partial_r_fail.log" \
+   || ! grep -qx 'live-original' "$ro_r_orig/live.txt" \
+   || [[ -e "$ro_r_orig/ro_sub" ]] \
+   || [[ -n "$(find "$MOCK_HOME/.cache" -maxdepth 1 -name 'ro_partial_restore_full.pre-restore-*')" ]] \
+   || ! grep -qx 'q-ro-item' "$ro_r_sess/0_FullRoPartial/ro_sub/deep/item.txt" \
+   || ! grep -q '^full|0_FullRoPartial|' "$ro_r_sess/quarantine.meta" \
+   || [[ "$ro_r_ext_mode" != "555" ]]; then
+  chmod -R u+rwx "$ro_r_orig" "$ro_r_sess" "$ro_r_ext" 2>/dev/null || true
+  echo -e "${RED}FAIL: failed full restore did not remove 0555 partial copy, roll back backup, or keep symlink target 555 (ext_mode=$ro_r_ext_mode).${NC}"
+  cat "$TEST_ENV_DIR/ro_partial_r_fail.log" 2>/dev/null || true
+  exit 1
+fi
+ro_r_retry_ok=true
+run_test_case "Retry Full Restore After 0555 Rollback" 0 "ro_partial_r_retry.log" \
+  --restore 2026-03-11_00-00-02 --backup-conflicts || ro_r_retry_ok=false
+chmod -R u+rwx "$ro_r_orig" "$ro_r_ext" 2>/dev/null || true
+if [[ "$ro_r_retry_ok" != true ]] \
+   || ! grep -qx 'q-ro-item' "$ro_r_orig/ro_sub/deep/item.txt" \
+   || [[ -e "$ro_r_orig/live.txt" ]] \
+   || ! grep -qx 'live-original' "${ro_r_orig}.pre-restore-2026-03-11_00-00-02/live.txt" \
+   || [[ -d "$ro_r_sess" ]]; then
+  echo -e "${RED}FAIL: retry full restore after 0555 partial-copy rollback failed.${NC}"
+  cat "$TEST_ENV_DIR/ro_partial_r_retry.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: restore_quarantine unlocks and removes a 0555 partial copy so --backup-conflicts rollback and retry succeed.${NC}"
+
+# 3. Pre-move cross-filesystem guard: an unprivileged whole-target cross-fs move of a
+# source holding a non-empty unwritable directory must be refused before mv runs (leaving
+# the source untouched and reporting the target), while an empty 0555 dir / external link
+# on cross-fs and a non-empty 0555 dir on the same fs still quarantine cleanly.
+echo -e "\n${BOLD}Test Case: Cross-Filesystem Quarantine Refuses Non-Empty Read-Only Directory${NC}"
+setup_mock_env
+xro_nonempty="$OUTSIDE_DIR/xro_nonempty"
+xro_empty="$OUTSIDE_DIR/xro_empty"
+xro_samefs="$MOCK_HOME/.cache/xro_samefs"
+xro_ext="$OUTSIDE_DIR/xro_ext_ro"
+mkdir -p "$xro_nonempty/ro_sub" "$xro_empty/ro_empty_sub" "$xro_samefs/ro_sub" "$xro_ext"
+printf 'writable-untouched\n' > "$xro_nonempty/writable.txt"
+printf 'ro-untouched\n' > "$xro_nonempty/ro_sub/keep.txt"
+printf 'empty-ok\n' > "$xro_empty/ok.txt"
+printf 'ext-ro\n' > "$xro_ext/ext.txt"
+ln -s "$xro_ext" "$xro_empty/ext_link"
+printf 'samefs-ro\n' > "$xro_samefs/ro_sub/keep.txt"
+chmod 0555 "$xro_nonempty/ro_sub" "$xro_empty/ro_empty_sub" "$xro_samefs/ro_sub" "$xro_ext"
+cat > "$TEST_ENV_DIR/xro_nonempty.conf" <<EOF
+safe|XFS ReadOnly|$xro_nonempty|Cross-fs target holding non-empty 0555 dir|0||
+EOF
+cat > "$TEST_ENV_DIR/xro_empty.conf" <<EOF
+safe|XFS EmptyRO|$xro_empty|Cross-fs target holding empty 0555 dir and symlink|0||
+EOF
+cat > "$TEST_ENV_DIR/xro_samefs.conf" <<EOF
+safe|SameFS ReadOnly|$xro_samefs|Same-fs target holding non-empty 0555 dir|0||
+EOF
+cat > "$TEST_ENV_DIR/bin/stat" <<'XRO_STAT'
+#!/usr/bin/env bash
+real_stat=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v stat)
+if [[ "${1:-}" == "-c" && ( "${2:-}" == "%d" || "${2:-}" == "%d %m" ) ]]; then
+  case "${3:-}" in
+    *xro_nonempty*|*xro_empty*)
+      if [[ "${2:-}" == "%d %m" ]]; then echo "999991 /mnt/xro"; else echo 999991; fi
+      exit 0
+      ;;
+    */.cache/linux-cleaner/quarantine*)
+      if [[ "${2:-}" == "%d %m" ]]; then echo "999992 /home"; else echo 999992; fi
+      exit 0
+      ;;
+  esac
+fi
+exec "$real_stat" "$@"
+XRO_STAT
+chmod +x "$TEST_ENV_DIR/bin/stat"
+cat > "$TEST_ENV_DIR/bin/df" <<'XRO_DF'
+#!/usr/bin/env bash
+real_df=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v df)
+for arg in "$@"; do
+  case "$arg" in
+    */.cache/linux-cleaner/quarantine*)
+      "$real_df" "$@" > /dev/null 2>&1 || exit 1
+      printf 'Avail\n1073741824\n'
+      exit 0
+      ;;
+  esac
+done
+exec "$real_df" "$@"
+XRO_DF
+chmod +x "$TEST_ENV_DIR/bin/df"
+xro_mv_log="$TEST_ENV_DIR/xro_mv_calls.log"
+: > "$xro_mv_log"
+cat > "$TEST_ENV_DIR/bin/mv" <<XRO_MV
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$xro_mv_log"
+exec /usr/bin/mv "\$@"
+XRO_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+
+xro_ok=true
+run_test_case "Cross-FS Read-Only Dir Refused" 1 "xro_nonempty.log" \
+  --config "$TEST_ENV_DIR/xro_nonempty.conf" --clean --trash --force || xro_ok=false
+xro_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+if [[ "$xro_ok" != true ]] \
+   || ! grep -qF "non-empty read-only directory in a cross-filesystem move" "$TEST_ENV_DIR/xro_nonempty.log" \
+   || ! grep -q '^Result: cleaned=0 skipped=0 failed=1 ' "$TEST_ENV_DIR/xro_nonempty.log" \
+   || ! grep -qx 'Failed targets: XFS ReadOnly' "$TEST_ENV_DIR/xro_nonempty.log" \
+   || grep -qF 'xro_nonempty' "$xro_mv_log" \
+   || ! grep -qx 'writable-untouched' "$xro_nonempty/writable.txt" \
+   || ! grep -qx 'ro-untouched' "$xro_nonempty/ro_sub/keep.txt" \
+   || [[ -n "$(find "$xro_qbase" -mindepth 2 -print -quit 2>/dev/null)" ]]; then
+  rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df" "$TEST_ENV_DIR/bin/mv"
+  chmod -R u+rwx "$xro_nonempty" "$xro_empty" "$xro_samefs" "$xro_ext" "$xro_qbase" 2>/dev/null || true
+  echo -e "${RED}FAIL: cross-fs quarantine did not refuse non-empty 0555 dir before mv or modified source.${NC}"
+  cat "$TEST_ENV_DIR/xro_nonempty.log" "$xro_mv_log" 2>/dev/null || true
+  exit 1
+fi
+
+# Empty 0555 subdir and symlink to external non-empty 0555 dir on cross-fs are allowed.
+xro_empty_ok=true
+run_test_case "Cross-FS Empty 0555 Dir Allowed" 0 "xro_empty.log" \
+  --config "$TEST_ENV_DIR/xro_empty.conf" --clean --trash --force || xro_empty_ok=false
+if [[ "$xro_empty_ok" != true ]] \
+   || [[ -e "$xro_empty" ]] \
+   || ! grep -q '^Result: cleaned=1 skipped=0 failed=0 ' "$TEST_ENV_DIR/xro_empty.log" \
+   || [[ "$(stat -c '%a' "$xro_ext")" != "555" ]]; then
+  rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df" "$TEST_ENV_DIR/bin/mv"
+  chmod -R u+rwx "$xro_nonempty" "$xro_empty" "$xro_samefs" "$xro_ext" "$xro_qbase" 2>/dev/null || true
+  echo -e "${RED}FAIL: cross-fs quarantine wrongly refused empty 0555 dir or followed symlink.${NC}"
+  cat "$TEST_ENV_DIR/xro_empty.log" 2>/dev/null || true
+  exit 1
+fi
+
+# Same-fs non-empty 0555 dir renames cleanly without refusal.
+rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df" "$TEST_ENV_DIR/bin/mv"
+xro_same_ok=true
+run_test_case "Same-FS Non-Empty 0555 Dir Allowed" 0 "xro_samefs.log" \
+  --config "$TEST_ENV_DIR/xro_samefs.conf" --clean --trash --force || xro_same_ok=false
+chmod -R u+rwx "$xro_nonempty" "$xro_samefs" "$xro_ext" "$xro_qbase" 2>/dev/null || true
+if [[ "$xro_same_ok" != true ]] \
+   || [[ -e "$xro_samefs" ]] \
+   || ! grep -q '^Result: cleaned=1 skipped=0 failed=0 ' "$TEST_ENV_DIR/xro_samefs.log"; then
+  echo -e "${RED}FAIL: same-fs quarantine wrongly refused non-empty 0555 dir.${NC}"
+  cat "$TEST_ENV_DIR/xro_samefs.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: cross-filesystem quarantine refuses non-empty unwritable dirs before mv while allowing empty 0555 dirs, symlinks, and same-fs moves.${NC}"
+
 echo -e "\n${BOLD}${GREEN}All refactored tests passed successfully!${NC}"
 exit 0
