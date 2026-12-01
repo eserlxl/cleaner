@@ -327,7 +327,7 @@ trim_to() {
 }
 
 # Parse a systemd EnvironmentFile value: trim outer whitespace and strip at most
-# one matching outer '...' or "..." pair while preserving embedded quotes.
+# one matching outer '...' or "..." pair while preserving all quoted bytes.
 unquote_env_value() {
   local _uenv_out="$1" _uenv_val
   trim_to _uenv_val "$2"
@@ -335,7 +335,6 @@ unquote_env_value() {
     if [[ ( "${_uenv_val:0:1}" == '"' && "${_uenv_val: -1}" == '"' ) \
        || ( "${_uenv_val:0:1}" == "'" && "${_uenv_val: -1}" == "'" ) ]]; then
       _uenv_val="${_uenv_val:1:${#_uenv_val}-2}"
-      trim_to _uenv_val "$_uenv_val"
     fi
   fi
   printf -v "$_uenv_out" '%s' "$_uenv_val"
@@ -8651,7 +8650,7 @@ run_check_config() {
 }
 
 # Collect startup-fatal and env-audit scheduler problems from an associative array
-# of LINUX_CLEANER_* variables (already trimmed/unquoted by read_systemd_env_file),
+# of LINUX_CLEANER_* variables (outer-trimmed/unquoted by read_systemd_env_file),
 # an optional array of unknown LINUX_CLEANER_* keys, and the probed timeout/flock
 # availability booleans into _out_problems.
 # Shared by daily_timer_plan and monitor.env in run_doctor.

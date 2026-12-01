@@ -15,6 +15,10 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ## [Unreleased]
 
+### Fixed
+
+- Timer previews, `--env-file` and `--doctor` now preserve whitespace inside quoted environment values, matching systemd. Padded quoted risk, numeric and boolean values are no longer silently accepted after trimming.
+
 ## [1.11.0] - 2026-11-30
 
 ### Changed

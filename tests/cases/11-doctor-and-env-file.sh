@@ -318,8 +318,9 @@ for mon_blank_pair in $'LINUX_CLEANER_ONLY_PATH=/tmp\nLINUX_CLEANER_TRASH_KEEP_D
     "$CLEANER_SH" --doctor --config "$TEST_ENV_DIR/test_cleaner.conf" \
     < /dev/null > "$TEST_ENV_DIR/doctor_monitor.log" 2>&1 || doc_mon_ec=$?
   if [[ "$doc_mon_ec" -ne 0 ]] \
-     || grep -q "WARN: monitor env:" "$TEST_ENV_DIR/doctor_monitor.log"; then
-    echo -e "${RED}FAIL: --doctor warned on quoted-whitespace monitor.env value (ec=$doc_mon_ec).${NC}"
+     || ! grep -qxF "WARN: monitor env: $doc_env_dir/monitor.env combines LINUX_CLEANER_ONLY_PATH with LINUX_CLEANER_TRASH_KEEP_DAYS" "$TEST_ENV_DIR/doctor_monitor.log" \
+     || ! grep -qE "invalid (keep-days|only-path)" "$TEST_ENV_DIR/doctor_monitor.log"; then
+    echo -e "${RED}FAIL: --doctor ignored literal quoted-whitespace monitor.env value (ec=$doc_mon_ec).${NC}"
     cat "$TEST_ENV_DIR/doctor_monitor.log" 2>/dev/null || true
     exit 1
   fi
@@ -1609,7 +1610,7 @@ envq_ec=0
 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
   --doctor --config "$TEST_ENV_DIR/test_cleaner.conf" < /dev/null > "$TEST_ENV_DIR/envq_doctor1.log" 2>&1 || envq_ec=$?
 if [[ $envq_ec -ne 0 ]] \
-   || ! grep -qF "INFO: daily timer plan: risk=danger deletion=permanent keep-days=none config=$envq_cfg_dir/c.conf ($envq_env_dir/env)" "$TEST_ENV_DIR/envq_doctor1.log" \
+   || ! grep -qF "WARN: daily timer plan: risk=danger deletion=permanent keep-days=none config= $envq_cfg_dir/c.conf  ($envq_env_dir/env); config not readable" "$TEST_ENV_DIR/envq_doctor1.log" \
    || ! grep -qxF "WARN: monitor env: $envq_env_dir/monitor.env combines LINUX_CLEANER_ONLY_PATH with LINUX_CLEANER_TRASH_KEEP_DAYS" "$TEST_ENV_DIR/envq_doctor1.log"; then
   echo -e "${RED}FAIL: --doctor corrupted embedded quotes in double-quoted env or monitor.env (ec=$envq_ec).${NC}"
   cat "$TEST_ENV_DIR/envq_doctor1.log" 2>/dev/null || true
@@ -1768,6 +1769,9 @@ try:
         '  LINUX_CLEANER_RISK = "  medium  " \n',
         encoding="utf-8",
     )
+    r4 = run_ef(["--env-file", "quoted.env", "--dry-run", "--json"], cwd=tmp)
+    assert r4.returncode == 1 and "  medium  " in r4.stdout + r4.stderr, r4
+    quoted_env.write_text(quoted_env.read_text().replace('"  medium  "', '"medium"'))
     r4 = run_ef(["--env-file", "quoted.env", "--dry-run", "--json"], cwd=tmp)
     assert r4.returncode == 0, (r4.returncode, r4.stdout, r4.stderr)
     assert "Warning:" not in r4.stderr, r4.stderr
@@ -2312,3 +2316,78 @@ then
 fi
 echo -e "${GREEN}PASS: config validation, target listing, protection, and filtering trim in-process cleanly and quickly.${NC}"
 
+regression_env_quoted_whitespace() {
+  setup_mock_env
+  printf 'LINUX_CLEANER_RISK=  safe  \n' > "$TEST_ENV_DIR/whitespace.env"
+  run_test_case "EnvironmentFile Quoted Whitespace" 0 "env_whitespace.log" \
+    --config "$TEST_ENV_DIR/test_cleaner.conf" --env-file "$TEST_ENV_DIR/whitespace.env" --dry-run || return 1
+  python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'ENV_WHITESPACE_PY'
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
+cleaner, fixture = sys.argv[1], pathlib.Path(sys.argv[2])
+home = fixture / "quoted-home"
+home.mkdir()
+cache = home / "cache"
+cache.mkdir()
+(cache / "keep").write_text("fixture data")
+config = home / "quoted'config.conf \t"
+config.write_text(f"safe|Quoted cache|{cache}|fixture|0||\n")
+timer = home / ".config/linux-cleaner/env"
+timer.parent.mkdir(parents=True)
+systemctl = fixture / "bin/systemctl"
+systemctl.write_text('#!/bin/sh\ncase "$3" in linux-cleaner-clean.timer) echo enabled;; *) echo disabled;; esac\n')
+systemctl.chmod(0o755)
+env = {k: v for k, v in os.environ.items() if not k.startswith(("LINUX_CLEANER_", "XDG_", "JOURNAL_STREAM"))}
+env.update(HOME=str(home), XDG_STATE_HOME=str(home / "state"), PATH=f"{fixture}/bin:/usr/bin:/bin", NO_COLOR="1")
+
+def run(*args):
+    return subprocess.run(["bash", cleaner, *args], env=env, stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=30)
+
+def doctor():
+    result = run("--config", str(config), "--doctor")
+    assert result.returncode == 0, result
+    return next(line for line in result.stdout.splitlines() if ": daily timer plan:" in line)
+
+# Paired quotes preserve trailing spaces/tabs and embedded quotes in a real filename.
+for quote in ('"', "'"):
+    path = config if quote == '"' else home / 'double"config.conf \t'
+    path.write_text(config.read_text())
+    timer.write_text(f"LINUX_CLEANER_CONFIG= {quote}{path}{quote} \t\nLINUX_CLEANER_RISK= safe \t\n")
+    result = run("--env-file", str(timer), "--dry-run", "--json")
+    assert result.returncode == 0, result
+    assert json.loads(result.stdout)["config"] == str(path), result
+    assert f" config={path} " in doctor() and "config not readable" not in doctor()
+
+# Padded risk and integer values are literal invalid values, not normalized input.
+for key, value, label in (("RISK", " \tmedium\t ", "invalid risk"),
+                          ("TRASH_KEEP_DAYS", " \t7\t ", "invalid keep-days")):
+    for quote in ('"', "'"):
+        timer.write_text(f"LINUX_CLEANER_{key}={quote}{value}{quote}\n")
+        result = run("--config", str(config), "--env-file", str(timer), "--dry-run")
+        assert result.returncode == 1, result
+        assert label in doctor(), doctor()
+        if key == "RISK":
+            note = run("--config", str(config), "--dry-run")
+            assert f"Daily timer: enabled risk={value} env=" in note.stdout, note
+
+# A padded quoted TRASH value must not turn permanent cleanup into quarantine.
+for value, enabled in (("1", True), (" 1 ", False), ("true", True), ("\ttrue\t", False), ("   ", False)):
+    for quote in ('"', "'"):
+        timer.write_text(f"LINUX_CLEANER_TRASH={quote}{value}{quote}\n")
+        result = run("--config", str(config), "--env-file", str(timer), "--dry-run")
+        assert result.returncode == 0, result
+        assert ("Trash mode: ON (Quarantine)" in result.stdout) == enabled, result
+        assert ("invalid boolean value" in result.stderr) != enabled, result
+        plan = doctor()
+        assert ("deletion=quarantine" in plan) == enabled, plan
+        assert ("invalid boolean LINUX_CLEANER_TRASH" in plan) != enabled, plan
+assert (cache / "keep").read_text() == "fixture data"
+print("PASS: quoted whitespace survives env-file loading, timer notes and doctor validation.")
+ENV_WHITESPACE_PY
+}
+regression_env_quoted_whitespace

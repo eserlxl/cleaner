@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-No unreleased rows yet.
+| ID | Feature | Test case |
+|----|---------|-----------|
+| U-203 | `--env-file`, timer notes and `--doctor` preserve whitespace inside paired quotes for paths, risk, numeric and boolean values; only unquoted outer whitespace is trimmed | EnvironmentFile Quoted Whitespace |
 
 ## 1.10.0 shipped feature inventory
 
@@ -11,7 +13,7 @@ Rows below moved here after the 1.10.0 release; add new unreleased rows only whi
 | ID | Feature | Test case |
 |----|---------|-----------|
 | U-138 | `--restore` leaves `quarantine.meta` untouched (preserving file mode, inode, and contents) when zero records were restored because every selected record failed validation, conflicted, or could not be moved | Restore Exact literal relative stored path refused |
-| U-139 | `--doctor` trims quoted whitespace on `LINUX_CLEANER_ONLY_PATH` and `LINUX_CLEANER_TRASH_KEEP_DAYS` in `~/.config/linux-cleaner/monitor.env` before checking for conflicts and warns `WARN: monitor env: <path> (not readable)` when `monitor.env` is a non-regular path such as a directory | Doctor Monitor Env Warnings |
+| U-139 | `--doctor` preserves quoted whitespace on `LINUX_CLEANER_ONLY_PATH` and `LINUX_CLEANER_TRASH_KEEP_DAYS` in `~/.config/linux-cleaner/monitor.env` when checking for conflicts and warns `WARN: monitor env: <path> (not readable)` when `monitor.env` is a non-regular path such as a directory | Doctor Monitor Env Warnings |
 | U-140 | Permanent cleanup of aged or excluded directory targets treats follow-up empty-directory pruning as best-effort (removing writable empty subdirectories and crediting reclaimed bytes even when an empty directory sits inside a `0555` preserved subdirectory), while still failing with exit `1` when an unsearchable (`0000`) subdirectory blocks file traversal | Permanent Aged Empty Dir Under Read-Only Subdir / Permanent Aged Empty Dir Report JSON / Permanent Aged Unsearchable Subdir Fails |
 | U-141 | Nonexistent outside-`$HOME` targets under searchable read-only (`0555`) parent directories stay `missing` without `sudo` in `--dry-run --json --exit-code` and `--clean --force`, while existing full targets under `0555` parents and targets behind unsearchable (`0000`) parent directories still require `sudo` | Absent Outside Searchable RO Dry Run JSON Exit Code / Absent Outside Searchable RO Clean Force / Unsearchable Ancestor Dry Run JSON Exit Code / Unsearchable Ancestor Clean Skip Without Privileges |
 | U-142 | Named `--purge-sessions` and `--restore` (real and `--dry-run`) refuse symlinked session entries without touching external targets, `--restore latest` reports `Error: Failed to enumerate quarantine sessions.` on an unreadable quarantine base, and `LINUX_CLEANER_METRICS_FILE` warns and omits `linux_cleaner_quarantine_bytes` when `~/.cache/linux-cleaner/quarantine` is symlinked to a directory | Purge Named Symlink Session Refused / Purge Dry Run Named Symlink Session Refused / Restore Named Symlink Session Refused / Restore Dry Run Named Symlink Session Refused / Restore Latest Enumeration Failure / Cleanup Metrics Symlinked Quarantine Base |
@@ -21,7 +23,7 @@ Rows below moved here after the 1.10.0 release; add new unreleased rows only whi
 | U-146 | `-i/--interactive` and `-f/--force` mutually clear each other so the last flag wins (`-f -i` and `LINUX_CLEANER_FORCE=1 -i` prompt per target, `-i -f` runs forced without prompting), while `--force --clean` stays forced | -i/--interactive and -f/--force Mutually Clear Each Other / Force Then Clean Stays Forced |
 | U-147 | Outside-`$HOME` aged/excluded single files under `0555` parents and aged/excluded `0555` directories require `sudo` (skipping cleanly as `requires root` without privileges and preserving files), while user-writable `0755` directories under `0555` parents still clean file-by-file without `sudo` | Outside HOME Filtered Sudo Requirements Without Privileges |
 | U-148 | Lock contention, invalid `--only-path` / missing-config pre-lock failures, and failed `--purge-sessions --force` / `--restore` runs leave `LINUX_CLEANER_METRICS_FILE` untouched while post-lock cleanup failures still record `linux_cleaner_last_run_success 0` | Prometheus Metrics Pre-Lock And Non-Cleanup Preservation |
-| U-149 | Systemd `EnvironmentFile` parsing in `print_timer_note` and `--doctor` strips at most one matching outer quote pair while preserving embedded quotes (`'`, `"`) and trimming quoted whitespace (`"   "`, `'   '`) | Systemd EnvironmentFile Outer Quote Preservation / Timer Note Embedded Quote Preserved |
+| U-149 | Systemd `EnvironmentFile` parsing in `print_timer_note` and `--doctor` strips at most one matching outer quote pair while preserving embedded quotes (`'`, `"`) and preserving quoted whitespace (`"   "`, `'   '`) | Systemd EnvironmentFile Outer Quote Preservation / Timer Note Embedded Quote Preserved |
 | U-150 | `--doctor` preserves trailing newlines in `XDG_STATE_HOME` when reading `last-report.txt`, reporting the recorded cleanup summary instead of `none recorded` | Doctor Trailing-Newline XDG_STATE_HOME Preservation |
 | U-151 | `parse_size_bytes` accepts zero-padded sizes longer than 18 characters (`0000000000000000001G`, `000000000000000000000`, `max-size:0000000000000000001K`) while rejecting real 64-bit overflows (`99999999999T`) | Parse Size Bytes Zero-Padded Inputs |
 | U-152 | Shared `/**` config rows under one prefix reuse a single cached `find` directory traversal while preserving `filter:cxx_build`, ancestor deduplication, component matching, depth bounds, and symlink refusal | Shared Globstar Prefix List Targets |
