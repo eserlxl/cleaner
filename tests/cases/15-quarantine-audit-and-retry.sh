@@ -1738,10 +1738,11 @@ try:
         "LINUX_CLEANER_QUIET=2\n"
         "LINUX_CLEANER_DEBUG=y\n"
         "LINUX_CLEANER_NO_SUDO=\"False\"\n"
+        "LINUX_CLEANER_YES_DANGER=\"   \"\n"
         "LINUX_CLEANER_ALLOW_OUTSIDE_HOME='yes '\n"
         "LINUX_CLEANER_NOTIFY=\"1\n"
     )
-    # Note: 'yes ' trims inside quotes to 'yes' (valid), while "1 (unmatched quote) is invalid.
+    # Quoted spaces and the unmatched quote in NOTIFY are literal.
     env_path.write_text(bad_content, encoding="utf-8")
     mon_path.write_text(bad_content, encoding="utf-8")
 
@@ -1755,6 +1756,8 @@ try:
         "invalid boolean LINUX_CLEANER_NO_SUDO",
         "invalid boolean LINUX_CLEANER_TRASH",
         "invalid boolean LINUX_CLEANER_FORCE",
+        "invalid boolean LINUX_CLEANER_YES_DANGER",
+        "invalid boolean LINUX_CLEANER_ALLOW_OUTSIDE_HOME",
     ]
 
     r_txt = run_doc([])
@@ -1768,7 +1771,6 @@ try:
     for prob in expected_probs:
         assert prob in plan_warns[0], (prob, plan_warns[0])
         assert prob in mon_warns[0], (prob, mon_warns[0])
-    assert "LINUX_CLEANER_ALLOW_OUTSIDE_HOME" not in r_txt.stdout, r_txt.stdout
     assert "OTHER_VAR" not in r_txt.stdout and "MY_LINUX_CLEANER_FOO" not in r_txt.stdout, r_txt.stdout
     assert "COMMENTED_TYPO" not in r_txt.stdout and "SEMICOLON_TYPO" not in r_txt.stdout, r_txt.stdout
 
@@ -1786,7 +1788,7 @@ try:
         assert any(w.startswith("daily timer plan:") and prob in w for w in dj["warnings"]), (prob, dj["warnings"])
         assert any(w.startswith("monitor env:") and prob in w for w in dj["warnings"]), (prob, dj["warnings"])
 
-    # 2b. All canonical boolean values (empty, quoted/padded, 0/false/FALSE/no/NO/1/true/TRUE/yes/YES),
+    # 2b. All canonical boolean values (including empty values and padding outside quotes),
     # last-wins override, non-LINUX_CLEANER_* keys, and nonexistent metrics paths pass --strict cleanly.
     valid_content = (
         "NO_COLOR=1\n"
@@ -1801,9 +1803,9 @@ try:
         "LINUX_CLEANER_JSON=TRUE\n"
         "LINUX_CLEANER_RETRY_FAILED=no\n"
         "LINUX_CLEANER_TRASH=on\n"
-        "LINUX_CLEANER_TRASH = \"  YES  \"\n"
+        "LINUX_CLEANER_TRASH =  \"YES\"  \n"
         "LINUX_CLEANER_FORCE=''\n"
-        "LINUX_CLEANER_YES_DANGER=\"   \"\n"
+        "LINUX_CLEANER_YES_DANGER=\"\"   \n"
         "LINUX_CLEANER_ALLOW_OUTSIDE_HOME=\n"
         "LINUX_CLEANER_EXCLUDE=*.log,*.tmp\n"
         f"LINUX_CLEANER_METRICS_FILE={tmp}/nonexistent_metrics_dir/cleanup.prom\n"

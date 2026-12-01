@@ -1318,11 +1318,11 @@ with tempfile.TemporaryDirectory() as td:
     assert d_abs["monitor_env"]["status"] == "absent", d_abs
     assert d_abs["monitor_env"]["problems"] == [], d_abs
 
-    # 2. Valid + whitespace-trimmed monitor.env -> ok, problems == [], --strict exits 0.
+    # 2. Unquoted whitespace leaves keep-days empty in a valid monitor.env.
     mon_path.write_text(
         'LINUX_CLEANER_RISK=medium\n'
         'LINUX_CLEANER_CONFIG=rel-ok.conf\n'
-        'LINUX_CLEANER_TRASH_KEEP_DAYS="   "\n'
+        'LINUX_CLEANER_TRASH_KEEP_DAYS=   \n'
         'LINUX_CLEANER_TRASH_MAX_SIZE=1G\n'
         'LINUX_CLEANER_MIN_RECLAIM=500M\n'
         'LINUX_CLEANER_MAX_RECLAIM=20G\n'
@@ -1342,6 +1342,14 @@ with tempfile.TemporaryDirectory() as td:
     d_ok = json.loads(r_ok.stdout)
     assert d_ok["monitor_env"]["status"] == "ok", d_ok
     assert d_ok["monitor_env"]["problems"] == [], d_ok
+
+    # Quoted spaces are a nonempty, invalid day count.
+    mon_path.write_text('LINUX_CLEANER_TRASH_KEEP_DAYS="   "\n', encoding="utf-8")
+    r_spaces = run_doc("--json", "--strict")
+    assert r_spaces.returncode == 1, r_spaces
+    d_spaces = json.loads(r_spaces.stdout)
+    assert d_spaces["monitor_env"]["status"] == "warn", d_spaces
+    assert d_spaces["monitor_env"]["problems"] == ["invalid keep-days"], d_spaces
 
     # 3. Non-conflict startup-fatal settings -> status=warn, problems exact, --strict fails.
     mon_path.write_text(
