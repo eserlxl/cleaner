@@ -3245,6 +3245,14 @@ and wildcard matches) are skipped as
 in text and JSON previews and cleanup, even with
 .BR \-\-force .
 This preserves quarantine sessions, operations.log, and the live cleaner.lock.
+.PP
+Before recursive deletion, quarantine or Desktop Trash expiry, the cleaner
+checks the kernel mount table. It skips the entire target if it contains
+a mount point, including a bind mount on the same filesystem. A mount point
+at the target itself also prevents moving or removing it as a whole.
+If the mount check fails, the cleaner reports the target and leaves it in place.
+Purge and retention keep affected sessions and report failure.
+.PP
 With Git available, targets containing git-tracked files are skipped even with \-\-force, unless the cleaner runs as root or the target is unreadable without sudo.
 As root, or without Git, a target that is itself a repository (a .git directory with HEAD, a gitdir: file or a .git symlink, or a bare repository) is skipped as git-tracked check failed; a build directory inside a repository is cleaned as before.
 A .git directory or file and any path inside one are always skipped as git repository metadata, also as root or without Git.

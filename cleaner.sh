@@ -4528,13 +4528,51 @@ list_quarantine_sessions() {
   done
 }
 
-# Make user-owned directories under $1 readable, searchable, and writable
-# without following symlinks so unprivileged rm -rf can remove copies of
-# trees containing read-only (e.g. 0555) directories.
-_unlock_user_dirs() {
-  local dir="$1"
-  [[ -n "$dir" && ! -L "$dir" && -d "$dir" ]] || return 0
-  find -P "$dir" -type d -user "$(id -u)" ! -perm -u+rwx \
+# Check the physical target against mountinfo before a recursive operation.
+# Device numbers alone miss bind mounts. A contents-only operation may start at
+# a mount point, but removing or moving the root must refuse that mount as well.
+# Print the refusal reason for the caller's diagnostic or JSON preview.
+check_tree_mounts() {
+  local use_sudo="$1" target="$2" scope="${3:-tree}" physical="" mounts="" mount point
+  # Field 5 uses octal escapes, so one line always represents one mount point.
+  # shellcheck disable=SC2016
+  if ! physical=$(with_sudo "$use_sudo" realpath -m -- "$target" && printf '.') \
+     || [[ "$physical" != /?*$'\n.' ]] \
+     || ! mounts=$(with_sudo "$use_sudo" awk 'NF < 10 || $5 !~ /^\// {exit 1} {print $5}' /proc/self/mountinfo) \
+     || [[ -z "$mounts" ]]; then
+    printf "cannot verify mount points for '%s'\n" "$target"
+    return 1
+  fi
+  physical=${physical%$'\n.'}
+  while IFS= read -r mount; do
+    printf -v point '%b' "$mount"
+    if [[ "$point" == "$physical" && "$scope" == contents ]] && path_is_real_dir "$use_sudo" "$target"; then
+      continue
+    fi
+    if [[ "$point" == "$physical" || "$point" == "$physical"/* ]]; then
+      printf "mount point '%s' at or below '%s'\n" "$mount" "$target"
+      return 1
+    fi
+  done <<< "$mounts"
+  return 0
+}
+
+check_cleanup_mounts() {
+  local use_sudo="$1" target="$2" action="$3" age="$4" scope=tree
+  [[ "$action" != action:* || "$action" == action:trash_expire ]] || return 0
+  if has_positive_age "$age" || [[ "$TARGET_EXCLUDE_ACTIVE" == true ]]; then
+    scope=contents
+  fi
+  check_tree_mounts "$use_sudo" "$target" "$scope"
+}
+
+# Check before unlocking anything, including during failed-copy cleanup.
+# Unprivileged rm needs user-owned directories to be readable and writable.
+prepare_tree_removal() {
+  local use_sudo="$1" dir="$2"
+  check_tree_mounts "$use_sudo" "$dir" >&2 || return 1
+  [[ "$use_sudo" != true && ! -L "$dir" && -d "$dir" ]] || return 0
+  find -P "$dir" -xdev -type d -user "$(id -u)" ! -perm -u+rwx \
     -exec chmod u+rwx -- {} \; 2>/dev/null || true
 }
 
@@ -4545,7 +4583,7 @@ _purge_quarantine_session_dir() {
   local session_dir="$1"
   [[ ! -L "$session_dir" && -d "$session_dir" ]] || return 1
 
-  _unlock_user_dirs "$session_dir"
+  prepare_tree_removal false "$session_dir" || return 1
 
   local entry="" stream_rc="" payload_failed=false
   local -a payload_entries=()
@@ -4559,14 +4597,14 @@ _purge_quarantine_session_dir() {
   [[ "$stream_rc" == 0 ]] || return 1
 
   for entry in "${payload_entries[@]}"; do
-    if ! rm -rf -- "$entry"; then
+    if ! rm -rf --one-file-system -- "$entry"; then
       payload_failed=true
     fi
   done
   [[ "$payload_failed" == true ]] && return 1
 
   if [[ -e "$session_dir/quarantine.meta" || -L "$session_dir/quarantine.meta" ]]; then
-    rm -rf -- "$session_dir/quarantine.meta" || return 1
+    rm -rf --one-file-system -- "$session_dir/quarantine.meta" || return 1
   fi
   rmdir -- "$session_dir"
 }
@@ -4693,6 +4731,8 @@ purge_quarantine_sessions() {
       return 1
     fi
     for s in "${all_sessions[@]}"; do
+      # Mounted data must not push other sessions over the purge budget.
+      check_tree_mounts false "$s" >&2 || return 1
       sess_bytes=$(quarantine_size_bytes "$s") || return 1
       running_bytes=$((running_bytes + sess_bytes))
       if (( running_bytes > max_size_bytes )); then
@@ -4751,11 +4791,20 @@ purge_quarantine_sessions() {
   # A hold only ever shrinks the purge set, even under --force: bulk selectors and
   # inline retention skip held sessions (they still count toward max-size and
   # keep-latest), and a held latest or named session is refused, never replaced.
-  local d
+  local d mount_reason purge_status=0
   local -a unheld=() held_skipped=()
   for d in "${targets[@]}"; do
     if ! session_is_held "$d"; then
-      unheld+=("$d")
+      if mount_reason=$(check_tree_mounts false "$d"); then
+        unheld+=("$d")
+      else
+        printf 'Error: Refusing to purge: %s.\n' "$mount_reason" >&2
+        purge_status=1
+        if [[ "$DRY_RUN_EXPLICIT" != true ]]; then
+          OPERATION_FAILED=true
+          log_operation_event --mode purge --session "${d##*/}" --outcome failed
+        fi
+      fi
       continue
     fi
     case "$target" in
@@ -4774,16 +4823,16 @@ purge_quarantine_sessions() {
   if [[ ${#unheld[@]} -eq 0 ]]; then
     if [[ "$json_preview" == true ]]; then
       _emit_purge_preview_json "$target" 0 "${held_skipped[@]}" || return 1
-    else
+    elif [[ "$purge_status" == 0 ]]; then
       echo "${YELLOW}No quarantine sessions to purge; every selected session is held.${NC}"
     fi
-    return 0
+    return "$purge_status"
   fi
   targets=("${unheld[@]}")
 
   if [[ "$json_preview" == true ]]; then
     _emit_purge_preview_json "$target" "${#targets[@]}" "${targets[@]}" "${held_skipped[@]}" || return 1
-    return 0
+    return "$purge_status"
   fi
 
   # Show what will be freed -- and exactly which targets are about to be destroyed
@@ -4805,7 +4854,7 @@ purge_quarantine_sessions() {
     print_session_contents "$d" "$problems" || return 1
   done
 
-  [[ "$DRY_RUN_EXPLICIT" != true ]] || return 0
+  [[ "$DRY_RUN_EXPLICIT" != true ]] || return "$purge_status"
 
   # Confirm unless forced -- purge is irreversible.
   if [[ "$FORCE" != true ]]; then
@@ -4814,11 +4863,11 @@ purge_quarantine_sessions() {
     read -r reply || true
     if [[ ! "$reply" =~ ^[yY](es)?$ ]]; then
       echo "${YELLOW}Aborted. No sessions were purged.${NC}"
-      return 0
+      return "$purge_status"
     fi
   fi
 
-  local purged=0 purge_status=0 purge_bytes=""
+  local purged=0 purge_bytes=""
   for d in "${targets[@]}"; do
     purge_bytes=""
     if [[ "${LOG_ENABLED:-false}" == true ]]; then
@@ -5335,6 +5384,7 @@ quarantine_move_full() {
   local src="$1" dest="$2" rel="$3" use_sudo="$4" owner_info="$5"
   local moved=false ok=true session_dir="" dest_leaf="" mv_rc=0
 
+  check_tree_mounts "$use_sudo" "$src" >&2 || return 1
   if [[ "$use_sudo" = true ]]; then
     if ! privileged_target_path_unchanged "$src"; then
       echo "  ${RED}Error: Target path '$src' changed since analysis; refusing to move to quarantine.${NC}" >&2
@@ -5356,7 +5406,9 @@ quarantine_move_full() {
   if [[ "$mv_rc" -eq 0 ]]; then
     moved=true
     if [[ "$use_sudo" = true ]]; then
-      if restore_ancestor_conflict true "$dest" || with_sudo true test -L "$dest"; then
+      if ! check_tree_mounts true "$QUARANTINE_DIR" >&2; then
+        ok=false
+      elif restore_ancestor_conflict true "$dest" || with_sudo true test -L "$dest"; then
         echo "  ${RED}Error: Quarantine destination '$dest' or an ancestor became a symlink; refusing to chown.${NC}" >&2
         ok=false
       else
@@ -5384,13 +5436,10 @@ quarantine_move_full() {
          && { [[ "$use_sudo" != true ]] || ! restore_ancestor_conflict true "$dest"; }; then
         if ! partial_copy_still_in_source "$use_sudo" "$dest" "$src"; then
           echo "${YELLOW}Warning: kept partial quarantine copy '$dest': it holds files no longer present in '$src'.${NC}" >&2
-        elif [[ "$use_sudo" == true ]] && ! _restore_cleanup_path_safe true "$dest"; then
-          echo "${YELLOW}Warning: skipping cleanup of partial quarantine copy '$dest': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
-        else
-          if [[ "$use_sudo" != true ]]; then
-            _unlock_user_dirs "$dest"
-          fi
-          if ! with_sudo "$use_sudo" rm -rf -- "$dest"; then
+        elif prepare_tree_removal "$use_sudo" "$dest"; then
+          if [[ "$use_sudo" == true ]] && ! _restore_cleanup_path_safe true "$dest"; then
+            echo "${YELLOW}Warning: skipping cleanup of partial quarantine copy '$dest': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
+          elif ! with_sudo "$use_sudo" rm -rf --one-file-system -- "$dest"; then
             echo "${YELLOW}Warning: could not remove partial quarantine copy '$dest'.${NC}" >&2
           fi
         fi
@@ -5449,6 +5498,11 @@ delete_path_full() {
   [[ "$use_sudo" = true ]] && via=" with sudo"
 
   status_echo "  Cleaning ${YELLOW}${label}${NC} at '${target}'${via}..."
+  if ! prepare_tree_removal "$use_sudo" "$target"; then
+    OPERATION_FAILED=true
+    target_failed=true
+    return 0
+  fi
   if [[ "$use_sudo" = true ]]; then
     local path_rc=0
     privileged_target_path_unchanged "$target" || path_rc=$?
@@ -5462,16 +5516,10 @@ delete_path_full() {
       target_failed=true
       return 0
     fi
-    if with_sudo true rm -rf -- "$target"; then
-      total_deleted_bytes=$((total_deleted_bytes + bytes))
-      return 0
-    fi
-  else
-    _unlock_user_dirs "$target"
-    if with_sudo false rm -rf "$target"; then
-      total_deleted_bytes=$((total_deleted_bytes + bytes))
-      return 0
-    fi
+  fi
+  if with_sudo "$use_sudo" rm -rf --one-file-system -- "$target"; then
+    total_deleted_bytes=$((total_deleted_bytes + bytes))
+    return 0
   fi
   printf "  %sError: Failed to delete '%s'%s%s\n" "$RED" "$target" "$via" "$NC" >&2
   OPERATION_FAILED=true
@@ -5503,6 +5551,7 @@ retire_aged_staging() {
   [[ -L "$src" ]] && return 1
   if [[ -e "$src" ]]; then
     [[ -d "$src" ]] || return 1
+    check_tree_mounts false "$src" >&2 || return 1
     find "$src" -depth -type d -empty -delete 2>/dev/null || return 1
   fi
   [[ ! -e "$src" && ! -L "$src" ]]
@@ -5661,7 +5710,9 @@ _rollback_aged_backups() {
     else
       # Remove any empty directories created at or beneath $dir_target (using find so
       # >PATH_MAX trees created by mkdir are pruned cleanly via *at syscalls).
-      with_sudo "$use_sudo" find "$dir_target" -depth -type d -empty -delete 2>/dev/null || true
+      if check_tree_mounts "$use_sudo" "$dir_target" >&2; then
+        with_sudo "$use_sudo" find "$dir_target" -depth -type d -empty -delete 2>/dev/null || true
+      fi
       if [[ "$use_sudo" == true ]] \
          && { ! _restore_cleanup_path_safe true "$dir_target" || with_sudo true test -L "$dir_backup"; }; then
         echo "${YELLOW}Warning: skipping rollback of '$dir_backup' to '$dir_target': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
@@ -6109,13 +6160,10 @@ restore_quarantine() {
               echo "${YELLOW}Warning: skipping cleanup of partial restore copy '$clean_full_orig': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
             elif ! partial_copy_still_in_source "$use_sudo" "$clean_full_orig" "$src_path"; then
               echo "${YELLOW}Warning: kept partial restore copy '$clean_full_orig': it holds files no longer present in '$src_path'.${NC}" >&2
-            elif [[ "$use_sudo" == true ]] && ! _restore_cleanup_path_safe true "$clean_full_orig"; then
-              echo "${YELLOW}Warning: skipping cleanup of partial restore copy '$clean_full_orig': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
-            else
-              if [[ "$use_sudo" != true ]]; then
-                _unlock_user_dirs "$clean_full_orig"
-              fi
-              if ! with_sudo "$use_sudo" rm -rf -- "$clean_full_orig"; then
+            elif prepare_tree_removal "$use_sudo" "$clean_full_orig"; then
+              if [[ "$use_sudo" == true ]] && ! _restore_cleanup_path_safe true "$clean_full_orig"; then
+                echo "${YELLOW}Warning: skipping cleanup of partial restore copy '$clean_full_orig': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
+              elif ! with_sudo "$use_sudo" rm -rf --one-file-system -- "$clean_full_orig"; then
                 echo "${YELLOW}Warning: could not remove partial restore copy '$clean_full_orig'.${NC}" >&2
               fi
             fi
@@ -6474,7 +6522,9 @@ restore_quarantine() {
                || with_sudo "$use_sudo" test -L "$aged_root_backup"; then
               echo "${YELLOW}Warning: skipping rollback of '$aged_root_backup' to '$clean_aged_orig': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
             else
-              with_sudo "$use_sudo" find "$clean_aged_orig" -mindepth 1 -depth -type d -empty -delete 2>/dev/null || true
+              if check_tree_mounts "$use_sudo" "$clean_aged_orig" >&2; then
+                with_sudo "$use_sudo" find "$clean_aged_orig" -mindepth 1 -depth -type d -empty -delete 2>/dev/null || true
+              fi
               if [[ "$use_sudo" == true ]] \
                  && { ! _restore_cleanup_path_safe true "$clean_aged_orig" || with_sudo true test -L "$aged_root_backup"; }; then
                 echo "${YELLOW}Warning: skipping rollback of '$aged_root_backup' to '$clean_aged_orig': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
@@ -6657,7 +6707,8 @@ restore_quarantine() {
       echo "${RED}Error: Unrecorded quarantine payload remains at '$remaining_path'. The session and metadata have been kept for manual recovery.${NC}" >&2
       exit 1
     fi
-    rm -rf "$restore_dir"
+    check_tree_mounts false "$restore_dir" >&2 || exit 1
+    rm -rf --one-file-system -- "$restore_dir"
     rmdir "$quarantine_base" 2>/dev/null || true
     echo "${BOLD}${GREEN}Restoration complete!${NC}"
     return 0
@@ -8492,6 +8543,7 @@ trash_expire_run() {
   done
   local measured_bytes=0
   _trash_measure_paths_to measured_bytes "${_ter_du_paths[@]}"
+  check_tree_mounts false "$trash_dir" contents >&2 || return 1
   for i in "${!_ter_infos[@]}"; do
     info_file="${_ter_infos[$i]}"
     payload="${_ter_payloads[$i]}"
@@ -8508,8 +8560,7 @@ trash_expire_run() {
         continue
       fi
     elif [[ -e "$payload" ]]; then
-      _unlock_user_dirs "$payload"
-      if ! rm -rf -- "$payload"; then
+      if ! prepare_tree_removal false "$payload" || ! rm -rf --one-file-system -- "$payload"; then
         had_error=true
         continue
       fi
@@ -9944,6 +9995,10 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
         fi
         if [[ "$root_unavailable" == true || "$safety_status" -eq 1 ]]; then
           :
+        elif [[ -e "$path" || "$use_sudo" == true ]] \
+             && ! target_reason=$(check_cleanup_mounts "$use_sudo" "$path" "$custom_clean_cmd" "$effective_age"); then
+          target_status=skipped
+          status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: $target_reason."
         elif [[ "$git_tracked_status" -eq 2 ]]; then
           target_status=skipped
           target_reason="git repository metadata"
@@ -10486,6 +10541,13 @@ for i in "${!parsed_names[@]}"; do
   custom_clean_cmd="${parsed_cmds[$i]:-}"
   set_target_exclusions "$custom_clean_cmd"
 
+  # A mount may have appeared while the user confirmed or another target ran.
+  if ! mount_reason=$(check_cleanup_mounts "$use_sudo" "$path" "$custom_clean_cmd" "$age"); then
+    status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: $mount_reason."
+    result_skipped=$((result_skipped + 1))
+    continue
+  fi
+
   # A single file or an idle build tree can be rewritten after analysis, while
   # the user confirms or earlier targets are cleaned. Whole-target rm and
   # quarantine do not reapply -mtime. Leave it in place and count the skip.
@@ -10707,7 +10769,9 @@ for i in "${!parsed_names[@]}"; do
     success=true
     # Failures below are recorded per target; under set -e a bare failing
     # command would otherwise end the whole run and skip every later target.
-    if [[ "$use_sudo" = true ]]; then
+    if ! check_tree_mounts "$use_sudo" "$QUARANTINE_DIR" >&2; then
+      success=false
+    elif [[ "$use_sudo" = true ]]; then
       if ! quarantine_dir_safe true "$QUARANTINE_DIR"; then
         echo "  ${RED}Error: Quarantine session directory '$QUARANTINE_DIR' is not a safe real directory; leaving '$name' in place.${NC}" >&2
         success=false
@@ -10814,21 +10878,27 @@ for i in "${!parsed_names[@]}"; do
                   fi
                 fi
               fi
-            done < <(print0_with_status with_sudo "$use_sudo" find "$path" -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" \( -type f -o -type l \) "${find_mtime_args[@]}" -print0)
+            done < <(print0_with_status with_sudo "$use_sudo" find "$path" -xdev -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" \( -type f -o -type l \) "${find_mtime_args[@]}" -print0)
             [[ "$stream_rc" == 0 ]] || success=false
-            if [[ "$use_sudo" != true ]] || quarantine_dir_safe true "$q_target"; then
-              with_sudo "$use_sudo" find "$q_target" -depth -type d -empty -delete 2>/dev/null || true
-            fi
-            if [[ "$aged_moved" = true && "$use_sudo" = true ]]; then
-              if quarantine_dir_safe true "$q_target"; then
-                with_sudo true chown -hR -- "$(id -u):$(id -g)" "$q_target" || success=false
-              else
-                echo "  ${RED}Error: Quarantine staging directory '$q_target' or an ancestor became a symlink; refusing to chown.${NC}" >&2
-                success=false
+            if check_tree_mounts "$use_sudo" "$QUARANTINE_DIR" >&2; then
+              if [[ "$use_sudo" != true ]] || quarantine_dir_safe true "$q_target"; then
+                with_sudo "$use_sudo" find "$q_target" -xdev -depth -type d -empty -delete 2>/dev/null || true
               fi
+              if [[ "$aged_moved" = true && "$use_sudo" = true ]]; then
+                if quarantine_dir_safe true "$q_target"; then
+                  with_sudo true chown -hR -- "$(id -u):$(id -g)" "$q_target" || success=false
+                else
+                  echo "  ${RED}Error: Quarantine staging directory '$q_target' or an ancestor became a symlink; refusing to chown.${NC}" >&2
+                  success=false
+                fi
+              fi
+            else
+              success=false
             fi
-            if [[ "$use_sudo" != true ]] || privileged_target_path_unchanged "$path"; then
-              with_sudo "$use_sudo" find "$path" -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" -type d -empty -delete 2>/dev/null || true
+            if ! check_tree_mounts "$use_sudo" "$path" contents >&2; then
+              success=false
+            elif [[ "$use_sudo" != true ]] || privileged_target_path_unchanged "$path"; then
+              with_sudo "$use_sudo" find "$path" -xdev -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" -type d -empty -delete 2>/dev/null || true
             fi
           fi
         else
@@ -10870,9 +10940,10 @@ for i in "${!parsed_names[@]}"; do
           printf "  %sError: Refusing to clean '%s'%s: path changed since analysis.%s\n" "$RED" "$path" "$via" "$NC" >&2
           OPERATION_FAILED=true
           target_failed=true
-        elif with_sudo "$use_sudo" find "$path" -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" \( -type f -o -type l \) "${find_mtime_args[@]}" -delete; then
-          if [[ "$use_sudo" != true ]] || privileged_target_path_unchanged "$path"; then
-            with_sudo "$use_sudo" find "$path" -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" -type d -empty -delete 2>/dev/null || true
+        elif with_sudo "$use_sudo" find "$path" -xdev -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" \( -type f -o -type l \) "${find_mtime_args[@]}" -delete; then
+          if check_tree_mounts "$use_sudo" "$path" contents >&2 \
+             && { [[ "$use_sudo" != true ]] || privileged_target_path_unchanged "$path"; }; then
+            with_sudo "$use_sudo" find "$path" -xdev -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" -type d -empty -delete 2>/dev/null || true
           fi
           total_deleted_bytes=$((total_deleted_bytes + size))
         else

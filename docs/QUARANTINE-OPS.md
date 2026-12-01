@@ -62,6 +62,8 @@ In `--doctor` (human and `--json`), quarantine session diagnostics enumerate ses
 |----------|------|
 | No match (`Purge Older-Than No Match`) | 0 |
 | Successful selective purge | 0 |
+| A selected session is a mount point, contains one, or its mount check fails. The session is kept, including its metadata. | 1 |
+| A size-based purge cannot verify a session's size within the mount boundary. It leaves all sessions in place. | 1 |
 | Invalid day count | 1 |
 | `older-than:DAYS`, `max-size:SIZE`, or `keep-latest:N` without a quarantine directory (`Retention Purge Without Quarantine Dir`) | 0 |
 | Quarantine base exists as a symlink or non-directory (any selector, including retention) | 1 |

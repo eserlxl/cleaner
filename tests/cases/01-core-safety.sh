@@ -5,6 +5,91 @@
 
 # --- Executing Test Cases ---
 
+# Exercise the kernel mount table check without requiring mount privileges.
+setup_mock_env
+(
+  cat > "$TEST_ENV_DIR/bin/awk" <<'MOUNT_AWK'
+#!/usr/bin/env bash
+if [[ "${!#}" == /proc/self/mountinfo ]]; then
+  set -- "${@:1:$#-1}" "$TEST_ENV_DIR/mountinfo"
+fi
+real_awk=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v awk)
+exec "$real_awk" "$@"
+MOUNT_AWK
+  chmod +x "$TEST_ENV_DIR/bin/awk"
+  session="$MOCK_HOME/.cache/linux-cleaner/quarantine/mounted-session"
+  trash="$MOCK_HOME/Trash"
+  trees=("$MOCK_HOME/cache whole" "$MOCK_HOME/cache filtered" "$MOCK_HOME/quarantine whole"
+         "$MOCK_HOME/quarantine filtered" "$trash/files/old" "$session/payload")
+  trap 'find "$MOCK_HOME" -type d -name child -exec chmod u+rwx -- {} +' EXIT
+  # Same device as / for bind mounts, distinct device for the nested tmpfs.
+  printf '1 0 8:1 / / rw - ext4 /dev/root rw\n' > "$TEST_ENV_DIR/mountinfo"
+  mount_id=10
+  for tree in "${trees[@]}"; do
+    mkdir -p "$tree/child/dir"
+    printf 'keep\n' > "$tree/child/dir/file"
+    touch -d '30 days ago' "$tree/child/dir/file"
+    chmod 0555 "$tree/child"
+    point="${tree// /\\040}/child"
+    if [[ "$tree" == "$MOCK_HOME/cache filtered" ]]; then
+      printf '2 1 0:42 / %s rw - tmpfs tmpfs rw\n' "$point"
+    else
+      printf '%d 1 8:1 /other %s rw - ext4 /dev/root rw\n' "$((++mount_id))" "$point"
+    fi
+  done >> "$TEST_ENV_DIR/mountinfo"
+  mkdir -p "$trash/info" "$MOCK_HOME/cache"
+  printf '[Trash Info]\nDeletionDate=2000-01-01T00:00:00\n' > "$trash/info/old.trashinfo"
+  printf 'full|payload|%s/original|false|1000|1000\n' "$MOCK_HOME" > "$session/quarantine.meta"
+  printf 'clean\n' > "$MOCK_HOME/cache/file"
+  cat > "$TEST_ENV_DIR/mount.conf" <<'MOUNTS'
+safe|Prefix sibling|$HOME/cache|ordinary target|0||
+safe|Whole cache|$HOME/cache whole|directory|0||
+safe|Filtered cache|$HOME/cache filtered|aged files|1||
+safe|Whole quarantine|$HOME/quarantine whole|directory|0|||quarantine
+safe|Filtered quarantine|$HOME/quarantine filtered|excluded files|0||exclude:*.keep|quarantine
+safe|Desktop Trash|$HOME/Trash|expired entries|1||action:trash_expire
+MOUNTS
+  run_test_case "Mount Boundary Preview" 0 mount-preview.log --config "$TEST_ENV_DIR/mount.conf" --dry-run --json
+  python3 - "$TEST_ENV_DIR/mount-preview.log" <<'PY'
+import json, sys
+targets = json.load(open(sys.argv[1]))["targets"]
+assert [t["name"] for t in targets if t["status"] == "found"] == ["Prefix sibling"]
+assert sum(t["status"] == "skipped" and "mount point" in t["reason"] for t in targets) == 5
+PY
+  # Publish the nested mounts after analysis, as the first target is removed.
+  mv "$TEST_ENV_DIR/mountinfo" "$TEST_ENV_DIR/mounted"
+  head -n 1 "$TEST_ENV_DIR/mounted" > "$TEST_ENV_DIR/mountinfo"
+  cat > "$TEST_ENV_DIR/bin/rm" <<'MOUNT_RM'
+#!/usr/bin/env bash
+if [[ "${!#}" == "$HOME/cache" ]]; then
+  cp -- "$TEST_ENV_DIR/mounted" "$TEST_ENV_DIR/mountinfo" || exit 1
+fi
+real_rm=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v rm)
+exec "$real_rm" "$@"
+MOUNT_RM
+  chmod +x "$TEST_ENV_DIR/bin/rm"
+  run_test_case "Recursive Cleanup Mount Boundaries" 0 mount.log --config "$TEST_ENV_DIR/mount.conf" --force
+  run_test_case "Purge Session Mount Boundary" 1 mount-purge.log --purge-sessions mounted-session --force
+  for tree in "${trees[@]}"; do
+    [[ "$(stat -c %a -- "$tree/child")" == 555 ]] && grep -qx keep "$tree/child/dir/file" || exit 1
+  done
+  for name in 'Whole cache' 'Filtered cache' 'Whole quarantine' 'Filtered quarantine' 'Desktop Trash'; do
+    grep -F "$name" "$TEST_ENV_DIR/mount.log" | grep -F 'mount point' >/dev/null || exit 1
+  done
+  grep -F "$session" "$TEST_ENV_DIR/mount-purge.log" | grep -F 'mount point' >/dev/null
+  [[ ! -e "$MOCK_HOME/cache" && -f "$trash/info/old.trashinfo" && -s "$session/quarantine.meta" ]]
+  mkdir -p "${session%/*}/older"
+  printf 'keep\n' > "${session%/*}/older/file"
+  run_test_case "Purge Size Budget Mount Boundary" 1 mount-budget.log --purge-sessions max-size:1 --force
+  grep -F 'mount point' "$TEST_ENV_DIR/mount-budget.log" >/dev/null
+  [[ -f "${session%/*}/older/file" ]]
+  : > "$TEST_ENV_DIR/mountinfo"
+  run_test_case "Empty Mount Table Refuses Cleanup" 0 mount-unknown.log \
+    --config "$TEST_ENV_DIR/mount.conf" --only-target-exact 'Whole cache' --force
+  grep -F 'cannot verify mount points' "$TEST_ENV_DIR/mount-unknown.log" >/dev/null
+  [[ -f "${trees[0]}/child/dir/file" && "$(stat -c %a -- "${trees[0]}/child")" == 555 ]]
+)
+
 # Tracked files protect the entire target, including untracked build output.
 for git_target in "\$HOME/proj/build" "\$HOME/proj/build*"; do
   setup_mock_env
