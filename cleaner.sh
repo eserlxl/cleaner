@@ -2842,31 +2842,39 @@ emit_list_targets_json() {
 # arbitrarily deep tree. Documented in docs/configuration.md and cleaner.1.
 GLOB_RECURSION_MAX_DEPTH=10
 
+has_direct_cxx_build_marker() {
+  local dir="$1" marker
+  for marker in CMakeCache.txt CMakeFiles build.ninja meson-info compile_commands.json .qmake.stash; do
+    [[ ! -L "$dir/$marker" && ( -f "$dir/$marker" || -d "$dir/$marker" ) ]] && return 0
+  done
+  return 1
+}
+
 # True when a directory looks like a C or C++ build tree. Checked by contents, not
 # by name: a directory called "builder" or "buildMatchFn" holds source, and one
 # called "build" may hold documentation. Refuse source roots even for in-source
 # builds, then require a real file or directory build-system marker.
-# maxdepth 2 covers the marker sitting in the directory itself and one level below,
-# which is where a qmake per-kit layout (build/Desktop-Debug) keeps it.
 is_cxx_build_dir() {
-  local dir="$1" marker
-  [[ -d "$dir" ]] || return 1
+  local dir="$1" git_entry kit saw_kit=false
+  [[ ! -L "$dir" && -d "$dir" ]] || return 1
   [[ ! -e "$dir/CMakeLists.txt" && ! -e "$dir/meson.build" ]] || return 1
   # A build tree never holds a repository: a .git within two levels means this is a
   # directory of projects (a "builds" folder of checkouts), not build output.
-  [[ -z $(find "$dir" -mindepth 1 -maxdepth 2 -name .git -print -quit 2>/dev/null) ]] || return 1
-  # A marker one level down counts only when its directory is not itself a source
-  # tree: a project checkout keeps compile_commands.json beside its CMakeLists.txt.
-  while IFS= read -r -d '' marker; do
-    [[ -e "${marker%/*}/CMakeLists.txt" || -e "${marker%/*}/meson.build" ]] && continue
-    return 0
-  done < <(find "$dir" -mindepth 1 -maxdepth 2 \
-            \( -type f -o -type d \) \
-            \( -name CMakeCache.txt -o -name CMakeFiles -o -name build.ninja \
-               -o -name meson-info -o -name compile_commands.json \
-               -o -name .qmake.stash \) \
-            -print0 2>/dev/null)
-  return 1
+  git_entry=$(find "$dir" -mindepth 1 -maxdepth 2 -name .git -print -quit 2>/dev/null) || return 1
+  [[ -z "$git_entry" ]] || return 1
+  has_direct_cxx_build_marker "$dir" && return 0
+
+  # Without a direct marker, every entry must be a marked kit (e.g. Desktop-Debug).
+  # Read names byte-for-byte and let pipefail reject an incomplete listing.
+  find "$dir" -mindepth 1 -maxdepth 1 -print0 2>/dev/null | {
+    while IFS= LC_ALL=C read -r -d '' kit; do
+      [[ ! -L "$kit" && -d "$kit" ]] || return 1
+      [[ ! -e "$kit/CMakeLists.txt" && ! -e "$kit/meson.build" ]] || return 1
+      has_direct_cxx_build_marker "$kit" || return 1
+      saw_kit=true
+    done
+    [[ "$saw_kit" == true ]]
+  }
 }
 
 # True when a candidate path relative to the literal prefix ($1) matches a

@@ -44,8 +44,9 @@ are rejected with a line-numbered error, including by `--check-config`.
 
 `filter:cxx_build` keeps a match only when it is a directory holding a regular-file or
 directory build-system marker (`CMakeCache.txt`, `CMakeFiles`, `build.ninja`,
-`meson-info`, `compile_commands.json`, `.qmake.stash`) directly or one level below —
-the one-level allowance covers a qmake per-kit layout such as `build/Desktop-Debug`.
+`meson-info`, `compile_commands.json`, `.qmake.stash`) directly or one level below.
+The one-level allowance covers qmake per-kit layouts such as `build/Desktop-Debug` only
+when every immediate entry is a non-symlink directory with its own direct marker.
 Symlinked markers are refused, as are source roots (`CMakeLists.txt` or `meson.build`
 at the target directory or in the marker's directory, preventing in-source builds and
 checkouts with `compile_commands.json` from matching) and any `.git` entry within two

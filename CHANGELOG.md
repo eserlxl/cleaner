@@ -20,6 +20,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 - Recursive cleanup skips targets containing a mounted filesystem, including a same-device bind mount. This protects files and directory permissions during deletion, quarantine and Desktop Trash expiry. Purge reports the affected session and keeps its payload and metadata.
 - Restore now preserves a destination created during a restore, backup, or rollback move. The record logs a conflict and keeps the quarantined payload for retry.
 - Timer previews, `--env-file` and `--doctor` now preserve whitespace inside quoted environment values, matching systemd. Padded quoted risk, numeric and boolean values are no longer silently accepted after trimming.
+- `filter:cxx_build` now preserves unrelated files alongside build kits. A child marker qualifies the parent for cleanup only when every immediate entry is a kit directory with its own marker.
 
 ## [1.11.0] - 2026-11-30
 

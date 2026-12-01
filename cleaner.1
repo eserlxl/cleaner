@@ -3043,6 +3043,8 @@ regular-file or directory build-system marker
 .BR compile_commands.json ", or " .qmake.stash )
 directly or one level below, so a source directory whose name merely begins with
 "build" is excluded.
+Without a direct marker, every immediate entry must be a non-symlink directory
+with its own direct marker.
 Symlinked markers are refused, as are source roots
 .RB ( CMakeLists.txt
 or

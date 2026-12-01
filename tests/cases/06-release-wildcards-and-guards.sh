@@ -900,7 +900,7 @@ else
   exit 1
 fi
 
-# Source roots and linked markers must not turn a source tree into build output.
+# Preserve source trees and mixed-content parents alongside dedicated kit builds.
 python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'CXX_FILTER_PY'
 import json, os, pathlib, subprocess, sys, tempfile
 cleaner, test_dir = sys.argv[1:]
@@ -913,7 +913,10 @@ for wildcard in (True, False):
             "buildtools/CMakeLists.txt", "buildtools/src/main.c", "buildtools/build/CMakeCache.txt",
             "build-insource/CMakeLists.txt", "build-insource/CMakeCache.txt",
             "build-meson/meson.build", "build-meson/build.ninja",
-            "build-linked/keep.c", "build-real/CMakeCache.txt", "build-multi/Release/CMakeCache.txt",
+            "build-linked/keep.c", "build-real/CMakeCache.txt",
+            "build-multi/Release/CMakeCache.txt", "build-multi/Debug/build.ninja",
+            "builds/kit/CMakeCache.txt", "builds/notes/design.txt",
+            "build-loose/kit/CMakeCache.txt", "build-loose/.notes",
         )
         for name in files:
             path = projects / name
@@ -926,7 +929,8 @@ for wildcard in (True, False):
         config = root / "filter.conf"
         paths = ["$HOME/projects/build*"] if wildcard else [
             "$HOME/projects/" + name for name in
-            ("buildtools", "build-insource", "build-meson", "build-linked", "build-real", "build-multi")
+            ("buildtools", "build-insource", "build-meson", "build-linked", "build-real", "build-multi",
+             "builds", "build-loose")
         ]
         config.write_text("".join(
             f"safe|Build Filter|{path}|Generated output only|0||filter:cxx_build\n" for path in paths
@@ -947,7 +951,7 @@ for wildcard in (True, False):
             assert (projects / name).is_file(), (wildcard, name, result.stdout)
         assert link.is_symlink() and commands.is_file(), result.stdout
         assert all(not pathlib.Path(path).exists() for path in expected), result.stdout
-print("PASS: C++ build filter preserves source roots and linked markers for wildcard and literal rows; real and multi-config builds are cleaned.")
+print("PASS: Wildcard and literal C++ build filters preserve source roots, linked markers and mixed directories, and clean direct and multi-kit builds.")
 CXX_FILTER_PY
 
 # filter:cxx_build selects expanded matches by contents rather than by name, so a
