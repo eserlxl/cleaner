@@ -1423,7 +1423,10 @@ regular file), atomically move the colliding destination aside to
 (appending
 .BR .1 ", " .2 ", ..."
 if needed) instead of failing the restore, and roll back the moved backup if the
-subsequent restore fails. Symlink conflicts (including symlinked destinations and
+subsequent restore fails and the destination is free. If a destination appears
+during a restore, backup, or rollback move, the record reports a conflict and
+keeps the quarantined payload and any backup for recovery.
+Symlink conflicts (including symlinked destinations and
 symlinked intermediate directories) are still refused and never moved or backed up.
 With
 .BR \-\-dry\-run ,

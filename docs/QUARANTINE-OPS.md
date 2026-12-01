@@ -85,6 +85,8 @@ Message on no match includes: `No quarantine sessions older than`
 
 Full restore: `--list-sessions` → `--restore latest|TIMESTAMP`. Restore does not use `--force` for overwrite; conflicts skip unless `--backup-conflicts` is given to atomically rename colliding non-symlink destinations aside to `<path>.pre-restore-<session>` (suffixing `.1`, `.2`, ... without overwriting, and rolling back if the restore move fails; symlink conflicts are still refused).
 
+If a destination appears during a restore, backup, or rollback move, the new entry survives. The record logs a conflict and retains the affected payload in quarantine. A backup whose rollback path is occupied stays at its sibling path. If the installed `mv` reports the same error for a skipped destination and a failed copy, restore keeps both paths for recovery.
+
 Preview first with `cleaner --restore latest --dry-run`, optionally adding `--only`, `--only-exact`, `--backup-conflicts`, or `--no-sudo`. Each selected record prints `would restore`, `would backup and restore` (with `--backup-conflicts` on non-symlink collisions), `requires root` (with `--no-sudo` on non-already-restored `use_sudo=true` records), `conflict`,
 `already restored`, `missing`, `unknown type`, or `invalid record` (the last two are
 records the real restore skips as failed), followed by two spaces and its original path.

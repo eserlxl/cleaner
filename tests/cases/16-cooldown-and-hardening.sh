@@ -1289,7 +1289,7 @@ printf 'orig-before-ur\n' > "$xfs_ur_orig/sub/old_link"
 printf 'aged|0_UrLink|%s|false|%s|%s\n' "$xfs_ur_orig" "$xfs_uid" "$xfs_gid" > "$xfs_ur_sess/quarantine.meta"
 cat > "$TEST_ENV_DIR/bin/mv" <<'XFS_UR_MV'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */0_UrLink/sub/old_link ]]; then
+if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_UrLink/sub/old_link ]]; then
   /usr/bin/cp -P -- "$3" "$4"
   exit 1
 fi
@@ -1318,7 +1318,7 @@ printf 'staged-reg\n' > "$xfs_ur_neg_sess/0_UrReg/sub/reg.txt"
 printf 'aged|0_UrReg|%s|false|%s|%s\n' "$xfs_ur_neg_orig" "$xfs_uid" "$xfs_gid" > "$xfs_ur_neg_sess/quarantine.meta"
 cat > "$TEST_ENV_DIR/bin/mv" <<EOF
 #!/usr/bin/env bash
-if [[ \$# -eq 4 && "\$1" == -T && "\$2" == -- && "\$3" == */0_UrReg/sub/reg.txt ]]; then
+if [[ \$# -eq 4 && "\$1" == -nT && "\$2" == -- && "\$3" == */0_UrReg/sub/reg.txt ]]; then
   ln -s "$xfs_ur_canary" "\$4"
   exit 1
 fi
@@ -1348,7 +1348,7 @@ printf 'orig-before-pr\n' > "$xfs_pr_orig/sub/old_link"
 printf 'aged|0_PrLink|%s|true|%s|%s\n' "$xfs_pr_orig" "$xfs_uid" "$xfs_gid" > "$xfs_pr_sess/quarantine.meta"
 cat > "$TEST_ENV_DIR/bin/mv" <<'XFS_PR_MV'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */0_PrLink/sub/old_link ]]; then
+if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_PrLink/sub/old_link ]]; then
   /usr/bin/cp -P -- "$3" "$4"
   exit 1
 fi
@@ -1380,7 +1380,7 @@ ln -s "$xfs_pr_canary" "$xfs_pr_anc_canary/root/sub/old_link"
 printf 'aged|0_PrAnc|%s|true|%s|%s\n' "$xfs_pr_anc_orig" "$xfs_uid" "$xfs_gid" > "$xfs_pr_anc_sess/quarantine.meta"
 cat > "$TEST_ENV_DIR/bin/mv" <<'XFS_PR_ANC_MV'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */0_PrAnc/sub/old_link ]]; then
+if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_PrAnc/sub/old_link ]]; then
   /usr/bin/cp -P -- "$3" "$4"
   /usr/bin/mv -T -- "$XFS_ANC_PARENT" "${XFS_ANC_PARENT}.aside"
   ln -s -- "$XFS_ANC_CANARY" "$XFS_ANC_PARENT"

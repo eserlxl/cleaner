@@ -439,7 +439,7 @@ printf 'canary-bak\n' > "$rb_full_canary/target.pre-restore-2020-02-06_00-00-12"
 printf 'full|0_Full|%s|true|%s|%s\n' "$rb_full_target" "$rb_uid" "$rb_gid" > "$rb_full_session/quarantine.meta"
 cat > "$TEST_ENV_DIR/bin/mv" <<'RB_FULL_MV'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */0_Full ]]; then
+if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_Full ]]; then
   mkdir -p -- "$4"
   printf 'partial' > "$4/canary.txt"
   /usr/bin/mv -T -- "$RB_FULL_PARENT" "${RB_FULL_PARENT}.aside"
@@ -482,7 +482,7 @@ printf 'canary-leaf\n' > "$rb_leaf_canary/root/leaf.txt"
 printf 'aged|0_Leaf|%s|true|%s|%s\n' "$rb_leaf_root" "$rb_uid" "$rb_gid" > "$rb_leaf_session/quarantine.meta"
 cat > "$TEST_ENV_DIR/bin/mv" <<'RB_LEAF_MV'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */0_Leaf/leaf.txt ]]; then
+if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_Leaf/leaf.txt ]]; then
   printf 'partial' > "$4"
   /usr/bin/mv -T -- "$RB_LEAF_PARENT" "${RB_LEAF_PARENT}.aside"
   ln -s -- "$RB_LEAF_CANARY" "$RB_LEAF_PARENT"
@@ -515,7 +515,7 @@ echo -e "${GREEN}PASS: privileged restore cleanup and rollback refuse swapped sy
 
 # Steady-state cost budget: an aged privileged restore of 20 files at depth 1
 # (under one subdirectory) must take at most 3 sudo calls per file (1 prep/check/
-# mkdir + 1 mv -T + 1 post-move ancestor check/chown) plus a constant 20 for auth,
+# mkdir + 1 mv -nT + 1 post-move ancestor check/chown) plus a constant 20 for auth,
 # record-level probes, room check, and deferred chown of the created subdir (<= 80).
 echo -e "\n${BOLD}Test Case: Privileged Aged Restore Sudo Call Budget${NC}"
 setup_mock_env
@@ -538,7 +538,7 @@ unset MOCK_SUDO_LOG
 # Count sudo invocations (non-indented command lines; multiline bash -c bodies from
 # record-level restore_ancestor_conflict are indented continuation lines).
 cost_sudo_calls=$(grep -c '^[^[:space:]]' "$cost_sudo_log" || true)
-cost_mv_calls=$(grep -c '^mv -T -- ' "$cost_sudo_log" || true)
+cost_mv_calls=$(grep -c '^mv -nT -- ' "$cost_sudo_log" || true)
 # Budget: at most 3 sudo calls per file (60) + constant 20 for auth/record checks/deferred chown = 80.
 cost_limit=$((3 * 20 + 20))
 cost_files_ok=true
@@ -553,7 +553,7 @@ if [[ "$cost_ok" != true ]] \
    || [[ -e "$cost_session" ]] \
    || [[ "$cost_mv_calls" -ne 20 ]] \
    || [[ "$cost_sudo_calls" -gt "$cost_limit" ]]; then
-  echo -e "${RED}FAIL: aged privileged restore of 20 depth-1 files took ${cost_sudo_calls} sudo calls (budget <= ${cost_limit}, mv -T calls=${cost_mv_calls}).${NC}"
+  echo -e "${RED}FAIL: aged privileged restore of 20 depth-1 files took ${cost_sudo_calls} sudo calls (budget <= ${cost_limit}, mv -nT calls=${cost_mv_calls}).${NC}"
   cat "$TEST_ENV_DIR/aged_cost_restore.log" "$cost_sudo_log" 2>/dev/null || true
   exit 1
 fi

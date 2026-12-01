@@ -1441,7 +1441,7 @@ chmod 0555 "$ro_r_sess/0_FullRoPartial/ro_sub/deep" "$ro_r_sess/0_FullRoPartial/
 printf 'full|0_FullRoPartial|%s|false|%s|%s\n' "$ro_r_orig" "$ro_r_uid" "$ro_r_gid" > "$ro_r_sess/quarantine.meta"
 cat << 'RO_R_MV' > "$TEST_ENV_DIR/bin/mv"
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */0_FullRoPartial ]]; then
+if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_FullRoPartial ]]; then
   cp -a -- "$3" "$4"
   exit 1
 fi

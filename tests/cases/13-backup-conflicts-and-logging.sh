@@ -2,6 +2,86 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # shellcheck source=tests/lib/harness.sh
 [[ -n "${CLEANER_TEST_HARNESS_LOADED:-}" ]] || source "$(dirname "${BASH_SOURCE[0]}")/../lib/harness.sh"
+
+for race in full aged aged-sudo backup rollback; do
+  setup_mock_env
+  race_session=2026-03-12_00-00-00
+  race_dir="$MOCK_HOME/.cache/linux-cleaner/quarantine/$race_session"
+  race_target="$MOCK_HOME/target"
+  race_payload="$race_dir/payload"
+  mkdir -p "$race_dir"
+  race_type=full race_sudo=false
+  race_src="$race_payload" race_dest="$race_target"
+  race_args=()
+  if [[ "$race" == aged* ]]; then
+    race_type=aged
+    mkdir -p "$race_payload"
+    race_src="$race_payload/leaf" race_dest="$race_target/leaf"
+  fi
+  if [[ "$race" == aged-sudo ]]; then
+    race_sudo=true
+    # Root rollback must not prune the late directory as empty staging.
+    printf 'existing\n' > "$race_target"
+    race_args=(--backup-conflicts)
+    ln -s missing "$race_src"
+  else
+    [[ "$race" != aged ]] || mkdir "$race_target"
+    printf 'quarantined\n' > "$race_src"
+  fi
+  race_from="$race_src" race_to="$race_dest"
+  race_backup="$race_dest.pre-restore-$race_session"
+  if [[ "$race" == backup || "$race" == rollback ]]; then
+    printf 'existing\n' > "$race_dest"
+    race_args=(--backup-conflicts)
+    if [[ "$race" == backup ]]; then
+      race_from="$race_dest" race_to="$race_backup"
+    else
+      race_from="$race_backup"
+    fi
+  fi
+  race_record="$race_type|payload|$race_target|$race_sudo|$(id -u)|$(id -g)"
+  printf '%s\n' "$race_record" > "$race_dir/quarantine.meta"
+  cat > "$TEST_ENV_DIR/bin/mv" <<'RACE_MV'
+#!/usr/bin/env bash
+if [[ ${@: -2:1} == "$RACE_FROM" && ${!#} == "$RACE_TO" ]]; then
+  if [[ "$RACE_PHASE" == aged-sudo ]]; then
+    mkdir -- "$RACE_TO"
+  else
+    printf 'late arrival\n' > "$RACE_TO"
+  fi
+elif [[ "$RACE_PHASE" == rollback && ${@: -2:1} == "$RACE_PAYLOAD" ]]; then
+  exit 1
+fi
+# GNU mv versions differ in the status of a no-clobber skip.
+if [[ "$RACE_PHASE" == aged && "$1" == -nT && ( -e ${!#} || -L ${!#} ) ]]; then
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+RACE_MV
+  chmod +x "$TEST_ENV_DIR/bin/mv"
+  RACE_FROM="$race_from" RACE_TO="$race_to" RACE_PHASE="$race" RACE_PAYLOAD="$race_payload" \
+    run_test_case "Restore preserves a late destination ($race)" 1 restore-race.log \
+      --restore "$race_session" "${race_args[@]}" --log "$MOCK_HOME/operations.log"
+  race_ok=true
+  if [[ "$race" == aged-sudo ]]; then
+    [[ -d "$race_to" && "$(readlink -- "$race_src")" == missing ]] || race_ok=false
+    grep -qx existing "$race_target.pre-restore-$race_session" || race_ok=false
+  else
+    grep -qx 'late arrival' "$race_to" || race_ok=false
+    grep -qx quarantined "$race_src" || race_ok=false
+  fi
+  case "$race" in
+    backup) grep -qx existing "$race_dest" || race_ok=false ;;
+    rollback) grep -qx existing "$race_backup" || race_ok=false ;;
+  esac
+  if [[ "$race_ok" != true ]] || ! grep -Fxq "$race_record" "$race_dir/quarantine.meta" \
+     || ! grep -Fq "path='$race_target' outcome=conflict" "$MOCK_HOME/operations.log"; then
+    echo -e "${RED}FAIL: $race move lost data or failed to report the late destination as a conflict.${NC}"
+    cat "$TEST_ENV_DIR/restore-race.log"
+    exit 1
+  fi
+done
+
 echo -e "\n${BOLD}Test Case: Restore Backup Conflicts Recovery${NC}"
 if ! python3 - "$CLEANER_SH" <<'BACKUP_CONF_PY'
 import json, os, pathlib, shutil, subprocess, tempfile, time, sys
@@ -466,8 +546,8 @@ if [[ "$priv_ok" != true ]] \
    || ! grep -qxF -- '-n true' "$priv_sudo_log" \
    || ! grep -qxF -- "test -L $priv_full" "$priv_sudo_log" \
    || ! grep -qxF -- "test -e ${priv_full}.pre-restore-2026-03-10_00-00-00" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -T -- $priv_full ${priv_full}.pre-restore-2026-03-10_00-00-00.1" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -T -- $priv_sess/0_Full $priv_full" "$priv_sudo_log"; then
+   || ! grep -qxF -- "mv -nT -- $priv_full ${priv_full}.pre-restore-2026-03-10_00-00-00.1" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -nT -- $priv_sess/0_Full $priv_full" "$priv_sudo_log"; then
   echo -e "${RED}FAIL: privileged full --backup-conflicts did not back up and restore through sudo.${NC}"
   cat "$TEST_ENV_DIR/priv_bc_full_ok.log" "$priv_sudo_log" 2>/dev/null || true
   exit 1
@@ -499,7 +579,7 @@ if [[ "$priv_ok" != true ]] \
    || ! grep -q '^full|0_FullSym|' "$priv_sess/quarantine.meta" \
    || ! grep -qxF -- '-n true' "$priv_sudo_log" \
    || ! grep -qxF -- "test -L $priv_fsym" "$priv_sudo_log" \
-   || grep -qF -- "mv -T -- $priv_fsym " "$priv_sudo_log"; then
+   || grep -q '^mv ' "$priv_sudo_log"; then
   echo -e "${RED}FAIL: privileged full --backup-conflicts did not refuse symlink destination through sudo.${NC}"
   cat "$TEST_ENV_DIR/priv_bc_fsym.log" "$priv_sudo_log" 2>/dev/null || true
   exit 1
@@ -537,9 +617,9 @@ if [[ "$priv_ok" != true ]] \
    || ! grep -qx 'quarantined-rb' "$priv_sess/0_FullRb/old.txt" \
    || ! grep -q '^full|0_FullRb|' "$priv_sess/quarantine.meta" \
    || ! grep -qxF -- '-n true' "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -T -- $priv_frb ${priv_frb}.pre-restore-2026-03-10_00-00-02" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -T -- $priv_sess/0_FullRb $priv_frb" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -T -- ${priv_frb}.pre-restore-2026-03-10_00-00-02 $priv_frb" "$priv_sudo_log"; then
+   || ! grep -qxF -- "mv -nT -- $priv_frb ${priv_frb}.pre-restore-2026-03-10_00-00-02" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -nT -- $priv_sess/0_FullRb $priv_frb" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -nT -- ${priv_frb}.pre-restore-2026-03-10_00-00-02 $priv_frb" "$priv_sudo_log"; then
   echo -e "${RED}FAIL: privileged full --backup-conflicts rollback on failing mv did not route through sudo.${NC}"
   cat "$TEST_ENV_DIR/priv_bc_full_rb.log" "$priv_sudo_log" 2>/dev/null || true
   exit 1
@@ -577,12 +657,12 @@ if [[ "$priv_ok" != true ]] \
    || ! grep -qx 'live-leaf' "$priv_atree/leaf.txt.pre-restore-2026-03-10_00-00-03" \
    || [[ -d "$priv_sess" ]] \
    || ! grep -qxF -- '-n true' "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -T -- $priv_aroot ${priv_aroot}.pre-restore-2026-03-10_00-00-03" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -T -- $priv_atree/sub $priv_atree/sub.pre-restore-2026-03-10_00-00-03" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -T -- $priv_atree/leaf.txt $priv_atree/leaf.txt.pre-restore-2026-03-10_00-00-03" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -T -- $priv_sess/0_AgedRoot/item.txt $priv_aroot/item.txt" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -T -- $priv_sess/1_AgedTree/sub/item.txt $priv_atree/sub/item.txt" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -T -- $priv_sess/1_AgedTree/leaf.txt $priv_atree/leaf.txt" "$priv_sudo_log"; then
+   || ! grep -qxF -- "mv -nT -- $priv_aroot ${priv_aroot}.pre-restore-2026-03-10_00-00-03" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -nT -- $priv_atree/sub $priv_atree/sub.pre-restore-2026-03-10_00-00-03" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -nT -- $priv_atree/leaf.txt $priv_atree/leaf.txt.pre-restore-2026-03-10_00-00-03" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -nT -- $priv_sess/0_AgedRoot/item.txt $priv_aroot/item.txt" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -nT -- $priv_sess/1_AgedTree/sub/item.txt $priv_atree/sub/item.txt" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -nT -- $priv_sess/1_AgedTree/leaf.txt $priv_atree/leaf.txt" "$priv_sudo_log"; then
   echo -e "${RED}FAIL: privileged aged --backup-conflicts did not back up and restore through sudo.${NC}"
   cat "$TEST_ENV_DIR/priv_bc_aged_ok.log" "$priv_sudo_log" 2>/dev/null || true
   exit 1
@@ -624,7 +704,7 @@ if [[ "$priv_ok" != true ]] \
    || ! grep -qF -- "$priv_aisym/leaf.txt" "$priv_sudo_log" \
    || ! grep -qF -- "Restore destination path '$priv_aisym/dir' is a symlink. Conflict detected" "$TEST_ENV_DIR/priv_bc_aged_sym.log" \
    || ! grep -qF -- "Restore destination file '$priv_aisym/leaf.txt' is a symlink. Conflict detected" "$TEST_ENV_DIR/priv_bc_aged_sym.log" \
-   || grep -q '^mv -T -- ' "$priv_sudo_log"; then
+   || grep -q '^mv ' "$priv_sudo_log"; then
   echo -e "${RED}FAIL: privileged aged --backup-conflicts did not refuse symlink destinations through sudo.${NC}"
   cat "$TEST_ENV_DIR/priv_bc_aged_sym.log" "$priv_sudo_log" 2>/dev/null || true
   exit 1
@@ -673,15 +753,15 @@ if [[ "$priv_ok" != true ]] \
    || ! grep -qx 'aged-dir-rb-q' "$priv_sess/1_AgedInnerRb/sub/deep/item.txt" \
    || ! grep -qx 'aged-leaf-rb-q' "$priv_sess/1_AgedInnerRb/leaf.txt" \
    || ! grep -qxF -- '-n true' "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -T -- $priv_aroot_rb ${priv_aroot_rb}.pre-restore-2026-03-10_00-00-05" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -nT -- $priv_aroot_rb ${priv_aroot_rb}.pre-restore-2026-03-10_00-00-05" "$priv_sudo_log" \
    || ! grep -qxF -- "find $priv_aroot_rb -mindepth 1 -depth -type d -empty -delete" "$priv_sudo_log" \
    || ! grep -qxF -- "rmdir -- $priv_aroot_rb" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -T -- ${priv_aroot_rb}.pre-restore-2026-03-10_00-00-05 $priv_aroot_rb" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -T -- $priv_ainner_rb/sub $priv_ainner_rb/sub.pre-restore-2026-03-10_00-00-05" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -nT -- ${priv_aroot_rb}.pre-restore-2026-03-10_00-00-05 $priv_aroot_rb" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -nT -- $priv_ainner_rb/sub $priv_ainner_rb/sub.pre-restore-2026-03-10_00-00-05" "$priv_sudo_log" \
    || ! grep -qxF -- "find $priv_ainner_rb/sub -depth -type d -empty -delete" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -T -- $priv_ainner_rb/sub.pre-restore-2026-03-10_00-00-05 $priv_ainner_rb/sub" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -T -- $priv_ainner_rb/leaf.txt $priv_ainner_rb/leaf.txt.pre-restore-2026-03-10_00-00-05" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -T -- $priv_ainner_rb/leaf.txt.pre-restore-2026-03-10_00-00-05 $priv_ainner_rb/leaf.txt" "$priv_sudo_log"; then
+   || ! grep -qxF -- "mv -nT -- $priv_ainner_rb/sub.pre-restore-2026-03-10_00-00-05 $priv_ainner_rb/sub" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -nT -- $priv_ainner_rb/leaf.txt $priv_ainner_rb/leaf.txt.pre-restore-2026-03-10_00-00-05" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -nT -- $priv_ainner_rb/leaf.txt.pre-restore-2026-03-10_00-00-05 $priv_ainner_rb/leaf.txt" "$priv_sudo_log"; then
   echo -e "${RED}FAIL: privileged aged --backup-conflicts rollback on failing mv did not route through sudo.${NC}"
   cat "$TEST_ENV_DIR/priv_bc_aged_rb.log" "$priv_sudo_log" 2>/dev/null || true
   exit 1
@@ -732,8 +812,8 @@ if [[ "$priv_ok" != true ]] \
    || ! grep -qF "mode=restore session='2026-03-10_00-00-06' path='$priv_amid_fail' outcome=failed" "$priv_ops_log" \
    || ! grep -qF "mode=restore session='2026-03-10_00-00-06' path='$priv_aleaf_fail' outcome=failed" "$priv_ops_log" \
    || ! grep -qxF -- '-n true' "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -T -- $priv_amid_fail/sub $priv_amid_fail/sub.pre-restore-2026-03-10_00-00-06" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -T -- $priv_aleaf_fail/leaf.txt $priv_aleaf_fail/leaf.txt.pre-restore-2026-03-10_00-00-06" "$priv_sudo_log"; then
+   || ! grep -qxF -- "mv -nT -- $priv_amid_fail/sub $priv_amid_fail/sub.pre-restore-2026-03-10_00-00-06" "$priv_sudo_log" \
+   || ! grep -qxF -- "mv -nT -- $priv_aleaf_fail/leaf.txt $priv_aleaf_fail/leaf.txt.pre-restore-2026-03-10_00-00-06" "$priv_sudo_log"; then
   echo -e "${RED}FAIL: privileged aged --backup-conflicts backup mv failure did not log outcome=failed cleanly.${NC}"
   cat "$TEST_ENV_DIR/priv_bc_aged_bakfail.log" "$priv_ops_log" "$priv_sudo_log" 2>/dev/null || true
   exit 1
@@ -758,8 +838,8 @@ printf 'original-full-content\n' > "$pc_full/live.txt"
 printf 'full|0_FullPartial|%s|false|%s|%s\n' "$pc_full" "$pc_uid" "$pc_gid" > "$pc_sess/quarantine.meta"
 cat > "$TEST_ENV_DIR/bin/mv" <<'PC_FULL_MV'
 #!/usr/bin/env bash
-# The full restore moves with "mv -T -- SRC DEST".
-if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */0_FullPartial ]]; then
+# The full restore moves with "mv -nT -- SRC DEST".
+if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_FullPartial ]]; then
   mkdir -p -- "$4"
   printf 'quar' > "$4/payload.txt"
   exit 1
@@ -807,7 +887,7 @@ printf 'original-aged-leaf\n' > "$pc_aged/leaf.txt"
 printf 'aged|0_AgedPartial|%s|false|%s|%s\n' "$pc_aged" "$pc_uid" "$pc_gid" > "$pc_sess/quarantine.meta"
 cat > "$TEST_ENV_DIR/bin/mv" <<'PC_AGED_LEAF_MV'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */0_AgedPartial/leaf.txt ]]; then
+if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_AgedPartial/leaf.txt ]]; then
   printf 'quar' > "$4"
   exit 1
 fi
@@ -850,7 +930,7 @@ printf 'original-priv-blocker\n' > "$pc_priv_aged/sub"
 printf 'aged|0_AgedPriv|%s|true|%s|%s\n' "$pc_priv_aged" "$pc_uid" "$pc_gid" > "$pc_sess/quarantine.meta"
 cat > "$TEST_ENV_DIR/bin/mv" <<'PC_AGED_PRIV_MV'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */0_AgedPriv/sub/item.txt ]]; then
+if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_AgedPriv/sub/item.txt ]]; then
   printf 'quar' > "$4"
   exit 1
 fi
@@ -872,7 +952,7 @@ if [[ "$pc_ok" != true ]] \
    || ! grep -qx 'quarantined-priv-item' "$pc_sess/0_AgedPriv/sub/item.txt" \
    || ! grep -q '^aged|0_AgedPriv|' "$pc_sess/quarantine.meta" \
    || ! grep -qxF -- "rm -f -- $pc_priv_aged/sub/item.txt" "$pc_sudo_log" \
-   || ! grep -qxF -- "mv -T -- $pc_priv_aged/sub.pre-restore-2026-03-11_00-00-02 $pc_priv_aged/sub" "$pc_sudo_log"; then
+   || ! grep -qxF -- "mv -nT -- $pc_priv_aged/sub.pre-restore-2026-03-11_00-00-02 $pc_priv_aged/sub" "$pc_sudo_log"; then
   echo -e "${RED}FAIL: privileged aged --backup-conflicts restore did not clean up partial copy and roll back via sudo.${NC}"
   cat "$TEST_ENV_DIR/bc_partial_priv_fail.log" "$pc_sudo_log" 2>/dev/null || true
   exit 1
@@ -900,8 +980,8 @@ printf 'original-live\n' > "$pc_lost/live.txt"
 printf 'full|0_FullLost|%s|false|%s|%s\n' "$pc_lost" "$pc_uid" "$pc_gid" > "$pc_sess/quarantine.meta"
 cat > "$TEST_ENV_DIR/bin/mv" <<'PC_LOST_MV'
 #!/usr/bin/env bash
-# The full restore moves with "mv -T -- SRC DEST".
-if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */0_FullLost ]]; then
+# The full restore moves with "mv -nT -- SRC DEST".
+if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_FullLost ]]; then
   cp -a -- "$3" "$4"
   rm -f -- "$3/only.txt"
   exit 1

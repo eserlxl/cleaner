@@ -1815,11 +1815,11 @@ try:
     assert f"mode=restore session='{priv_sess_name}' path='{priv_tgt}' outcome=failed" in priv_ops_txt, priv_ops_txt
     sudo_lines = priv_sudo_log.read_text(encoding="utf-8").splitlines()
     assert "-n true" in sudo_lines, sudo_lines
-    assert f"mv -T -- {priv_tgt}/sub {priv_tgt}/sub.pre-restore-{priv_sess_name}" in sudo_lines, sudo_lines
+    assert f"mv -nT -- {priv_tgt}/sub {priv_tgt}/sub.pre-restore-{priv_sess_name}" in sudo_lines, sudo_lines
     assert f"find {priv_tgt}/sub -depth -type d -empty -delete" in sudo_lines, sudo_lines
-    assert f"mv -T -- {priv_tgt}/sub.pre-restore-{priv_sess_name} {priv_tgt}/sub" in sudo_lines, sudo_lines
+    assert f"mv -nT -- {priv_tgt}/sub.pre-restore-{priv_sess_name} {priv_tgt}/sub" in sudo_lines, sudo_lines
     assert sum(1 for ln in sudo_lines if "exit 16" in ln and f"{priv_tgt}/sub" in ln) >= 2, sudo_lines
-    assert not any(ln.startswith("mv -T -- ") and ln.endswith("/f.txt") for ln in sudo_lines), sudo_lines
+    assert not any(ln.startswith("mv ") and ln.endswith("/f.txt") for ln in sudo_lines), sudo_lines
 finally:
     os.chdir(orig_cwd)
     shutil.rmtree(root, ignore_errors=True)

@@ -5637,9 +5637,50 @@ validate_restore_record() {
   return 0
 }
 
+# Return 0 for a move, 2 for a conflict (setting the record's move_conflict),
+# and 1 for a move error. For a payload, return 3 if a failed copy left both
+# paths to check before cleanup.
+_restore_move_noreplace() {
+  local use_sudo="$1" src="$2" dest="$3" kind="${4:-backup}"
+  if ! with_sudo "$use_sudo" mv -nT -- "$src" "$dest"; then
+    if ! path_present "$use_sudo" "$src" || ! path_present "$use_sudo" "$dest"; then
+      return 1
+    fi
+    # Some GNU mv versions fail even for a no-clobber skip. Check the
+    # installed mv with an occupied name that cannot be renamed. If skips
+    # fail too, the destination might belong to the other writer.
+    local parent="${src%/*}/."
+    if [[ "$kind" == payload ]] && with_sudo "$use_sudo" mv -nT -- "$parent" "$parent" 2>/dev/null; then
+      return 3
+    fi
+  elif [[ -x "${src%/*}/" ]]; then
+    # The quarantine tree is normally searchable without another sudo call.
+    [[ -e "$src" || -L "$src" ]] || return 0
+  elif [[ "$use_sudo" == true ]]; then
+    # shellcheck disable=SC2016
+    if with_sudo true bash -c '[[ -x "${1%/*}/" && ! -e "$1" && ! -L "$1" ]]' _ "$src"; then
+      return 0
+    fi
+  fi
+  move_conflict=true
+  echo "${RED}Error: Could not confirm the move of '$src' to '$dest'. Conflict detected, skipping.${NC}" >&2
+  return 2
+}
+
+# Rollbacks are only attempted on failed records. A late arrival at the
+# rollback path makes the record a conflict and leaves the backup in place.
+_restore_rollback_move() {
+  local use_sudo="$1" backup="$2" dest="$3"
+  if _restore_move_noreplace "$use_sudo" "$backup" "$dest"; then
+    echo "Rolled back pre-restore backup '$backup' to '$dest'." >&2
+  elif [[ $? -ne 2 ]]; then
+    echo "${RED}Error: Failed to roll back pre-restore backup '$backup' to '$dest'.${NC}" >&2
+  fi
+}
+
 # Atomically move a colliding non-symlink restore destination aside to a unique
 # sibling backup path (<dest>.pre-restore-<session>[.N]). Returns 0 with
-# RESTORE_BACKUP_PATH set, 2 on symlink refusal (never followed or moved), or 1
+# RESTORE_BACKUP_PATH set, 2 on a symlink or late collision, or 1
 # on invalid path or move error.
 _backup_restore_conflict() {
   local use_sudo="$1" dest="$2" session_name="$3"
@@ -5678,7 +5719,10 @@ _backup_restore_conflict() {
       return 2
     fi
   fi
-  if ! with_sudo "$use_sudo" mv -T -- "$clean_dest" "$cand"; then
+  local move_rc=0
+  _restore_move_noreplace "$use_sudo" "$clean_dest" "$cand" || move_rc=$?
+  if [[ "$move_rc" -ne 0 ]]; then
+    [[ "$move_rc" -eq 2 ]] && return 2
     echo "${RED}Error: Failed to back up existing restore conflict '$clean_dest' to '$cand'.${NC}" >&2
     return 1
   fi
@@ -5696,18 +5740,14 @@ _rollback_aged_backups() {
        || with_sudo "$use_sudo" test -L "$leaf_backup"; then
       echo "${YELLOW}Warning: skipping rollback of '$leaf_backup' to '$dest_file': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
     elif ! path_present "$use_sudo" "$dest_file"; then
-      if with_sudo "$use_sudo" mv -T -- "$leaf_backup" "$dest_file" 2>/dev/null; then
-        echo "Rolled back pre-restore backup '$leaf_backup' to '$dest_file'." >&2
-      else
-        echo "${RED}Error: Failed to roll back pre-restore backup '$leaf_backup' to '$dest_file'.${NC}" >&2
-      fi
+      _restore_rollback_move "$use_sudo" "$leaf_backup" "$dest_file"
     fi
   fi
   if [[ -n "$dir_backup" && -n "$dir_target" ]]; then
     if ! _restore_cleanup_path_safe "$use_sudo" "$dir_target" \
        || with_sudo "$use_sudo" test -L "$dir_backup"; then
       echo "${YELLOW}Warning: skipping rollback of '$dir_backup' to '$dir_target': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
-    else
+    elif [[ "$move_conflict" != true ]]; then
       # Remove any empty directories created at or beneath $dir_target (using find so
       # >PATH_MAX trees created by mkdir are pruned cleanly via *at syscalls).
       if check_tree_mounts "$use_sudo" "$dir_target" >&2; then
@@ -5717,11 +5757,7 @@ _rollback_aged_backups() {
          && { ! _restore_cleanup_path_safe true "$dir_target" || with_sudo true test -L "$dir_backup"; }; then
         echo "${YELLOW}Warning: skipping rollback of '$dir_backup' to '$dir_target': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
       elif ! path_present "$use_sudo" "$dir_target"; then
-        if with_sudo "$use_sudo" mv -T -- "$dir_backup" "$dir_target" 2>/dev/null; then
-          echo "Rolled back pre-restore backup '$dir_backup' to '$dir_target'." >&2
-        else
-          echo "${RED}Error: Failed to roll back pre-restore backup '$dir_backup' to '$dir_target'.${NC}" >&2
-        fi
+        _restore_rollback_move "$use_sudo" "$dir_backup" "$dir_target"
       fi
     fi
   fi
@@ -6054,7 +6090,7 @@ restore_quarantine() {
     
     printf 'Restoring %s%s%s...\n' "$YELLOW" "$original_path" "$NC"
     
-    local success=true had_conflict=false
+    local success=true had_conflict=false move_conflict=false move_rc=0
     # Authenticate before the first privileged probe, so sudo never prompts
     # without the tool's explanation. A failed authentication fails this record
     # only: exiting here would skip the metadata reconciliation below.
@@ -6140,7 +6176,7 @@ restore_quarantine() {
           echo "${RED}Error: Restore destination path '$original_path' or an ancestor ('${RESTORE_ANCESTOR_CONFLICT:-$original_path}') is a symlink or not a directory. Conflict detected, skipping.${NC}" >&2
           success=false
           had_conflict=true
-        elif with_sudo "$use_sudo" mv -T -- "$src_path" "$original_path"; then
+        elif _restore_move_noreplace "$use_sudo" "$src_path" "$original_path" payload; then
           # Re-check ancestors after the move so a user-owned parent swapped for
           # a symlink mid-restore cannot redirect chown -hR outside the destination.
           if ! restore_ancestor_conflict "$use_sudo" "$clean_full_orig" \
@@ -6148,12 +6184,13 @@ restore_quarantine() {
             with_sudo "$use_sudo" chown -hR "$uid:$gid" -- "$original_path" 2>/dev/null || true
           fi
         else
+          move_rc=$?
           success=false
           # A cross-filesystem mv that fails mid-copy leaves a partial tree at
           # the destination while the quarantined source is still intact; drop
           # it only when every copied entry still exists in the source so the
           # pre-restore backup can roll back and a retry will not hit a conflict.
-          if [[ -n "$clean_full_orig" && "$clean_full_orig" != "/" ]] \
+          if [[ "$move_rc" -eq 3 && -n "$clean_full_orig" && "$clean_full_orig" != "/" ]] \
              && path_present "$use_sudo" "$src_path" \
              && path_present "$use_sudo" "$clean_full_orig"; then
             if ! _restore_cleanup_path_safe "$use_sudo" "$clean_full_orig"; then
@@ -6175,11 +6212,7 @@ restore_quarantine() {
            || with_sudo "$use_sudo" test -L "$full_backup"; then
           echo "${YELLOW}Warning: skipping rollback of '$full_backup' to '$clean_full_orig': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
         elif ! path_present "$use_sudo" "$clean_full_orig"; then
-          if with_sudo "$use_sudo" mv -T -- "$full_backup" "$clean_full_orig" 2>/dev/null; then
-            echo "Rolled back pre-restore backup '$full_backup' to '$clean_full_orig'." >&2
-          else
-            echo "${RED}Error: Failed to roll back pre-restore backup '$full_backup' to '$clean_full_orig'.${NC}" >&2
-          fi
+          _restore_rollback_move "$use_sudo" "$full_backup" "$clean_full_orig"
         fi
       fi
     elif [[ "$type" == "aged" ]]; then
@@ -6236,11 +6269,7 @@ restore_quarantine() {
              || with_sudo "$use_sudo" test -L "$aged_root_backup"; then
             echo "${YELLOW}Warning: skipping rollback of '$aged_root_backup' to '$clean_aged_orig': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
           elif ! path_present "$use_sudo" "$clean_aged_orig"; then
-            if with_sudo "$use_sudo" mv -T -- "$aged_root_backup" "$clean_aged_orig" 2>/dev/null; then
-              echo "Rolled back pre-restore backup '$aged_root_backup' to '$clean_aged_orig'." >&2
-            else
-              echo "${RED}Error: Failed to roll back pre-restore backup '$aged_root_backup' to '$clean_aged_orig'.${NC}" >&2
-            fi
+            _restore_rollback_move "$use_sudo" "$aged_root_backup" "$clean_aged_orig"
           fi
         fi
       else
@@ -6257,10 +6286,8 @@ restore_quarantine() {
               if [[ "$use_sudo" == true ]] \
                  && { ! _restore_cleanup_path_safe true "$clean_aged_orig" || with_sudo true test -L "$aged_root_backup"; }; then
                 echo "${YELLOW}Warning: skipping rollback of '$aged_root_backup' to '$clean_aged_orig': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
-              elif with_sudo "$use_sudo" mv -T -- "$aged_root_backup" "$clean_aged_orig" 2>/dev/null; then
-                echo "Rolled back pre-restore backup '$aged_root_backup' to '$clean_aged_orig'." >&2
               else
-                echo "${RED}Error: Failed to roll back pre-restore backup '$aged_root_backup' to '$clean_aged_orig'.${NC}" >&2
+                _restore_rollback_move "$use_sudo" "$aged_root_backup" "$clean_aged_orig"
               fi
             fi
           fi
@@ -6279,7 +6306,7 @@ restore_quarantine() {
             if [[ "$use_sudo" == true ]]; then
               # Steady state: 1 root call checks source confinement, destination
               # ancestors, intermediate dirs (creating missing ones without -p),
-              # and leaf state; 1 mv -T; 1 root call re-checks ancestors + chown -h.
+              # and leaf state; 1 mv -nT; 1 root call re-checks ancestors + chown -h.
               local prep_rc=0 prep_tries=0 prep_ready=false dir_mkdir_rc=0
               while (( prep_tries < 3 )); do
                 prep_tries=$((prep_tries + 1))
@@ -6362,14 +6389,16 @@ restore_quarantine() {
                 _rollback_aged_backups true "$dest_file" "$leaf_backup" "$dir_backup_target" "$dir_backup"
                 continue
               fi
-              if with_sudo true mv -T -- "$file" "$dest_file"; then
+              if _restore_move_noreplace true "$file" "$dest_file" payload; then
                 # Re-check ancestors as root in the same process as chown -h so a
                 # mid-restore swap cannot redirect chown without a 4th sudo call.
                 # shellcheck disable=SC2016
                 with_sudo true bash -c 'cur=$2; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then exit 1; fi; done; chown -h "$1" -- "$2"' _ "$uid:$gid" "$dest_file" 2>/dev/null || true
               else
+                move_rc=$?
                 success=false
-                if path_present true "$file" && path_present true "$dest_file"; then
+                [[ "$move_rc" -ne 2 ]] || continue
+                if [[ "$move_rc" -eq 3 ]] && path_present true "$file" && path_present true "$dest_file"; then
                   local allow_leaf_link=false
                   # A failed cross-fs mv of a symlink leaves a copied leaf link; rm -f never follows it.
                   if with_sudo true test -L "$file"; then
@@ -6495,13 +6524,15 @@ restore_quarantine() {
                 _rollback_aged_backups false "$dest_file" "$leaf_backup" "$dir_backup_target" "$dir_backup"
                 continue
               fi
-              if with_sudo false mv -T -- "$file" "$dest_file"; then
+              if _restore_move_noreplace false "$file" "$dest_file" payload; then
                 if ! restore_ancestor_conflict false "$dest_file"; then
                   with_sudo false chown -h "$uid:$gid" -- "$dest_file" 2>/dev/null || true
                 fi
               else
+                move_rc=$?
                 success=false
-                if path_present false "$file" && path_present false "$dest_file"; then
+                [[ "$move_rc" -ne 2 ]] || continue
+                if [[ "$move_rc" -eq 3 ]] && path_present false "$file" && path_present false "$dest_file"; then
                   local allow_leaf_link=false
                   if with_sudo false test -L "$file"; then
                     allow_leaf_link=true
@@ -6521,7 +6552,8 @@ restore_quarantine() {
             if ! _restore_cleanup_path_safe "$use_sudo" "$clean_aged_orig" \
                || with_sudo "$use_sudo" test -L "$aged_root_backup"; then
               echo "${YELLOW}Warning: skipping rollback of '$aged_root_backup' to '$clean_aged_orig': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
-            else
+            elif [[ "$move_conflict" != true ]]; then
+              # An empty directory under the root may be the late arrival on a skipped move.
               if check_tree_mounts "$use_sudo" "$clean_aged_orig" >&2; then
                 with_sudo "$use_sudo" find "$clean_aged_orig" -mindepth 1 -depth -type d -empty -delete 2>/dev/null || true
               fi
@@ -6532,10 +6564,8 @@ restore_quarantine() {
                 if [[ "$use_sudo" == true ]] \
                    && { ! _restore_cleanup_path_safe true "$clean_aged_orig" || with_sudo true test -L "$aged_root_backup"; }; then
                   echo "${YELLOW}Warning: skipping rollback of '$aged_root_backup' to '$clean_aged_orig': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
-                elif with_sudo "$use_sudo" mv -T -- "$aged_root_backup" "$clean_aged_orig" 2>/dev/null; then
-                  echo "Rolled back pre-restore backup '$aged_root_backup' to '$clean_aged_orig'." >&2
                 else
-                  echo "${RED}Error: Failed to roll back pre-restore backup '$aged_root_backup' to '$clean_aged_orig'.${NC}" >&2
+                  _restore_rollback_move "$use_sudo" "$aged_root_backup" "$clean_aged_orig"
                 fi
               fi
             fi
@@ -6576,7 +6606,7 @@ restore_quarantine() {
     if [[ "$success" = false ]]; then
       echo "${RED}Error: Failed to restore '$original_path'.${NC}" >&2
       overall_success=false
-      if [[ "$had_conflict" = true ]]; then
+      if [[ "$had_conflict" == true || "$move_conflict" == true ]]; then
         log_restore_outcome "$restore_dir" "$original_path" conflict
       else
         log_restore_outcome "$restore_dir" "$original_path" failed

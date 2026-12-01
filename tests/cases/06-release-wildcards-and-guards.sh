@@ -2148,7 +2148,7 @@ printf 'aged|0_AgedRoll|%s|true|33|33\naged|1_AgedRollMid|%s|true|33|33\n' \
   "$aged_roll_root" "$aged_roll_mid" > "$aged_roll_session/quarantine.meta"
 cat > "$TEST_ENV_DIR/bin/mv" <<'AGED_ROLL_MV'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */failme.txt ]]; then
+if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */failme.txt ]]; then
   exit 1
 fi
 exec /usr/bin/mv "$@"
