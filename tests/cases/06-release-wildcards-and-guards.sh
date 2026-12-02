@@ -2034,10 +2034,11 @@ fi
 # --allow-outside-home. Dry-run only: a regression here must never delete a real
 # system directory.
 setup_mock_env
-cat > "$TEST_ENV_DIR/system_dirs.conf" <<'SYSTEM_DIRS'
+root_from_home=$(realpath --relative-to="$MOCK_HOME" /)
+cat > "$TEST_ENV_DIR/system_dirs.conf" <<SYSTEM_DIRS
 safe|Top Opt|/opt|top-level system directory|0||
 safe|Top Tmp|/tmp/|top-level system directory|0||
-safe|Top Mnt|$HOME/../../../../../../../../mnt|dot-dot alias of a system directory|0||
+safe|Top Mnt|\$HOME/$root_from_home/mnt|dot-dot alias of a system directory|0||
 SYSTEM_DIRS
 if ! run_test_case "Top-Level System Directories" 0 "system_dirs.log" \
        --config "$TEST_ENV_DIR/system_dirs.conf" --dry-run --allow-outside-home \

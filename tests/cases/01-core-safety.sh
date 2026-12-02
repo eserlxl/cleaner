@@ -33,6 +33,36 @@ if [[ -e "$OUTSIDE_DIR/index" ]] || ! cmp -s "$OUTSIDE_DIR/outside.txt" "$OUTSID
   exit 1
 fi
 
+echo -e "\n${BOLD}Test Case: Concurrent Harness Runs Share a Scratch Parent${NC}"
+(
+  parent="$TEST_ENV_DIR/shared parent"
+  mkdir -p -- "$parent"
+  printf 'original contents\n' > "$parent/keep"
+  TEST_ENV_DIR="$parent" bash -s -- "$SCRIPT_DIR/tests/lib/harness.sh" <<'FIRST_RUN'
+parent=$TEST_ENV_DIR
+source "$1"
+cd -- "$TEST_ENV_DIR"
+touch .stale
+setup_mock_env
+[[ . -ef "$TEST_ENV_DIR" && ! -e .stale ]]
+[[ "${TEST_ENV_DIR%/*}" == "$parent" && -f "$parent/keep" ]]
+touch -- "$TEST_ENV_DIR/live"
+
+# Start the second run while the first still owns its fixtures.
+TEST_ENV_DIR="$parent" bash -c '
+  parent=$TEST_ENV_DIR
+  source "$1"
+  setup_mock_env
+  [[ "${TEST_ENV_DIR%/*}" == "$parent" && "$TEST_ENV_DIR" != "$2" && -f "$2/live" ]]
+' _ "$1" "$TEST_ENV_DIR"
+[[ -f "$TEST_ENV_DIR/live" ]]
+FIRST_RUN
+  grep -qx 'original contents' "$parent/keep"
+  leftover=$(find "$parent" -mindepth 1 ! -name keep -print -quit)
+  [[ -z "$leftover" ]]
+)
+echo -e "${GREEN}PASS: harness resets and exits preserve the scratch parent and sibling run.${NC}"
+
 # Exercise the kernel mount table check without requiring mount privileges.
 setup_mock_env
 (

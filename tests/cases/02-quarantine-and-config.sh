@@ -1426,8 +1426,9 @@ fi
 
 # 19. Test Case: ..-traversal that canonicalizes onto a system directory -> UNSAFE
 setup_mock_env
+root_from_cache=$(realpath --relative-to="$MOCK_HOME/.cache" /)
 cat << EOF > "$TEST_ENV_DIR/dotdot_system.conf"
-safe|Dotdot System Escape|\$HOME/.cache/../../../../../../../../../../../../../../../../../../../../../../../../etc|.. path that resolves onto /etc|0||
+safe|Dotdot System Escape|\$HOME/.cache/$root_from_cache/etc|.. path that resolves onto /etc|0||
 EOF
 if run_test_case "Dotdot Onto System Dir" 0 "dotdot_system.log" --config "$TEST_ENV_DIR/dotdot_system.conf" --dry-run; then
   if grep -q "UNSAFE.*Dotdot System Escape.*protected system directory" "$TEST_ENV_DIR/dotdot_system.log" && [[ -d /etc ]]; then

@@ -34,8 +34,13 @@ BLUE='\033[0;34m'
 BOLD='\033[1m'
 NC='\033[0m'
 
-# Setup test environment directories
-export TEST_ENV_DIR="${TEST_ENV_DIR:-$SCRIPT_DIR/test_env}"
+# The caller supplies a scratch parent. Only the child created by mktemp is ours.
+test_env_parent=${TEST_ENV_DIR:-$SCRIPT_DIR/test_env}
+mkdir -p -- "$test_env_parent" || exit 1
+test_run_dir=$(CDPATH='' cd -P -- "$test_env_parent/." && mktemp -d -- "$PWD/run.XXXXXXXX") || exit 1
+exec {test_run_fd}<"$test_run_dir" || exit 1
+readonly test_run_dir test_run_fd
+export TEST_ENV_DIR="$test_run_dir"
 MOCK_HOME="$TEST_ENV_DIR/mock_home"
 # Direct fixture commands use the mock home and ignore system Git settings.
 export HOME="$MOCK_HOME" GIT_CONFIG_NOSYSTEM=1
@@ -43,18 +48,27 @@ export HOME="$MOCK_HOME" GIT_CONFIG_NOSYSTEM=1
 export XDG_STATE_HOME="$TEST_ENV_DIR/xdg-state"
 OUTSIDE_DIR="$TEST_ENV_DIR/outside_dir"
 
-echo -e "${BOLD}${BLUE}=== Running Refactored Cleaner Test Suite ===${NC}"
+# Pin the traversal to the opened directory and verify its name before reuse.
+empty_test_dir() (
+  cd -P -- "$1" || exit 1
+  if [[ ! . -ef /proc/self/fd/$test_run_fd ]]; then
+    printf 'Refusing to clean a different test directory: %s\n' "$1" >&2
+    exit 1
+  fi
+  find . -xdev -mindepth 1 -delete && [[ . -ef "$1" ]]
+)
 
-# Cleanup function to run on exit
 cleanup() {
   echo -e "${BLUE}Cleaning up test environment...${NC}"
-  rm -rf "$TEST_ENV_DIR"
+  empty_test_dir "$test_run_dir" && rmdir -- "$test_run_dir"
 }
 trap cleanup EXIT
 
+echo -e "${BOLD}${BLUE}=== Running Refactored Cleaner Test Suite ===${NC}"
+
 # Setup mock directory structure and populate test files
 setup_mock_env() {
-  cleanup &>/dev/null || true
+  empty_test_dir "$TEST_ENV_DIR" || return 1
   
   echo -e "${BLUE}Setting up mock directory structure...${NC}"
   mkdir -p "$MOCK_HOME/.npm/_cacache"
@@ -100,7 +114,6 @@ fi
 exit 1
 EOF
   chmod +x "$TEST_ENV_DIR/bin/pgrep"
-  export TEST_ENV_DIR
 
   cat << 'EOF' > "$TEST_ENV_DIR/bin/sudo"
 #!/usr/bin/env bash
