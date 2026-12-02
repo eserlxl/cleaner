@@ -753,10 +753,10 @@ GLOBSLASHES
 if run_test_case "Wildcard Redundant Slashes Dry Run" 0 "glob_slashes_dry.log" --debug \
      --config "$TEST_ENV_DIR/glob_slashes.conf"; then
   if grep -q "FOUND.*Trailing Slash Glob" "$TEST_ENV_DIR/glob_slashes_dry.log" \
-     && grep -q "FOUND.*Double Slash Glob" "$TEST_ENV_DIR/glob_slashes_dry.log"; then
-    echo -e "${GREEN}PASS: redundant slash wildcard patterns were analyzed in dry-run.${NC}"
+     && grep -qF "Double Slash Glob: skipped: duplicate of 'Trailing Slash Glob'." "$TEST_ENV_DIR/glob_slashes_dry.log"; then
+    echo -e "${GREEN}PASS: both redundant slash patterns resolve to one planned target.${NC}"
   else
-    echo -e "${RED}FAIL: dry-run did not find both redundant slash wildcard targets.${NC}"
+    echo -e "${RED}FAIL: dry-run did not recognize both redundant slash patterns as the same target.${NC}"
     cat "$TEST_ENV_DIR/glob_slashes_dry.log"
     exit 1
   fi

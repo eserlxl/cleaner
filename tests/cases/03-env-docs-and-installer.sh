@@ -638,11 +638,15 @@ fi
 
 # 37. Test Case: apt/dnf/zypper actions invoke their exact commands (and no other manager)
 setup_mock_env
+for manager in apt dnf zypper apk; do
+  mkdir -p "$OUTSIDE_DIR/$manager"
+  printf 'package\n' > "$OUTSIDE_DIR/$manager/pkg"
+done
 cat << EOF > "$TEST_ENV_DIR/aptdnf_config.conf"
-medium|APT Clean|$OUTSIDE_DIR|Mock APT cache|0||action:apt_clean
-medium|DNF Clean|$OUTSIDE_DIR|Mock DNF cache|0||action:dnf_clean
-medium|Zypper Clean|$OUTSIDE_DIR|Mock Zypper cache|0||action:zypper_clean
-medium|APK Clean|$OUTSIDE_DIR|Mock APK cache|0||action:apk_clean
+medium|APT Clean|$OUTSIDE_DIR/apt|Mock APT cache|0||action:apt_clean
+medium|DNF Clean|$OUTSIDE_DIR/dnf|Mock DNF cache|0||action:dnf_clean
+medium|Zypper Clean|$OUTSIDE_DIR/zypper|Mock Zypper cache|0||action:zypper_clean
+medium|APK Clean|$OUTSIDE_DIR/apk|Mock APK cache|0||action:apk_clean
 EOF
 if run_test_case "Cross-Distro Actions" 0 "aptdnf.log" --config "$TEST_ENV_DIR/aptdnf_config.conf" --clean --force --risk medium; then
   if grep -q "Mock apt-get called with: clean" "$TEST_ENV_DIR/aptdnf.log" && \

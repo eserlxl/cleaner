@@ -434,20 +434,19 @@ medium|Pacman Cache (Keep 2)|$OUTSIDE_DIR|Mock Pacman Cache 2|0||action:paccache
 medium|Pacman Cache (Keep 1)|$OUTSIDE_DIR|Mock Pacman Cache 1|0||action:paccache_keep1
 EOF
 
-if run_test_case "Predefined Action" 0 "sudo_custom.log" --config "$TEST_ENV_DIR/sudo_custom_config.conf" --clean --force --risk medium; then
-  # Check if mock paccache was executed with correct arguments
-  if grep -q "Mock paccache called with: -rk3" "$TEST_ENV_DIR/sudo_custom.log" && \
-     grep -q "Mock paccache called with: -rk2" "$TEST_ENV_DIR/sudo_custom.log" && \
-     grep -q "Mock paccache called with: -rk1" "$TEST_ENV_DIR/sudo_custom.log"; then
-    echo -e "${GREEN}PASS: Predefined actions (keep3, keep2, and keep1) executed successfully.${NC}"
-  else
-    echo -e "${RED}FAIL: Predefined actions were not executed or logged correctly.${NC}"
-    cat "$TEST_ENV_DIR/sudo_custom.log"
-    exit 1
-  fi
-else
+if ! run_test_case "Conflicting Predefined Actions" 1 "sudo_custom.log" \
+       --config "$TEST_ENV_DIR/sudo_custom_config.conf" --clean --force --risk medium \
+   || ! grep -q 'overlapping cleanup rows' "$TEST_ENV_DIR/sudo_custom.log" \
+   || grep -q 'Mock paccache called' "$TEST_ENV_DIR/sudo_custom.log"; then
+  echo -e "${RED}FAIL: incompatible retention actions on one cache must be refused before execution.${NC}"
   exit 1
 fi
+for keep in 3 2 1; do
+  run_test_case "Predefined Action Keep $keep" 0 "sudo_custom.log" \
+    --config "$TEST_ENV_DIR/sudo_custom_config.conf" --only-target-exact "Pacman Cache (Keep $keep)" --clean --force --risk medium
+  grep -q "Mock paccache called with: -rk$keep" "$TEST_ENV_DIR/sudo_custom.log"
+done
+echo -e "${GREEN}PASS: each selected retention action executes with the configured keep count.${NC}"
 
 # 10. Test Case: Exclusion Patterns Support
 setup_mock_env

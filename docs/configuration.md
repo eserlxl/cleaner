@@ -47,6 +47,8 @@ safe|NPM Cache|$HOME/.npm/_cacache|Regenerable npm cache|0||
 medium|Codex Sessions|$HOME/.codex/sessions|Session transcripts|30|||quarantine
 ```
 
+Dry runs and cleanup compare the physical paths of eligible rows before applying reclaim thresholds. Rows for the same path with matching risk, effective age, process checks, custom action or exclusions, privilege requirements and quarantine handling count once. The first row owns the operation, and later copies appear as skipped with zero bytes. If the settings differ, or one eligible target path contains another, the run exits with status 1 before cleanup. Use a target selector to choose one of the overlapping rows.
+
 > [!WARNING]
 > Predefined `action:*` commands bypass quarantine (`--trash`) and run directly, resulting in irreversible deletion. System package-cache actions run via `sudo`; user-level actions (`action:uv_cache_prune`, `action:pnpm_store_prune`, `action:hf_cache_prune`, `action:nix_store_gc`, `action:flatpak_unused`, `action:trash_expire`) run as the invoking user without `sudo` (the external prune actions measure freed space on disk at run time; `action:trash_expire` pre-measures expired entries with `du`). See [docs/action-registry-governance.md](action-registry-governance.md).
 

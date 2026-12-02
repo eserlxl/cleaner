@@ -2956,6 +2956,14 @@ as
 or
 .BR inherit .
 .PP
+Dry runs and cleanup compare eligible rows by physical path before applying
+reclaim thresholds. Rows for the same path with matching risk, effective age,
+process checks, custom action or exclusions, privilege requirements and
+quarantine handling count once. Later copies appear as skipped with zero bytes.
+If the settings differ for the same path, or one eligible target path contains
+another, the run exits with status 1 before cleanup. Use a target selector to
+choose one of the overlapping rows.
+.PP
 .I PATH_EXPRESSION
 resolves the
 .BR $HOME ,

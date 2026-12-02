@@ -1760,3 +1760,73 @@ then
 fi
 echo -e "${GREEN}PASS: excluded MIN_AGE_DAYS=0 directories report clean without eligible files and still clean zero-byte eligible files.${NC}"
 
+setup_mock_env
+mkdir "$MOCK_HOME/cache"
+printf '0123456789' > "$MOCK_HOME/cache/item"
+ln -s "$MOCK_HOME/cache" "$MOCK_HOME/alias"
+cat > "$TEST_ENV_DIR/overlap.conf" <<'OVERLAP_CONFIG'
+safe|First|$HOME/cache/item|file|0||
+SAFE|Alias|$HOME/alias/item|same file|00||
+OVERLAP_CONFIG
+run_test_case "Resolve Overlapping Cleanup Rows Before Reclaim Gates" 0 overlap-preview.json \
+  --config "$TEST_ENV_DIR/overlap.conf" --dry-run --json --exit-code --min-reclaim 15
+python3 - "$CLEANER_SH" "$TEST_ENV_DIR" "$MOCK_HOME" <<'OVERLAP_PY'
+import json, pathlib, subprocess, sys
+
+cleaner, test_dir, mock_home = sys.argv[1:]
+home = pathlib.Path(mock_home)
+target = home / "cache" / "item"
+config = pathlib.Path(test_dir) / "overlap.conf"
+env = {"PATH": f"{test_dir}/bin:/usr/bin:/bin", "HOME": mock_home,
+       "XDG_STATE_HOME": str(pathlib.Path(test_dir) / "state"), "NO_COLOR": "1"}
+
+def run(*args, expected=0):
+    result = subprocess.run([cleaner, "--config", str(config), *args], env=env,
+                            capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    assert result.returncode == expected, (args, result)
+    return result
+
+first = config.read_text().splitlines(keepends=True)[0]
+preview = json.loads((pathlib.Path(test_dir) / "overlap-preview.json").read_text())
+assert (preview["total_reclaimable_bytes"], preview["would_skip"]) == (10, "skipped_below_min_reclaim"), preview
+assert [(t["status"], t["bytes"]) for t in preview["targets"]] == [("found", 10), ("skipped", 0)], preview
+assert "First" in preview["targets"][1]["reason"], preview
+matches = run("--dry-run", "--show-matches").stdout.splitlines()
+assert matches.count("    " + str(target.resolve())) == 1, matches
+run("--clean", "--force", "--min-reclaim", "15")
+assert target.read_bytes() == b"0123456789"
+
+quarantine = "safe|Keep|$HOME/alias/item|restorable file|0|||quarantine\n"
+parent = "safe|Parent|$HOME/cache|whole tree|0||\n"
+sibling = home / "cache-other"
+sibling.write_bytes(b"keep until the plan passes")
+independent = "safe|Sibling|$HOME/cache-other|separate path|0||\n"
+for row, name in ((first, "First"), (parent, "Parent")):
+    for pair in (row + quarantine, quarantine + row):
+        config.write_text(independent + pair)
+        for args in (("--dry-run", "--json"), ("--clean", "--force")):
+            error = run(*args, expected=1).stderr
+            assert "overlap" in error and name in error and "Keep" in error, error
+        assert target.read_bytes() == b"0123456789" and sibling.is_file()
+assert not (home / ".cache/linux-cleaner/quarantine").exists()
+
+# Equal disposal modes cannot discard a danger row's confirmation guard.
+config.write_text(first + "danger|Confirm|$HOME/alias/item|guarded file|0||\n")
+error = run("--clean", "--force", "--risk", "danger", expected=1).stderr
+assert "overlap" in error and "Confirm" in error and target.read_bytes() == b"0123456789", error
+
+# A shared prefix is safe, and a row outside the selection cannot cause a conflict.
+config.write_text(independent + parent + quarantine)
+preview = json.loads(run("--dry-run", "--json", "--exclude-target-exact", "Keep").stdout)
+assert [t["status"] for t in preview["targets"]] == ["found", "found"], preview
+
+# With --trash, both same-path rows request the same operation. Move and restore the file once.
+config.write_text(first + quarantine)
+result = run("--clean", "--force", "--trash").stdout
+assert "cleaned=1 skipped=1 failed=0" in result and "quarantined=10 permanent=0" in result, result
+assert not target.exists()
+run("--restore", "latest")
+assert target.read_bytes() == b"0123456789"
+OVERLAP_PY
+echo -e "${GREEN}PASS: overlapping targets respect reclaim gates, quarantine and selection in both row orders.${NC}"
+

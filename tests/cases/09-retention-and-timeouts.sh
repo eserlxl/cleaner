@@ -1620,12 +1620,20 @@ safe|New File|\$HOME/.cache/show matches/new file.txt|New single file|7||
 safe|Excluded File|\$HOME/.cache/show matches/excluded.txt|Excluded single file|7||
 safe|Directory|\$HOME/.cache/show matches|Files and symlinks|7||
 EOF
-if ! run_test_case "Single File And Symlink Matches" 0 "show_matches_files.log" \
+if ! run_test_case "Single File And Directory Overlap" 1 "show_matches_overlap.log" \
        --config "$TEST_ENV_DIR/show_matches.conf" --show-matches --exclude excluded.txt \
-   || [[ $(grep -cxF "    $sm_dir/old file.txt" "$TEST_ENV_DIR/show_matches_files.log") != 2 ]] \
-   || ! grep -qxF "    $sm_dir/old link" "$TEST_ENV_DIR/show_matches_files.log" \
+   || ! grep -q 'overlapping cleanup rows' "$TEST_ENV_DIR/show_matches_overlap.log" \
+   || ! run_test_case "Single File Matches" 0 "show_matches_files.log" \
+       --config "$TEST_ENV_DIR/show_matches.conf" --show-matches --exclude excluded.txt --exclude-target-exact Directory \
+   || [[ $(grep -cxF "    $sm_dir/old file.txt" "$TEST_ENV_DIR/show_matches_files.log") != 1 ]] \
    || grep -qF "$sm_dir/new file.txt" "$TEST_ENV_DIR/show_matches_files.log" \
-   || grep -qF "$sm_dir/excluded.txt" "$TEST_ENV_DIR/show_matches_files.log"; then
+   || grep -qF "$sm_dir/excluded.txt" "$TEST_ENV_DIR/show_matches_files.log" \
+   || ! run_test_case "Directory And Symlink Matches" 0 "show_matches_dir.log" \
+       --config "$TEST_ENV_DIR/show_matches.conf" --show-matches --exclude excluded.txt --only-target-exact Directory \
+   || [[ $(grep -cxF "    $sm_dir/old file.txt" "$TEST_ENV_DIR/show_matches_dir.log") != 1 ]] \
+   || ! grep -qxF "    $sm_dir/old link" "$TEST_ENV_DIR/show_matches_dir.log" \
+   || grep -qF "$sm_dir/new file.txt" "$TEST_ENV_DIR/show_matches_dir.log" \
+   || grep -qF "$sm_dir/excluded.txt" "$TEST_ENV_DIR/show_matches_dir.log"; then
   echo -e "${RED}FAIL: single-file or symlink match listing is incorrect.${NC}"
   exit 1
 fi

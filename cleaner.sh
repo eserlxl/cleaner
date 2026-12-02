@@ -9632,6 +9632,7 @@ parsed_procs=()
 parsed_sudos=()
 parsed_statuses=()
 parsed_reasons=()
+declare -A eligible_target_names=() eligible_operations=()
 
 json_names=()
 json_paths=()
@@ -9832,6 +9833,7 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
   use_sudo=false
   target_status=""
   target_reason=""
+  eligible_message=""
   
   if [[ $safety_status -eq 1 ]]; then
     target_status=unsafe
@@ -10053,13 +10055,11 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
           # Try to get size without sudo. If it's readable, we show it, but warn that sudo is required for cleanup
           size_bytes=$(get_size_bytes "$path" "$effective_age" false)
           readable_size=$(format_bytes "$size_bytes")
+          target_status=root
           if [[ "$size_bytes" -gt 0 ]]; then
-            target_status=root
-            status_echo "  [${YELLOW}ROOT${NC}] $name ($readable_size): Requires sudo; size may be inaccurate and sudo is required for cleanup."
-            total_reclaimable_bytes=$((total_reclaimable_bytes + size_bytes))
+            eligible_message="  [${YELLOW}ROOT${NC}] $name ($readable_size): Requires sudo; size may be inaccurate and sudo is required for cleanup."
           else
-            target_status=root
-            status_echo "  [${YELLOW}ROOT${NC}] $name: Requires sudo; size is unavailable in dry-run."
+            eligible_message="  [${YELLOW}ROOT${NC}] $name: Requires sudo; size is unavailable in dry-run."
           fi
           exists=true
         else
@@ -10088,11 +10088,10 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
                 size_bytes="$trash_expired_bytes"
                 readable_size=$(format_bytes "$size_bytes")
                 exists=true
-                total_reclaimable_bytes=$((total_reclaimable_bytes + size_bytes))
                 target_status=found
                 outside_home_suffix=""
                 [[ $safety_status -eq 2 ]] && outside_home_suffix=" (outside HOME)"
-                debug_echo "  [${GREEN}FOUND${NC}] $name ($readable_size, ${trash_expired_count} expired): $desc (Deleted > $effective_age days)$outside_home_suffix"
+                eligible_message="  [${GREEN}FOUND${NC}] $name ($readable_size, ${trash_expired_count} expired): $desc (Deleted > $effective_age days)$outside_home_suffix"
               else
                 target_status=clean
                 debug_echo "  [${BLUE}CLEAN${NC}] $name: No trash entries deleted more than $effective_age days ago."
@@ -10104,7 +10103,7 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
               target_status=found
               outside_home_suffix=""
               [[ $safety_status -eq 2 ]] && outside_home_suffix=" (outside HOME)"
-              debug_echo "  [${GREEN}FOUND${NC}] $name: size measured at run time ($(action_display_command "$custom_clean_cmd"))$outside_home_suffix"
+              eligible_message="  [${GREEN}FOUND${NC}] $name: size measured at run time ($(action_display_command "$custom_clean_cmd"))$outside_home_suffix"
             elif [[ -n "$activity_out" ]]; then
               target_status=clean
               debug_echo "  [${BLUE}CLEAN${NC}] $name: active within $idle_age days."
@@ -10118,20 +10117,15 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
 
               if [[ "$should_clean" = true ]]; then
                 exists=true
-                total_reclaimable_bytes=$((total_reclaimable_bytes + size_bytes))
-                
                 target_status=found
                 outside_home_suffix=""
                 [[ $safety_status -eq 2 ]] && outside_home_suffix=" (outside HOME)"
                 if has_positive_age "$idle_age"; then
-                  debug_echo "  [${GREEN}FOUND${NC}] $name ($readable_size): $desc (Idle > $idle_age days)$outside_home_suffix"
+                  eligible_message="  [${GREEN}FOUND${NC}] $name ($readable_size): $desc (Idle > $idle_age days)$outside_home_suffix"
                 elif has_positive_age "$effective_age"; then
-                  debug_echo "  [${GREEN}FOUND${NC}] $name ($readable_size): $desc (Files > $effective_age days)$outside_home_suffix"
+                  eligible_message="  [${GREEN}FOUND${NC}] $name ($readable_size): $desc (Files > $effective_age days)$outside_home_suffix"
                 else
-                  debug_echo "  [${GREEN}FOUND${NC}] $name ($readable_size): $desc$outside_home_suffix"
-                fi
-                if [[ "$SHOW_MATCHES" == true && "$QUIET" != true && "$custom_clean_cmd" != action:* ]]; then
-                  print_matching_paths "$path" "$effective_age" "$use_sudo"
+                  eligible_message="  [${GREEN}FOUND${NC}] $name ($readable_size): $desc$outside_home_suffix"
                 fi
               else
                 target_status=clean
@@ -10150,7 +10144,42 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
       fi
     fi
   fi
-  
+
+  if [[ "$exists" == true ]]; then
+    # Only eligible rows claim a physical path. Include every execution guard so a
+    # duplicate cannot bypass a danger prompt, age filter or process recheck.
+    disposition=permanent
+    if [[ "$custom_clean_cmd" != action:* ]] && target_uses_trash "$trash_policy"; then
+      disposition=quarantine
+    fi
+    # Config fields cannot contain '|'. Compare decimal ages without leading zeroes.
+    operation="$target_risk_int|${min_age#"${min_age%%[!0]*}"}|$check_procs|$custom_clean_cmd|$disposition|$use_sudo"
+    if [[ -n "${eligible_target_names[$path]+set}" ]]; then
+      if [[ "${eligible_operations[$path]}" != "$operation" ]]; then
+        printf "Error: overlapping cleanup rows '%s' and '%s' request different handling for '%s'.\n" \
+          "${eligible_target_names[$path]}" "$name" "$path" >&2
+        exit 1
+      fi
+      exists=false
+      size_bytes=0
+      runtime_sized=false
+      target_status=skipped
+      target_reason="duplicate of '${eligible_target_names[$path]}'"
+      status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: $target_reason."
+    else
+      eligible_target_names["$path"]="$name"
+      eligible_operations["$path"]="$operation"
+      if [[ "$target_status" == root ]]; then
+        status_echo "$eligible_message"
+      else
+        debug_echo "$eligible_message"
+        if [[ "$SHOW_MATCHES" == true && "$QUIET" != true && "$custom_clean_cmd" != action:* ]]; then
+          print_matching_paths "$path" "$effective_age" "$use_sudo"
+        fi
+      fi
+    fi
+  fi
+
   if [[ "$JSON_OUTPUT" == true ]]; then
     json_names+=("$name")
     json_paths+=("$path")
@@ -10188,6 +10217,30 @@ done < <(expand_config_globs)
 record_configured_target_names || exit 1
 check_target_selection || exit 1
 
+# An ancestor and a descendant cannot independently own the same tree. Check
+# complete path components after selection so either config order is refused.
+for path in "${!eligible_target_names[@]}"; do
+  ancestor="$path"
+  while [[ "$ancestor" == */* ]]; do
+    ancestor=${ancestor%/*}
+    [[ -n "$ancestor" ]] || break
+    if [[ -n "${eligible_target_names[$ancestor]+set}" ]]; then
+      printf "Error: overlapping cleanup rows '%s' (%s) and '%s' (%s) target nested paths.\n" \
+        "${eligible_target_names[$ancestor]}" "$ancestor" "${eligible_target_names[$path]}" "$path" >&2
+      exit 1
+    fi
+  done
+done
+
+# User-level prune rows count as cleanable even at 0 B.
+has_cleanable_target=false
+for i in "${!parsed_exists[@]}"; do
+  if [[ "${parsed_exists[$i]}" == true && "${parsed_safety[$i]}" -ne 1 ]]; then
+    has_cleanable_target=true
+    total_reclaimable_bytes=$((total_reclaimable_bytes + parsed_sizes[i]))
+  fi
+done
+
 if [[ "$JSON_OUTPUT" != true ]]; then
   echo
   echo -e "${BOLD}Total potential space savings: ${GREEN}$(format_bytes "$total_reclaimable_bytes")${NC}"
@@ -10206,15 +10259,6 @@ elif [[ -n "$JSON_RESULT_FD" ]]; then
   # Not shown, but saved: the report (and so the --json result) keeps the plan.
   PLAN_REPORT_TEXT=$(print_plan_report)
 fi
-
-# Whether any analyzed target is cleanable (user-level prune rows count even at 0 B).
-has_cleanable_target=false
-for i in "${!parsed_exists[@]}"; do
-  if [[ "${parsed_exists[$i]}" == true && "${parsed_safety[$i]}" -ne 1 ]]; then
-    has_cleanable_target=true
-    break
-  fi
-done
 
 home_free_bytes=0
 # A zero threshold disables the gate, like --min-reclaim 0.

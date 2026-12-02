@@ -2092,8 +2092,13 @@ if LINUX_CLEANER_EXCLUDE_PATH="$MOCK_HOME/proj_a" \
      run_test_case "Exclude Path Env Mirror" 0 "exclude_path_env.log" \
      --config "$TEST_ENV_DIR/exclude_path.conf" --dry-run --json \
    && LINUX_CLEANER_EXCLUDE_PATH="$MOCK_HOME/proj_a" \
+     run_test_case "Exclude Path CLI Override Exposes Overlap" 1 "exclude_path_overlap.log" \
+     --config "$TEST_ENV_DIR/exclude_path.conf" --exclude-path "$MOCK_HOME/proj_b" --force \
+   && grep -q 'overlapping cleanup rows' "$TEST_ENV_DIR/exclude_path_overlap.log" \
+   && [[ -f "$MOCK_HOME/proj_a/build/a.o" ]] \
+   && LINUX_CLEANER_EXCLUDE_PATH="$MOCK_HOME/proj_a" \
      run_test_case "Exclude Path CLI Overrides Env" 0 "exclude_path_cli_override.log" \
-     --config "$TEST_ENV_DIR/exclude_path.conf" --exclude-path "$MOCK_HOME/proj_b" --force; then
+     --config "$TEST_ENV_DIR/exclude_path.conf" --exclude-path "$MOCK_HOME/proj_b" --only-target-exact "C++ Build Dirs" --force; then
   if python3 - "$TEST_ENV_DIR/exclude_path_env.log" "$MOCK_HOME" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1]))
