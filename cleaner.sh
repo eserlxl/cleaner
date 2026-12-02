@@ -4363,10 +4363,9 @@ CLEANER_LOCK_BUSY_CACHE=""
 # /proc instead of taking even a shared lock, so the probe never makes a
 # concurrent fail-fast run lose the lock; never creates the lock file, refuses
 # symlinks, and reports false when this process holds the lock itself.
-# /proc/locks is only a cheap gate on the inode: it prints the PID that placed
-# the lock, which for `exec 9>file; flock -n 9` is the exited flock(1) child,
-# and btrfs/overlayfs show another device there than stat. The holder is then
-# confirmed by an fd that -ef the lock file and carries a FLOCK in its fdinfo.
+# /proc/locks can name the exited flock(1) child that placed the lock, and
+# btrfs/overlayfs can show a different device there than stat. Confirm the
+# holder by matching the file with -ef and checking for a FLOCK in its fdinfo.
 # The lock lives under $HOME, so a holder is this user and readable.
 cleaner_lock_held_by_other() {
   if [[ -n "${CLEANER_LOCK_BUSY_CACHE:-}" ]]; then
@@ -4374,23 +4373,28 @@ cleaner_lock_held_by_other() {
     return
   fi
   CLEANER_LOCK_BUSY_CACHE=false
-  local probe_dir="$HOME/.cache/linux-cleaner" probe_file lock_inode lock_kind lock_dev lock_fd lock_pid lock_line gate=false
+  local probe_dir="$HOME/.cache/linux-cleaner" probe_file fd_glob lock_fd lock_pid lock_line
   probe_file="$probe_dir/cleaner.lock"
-  [[ -z "${lock_file:-}" && ! -L "$probe_dir" && -f "$probe_file" && ! -L "$probe_file" && -r /proc/locks ]] || return 1
-  lock_inode=$(stat -c '%i' -- "$probe_file" 2>/dev/null) || return 1
-  [[ "$lock_inode" =~ ^[0-9]+$ ]] || return 1
-  while read -r _ lock_kind _ _ _ lock_dev _; do
-    if [[ "$lock_kind" == FLOCK && "${lock_dev##*:}" == "$lock_inode" ]]; then
-      gate=true
-      break
-    fi
-  done < /proc/locks
-  [[ "$gate" == true ]] || return 1
-  # The cleaner holds its lock on fd 9, so try those first: -ef stats every fd it
-  # tests, and a full pass over a busy desktop's fds is slow (and can wait on a
-  # stalled network mount). Other fds are only searched when no fd 9 matched.
-  local fd_glob
+  [[ -z "${lock_file:-}" && ! -L "$probe_dir" && -f "$probe_file" && ! -L "$probe_file" ]] || return 1
+  # Always try the cleaner's fd 9, even when a PID namespace hides the lock.
+  # Gate the full -ef pass because statting every fd can wait on a stalled mount.
   for fd_glob in 9 '*'; do
+    if [[ "$fd_glob" == '*' ]]; then
+      local lock_inode lock_kind lock_dev attempt gate=false
+      [[ -r /proc/locks ]] || return 1
+      lock_inode=$(stat -c '%i' -- "$probe_file" 2>/dev/null) || return 1
+      [[ "$lock_inode" =~ ^[0-9]+$ ]] || return 1
+      # Reopen on a miss. Concurrent lock changes can skip entries between reads.
+      for ((attempt = 0; attempt < 3; attempt++)); do
+        while read -r _ lock_kind _ _ _ lock_dev _; do
+          if [[ "$lock_kind" == FLOCK && "${lock_dev##*:}" == "$lock_inode" ]]; then
+            gate=true
+            break 2
+          fi
+        done 2>/dev/null < /proc/locks
+      done
+      [[ "$gate" == true ]] || return 1
+    fi
     # shellcheck disable=SC2231  # $fd_glob is meant to expand as a glob
     for lock_fd in /proc/[0123456789]*/fd/$fd_glob; do
       [[ "$lock_fd" -ef "$probe_file" ]] || continue

@@ -23,6 +23,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ### Fixed
 
+- `--list-sessions`, `--doctor`, and purge and restore previews no longer report a session awaiting its first metadata record as corrupted when `/proc/locks` omits the active cleaner's lock.
 - The three `paccache` keep actions now prune the configured cache directory. Previously, they could delete packages from pacman's default cache while reporting bytes from the configured directory.
 - Cleanup reports stay incomplete until inline quarantine retention finishes. A run killed during purge keeps its target counts or skip reason, fails `--report --check-health`, and publishes no success metrics.
 - The tracked-file guard now ignores inherited `GIT_CEILING_DIRECTORIES`. A ceiling at the checkout root can no longer expose tracked files to cleanup. A broken nested repository also stays protected when Git discovers an enclosing checkout.

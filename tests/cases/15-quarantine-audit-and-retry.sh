@@ -440,6 +440,25 @@ PY
 fi
 echo -e "${GREEN}PASS: inventory and restore reject session bookkeeping and preserve the index and hold marker.${NC}"
 
+echo -e "\n${BOLD}Test Case: Quarantine Lock Holder Missing From /proc/locks${NC}"
+setup_mock_env
+(
+  session="$MOCK_HOME/.cache/linux-cleaner/quarantine/20260101-000000-1"
+  mkdir -p -- "$session"
+  touch -- "$session/in_flight_payload"
+  # Force a gate miss on every host while keeping the real fd and fdinfo views.
+  sed 's|/proc/locks|/dev/null|g' "$CLEANER_SH" > "$TEST_ENV_DIR/empty-gate.sh"
+  expect_corrupted_count() {
+    bash "$TEST_ENV_DIR/empty-gate.sh" --list-sessions --json 9>&- |
+      python3 -c 'import json, sys; data = json.load(sys.stdin); assert data["corrupted_count"] == int(sys.argv[1]), data' "$1" 9>&-
+  }
+  exec 9>"$MOCK_HOME/.cache/linux-cleaner/cleaner.lock"
+  flock 9
+  expect_corrupted_count 0
+  flock -u 9
+  expect_corrupted_count 1
+)
+
 # A payload-less full record whose original path is a symlink (including a
 # dangling symlink) or sits below a symlinked ancestor must be flagged unhealthy
 # to match --restore, and a record-less session with payload must not be flagged
