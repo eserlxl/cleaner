@@ -7207,28 +7207,20 @@ check_path_safety() {
     return 1
   fi
   
-  # Block critical root and system directories
-  if [[ "$normalized" =~ ^/+$ ]] || \
-     [[ "$normalized" == "/home" ]] || \
-     [[ "$normalized" == "/root" ]] || \
-     [[ "$normalized" == "/usr" ]] || \
-     [[ "$normalized" == "/var" ]] || \
-     [[ "$normalized" == "/etc" ]] || \
-     [[ "$normalized" == "/boot" ]] || \
-     [[ "$normalized" == "/sys" ]] || \
-     [[ "$normalized" == "/proc" ]] || \
-     [[ "$normalized" == "/dev" ]] || \
-     [[ "$normalized" == "/bin" ]] || \
-     [[ "$normalized" == "/sbin" ]] || \
-     [[ "$normalized" == "/opt" ]] || \
-     [[ "$normalized" == "/srv" ]] || \
-     [[ "$normalized" == "/tmp" ]] || \
-     [[ "$normalized" == "/run" ]] || \
-     [[ "$normalized" == "/mnt" ]] || \
-     [[ "$normalized" == "/media" ]] || \
-     [[ "$normalized" =~ ^/lib ]]; then
+  # Block root and the /lib* prefix, even for names that do not exist.
+  if [[ "$normalized" =~ ^/+$ || "$normalized" =~ ^/lib ]]; then
     return 1
   fi
+
+  # Compare exact physical paths. A top-level name such as /bin can itself be a symlink.
+  local system_dir
+  for system_dir in /home /root /usr /var /etc /boot /sys /proc /dev /bin /sbin \
+                    /opt /srv /tmp /run /mnt /media /lib*; do
+    if [[ -L "$system_dir" ]]; then
+      system_dir=$(canonicalize_physical "$system_dir") || return 1
+    fi
+    [[ "$normalized" != "$system_dir" ]] || return 1
+  done
   
   # Warn/error if outside HOME directory
   if [[ "$normalized" != "$normalized_home"/* ]]; then

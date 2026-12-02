@@ -5,6 +5,30 @@
 
 # --- Executing Test Cases ---
 
+echo -e "\n${BOLD}Test Case: Physical Aliases of System Directories${NC}"
+(
+  # Call only the classifier so the test never runs cleanup on a system directory.
+  # shellcheck source=/dev/null
+  source <(sed -n -e '/^canonicalize_physical() {/,/^}/p' -e '/^check_path_safety() {/,/^}/p' "$CLEANER_SH")
+  expect_safety() {
+    local status=0
+    check_path_safety "$1" || status=$?
+    if [[ "$status" != "$2" ]]; then
+      printf 'FAIL: check_path_safety %s returned %s, expected %s\n' "$1" "$status" "$2" >&2
+      return 1
+    fi
+  }
+  for dir in /bin /sbin /lib*; do
+    [[ -d "$dir" ]] || continue
+    physical=$(realpath -e -- "$dir")
+    expect_safety "$physical" 1
+    if [[ "$physical" != /lib* ]]; then
+      expect_safety "$physical/.linux-cleaner-test-child-$$" 2
+    fi
+  done
+  expect_safety "/library-linux-cleaner-test-$$" 1
+)
+
 # Give a fresh harness caller-owned paths beside its disposable fixture.
 setup_mock_env
 cp -- "$OUTSIDE_DIR/outside.txt" "$OUTSIDE_DIR/preview.prom"
