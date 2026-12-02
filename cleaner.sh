@@ -10595,20 +10595,14 @@ while read_expanded_config_row; do
           target_reason="$CLEANUP_GIT_REASON"
         elif [[ "$DRY_RUN" = true ]] && [[ "$requires_sudo" = true ]] && [[ "$use_sudo" = false ]]; then
           # The preview cannot prompt for sudo. Count only a complete unprivileged scan.
-          if size_bytes=$(get_size_bytes "$path" "$effective_age" false); then
-            target_status=root
-            exists=true
-            if [[ "$size_bytes" -gt 0 ]]; then
-              readable_size=$(format_bytes "$size_bytes")
-              eligible_message="  [${YELLOW}ROOT${NC}] $name ($readable_size): Requires sudo; size may be inaccurate and sudo is required for cleanup."
-            else
-              eligible_message="  [${YELLOW}ROOT${NC}] $name: Requires sudo; size is unavailable in dry-run."
-            fi
+          target_status=root
+          exists=true
+          size_bytes=$(get_size_bytes "$path" "$effective_age" false) || size_bytes=0
+          if [[ "$size_bytes" -gt 0 ]]; then
+            readable_size=$(format_bytes "$size_bytes")
+            eligible_message="  [${YELLOW}ROOT${NC}] $name ($readable_size): Requires sudo; size may be inaccurate and sudo is required for cleanup."
           else
-            size_bytes=0
-            target_status=skipped
-            target_reason="incomplete size scan"
-            status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: $target_reason (requires sudo)."
+            eligible_message="  [${YELLOW}ROOT${NC}] $name: Requires sudo; size is unavailable in dry-run."
           fi
         else
           if path_present "$use_sudo" "$path"; then

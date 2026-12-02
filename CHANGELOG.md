@@ -64,6 +64,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 - File-by-file quarantine rechecks each file or symlink against the effective age limit before moving it, including under `sudo`. Refreshed files and replacement directories stay in place while other eligible files move.
 - Cleanup now counts and runs equivalent rows for the same physical path once. Conflicting rows and nested targets stop the run before deletion, so duplicate bytes cannot open a reclaim gate and a permanent row cannot consume a target selected for quarantine.
 - Cleanup now skips targets with an incomplete size scan. A readable sibling can no longer make a target with unreadable contents appear to fit under `--max-reclaim`.
+- When the dry-run `sudo -n` probe fails, a sudo-required target with an incomplete size scan now appears as `[ROOT]` with size unavailable and contributes 0 B.
 - Quarantine and restore preserve the owner and group of files with external hard links. Privileged whole-target moves refuse a tree containing a multiply linked file. Privileged file-by-file moves leave each such file in place and report failure.
 - Recursive cleanup skips targets containing a mounted filesystem, including a same-device bind mount. This protects files and directory permissions during deletion, quarantine and Desktop Trash expiry. Purge reports the affected session and keeps its payload and metadata.
 - Restore now preserves a destination created during a restore, backup, or rollback move. The record logs a conflict and keeps the quarantined payload for retry.

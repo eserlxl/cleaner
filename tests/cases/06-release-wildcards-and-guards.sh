@@ -2077,6 +2077,37 @@ if [[ "$unreadable_ok" != true ]]; then
 fi
 echo -e "${GREEN}PASS: target estimates and JSON session listing require a complete size; human session listing tolerates unreadable paths.${NC}"
 
+# A sudo-required action stays in the preview when du reports a partial count.
+setup_mock_env
+cat > "$TEST_ENV_DIR/root_preview.conf" <<'ROOT_PREVIEW'
+safe|Pacman Cache (Keep 1)|$HOME/.cache/aurman|Package cache|0||action:paccache_keep1
+ROOT_PREVIEW
+printf '#!/bin/sh\nexit 1\n' > "$TEST_ENV_DIR/bin/sudo"
+cat > "$TEST_ENV_DIR/bin/du" <<'PARTIAL_DU'
+#!/bin/sh
+printf '17\t%s\n' "$3"
+exit 1
+PARTIAL_DU
+chmod +x "$TEST_ENV_DIR/bin/du"
+if ! run_test_case "Sudo-Required Preview With Incomplete Size" 0 "root_preview.log" \
+     --config "$TEST_ENV_DIR/root_preview.conf" --dry-run \
+   || ! grep -qF '[ROOT] Pacman Cache (Keep 1): Requires sudo; size is unavailable in dry-run.' "$TEST_ENV_DIR/root_preview.log" \
+   || ! run_test_case "Sudo-Required Preview With Incomplete Size (JSON)" 0 "root_preview_json.log" \
+     --config "$TEST_ENV_DIR/root_preview.conf" --dry-run --json \
+   || ! python3 - "$TEST_ENV_DIR/root_preview_json.log" <<'PY'
+import json, sys
+plan = json.load(open(sys.argv[1]))
+target, = plan["targets"]
+assert (target["status"], target["bytes"]) == ("root", 0), target
+assert plan["total_reclaimable_bytes"] == 0 and plan["would_skip"] is None, plan
+PY
+then
+  echo -e "${RED}FAIL: sudo-required preview lost the target or counted a partial size.${NC}"
+  cat "$TEST_ENV_DIR"/root_preview*.log
+  exit 1
+fi
+echo -e "${GREEN}PASS: sudo-required preview reports ROOT and counts zero bytes after an incomplete scan.${NC}"
+
 # A CHECK_PROCESSES token carrying glob characters must reach pgrep verbatim,
 # whatever files exist in the directory the cleaner is started from.
 setup_mock_env
