@@ -7,6 +7,7 @@
 | U-203 | `--env-file`, timer notes and `--doctor` preserve whitespace inside paired quotes for paths, risk, numeric and boolean values; only unquoted outer whitespace is trimmed | EnvironmentFile Quoted Whitespace |
 | U-204 | Nested filesystems and same-device bind mounts retain their files and modes during whole-target and filtered cleanup, quarantine, Desktop Trash expiry and session purge | Recursive Cleanup Mount Boundaries / Purge Session Mount Boundary |
 | U-205 | Equivalent cleanup rows count once toward reclaim thresholds. Conflicting policies and nested targets stop cleanup before any deletion. | Resolve Overlapping Cleanup Rows Before Reclaim Gates |
+| U-206 | `--init-env` refuses conflicting template assignments and staged profiles that override requested settings. Loading a generated profile applies the requested quarantine, retention and risk settings. | Init Env Verifies Staged Profile / Init Env Effective Settings / Preview Init Env Effective Settings |
 
 ## 1.10.0 shipped feature inventory
 

@@ -343,10 +343,10 @@ unquote_env_value() {
 # Read requested LINUX_CLEANER_* entries from a systemd EnvironmentFile (last wins).
 # When an optional third array name is given, record every unrecognized
 # LINUX_CLEANER_* key (deduplicated, preserving first-seen order).
-# When an optional fourth associative-array name is given, mark every recognized
-# key that appeared in the file (so empty assignments still override ambient env).
+# The optional fourth map records a requested key's line number, or 0 if repeated.
+# An absent key stays unset, so even empty assignments can override ambient env.
 read_systemd_env_file() {
-  local _rs_file="$1" _rs_line _rs_key _rs_val _rs_track_unknown=false _rs_track_assigned=false
+  local _rs_file="$1" _rs_line _rs_key _rs_val _rs_lineno=0 _rs_track_unknown=false _rs_track_assigned=false
   local -n _rs_out="$2"
   local -A _rs_seen_unknown=()
   if [[ $# -ge 3 && -n "$3" ]]; then
@@ -358,6 +358,7 @@ read_systemd_env_file() {
     _rs_track_assigned=true
   fi
   while IFS= read -r _rs_line || [[ -n "$_rs_line" ]]; do
+    _rs_lineno=$((_rs_lineno + 1))
     trim_to _rs_line "$_rs_line"
     [[ "$_rs_line" == *=* ]] || continue
     # systemd strips whitespace around '=', so "KEY = value" assigns KEY too.
@@ -367,7 +368,11 @@ read_systemd_env_file() {
       unquote_env_value _rs_val "${_rs_line#*=}"
       _rs_out["$_rs_key"]="$_rs_val"
       if [[ "$_rs_track_assigned" == true ]]; then
-        _rs_assigned["$_rs_key"]=1
+        if [[ -n "${_rs_assigned[$_rs_key]+set}" ]]; then
+          _rs_assigned["$_rs_key"]=0
+        else
+          _rs_assigned["$_rs_key"]=$_rs_lineno
+        fi
       fi
     elif [[ "$_rs_track_unknown" == true && -z "${_rs_seen_unknown[$_rs_key]+set}" ]]; then
       _rs_seen_unknown["$_rs_key"]=1
@@ -2053,9 +2058,7 @@ init_timer_env() {
     set_vals+=(1)
   fi
   # The global option checks already refused malformed retention values; these re-checks
-  # pin the ASCII plain-token form the awk writer below splits on. An explicit
-  # --trash-keep-days replaces the 30-day default that --trash stages below: the
-  # set_keys pass rewrites that single active line instead of adding a second one.
+  # pin the ASCII plain-token form the awk writer below splits on.
   if [[ "$TRASH_KEEP_DAYS_CLI" == true ]]; then
     if [[ -z "$TRASH_KEEP_DAYS" || "$TRASH_KEEP_DAYS" == *[!0123456789]* ]]; then
       printf '%b%s%b\n' "$RED" "Error: --trash-keep-days expects a non-negative integer day count, got '${TRASH_KEEP_DAYS}'." "$NC" >&2
@@ -2118,126 +2121,92 @@ init_timer_env() {
     return 1
   fi
 
+  local -a settings=()
+  local set_summary="" i setting key
   if [[ "$TRASH_CLI" == true ]]; then
-    local tmp_trash rc=0
-    tmp_trash="$dest.tmp-trash.$$"
-    LC_ALL=C awk '
-      BEGIN { seen_trash = 0; seen_keep = 0; conflict = 0 }
-      {
-        if ($0 ~ /^[[:blank:]]*LINUX_CLEANER_TRASH=(1|true|TRUE|yes|YES)[[:blank:]]*$/) {
-          if (seen_trash) { conflict = 1 }
-          seen_trash = 1
-          print
-          next
-        }
-        if ($0 ~ /^[[:blank:]]*LINUX_CLEANER_TRASH=/) {
-          conflict = 1
-        }
-        if ($0 ~ /^[[:blank:]]*LINUX_CLEANER_TRASH_KEEP_DAYS=[0123456789]+[[:blank:]]*$/) {
-          if (seen_keep) { conflict = 1 }
-          seen_keep = 1
-          print
-          next
-        }
-        if ($0 ~ /^[[:blank:]]*LINUX_CLEANER_TRASH_KEEP_DAYS=/) {
-          conflict = 1
-        }
-        if (!seen_trash && $0 ~ /^#[[:blank:]]*LINUX_CLEANER_TRASH=1[[:blank:]]*$/) {
-          print "LINUX_CLEANER_TRASH=1"
-          seen_trash = 1
-          next
-        }
-        if (!seen_keep && $0 ~ /^#[[:blank:]]*LINUX_CLEANER_TRASH_KEEP_DAYS=30[[:blank:]]*$/) {
-          print "LINUX_CLEANER_TRASH_KEEP_DAYS=30"
-          seen_keep = 1
-          next
-        }
-        print
-      }
-      END {
-        if (conflict) { exit 2 }
-        if (!seen_trash) { print "LINUX_CLEANER_TRASH=1" }
-        if (!seen_keep) { print "LINUX_CLEANER_TRASH_KEEP_DAYS=30" }
-      }
-    ' "$tmp" > "$tmp_trash" || rc=$?
-    if [[ "$rc" -ne 0 ]] || ! mv -f -- "$tmp_trash" "$tmp"; then
-      rm -f -- "$tmp" "$tmp_trash" || true
-      if [[ "$rc" -eq 2 ]]; then
-        printf '%b%s%b\n' "$RED" "Error: Timer environment template '$src' has conflicting LINUX_CLEANER_TRASH or LINUX_CLEANER_TRASH_KEEP_DAYS settings." "$NC" >&2
-      else
-        printf '%b%s%b\n' "$RED" "Error: Failed to enable quarantine settings in '$tmp'." "$NC" >&2
-      fi
-      return 1
-    fi
-    if ! LC_ALL=C grep -qxE '^[[:blank:]]*LINUX_CLEANER_TRASH=(1|true|TRUE|yes|YES)[[:blank:]]*$' "$tmp" \
-       || ! LC_ALL=C grep -qxE '^[[:blank:]]*LINUX_CLEANER_TRASH_KEEP_DAYS=[0123456789]+[[:blank:]]*$' "$tmp"; then
-      rm -f -- "$tmp" || true
-      echo -e "${RED}Error: Staged timer environment file failed quarantine verification.${NC}" >&2
-      return 1
-    fi
+    settings+=(LINUX_CLEANER_TRASH=1 "LINUX_CLEANER_TRASH_KEEP_DAYS=${TRASH_KEEP_DAYS:-30}")
   fi
+  for i in "${!set_keys[@]}"; do
+    key="${set_keys[i]}"
+    setting="$key=${set_vals[i]}"
+    set_summary+="${set_summary:+, }$setting"
+    if [[ "$TRASH_CLI" != true || "$key" != LINUX_CLEANER_TRASH_KEEP_DAYS ]]; then
+      settings+=("$setting")
+    fi
+  done
 
-  local set_summary=""
-  if [[ "${#set_keys[@]}" -gt 0 ]]; then
-    local tmp_set set_rc=0 i set_line
-    tmp_set="$dest.tmp-set.$$"
-    # Two passes over the staged file: the first counts active KEY= lines, the second
-    # replaces the single active line, else uncomments the first "# KEY=" example, else
-    # appends KEY=value. More than one active line for a key fails closed (exit 2).
-    LC_ALL=C awk -v keys="${set_keys[*]}" -v vals="${set_vals[*]}" '
-      BEGIN { n = split(keys, k, " "); split(vals, v, " "); conflict = 0 }
-      NR == FNR {
-        for (i = 1; i <= n; i++) {
-          if ($0 ~ ("^[[:blank:]]*" k[i] "=")) { active[i]++ }
-        }
-        next
-      }
-      FNR == 1 {
-        for (i = 1; i <= n; i++) {
-          if (active[i] > 1) { conflict = 1 }
-        }
-        if (conflict) { exit 2 }
-      }
-      {
-        for (i = 1; i <= n; i++) {
-          if ($0 ~ ("^[[:blank:]]*" k[i] "=")) {
-            print k[i] "=" v[i]
-            done[i] = 1
-            next
-          }
-          if (!active[i] && !done[i] && $0 ~ ("^#[[:blank:]]*" k[i] "=")) {
-            print k[i] "=" v[i]
-            done[i] = 1
-            next
-          }
-        }
-        print
-      }
-      END {
-        if (conflict) { exit 2 }
-        for (i = 1; i <= n; i++) {
-          if (!done[i]) { print k[i] "=" v[i] }
-        }
-      }
-    ' "$tmp" "$tmp" > "$tmp_set" || set_rc=$?
-    if [[ "$set_rc" -ne 0 ]] || ! mv -f -- "$tmp_set" "$tmp"; then
-      rm -f -- "$tmp" "$tmp_set" || true
-      if [[ "$set_rc" -eq 2 ]]; then
-        printf '%b%s%b\n' "$RED" "Error: Timer environment template '$src' has conflicting ${set_keys[*]} settings." "$NC" >&2
-      else
-        printf '%b%s%b\n' "$RED" "Error: Failed to apply timer settings in '$tmp'." "$NC" >&2
-      fi
+  if [[ "${#settings[@]}" -gt 0 ]]; then
+    local -A values=() assigned_lines=()
+    local -a active_lines=()
+    local tmp_set="$dest.tmp-set.$$" keep_days_pattern='^0*30$'
+    # An explicit day count can replace an existing valid count.
+    [[ "$TRASH_KEEP_DAYS_CLI" == true ]] && keep_days_pattern='^[0123456789]+$'
+    for setting in "${settings[@]}"; do
+      values["${setting%%=*}"]=""
+    done
+    if ! read_systemd_env_file "$tmp" values "" assigned_lines; then
+      rm -f -- "$tmp" || true
+      printf '%b%s%b\n' "$RED" "Error: Failed to read staged timer environment file '$tmp'." "$NC" >&2
       return 1
     fi
-    for i in "${!set_keys[@]}"; do
-      set_line="${set_keys[$i]}=${set_vals[$i]}"
-      if ! LC_ALL=C grep -qxF -- "$set_line" "$tmp" \
-         || [[ "$(LC_ALL=C grep -cE "^[[:blank:]]*${set_keys[$i]}=" "$tmp")" != 1 ]]; then
+    for setting in "${settings[@]}"; do
+      key="${setting%%=*}"
+      active_lines+=("${assigned_lines[$key]:-0}")
+      [[ -n "${assigned_lines[$key]+set}" ]] || continue
+      if [[ "${assigned_lines[$key]}" == 0 ]] \
+         || [[ "$key" == LINUX_CLEANER_TRASH && ! "${values[$key]}" =~ ^(1|true|TRUE|yes|YES)$ ]] \
+         || [[ "$TRASH_CLI" == true && "$key" == LINUX_CLEANER_TRASH_KEEP_DAYS && ! "${values[$key]}" =~ $keep_days_pattern ]]; then
         rm -f -- "$tmp" || true
-        printf '%b%s%b\n' "$RED" "Error: Staged timer environment file failed verification for ${set_line}." "$NC" >&2
+        printf '%b%s%b\n' "$RED" "Error: Timer environment template '$src' has conflicting $key settings." "$NC" >&2
         return 1
       fi
-      set_summary+="${set_summary:+, }$set_line"
+    done
+
+    # Replace the line identified by the runtime reader. For an absent key, use
+    # the first commented example or append the setting at the end.
+    if ! LC_ALL=C awk -v settings="${settings[*]}" -v lines="${active_lines[*]}" '
+      BEGIN {
+        n = split(settings, entry, " ")
+        split(lines, active, " ")
+        for (i = 1; i <= n; i++) {
+          key = substr(entry[i], 1, index(entry[i], "=") - 1)
+          example[i] = "^[[:space:]]*#[[:space:]]*" key "[[:space:]]*="
+        }
+      }
+      {
+        for (i = 1; i <= n; i++) {
+          if (NR == active[i] || (!active[i] && !done[i] && $0 ~ example[i])) {
+            print entry[i]
+            done[i] = 1
+            next
+          }
+        }
+        print
+      }
+      END {
+        for (i = 1; i <= n; i++) {
+          if (!done[i]) { print entry[i] }
+        }
+      }
+    ' "$tmp" > "$tmp_set" || ! mv -f -- "$tmp_set" "$tmp"; then
+      rm -f -- "$tmp" "$tmp_set" || true
+      printf '%b%s%b\n' "$RED" "Error: Failed to apply timer settings in '$tmp'." "$NC" >&2
+      return 1
+    fi
+
+    assigned_lines=()
+    if ! read_systemd_env_file "$tmp" values "" assigned_lines; then
+      rm -f -- "$tmp" || true
+      printf '%b%s%b\n' "$RED" "Error: Failed to read staged timer environment file '$tmp'." "$NC" >&2
+      return 1
+    fi
+    for setting in "${settings[@]}"; do
+      key="${setting%%=*}"
+      if [[ "${assigned_lines[$key]:-0}" == 0 || "${values[$key]}" != "${setting#*=}" ]]; then
+        rm -f -- "$tmp" || true
+        printf '%b%s%b\n' "$RED" "Error: Staged timer environment file failed verification for $setting." "$NC" >&2
+        return 1
+      fi
     done
   fi
 

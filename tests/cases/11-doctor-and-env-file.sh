@@ -2402,3 +2402,60 @@ print("PASS: quoted whitespace survives env-file loading, timer notes and doctor
 ENV_WHITESPACE_PY
 }
 regression_env_quoted_whitespace
+
+regression_init_env_effective_settings() {
+  setup_mock_env
+  local checkout="$TEST_ENV_DIR/init-env" env_dir="$MOCK_HOME/.config/linux-cleaner"
+  local template="$checkout/examples/linux-cleaner.env.example" key contents
+  mkdir -p "$checkout/examples"
+  cp -- "$CLEANER_SH" "$checkout/cleaner.sh"
+  local CLEANER_SH="$checkout/cleaner.sh"
+
+  for key in TRASH TRASH_KEEP_DAYS RISK; do
+    case "$key" in
+      TRASH) contents=$'# LINUX_CLEANER_TRASH=1\n\tLINUX_CLEANER_TRASH = 0' ;;
+      TRASH_KEEP_DAYS) contents='LINUX_CLEANER_TRASH_KEEP_DAYS = "0"' ;;
+      RISK) contents=$'LINUX_CLEANER_RISK=safe\nLINUX_CLEANER_RISK\t= medium' ;;
+    esac
+    printf '%s' "$contents" > "$template"
+    run_test_case "Init Env Refuses Spaced $key Conflict" 1 "init_env_conflict.log" \
+      --init-env --trash --risk medium || return 1
+    if ! grep -q 'conflicting' "$TEST_ENV_DIR/init_env_conflict.log" \
+       || [[ -d "$env_dir" && -n "$(find "$env_dir" -mindepth 1 -print -quit)" ]]; then
+      echo "FAIL: --init-env did not refuse the $key conflict cleanly."
+      return 1
+    fi
+  done
+
+  printf '%s\n' $'\tLINUX_CLEANER_TRASH = "YES"\r' 'LINUX_CLEANER_TRASH_KEEP_DAYS = 30' \
+    'LINUX_CLEANER_RISK = safe' > "$template"
+  # A successful writer can still leave an overriding line in the staged file.
+  mkdir -p "$checkout/bin"
+  cat > "$checkout/bin/awk" <<'STAGED_ENV_AWK'
+#!/usr/bin/env bash
+command -p awk "$@" || exit $?
+printf '%s\n' 'LINUX_CLEANER_TRASH = 0'
+STAGED_ENV_AWK
+  chmod +x "$checkout/bin/awk"
+  PATH="$checkout/bin:$PATH" run_test_case "Init Env Verifies Staged Profile" 1 "init_env_verify.log" \
+    --init-env --trash || return 1
+  if ! grep -qF 'failed verification for LINUX_CLEANER_TRASH=1' "$TEST_ENV_DIR/init_env_verify.log" \
+     || [[ -n "$(find "$env_dir" -mindepth 1 -print -quit)" ]]; then
+    echo "FAIL: --init-env did not discard the contradictory staged profile."
+    return 1
+  fi
+
+  run_test_case "Init Env Effective Settings" 0 "init_env_spaced.log" \
+    --init-env --trash --trash-keep-days 7 --risk medium || return 1
+  run_test_case "Preview Init Env Effective Settings" 0 "init_env_preview.log" \
+    --env-file "$env_dir/env" --config "$TEST_ENV_DIR/test_cleaner.conf" --dry-run || return 1
+  if [[ "$(wc -l < "$env_dir/env")" -ne 3 ]] \
+     || ! grep -qxF 'Trash mode: ON (Quarantine)' "$TEST_ENV_DIR/init_env_preview.log" \
+     || ! grep -qxF 'Max Risk Level: medium' "$TEST_ENV_DIR/init_env_preview.log" \
+     || ! grep -qF -- '--trash-keep-days 7' "$TEST_ENV_DIR/init_env_preview.log"; then
+    echo "FAIL: the timer profile did not apply each requested setting in place."
+    cat "$env_dir/env" "$TEST_ENV_DIR/init_env_preview.log"
+    return 1
+  fi
+}
+regression_init_env_effective_settings
