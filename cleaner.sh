@@ -3338,13 +3338,32 @@ load_config_lines() {
   _CFG_REC_LOADED_CONFIG="$CONFIG_FILE"
 }
 
+# Use the same basename match as each shared row, including '?' in the current locale.
+_filter_glob_leaves() {
+  local path basename pattern
+  while IFS= LC_ALL=C read -r -d '' path; do
+    basename=${path##*/}
+    for pattern in "$@"; do
+      # shellcheck disable=SC2053
+      if [[ "$basename" == $pattern ]]; then
+        printf '%s\0' "$path" || return 1
+        break
+      fi
+    done
+  done
+}
+
 # sort -z terminates even a partial final input record. Append a slash before
 # sorting so a fragment from find cannot become a candidate. A child path
 # printed by find never ends in '/'.
 _sorted_glob_paths() {
   local rc=0
   {
-    find "$@" -print0 || rc=$?
+    if [[ "$cache" == true ]]; then
+      find "$@" -print0 | _filter_glob_leaves "${prefix_leaves[@]}"
+    else
+      find "$@" -print0
+    fi || rc=$?
     printf '/\0'
     return "$rc"
   } | sort -z
@@ -3407,9 +3426,9 @@ expand_config_globs() {
   local prefix depth max_depth leaf target_filter has_globstar find_pattern tail_part token_pattern
   local p_min p_max cache_start cache_len cache_end cache_idx rec_idx
   local scan_error issue
-  local -a prune_args globstar_dirs=()
+  local -a prune_args prefix_leaves globstar_dirs=()
   local -A accepted_matches globstar_prefix_counts=() globstar_prefix_min=() globstar_prefix_max=() globstar_cache_start=() globstar_cache_len=()
-  local -A globstar_scan_errors=() warned_rows=()
+  local -A globstar_prefix_leaves=() globstar_scan_errors=() warned_rows=()
 
   if [[ "${_CFG_REC_LOADED:-false}" != true || "${_CFG_REC_LOADED_CONFIG:-}" != "$CONFIG_FILE" ]]; then
     load_config_lines || return 1
@@ -3433,6 +3452,10 @@ expand_config_globs() {
     [[ "$norm_raw_path" == /* ]] || continue
     [[ -n "$prefix" && "$has_globstar" == true ]] || continue
     globstar_prefix_counts["$prefix"]=$(( ${globstar_prefix_counts[$prefix]:-0} + 1 ))
+    # A leaf is one component, so '/' delimits even patterns with spaces or backslashes.
+    if [[ "/${globstar_prefix_leaves[$prefix]-}" != *"/$leaf/"* ]]; then
+      globstar_prefix_leaves["$prefix"]+="$leaf/"
+    fi
     if [[ -z "${globstar_prefix_min[$prefix]+set}" || "$depth" -lt "${globstar_prefix_min[$prefix]}" ]]; then
       globstar_prefix_min["$prefix"]="$depth"
     fi
@@ -3512,6 +3535,7 @@ expand_config_globs() {
       if [[ -z "${globstar_cache_start[$prefix]+set}" ]]; then
         p_min="${globstar_prefix_min[$prefix]}"
         p_max="${globstar_prefix_max[$prefix]}"
+        IFS=/ LC_ALL=C read -r -a prefix_leaves <<< "${globstar_prefix_leaves[$prefix]}"
         cache_start="${#globstar_dirs[@]}"
         _expand_glob_walk true "$prefix" -mindepth "$p_min" -maxdepth "$p_max" -type d
         globstar_cache_start["$prefix"]="$cache_start"

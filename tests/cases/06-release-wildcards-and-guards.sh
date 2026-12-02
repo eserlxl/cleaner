@@ -790,6 +790,47 @@ for index, (name, decoy) in enumerate((("home-$USER", "home-" + user),
 print("PASS: inventory, preview and cleanup preserve literal HOME, XDG and USER values.")
 LITERAL_PLACEHOLDERS_PY
 
+# Count paths entering the shared sort so an unchanged inventory cannot hide an oversized cache.
+shared_tree="$MOCK_HOME/shared-candidates"
+mkdir -p "$shared_tree/z/build release" "$shared_tree/a/build debug" \
+         "$shared_tree/z/.editor/logs" "$shared_tree/b/.other/logs" "$shared_tree/src"/part-{01..64}
+touch "$shared_tree/src/build file"
+# In a UTF-8 locale, the two bytes after "lo" below fill only one '?'.
+shared_accent=$'\xc3\xa9'
+if (( ${#shared_accent} == 1 )); then mkdir -p "$shared_tree/z/.editor/lo$shared_accent"; fi
+cat > "$TEST_ENV_DIR/shared_candidates.conf" <<'SHARED_ROWS'
+safe|Editor Logs|$HOME/shared-candidates/**/.editor/lo??|Editor logs|0||
+safe|Builds|$HOME/shared-candidates/**/build *|Build output|0||
+safe|Other Logs|$HOME/shared-candidates/**/.other/lo??|Other logs|0||
+safe|Everything|$HOME/shared-candidates/**|All directories|0||
+SHARED_ROWS
+shared_real_sort=$(command -v sort)
+cat > "$TEST_ENV_DIR/bin/sort" <<'TRACE_SORT'
+#!/usr/bin/env bash
+set -o pipefail
+if [[ "$1" == -z ]]; then
+  tee -a "$TEST_ENV_DIR/shared_candidates.nul" | "$REAL_SORT" "$@"
+else
+  exec "$REAL_SORT" "$@"
+fi
+TRACE_SORT
+chmod +x "$TEST_ENV_DIR/bin/sort"
+REAL_SORT="$shared_real_sort" run_test_case "Shared Globstar Leaf Candidates" 0 "shared_candidates.json" \
+  --config "$TEST_ENV_DIR/shared_candidates.conf" --list-targets --json --exclude-target-exact Everything
+rm -- "$TEST_ENV_DIR/bin/sort"
+python3 - "$TEST_ENV_DIR" "$shared_tree" <<'SHARED_CANDIDATES_PY'
+import json, os, pathlib, sys
+test_dir, prefix = map(pathlib.Path, sys.argv[1:])
+targets = json.loads((test_dir / "shared_candidates.json").read_bytes())["targets"]
+expected = [("Editor Logs", "z/.editor/logs"), ("Builds", "a/build debug"),
+            ("Builds", "z/build release"), ("Other Logs", "b/.other/logs")]
+assert [(t["name"], str(pathlib.Path(t["path"]).relative_to(prefix))) for t in targets] == expected, targets
+records = (test_dir / "shared_candidates.nul").read_bytes().split(b"\0")
+candidates = [p for p in records if p.startswith(os.fsencode(prefix) + b"/")]
+assert len(candidates) == len(expected), f"expected {len(expected)} shared candidates, got {len(candidates)}"
+print("PASS: only matching leaf names enter the shared sort and inventory preserves row and path order.")
+SHARED_CANDIDATES_PY
+
 # Redundant slashes (trailing or doubled) in wildcard patterns must be collapsed and stripped.
 mkdir -p "$MOCK_HOME/slashproj/app/build"
 echo "artifact" > "$MOCK_HOME/slashproj/app/build/out.o"

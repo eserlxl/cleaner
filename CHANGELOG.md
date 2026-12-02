@@ -15,6 +15,10 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ## [Unreleased]
 
+### Changed
+
+- Recursive wildcard rows that share a directory prefix now sort and cache only paths whose final name matches a selected row. This reduces memory use on trees with many unrelated directories, including the default `/opt` scan.
+
 ### Fixed
 
 - `--check-config --json` and `--doctor` now report `explicit` for paths supplied by `--config` or `LINUX_CLEANER_CONFIG`, even when the path matches a default config location.

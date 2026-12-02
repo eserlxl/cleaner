@@ -11,6 +11,7 @@
 | U-207 | Manual previews and doctor read quoted and continued timer profile values. Timer initialization replaces complete assignments and preserves unrelated multiline text. | Preview Logical EnvironmentFile Assignments / Doctor Logical EnvironmentFile Assignments / Init Env Replaces Whole Logical Assignments |
 | U-208 | Repository rolls refuse a missing coverage matrix and restore the changelog after a failed matrix rename so the same version can be retried. | Release Notes Roll Recovery |
 | U-209 | Whole files and aged directory contents can be quarantined, listed and restored with long ASCII and multibyte target names. | Quarantine Long Target Names / List Quarantined Long Target Names / Restore Long Target Names |
+| U-210 | Shared recursive wildcard scans keep only directories matching a selected row's leaf pattern before sorting and preserve inventory order. | Shared Globstar Leaf Candidates |
 
 ## 1.10.0 shipped feature inventory
 
