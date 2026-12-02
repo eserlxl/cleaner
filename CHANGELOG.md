@@ -19,6 +19,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 - Wildcard scans that fail partway now warn once per affected config row and identify it in the plan, JSON output, and saved cleanup report. Cleanup still checks and processes the matches it found. An empty plan after a failed scan reports `discovery_incomplete` and exits successfully.
 - JSON output and JSON operation logs now preserve valid UTF-8 text and display each invalid byte in filenames and config values as the Unicode replacement character (U+FFFD).
+- Size limits accept exact byte counts through `9223372036854775807` and reject larger values in every supported unit. Cross-filesystem moves and user-action free-space accounting preserve single-byte differences above `2^53` bytes.
 - Cleanup and quarantine commands now warn once on stderr when a lock, quarantine, or report directory they use resolves outside the physical home directory. Cleanup and timer runs can still use a relocated cache or report directory. `--doctor` reports the location warning and `--doctor --strict` exits `1`.
 - `--trash` cleanup now names each selected action that bypasses quarantine and its target on stderr before asking for confirmation, even with `--quiet`.
 - `make install`, `make install-man`, and `make uninstall` validate literal command and package names before changing files, including under parallel Make. Quotes, spaces, and dollar signs in install directories are preserved.

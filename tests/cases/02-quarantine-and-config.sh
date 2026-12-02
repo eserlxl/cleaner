@@ -1712,6 +1712,31 @@ else
   exit 1
 fi
 
+echo -e "\n${BOLD}Test Case: Exact Bytes From du And df${NC}"
+# The sourced probe functions invoke these command stubs.
+# shellcheck disable=SC2329
+(
+  # shellcheck source=/dev/null
+  source <(awk '/^(with_sudo|move_has_room|get_fs_avail_bytes|decimal_exceeds)\(\) \{/,/^\}/' "$CLEANER_SH")
+  stat() { printf '1 %s\n' "${!#}"; } # Different mount points.
+  du() { printf '%s\t%s\n' "$needed" "${!#}"; }
+  df() { printf '  Avail\n  %s\n' "$available"; }
+
+  for needed in 9007199254740993 9223372036854775807; do
+    available=$((needed - 1))
+    if move_has_room /src false /dest false ""; then
+      echo "FAIL: move allowed with $available bytes free for a $needed-byte source."
+      exit 1
+    fi
+    available=$needed
+    if ! move_has_room /src false /dest false "" || [[ "$(get_fs_avail_bytes /dest)" != "$available" ]]; then
+      echo "FAIL: move or free-space probe lost precision at $available bytes."
+      exit 1
+    fi
+  done
+)
+echo -e "${GREEN}PASS: large byte measurements distinguish an exact fit from a one-byte shortfall.${NC}"
+
 # 25. Test Case: Malformed structure (field-count contract, line-numbered errors)
 setup_mock_env
 # A. Too few fields (4 < 5) on a known line number (row 2)

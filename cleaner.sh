@@ -1384,6 +1384,13 @@ _risk_to_int_to() {
   esac
 }
 
+# Compare unsigned decimal integers with no leading zeroes, before shell arithmetic.
+decimal_exceeds() {
+  local LC_ALL=C
+  # shellcheck disable=SC2071
+  [[ ${#1} -gt ${#2} || ( ${#1} -eq ${#2} && "$1" > "$2" ) ]]
+}
+
 # Parse a human-friendly SIZE token (integer with optional 1024-based K/M/G/T unit)
 # into a byte count on stdout. Returns 1 on bad syntax, 2 on 64-bit overflow.
 parse_size_bytes() {
@@ -1403,8 +1410,7 @@ parse_size_bytes() {
   num="${num#"${num%%[!0]*}"}"
   [[ -z "$num" ]] && num=0
   # Refuse values whose byte count would overflow 64-bit shell arithmetic.
-  if [[ ${#num} -gt 18 ]] \
-     || (( num > 9223372036854775807 / mult )); then
+  if decimal_exceeds "$num" "$((9223372036854775807 / mult))"; then
     return 2
   fi
   printf '%s\n' "$((num * mult))"
@@ -5798,13 +5804,15 @@ move_has_room() {
   [[ -n "$src_dev" && -n "$src_mnt" && -n "$dest_dev" && -n "$dest_mnt" ]] || return 0
   [[ "$src_dev" == "$dest_dev" && "$src_mnt" == "$dest_mnt" ]] && return 0
   if [[ -z "$bytes" ]]; then
-    bytes=$({ with_sudo "$src_sudo" du -sb "$src" 2>/dev/null || true; } | awk '{s=$1} END {print s+0}')
+    bytes=$(with_sudo "$src_sudo" du -sb -- "$src" 2>/dev/null || true)
+    bytes=${bytes%%[[:space:]]*}
   fi
-  MOVE_NEED_BYTES=$bytes
-  avail=$(with_sudo "$dest_sudo" df -B1 --output=avail "$dest" 2>/dev/null | awk 'NR == 2 { print $1 }') || return 0
-  [[ "$avail" =~ ^[[:digit:]]+$ ]] || return 0
+  [[ "$bytes" =~ ^0*([0123456789]+)$ ]] || return 0
+  MOVE_NEED_BYTES=${BASH_REMATCH[1]}
+  avail=$(get_fs_avail_bytes "$dest" "$dest_sudo")
+  [[ -n "$avail" ]] || return 0
   MOVE_AVAIL_BYTES=$avail
-  [[ "$bytes" -le "$avail" ]]
+  ! decimal_exceeds "$MOVE_NEED_BYTES" "$avail"
 }
 
 # move_has_room for a target about to be quarantined under $HOME.
@@ -9071,11 +9079,12 @@ timed_trash_expire() {
 # Free space in bytes on the filesystem holding PATH.
 # Prints nothing when df fails or yields no integer, so a failed probe is not 0 free.
 get_fs_avail_bytes() {
-  local df_out
-  if ! df_out=$(df -B1 --output=avail -- "$1" 2>/dev/null); then
-    return 0
+  local avail
+  avail=$(with_sudo "${2:-false}" df -B1 --output=avail -- "$1" 2>/dev/null |
+    awk 'NR>1 && $1 ~ /^[0-9]+$/ {v=$1} END {print v}') || return 0
+  if [[ "$avail" =~ ^0*([0123456789]+)$ ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
   fi
-  awk 'NR>1 && $1 ~ /^[0-9]+$/ {v=$1} END {if (v ~ /^[0-9]+$/) print v+0}' <<< "$df_out"
 }
 
 # Preflight: probe the GNU-coreutils behaviors this tool depends on (du -sb,

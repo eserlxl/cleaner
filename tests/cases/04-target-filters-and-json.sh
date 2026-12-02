@@ -837,6 +837,26 @@ try:
     planned = json.loads(r_base.stdout)["total_reclaimable_bytes"]
     assert planned > 1, planned
 
+    # The largest count for each unit must match the measured bytes exactly.
+    bindir = root / "bin"
+    bindir.mkdir()
+    du = bindir / "du"
+    du.write_text("#!/usr/bin/env bash\nprintf '%s\\t%s\\n' \"$MOCK_DU_BYTES\" \"${!#}\"\n")
+    du.chmod(0o755)
+    for power, unit in enumerate(("", "K", "M", "G", "T")):
+        multiplier = 1024 ** power
+        limit = (2**63 - 1) // multiplier
+        size = limit * multiplier
+        spec = f"000{limit}{unit}"
+        result = run_cmd("--dry-run", "--json", "--min-reclaim", spec, "--max-reclaim", spec,
+                         extra_env={"PATH": str(bindir) + ":" + base_env["PATH"], "MOCK_DU_BYTES": str(size)})
+        assert result.returncode == 0, result
+        plan = json.loads(result.stdout)
+        assert plan["targets"][0]["bytes"] == plan["total_reclaimable_bytes"] == size, plan
+        assert plan["would_skip"] is None, plan
+        overflow = run_cmd("--dry-run", "--max-reclaim", f"{limit + 1}{unit}")
+        assert overflow.returncode == 1 and "is too large" in overflow.stderr, overflow
+
     # 1. Dry-run above max-reclaim: prints skip note, omits Next:, returns 0 under --exit-code, JSON would_skip="skipped_above_max_reclaim".
     r_dry_txt = run_cmd("--dry-run", "--max-reclaim", "1", "--exit-code")
     assert r_dry_txt.returncode == 0, r_dry_txt
