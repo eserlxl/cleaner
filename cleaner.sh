@@ -9833,7 +9833,10 @@ if [[ ( ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" ) && "$DRY_RUN_EXPL
     fi
     lock_args=(-n)
     [[ "$LOCK_WAIT" == 0 ]] || lock_args=(-w "$LOCK_WAIT")
-    if ! flock "${lock_args[@]}" 9; then
+    flock_conflict_rc=3 # Outside flock's sysexits.h error range.
+    flock_rc=0
+    flock -E "$flock_conflict_rc" "${lock_args[@]}" 9 || flock_rc=$?
+    if [[ "$flock_rc" -eq "$flock_conflict_rc" ]]; then
       if [[ "$SKIP_IF_LOCKED" == true ]]; then
         echo "Skipped: another linux-cleaner run holds the lock (${lock_file})." >&2
         exit 0
@@ -9843,6 +9846,9 @@ if [[ ( ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" ) && "$DRY_RUN_EXPL
       else
         echo "Error: Failed to acquire linux-cleaner lock within ${LOCK_WAIT} second(s) (lock: ${lock_file})." >&2
       fi
+      exit 1
+    elif [[ "$flock_rc" -ne 0 ]]; then
+      echo "Error: Failed to lock '$lock_file' (flock exited with status ${flock_rc})." >&2
       exit 1
     fi
   elif [[ "$LOCK_WAIT" != 0 ]]; then

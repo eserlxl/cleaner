@@ -2216,7 +2216,7 @@ with tempfile.TemporaryDirectory(prefix="cleaner-lock-wait-", dir="/tmp") as dir
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
                 processes.append(child); os.close(write_fd); write_fd = None
                 assert select.select([read_fd], [], [], 5)[0], label
-                assert os.read(read_fd, 128).decode().strip() == expected_args, label
+                assert os.read(read_fd, 128).decode().strip() == f"-E 3 {expected_args}", label
                 if release:
                     assert child.poll() is None and snapshot() == before
                     holder.communicate("release\n", timeout=5)
@@ -2255,13 +2255,21 @@ with tempfile.TemporaryDirectory(prefix="cleaner-lock-wait-", dir="/tmp") as dir
             if child.poll() is None:
                 os.killpg(child.pid, signal.SIGTERM)
                 child.communicate(timeout=5)
+    # Simulate EX_IOERR from flock while the lock is free.
+    (bindir / "flock").write_text("#!/bin/sh\nexit 74\n")
+    payload.mkdir(); (payload / "item").write_text("fallback payload\n")
+    before = snapshot()
+    for extra in (["--skip-if-locked"], ["--lock-wait", "1"], ["--lock-wait", "1", "--skip-if-locked"]):
+        r = run("flock I/O error with " + " ".join(extra),
+                ["--clean", "--force", "--log", str(log)] + extra, expected=1)
+        assert not r.stdout and r.stderr == f"Error: Failed to lock '{lock}' (flock exited with status 74).\n", r
+        assert snapshot() == before
     # Removing only flock from PATH proves positive refusal and zero fallback.
     missing = root / "without-flock"; missing.mkdir()
     for tool in "bash basename cat dirname realpath sed du awk tr id sort find stat date rm mktemp mkdir mv cp chmod rmdir cut grep df".split():
         (missing / tool).symlink_to(shutil.which(tool))
     current = env | {"PATH": str(missing)}
     lock.unlink(); lock.parent.rmdir()
-    payload.mkdir(); (payload / "item").write_text("fallback payload\n")
     before = snapshot()
     r = run("positive requires installed flock before state", ["--clean", "--force", "--lock-wait", "1"], current, 1)
     assert "requires flock" in r.stderr and snapshot() == before
