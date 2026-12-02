@@ -13,6 +13,7 @@
 | U-209 | Whole files and aged directory contents can be quarantined, listed and restored with long ASCII and multibyte target names. | Quarantine Long Target Names / List Quarantined Long Target Names / Restore Long Target Names |
 | U-210 | Shared recursive wildcard scans keep only directories matching a selected row's leaf pattern before sorting and preserve inventory order. | Shared Globstar Leaf Candidates |
 | U-211 | `--doctor` reports `none recorded` for a missing report. A symlinked report or state directory, a non-directory state path, or a non-regular report produces a warning in text and JSON and makes `--strict` exit `1`. | Doctor Last Cleanup Outcome / Doctor Strict Mode |
+| U-212 | Cleanup skips tracked targets with and without a Git ceiling at the checkout root. Broken repository markers still protect targets at the ceiling and inside an enclosing checkout. | Git-Tracked Target Guard With Inherited Ceiling / Git Ancestor Marker Honors Filesystem Boundaries And GIT_DISCOVERY_ACROSS_FILESYSTEM / Empty Ancestor .git Is Not A Repository Marker |
 
 ## 1.10.0 shipped feature inventory
 

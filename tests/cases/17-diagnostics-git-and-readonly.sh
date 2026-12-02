@@ -1326,7 +1326,7 @@ EOF
   echo -e "${GREEN}PASS: git-tracked guard isolates GIT_TRACE*/GIT_REDIRECT_STDERR, separates stdout/stderr across warnings, and fails closed on non-boolean rev-parse stdout.${NC}"
 
   # Bare repo with valid config and objects/ but corrupt HEAD exercises the HEAD+objects
-  # branch of _has_ancestor_git_marker for both the repo root and a subdirectory inside it.
+  # branch of _find_ancestor_git_marker for both the repo root and a subdirectory inside it.
   echo -e "\n${BOLD}Test Case: Bare Repo With Corrupt HEAD Skips Root And Subdir Keeping objects/${NC}"
   setup_mock_env
   mkdir -p "$MOCK_HOME/bare_corrupt_plain"
@@ -1918,7 +1918,7 @@ fi
 echo -e "${GREEN}PASS: action:trash_expire unlocks and removes expired 0555 payloads along with .trashinfo without following symlinks or touching non-expired entries.${NC}"
 
 if [[ "$EUID" -ne 0 ]]; then
-  # _has_ancestor_git_marker stops at stat -c %d device boundaries unless GIT_DISCOVERY_ACROSS_FILESYSTEM
+  # _find_ancestor_git_marker stops at stat -c %d device boundaries unless GIT_DISCOVERY_ACROSS_FILESYSTEM
   # is truthy, so targets on a separate mount under a dotfiles-repo HOME clean normally while a
   # same-device broken .git (or cross-device walk with GIT_DISCOVERY_ACROSS_FILESYSTEM=1) still fails closed.
   echo -e "\n${BOLD}Test Case: Git Ancestor Marker Honors Filesystem Boundaries And GIT_DISCOVERY_ACROSS_FILESYSTEM${NC}"
@@ -1965,10 +1965,12 @@ if [[ "\$across" == false ]]; then
     esac
   done
 fi
-exec "$real_git_fs_bin" "\$@"
+# Confine real Git to the fixture's simulated filesystem, even inside a checkout.
+GIT_CEILING_DIRECTORIES="$TEST_ENV_DIR" exec "$real_git_fs_bin" "\$@"
 EOF
   chmod +x "$TEST_ENV_DIR/bin/git"
-  export GIT_CEILING_DIRECTORIES="$TEST_ENV_DIR"
+  # The fallback must inspect the marker at HOME despite the caller's ceiling.
+  export GIT_CEILING_DIRECTORIES="$MOCK_HOME"
 
   # 1. Separate device under a dotfiles-repo HOME cleans normally when GIT_DISCOVERY_ACROSS_FILESYSTEM is unset or falsy.
   fs_cross_rc=0
@@ -2188,7 +2190,9 @@ if [[ "$EUID" -ne 0 ]]; then
   echo -e "\n${BOLD}Test Case: Empty Ancestor .git Is Not A Repository Marker${NC}"
   setup_mock_env
   eg_empty="$MOCK_HOME/eg_empty"
-  eg_head="$MOCK_HOME/eg_head"
+  # Git can discover a healthy outer checkout past the broken inner HEAD.
+  git init -q "$MOCK_HOME/enclosing"
+  eg_head="$MOCK_HOME/enclosing/eg_head"
   mkdir -p "$eg_empty/.git" "$eg_empty/cache/sub" "$eg_head/.git" "$eg_head/cache/sub"
   printf 'payload\n' > "$eg_empty/cache/sub/f"
   printf 'payload\n' > "$eg_head/cache/sub/f"
@@ -2198,7 +2202,7 @@ safe|Empty Git Ancestor|$eg_empty/cache|empty .git above|0||
 safe|Head Git Ancestor|$eg_head/cache|.git with HEAD above|0||
 EOF
   eg_json="$TEST_ENV_DIR/empty_git.json"
-  if ! GIT_CEILING_DIRECTORIES="$TEST_ENV_DIR" HOME="$MOCK_HOME" PATH="$TEST_ENV_DIR/bin:$PATH" \
+  if ! GIT_CEILING_DIRECTORIES="$MOCK_HOME/enclosing" HOME="$MOCK_HOME" PATH="$TEST_ENV_DIR/bin:$PATH" \
        "$CLEANER_SH" --config "$TEST_ENV_DIR/empty_git.conf" --dry-run --json > "$eg_json" 2>/dev/null \
      || ! python3 - "$eg_json" <<'EMPTY_GIT_PY'
 import json, sys

@@ -7240,7 +7240,7 @@ git_isolated() {
   local -a unset_args=(
     -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE
     -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES
-    -u GIT_COMMON_DIR -u GIT_NAMESPACE
+    -u GIT_COMMON_DIR -u GIT_NAMESPACE -u GIT_CEILING_DIRECTORIES
     -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS
     -u GIT_REDIRECT_STDERR -u GIT_REDIRECT_STDOUT
   )
@@ -7296,32 +7296,31 @@ _git_discovery_across_fs() {
   return 0
 }
 
-# True when directory $1 is itself a repository in a shape git treats as one: a .git
-# directory holding HEAD, a gitdir: file, a .git symlink, or a bare repository's
-# HEAD+objects. An empty .git directory (another program creating one under /tmp,
-# say) is not a repository.
+# Print the repository marker in directory $1. It can be a .git directory holding
+# HEAD, a gitdir: file, a .git symlink, or a bare repository with HEAD and objects.
+# Ignore an empty .git directory created by another program.
 _git_marker_at() {
   local dir="${1%/}" dotgit="" first_line=""
   dotgit="$dir/.git"
   if [[ -L "$dotgit" ]] || [[ -d "$dotgit" && ( -e "$dotgit/HEAD" || -L "$dotgit/HEAD" ) ]]; then
+    printf '%s\n' "$dotgit"
     return 0
   fi
   if [[ -f "$dotgit" ]]; then
     IFS= read -r first_line < "$dotgit" 2>/dev/null || true
-    [[ "$first_line" == gitdir:* ]] && return 0
+    if [[ "$first_line" == gitdir:* ]]; then
+      printf '%s\n' "$dotgit"
+      return 0
+    fi
   fi
-  [[ ( -e "$dir/HEAD" || -L "$dir/HEAD" ) && -d "$dir/objects" ]]
+  [[ ( -e "$dir/HEAD" || -L "$dir/HEAD" ) && -d "$dir/objects" ]] || return 1
+  printf '%s\n' "${dir:-/}"
 }
 
-# True when a .git entry or bare-repo HEAD+objects marker exists at or above $1,
-# honoring GIT_CEILING_DIRECTORIES and filesystem boundaries like git discovery.
-_has_ancestor_git_marker() {
-  local probe="$1" parent="" ceiling="" start_dev="" parent_dev="" check_fs=true
-  local -a ceilings=()
+# Find the nearest repository marker, respecting Git's filesystem boundary.
+_find_ancestor_git_marker() {
+  local probe="$1" parent="" start_dev="" parent_dev="" check_fs=true
   strip_trailing_slashes_to probe "$probe"
-  if [[ -n "${GIT_CEILING_DIRECTORIES:-}" ]]; then
-    IFS=':' read -r -a ceilings <<< "$GIT_CEILING_DIRECTORIES"
-  fi
   if _git_discovery_across_fs; then
     check_fs=false
   else
@@ -7333,13 +7332,6 @@ _has_ancestor_git_marker() {
     [[ "$probe" == "/" || "$probe" != */* ]] && return 1
     parent="${probe%/*}"
     parent="${parent:-/}"
-    if [[ ${#ceilings[@]} -gt 0 ]]; then
-      for ceiling in "${ceilings[@]}"; do
-        [[ -z "$ceiling" ]] && continue
-        strip_trailing_slashes_to ceiling "$ceiling"
-        [[ "$parent" == "$ceiling" ]] && return 1
-      done
-    fi
     if [[ "$check_fs" == true ]]; then
       parent_dev=$(stat -c '%d' "$parent" 2>/dev/null) || parent_dev=""
       [[ -n "$parent_dev" && "$parent_dev" != "$start_dev" ]] && return 1
@@ -7363,7 +7355,7 @@ count_git_tracked() {
     # target that is itself a repository cannot be checked for tracked files, so
     # refuse it rather than delete a checkout. A build directory inside a repository
     # holds no .git of its own and is unaffected.
-    [[ -d "$target_path" ]] && _git_marker_at "$target_path" && return 1
+    [[ -d "$target_path" ]] && _git_marker_at "$target_path" >/dev/null && return 1
   else
     if [[ ! -d "$target_path" ]]; then
       git_dir=$(dirname -- "$target_path")
@@ -7390,12 +7382,18 @@ count_git_tracked() {
         false) ;;
         *) return 1 ;;
       esac
+      # Git can walk past a corrupt HEAD and report zero files from an enclosing
+      # checkout. Make sure the nearest marker identifies a valid Git directory.
+      local marker
+      if [[ "$count" -eq 0 ]] && marker=$(_find_ancestor_git_marker "$git_dir"); then
+        git_isolated -c core.fsmonitor=false -C "$git_dir" rev-parse --resolve-git-dir "$marker" >/dev/null 2>&1 || return 1
+      fi
     elif ! _git_err_is_not_a_repo "$git_err"; then
       return 1
     elif _git_isolated_capture git_out git_err -c core.fsmonitor=false -c safe.directory='*' -C "$git_dir" rev-parse --is-inside-work-tree \
          || ! _git_err_is_not_a_repo "$git_err"; then
       return 1
-    elif _has_ancestor_git_marker "$git_dir"; then
+    elif _find_ancestor_git_marker "$git_dir" >/dev/null; then
       return 1
     fi
   fi

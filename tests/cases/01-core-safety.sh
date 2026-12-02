@@ -227,7 +227,9 @@ PY
       cat "$TEST_ENV_DIR/git_guard_json.log"
       exit 1
     fi
-    if ! run_test_case "Git-Tracked Target Guard ($git_target)" 0 "git_guard.log" \
+    # Force the same targets with the checkout root as the inherited ceiling.
+    if ! GIT_CEILING_DIRECTORIES="$MOCK_HOME/proj" \
+         run_test_case "Git-Tracked Target Guard With Inherited Ceiling ($git_target)" 0 "git_guard.log" \
          --config "$TEST_ENV_DIR/git_guard.conf" --force \
        || ! grep -qF "[SKIP] Tracked Build: skipped: contains 2 git-tracked file(s) under '$MOCK_HOME/proj/build'." \
          "$TEST_ENV_DIR/git_guard.log" \
@@ -339,23 +341,30 @@ PY
   cat > "$TEST_ENV_DIR/git_guard_dubious.conf" <<'GIT_GUARD_DUBIOUS'
 safe|Dubious Repo Build|$HOME/proj/build|Build tree in repo git refuses|0||filter:cxx_build
 safe|Dubious Repo File|$HOME/proj/build/tracked.c|Single file in repo git refuses|0||
-safe|Plain Build|$HOME/plain-build|Outside any repository|0||
+safe|Plain Build|$HOME/plain-build|Untracked output beside the repository|0||
 GIT_GUARD_DUBIOUS
-  # Stop repository discovery at the test directory: the suite may run inside a
-  # checkout, and the refused-owner switch would otherwise refuse that outer repo too.
+  # The ownership switch also makes any checkout enclosing the scratch directory dubious.
+  dubious_found=1
+  if git -c safe.directory='*' -C "$MOCK_HOME/plain-build" rev-parse --show-toplevel >/dev/null 2>&1; then
+    dubious_found=0
+  fi
   export GIT_TEST_ASSUME_DIFFERENT_OWNER=1 GIT_CEILING_DIRECTORIES="$TEST_ENV_DIR"
   if ! run_test_case "Git-Tracked Target Guard Dubious Ownership JSON" 0 "git_guard_dubious_json.log" \
        --config "$TEST_ENV_DIR/git_guard_dubious.conf" --json --dry-run \
-     || ! python3 - "$TEST_ENV_DIR/git_guard_dubious_json.log" "$MOCK_HOME" <<'PY'
+     || ! python3 - "$TEST_ENV_DIR/git_guard_dubious_json.log" "$MOCK_HOME" "$dubious_found" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1]))
 home = sys.argv[2]
 targets = {target["path"]: target for target in data["targets"]}
-for path in (home + "/proj/build", home + "/proj/build/tracked.c"):
+refused = [home + "/proj/build", home + "/proj/build/tracked.c"]
+if sys.argv[3] == "0":
+    refused.append(home + "/plain-build")
+else:
+    assert targets[home + "/plain-build"]["status"] == "found", targets[home + "/plain-build"]
+for path in refused:
     assert targets[path]["status"] == "skipped", targets[path]
     assert targets[path]["reason"] == "git-tracked check failed", targets[path]
     assert targets[path]["bytes"] == 0, targets[path]
-assert targets[home + "/plain-build"]["status"] == "found", targets[home + "/plain-build"]
 PY
   then
     unset GIT_TEST_ASSUME_DIFFERENT_OWNER GIT_CEILING_DIRECTORIES
@@ -367,16 +376,16 @@ PY
        --config "$TEST_ENV_DIR/git_guard_dubious.conf" --dry-run \
      || ! grep -qF "[SKIP] Dubious Repo Build: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_guard_dubious.log" \
      || ! grep -qF "[SKIP] Dubious Repo File: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_guard_dubious.log" \
-     || ! grep -qF "Targets: found=1 " "$TEST_ENV_DIR/git_guard_dubious.log" \
+     || ! grep -qF "Targets: found=$dubious_found " "$TEST_ENV_DIR/git_guard_dubious.log" \
      || [[ ! -f "$MOCK_HOME/proj/build/tracked.c" || ! -f "$MOCK_HOME/proj/build/CMakeCache.txt" \
         || ! -e "$MOCK_HOME/plain-build" ]]; then
     unset GIT_TEST_ASSUME_DIFFERENT_OWNER GIT_CEILING_DIRECTORIES
-    echo -e "${RED}FAIL: Dubious-ownership dry-run did not skip the refused repository or skipped the non-repo target.${NC}"
+    echo -e "${RED}FAIL: Dubious-ownership dry-run reported the wrong targets.${NC}"
     cat "$TEST_ENV_DIR/git_guard_dubious.log"
     exit 1
   fi
   unset GIT_TEST_ASSUME_DIFFERENT_OWNER GIT_CEILING_DIRECTORIES
-  echo -e "${GREEN}PASS: Dubious ownership fails closed with [SKIP]; a non-repo target stays found.${NC}"
+  echo -e "${GREEN}PASS: Dubious ownership skips every target inside a refused checkout.${NC}"
 
   # A readable outside-HOME target under an unwritable parent still runs the unprivileged git-tracked guard.
   setup_mock_env
