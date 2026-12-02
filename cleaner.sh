@@ -4577,9 +4577,13 @@ check_cleanup_mounts() {
 # Check before unlocking anything, including during failed-copy cleanup.
 # Unprivileged rm needs user-owned directories to be readable and writable.
 prepare_tree_removal() {
-  local use_sudo="$1" dir="$2"
+  local use_sudo="$1" dir="$2" planned_identity="${3:-}"
   check_tree_mounts "$use_sudo" "$dir" >&2 || return 1
   [[ "$use_sudo" != true && ! -L "$dir" && -d "$dir" ]] || return 0
+  if [[ -n "$planned_identity" ]] && ! cleanup_target_path_unchanged false "$dir" "$planned_identity"; then
+    printf "  %sError: Refusing to change permissions under '%s': path changed since analysis.%s\n" "$RED" "$dir" "$NC" >&2
+    return 1
+  fi
   find -P "$dir" -xdev -type d -user "$(id -u)" ! -perm -u+rwx \
     -exec chmod u+rwx -- {} \; 2>/dev/null || true
 }
@@ -5295,13 +5299,12 @@ canonicalize_physical_privileged() {
   return "$rc"
 }
 
-# Check whether a privileged target still resolves as root to its planned
-# canonical path with no symlink at the target itself or any ancestor.
-# Returns 0 when present and unchanged, 2 when absent with clean ancestors,
-# and 1 on any symlink, non-directory ancestor, or canonical mismatch.
-privileged_target_path_unchanged() {
+# Read the identity as the user who will mutate the target. Include birth time
+# where available so a quickly reused inode does not match its predecessor.
+# Return 2 for an absent path with clean ancestors, 1 for an unsafe path.
+cleanup_target_identity() {
   local clean_path="" script=""
-  strip_trailing_slashes_to clean_path "$1"
+  strip_trailing_slashes_to clean_path "$2"
   [[ -n "$clean_path" && "$clean_path" == /* && "$clean_path" != "/" ]] || return 1
   # shellcheck disable=SC2016
   {
@@ -5312,9 +5315,22 @@ privileged_target_path_unchanged() {
     script+='resolved=$(realpath -m -- "$p" 2>/dev/null && printf ".") || exit 1; '
     script+='resolved=${resolved%.}; resolved=${resolved%"$nl"}; [[ "$resolved" == "$p" ]] || exit 1; exit 2; fi; '
     script+='resolved=$(realpath -e -- "$p" 2>/dev/null && printf ".") || exit 1; '
-    script+='resolved=${resolved%.}; resolved=${resolved%"$nl"}; [[ "$resolved" == "$p" ]] || exit 1; exit 0'
+    script+='resolved=${resolved%.}; resolved=${resolved%"$nl"}; [[ "$resolved" == "$p" ]] || exit 1; '
+    script+='stat -c "%d:%i:%w|%z" -- "$p" 2>/dev/null || exit 1'
   }
-  with_sudo true bash -c "$script" _ "$clean_path"
+  with_sudo "$1" bash -c "$script" _ "$clean_path"
+}
+
+cleanup_target_path_unchanged() {
+  local expected="$3" identity
+  identity=$(cleanup_target_identity "$1" "$2") || return "$?"
+  # With no birth time, compare ctime across confirmation to catch inode reuse.
+  # Once cleanup starts, our own chmod and file removals may change ctime.
+  if [[ "${4:-}" != after_confirmation || "${expected%|*}" != *:- ]]; then
+    identity=${identity%|*}
+    expected=${expected%|*}
+  fi
+  [[ -n "$identity" && "$identity" == "$expected" ]] || return 3
 }
 
 # A non-directory with multiple names may have a name outside the target.
@@ -5432,27 +5448,28 @@ _cross_fs_has_unwritable_dir() {
 # is never touched.
 # Returns non-zero if the move (or the sudo chown that follows it) failed.
 quarantine_move_full() {
-  local src="$1" dest="$2" rel="$3" use_sudo="$4" owner_info="$5"
+  local src="$1" dest="$2" rel="$3" use_sudo="$4" owner_info="$5" planned_identity="$6"
   local moved=false ok=true session_dir="" dest_leaf="" mv_rc=0
 
   check_tree_mounts "$use_sudo" "$src" >&2 || return 1
   if [[ "$use_sudo" = true ]]; then
     # Finish the tree walk before the final path checks guarding mv.
     check_payload_hard_links true "$src" || return 1
-    if ! privileged_target_path_unchanged "$src"; then
-      echo "  ${RED}Error: Target path '$src' changed since analysis; refusing to move to quarantine.${NC}" >&2
-      return 1
-    fi
+  elif _cross_fs_has_unwritable_dir "$src" "$QUARANTINE_DIR"; then
+    echo "  ${RED}Error: Refusing to quarantine '$src': contains a non-empty read-only directory in a cross-filesystem move (clean without --trash or with sudo); left in place.${NC}" >&2
+    return 1
+  fi
+  if ! cleanup_target_path_unchanged "$use_sudo" "$src" "$planned_identity"; then
+    echo "  ${RED}Error: Target path '$src' changed since analysis; refusing to move to quarantine.${NC}" >&2
+    return 1
+  fi
+  if [[ "$use_sudo" = true ]]; then
     if ! quarantine_new_dest_safe true "$dest"; then
       echo "  ${RED}Error: Quarantine destination '$dest' already exists or has a symlinked/non-directory ancestor; refusing to move '$src'.${NC}" >&2
       return 1
     fi
     with_sudo true mv -T -- "$src" "$dest" || mv_rc=$?
   else
-    if _cross_fs_has_unwritable_dir "$src" "$QUARANTINE_DIR"; then
-      echo "  ${RED}Error: Refusing to quarantine '$src': contains a non-empty read-only directory in a cross-filesystem move (clean without --trash or with sudo); left in place.${NC}" >&2
-      return 1
-    fi
     with_sudo false mv "$src" "$dest" || mv_rc=$?
   fi
 
@@ -5546,29 +5563,26 @@ quarantine_has_room() {
 # failed delete so an unattended run exits non-zero, per cleaner.1's EXIT STATUS
 # contract. Adds the target's size to the running total only when the delete worked.
 delete_path_full() {
-  local target="$1" label="$2" use_sudo="$3" bytes="$4"
-  local via=""
+  local target="$1" label="$2" use_sudo="$3" bytes="$4" planned_identity="$5"
+  local via="" path_rc=0
   [[ "$use_sudo" = true ]] && via=" with sudo"
 
   status_echo "  Cleaning ${YELLOW}${label}${NC} at '${target}'${via}..."
-  if ! prepare_tree_removal "$use_sudo" "$target"; then
+  if ! prepare_tree_removal "$use_sudo" "$target" "$planned_identity"; then
     OPERATION_FAILED=true
     target_failed=true
     return 0
   fi
-  if [[ "$use_sudo" = true ]]; then
-    local path_rc=0
-    privileged_target_path_unchanged "$target" || path_rc=$?
-    if [[ "$path_rc" -eq 2 ]]; then
-      # Already absent with clean ancestors: no-op success, matching rm -rf.
-      return 0
-    fi
-    if [[ "$path_rc" -ne 0 ]]; then
-      printf "  %sError: Refusing to delete '%s'%s: path changed since analysis.%s\n" "$RED" "$target" "$via" "$NC" >&2
-      OPERATION_FAILED=true
-      target_failed=true
-      return 0
-    fi
+  cleanup_target_path_unchanged "$use_sudo" "$target" "$planned_identity" || path_rc=$?
+  if [[ "$path_rc" -eq 2 ]]; then
+    # Already absent with clean ancestors: no-op success, matching rm -rf.
+    return 0
+  fi
+  if [[ "$path_rc" -ne 0 ]]; then
+    printf "  %sError: Refusing to delete '%s'%s: path changed since analysis.%s\n" "$RED" "$target" "$via" "$NC" >&2
+    OPERATION_FAILED=true
+    target_failed=true
+    return 0
   fi
   if with_sudo "$use_sudo" rm -rf --one-file-system -- "$target"; then
     total_deleted_bytes=$((total_deleted_bytes + bytes))
@@ -7050,6 +7064,8 @@ count_git_tracked() {
   # config): the path is a .git entry or lies inside one.
   [[ "/${target_path%/}/" == */.git/* ]] && return 2
   if [[ "$EUID" -eq 0 ]] || ! command -v git >/dev/null 2>&1; then
+    # A real Git query used during planning must still be available.
+    [[ "${2:-}" != git ]] || return 1
     # Without a usable git (root runs do not consult it, or it is not installed) a
     # target that is itself a repository cannot be checked for tracked files, so
     # refuse it rather than delete a checkout. A build directory inside a repository
@@ -7091,6 +7107,36 @@ count_git_tracked() {
     fi
   fi
   echo "$count"
+}
+
+# Git always runs as the invoking user, including for readable sudo targets.
+# A target inspected during planning must still be inspectable after confirmation.
+check_cleanup_git() {
+  local name="$1" path="$2" planned_check="${3:-none}" count=0 rc=0 detail
+  CLEANUP_GIT_CHECK=none
+  if [[ -r "$path" && ( ! -d "$path" || -x "$path" ) ]]; then
+    CLEANUP_GIT_CHECK=markers
+    if [[ "$EUID" -ne 0 ]] && command -v git >/dev/null 2>&1; then
+      CLEANUP_GIT_CHECK=git
+    fi
+    count=$(count_git_tracked "$path" "$planned_check") || rc=$?
+  elif [[ "$planned_check" != none ]]; then
+    rc=1
+  fi
+  if [[ "$rc" -eq 2 ]]; then
+    CLEANUP_GIT_REASON="git repository metadata"
+    detail="'$path' is $CLEANUP_GIT_REASON"
+  elif [[ "$rc" -ne 0 ]]; then
+    CLEANUP_GIT_REASON="git-tracked check failed"
+    detail="$CLEANUP_GIT_REASON"
+  elif [[ "$count" -gt 0 ]]; then
+    CLEANUP_GIT_REASON="$count git-tracked file(s)"
+    detail="contains $CLEANUP_GIT_REASON under '$path'"
+  else
+    return 0
+  fi
+  status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: $detail."
+  return 1
 }
 
 # Treat validated digit-only ages as decimal strings. Bash arithmetic parses a
@@ -9663,6 +9709,8 @@ status_echo ""
 # Arrays to store processed target info
 parsed_names=()
 parsed_paths=()
+parsed_identities=()
+parsed_git_checks=()
 parsed_descs=()
 parsed_sizes=()
 # Blocked targets keep parsed_sizes at 0 so JSON bytes and --min-reclaim ignore
@@ -9882,6 +9930,8 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
   target_status=""
   target_reason=""
   eligible_message=""
+  planned_identity=""
+  CLEANUP_GIT_CHECK=none
   
   if [[ $safety_status -eq 1 ]]; then
     target_status=unsafe
@@ -10076,29 +10126,15 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
           fi
         fi
 
-        git_tracked_count=0
-        git_tracked_status=0
-        if [[ "$root_unavailable" != true && "$safety_status" -ne 1 && -e "$path" && -r "$path" && ( ! -d "$path" || -x "$path" ) ]]; then
-          git_tracked_count=$(count_git_tracked "$path") || git_tracked_status=$?
-        fi
         if [[ "$root_unavailable" == true || "$safety_status" -eq 1 ]]; then
           :
         elif [[ -e "$path" || "$use_sudo" == true ]] \
              && ! target_reason=$(check_cleanup_mounts "$use_sudo" "$path" "$custom_clean_cmd" "$effective_age"); then
           target_status=skipped
           status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: $target_reason."
-        elif [[ "$git_tracked_status" -eq 2 ]]; then
+        elif ! check_cleanup_git "$name" "$path"; then
           target_status=skipped
-          target_reason="git repository metadata"
-          status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: '$path' is git repository metadata."
-        elif [[ "$git_tracked_status" -ne 0 ]]; then
-          target_status=skipped
-          target_reason="git-tracked check failed"
-          status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: $target_reason."
-        elif [[ "$git_tracked_count" -gt 0 ]]; then
-          target_status=skipped
-          target_reason="$git_tracked_count git-tracked file(s)"
-          status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: contains $git_tracked_count git-tracked file(s) under '$path'."
+          target_reason="$CLEANUP_GIT_REASON"
         elif [[ "$DRY_RUN" = true ]] && [[ "$requires_sudo" = true ]] && [[ "$use_sudo" = false ]]; then
           # The preview cannot prompt for sudo. Count only a complete unprivileged scan.
           if size_bytes=$(get_size_bytes "$path" "$effective_age" false); then
@@ -10168,6 +10204,11 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
             elif [[ "$activity_rc" -ne 0 ]]; then
               target_status=skipped
               target_reason="activity check failed"
+              status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: $target_reason."
+            elif [[ "$DRY_RUN" == false && "$custom_clean_cmd" != action:* ]] \
+                 && { ! planned_identity=$(cleanup_target_identity "$use_sudo" "$path") || [[ -z "$planned_identity" ]]; }; then
+              target_status=skipped
+              target_reason="could not verify target identity"
               status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: $target_reason."
             elif ! measurement=$(measure_eligible_size "$path" "$effective_age" "$use_sudo"); then
               target_status=skipped
@@ -10258,6 +10299,8 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
   # Keep track of valid targets for execution
   parsed_names+=("$name")
   parsed_paths+=("$path")
+  parsed_identities+=("$planned_identity")
+  parsed_git_checks+=("$CLEANUP_GIT_CHECK")
   parsed_descs+=("$desc")
   parsed_sizes+=("$size_bytes")
   parsed_in_use_bytes+=("$in_use_bytes")
@@ -10692,31 +10735,6 @@ for i in "${!parsed_names[@]}"; do
     continue
   fi
 
-  # A single file or an idle build tree can be rewritten after analysis, while
-  # the user confirms or earlier targets are cleaned. Whole-target rm and
-  # quarantine do not reapply -mtime. Leave it in place and count the skip.
-  # Directories with a positive age already delete through find -mtime.
-  idle_limit="${parsed_idle[$i]:-0}"
-  if [[ "$custom_clean_cmd" == "filter:cxx_build" ]] && has_positive_age "$idle_limit"; then
-    activity_rc=0
-    activity_out=$(with_sudo "$use_sudo" find "$path" "${EXCLUDE_FIND_ARGS[@]}" -mtime -"$idle_limit" -print -quit 2>/dev/null) || activity_rc=$?
-    if [[ -n "$activity_out" ]]; then
-      status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: active within $idle_limit days."
-    elif [[ "$activity_rc" -ne 0 ]]; then
-      status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: activity check failed."
-    fi
-    if [[ -n "$activity_out" || "$activity_rc" -ne 0 ]]; then
-      result_skipped=$((result_skipped + 1))
-      continue
-    fi
-  fi
-  if [[ "$custom_clean_cmd" != action:* ]] && has_positive_age "$age" && ! path_is_real_dir "$use_sudo" "$path" \
-     && ! path_still_older_than "$use_sudo" "$path" "$age"; then
-    status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: no longer older than $age days."
-    result_skipped=$((result_skipped + 1))
-    continue
-  fi
-
   if [[ "$custom_clean_cmd" == action:* ]]; then
     # Safe degradation: skip an action whose actual binary is absent, before any
     # sudo call (e.g. paccache when pacman-contrib is not installed, or apt/dnf on
@@ -10863,11 +10881,48 @@ for i in "${!parsed_names[@]}"; do
 
   row_uses_trash=false
   target_uses_trash "$row_trash_policy" && row_uses_trash=true
-  priv_path_rc=0
-  if [[ "$use_sudo" = true ]]; then
-    privileged_target_path_unchanged "$path" || priv_path_rc=$?
+  planned_identity="${parsed_identities[$i]}"
+  path_rc=0
+  cleanup_target_path_unchanged "$use_sudo" "$path" "$planned_identity" after_confirmation || path_rc=$?
+  if [[ "$path_rc" -eq 0 ]]; then
+    if ! check_cleanup_git "$name" "$path" "${parsed_git_checks[$i]}"; then
+      result_skipped=$((result_skipped + 1))
+      continue
+    fi
+
+    # A single file or an idle build tree can be rewritten after analysis.
+    # Whole-target rm and quarantine do not reapply -mtime.
+    idle_limit="${parsed_idle[$i]:-0}"
+    if has_positive_age "$idle_limit"; then
+      activity_rc=0
+      activity_out=$(with_sudo "$use_sudo" find "$path" "${EXCLUDE_FIND_ARGS[@]}" -mtime -"$idle_limit" -print -quit 2>/dev/null) || activity_rc=$?
+      if [[ -n "$activity_out" ]]; then
+        status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: active within $idle_limit days."
+      elif [[ "$activity_rc" -ne 0 ]]; then
+        status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: activity check failed."
+      fi
+      if [[ -n "$activity_out" || "$activity_rc" -ne 0 ]]; then
+        result_skipped=$((result_skipped + 1))
+        continue
+      fi
+    fi
+    if has_positive_age "$age" && ! path_is_real_dir "$use_sudo" "$path" \
+       && ! path_still_older_than "$use_sudo" "$path" "$age"; then
+      status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: no longer older than $age days."
+      result_skipped=$((result_skipped + 1))
+      continue
+    fi
+  elif [[ "$path_rc" -eq 2 && "$row_uses_trash" != true && "$TARGET_EXCLUDE_ACTIVE" != true ]] && ! has_positive_age "$age"; then
+    status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: target no longer exists."
+    result_skipped=$((result_skipped + 1))
+    continue
+  elif [[ "$use_sudo" != true || "$path_rc" -eq 3 ]]; then
+    status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: path changed since analysis."
+    result_skipped=$((result_skipped + 1))
+    continue
   fi
-  if [[ "$use_sudo" = true ]] && { [[ "$priv_path_rc" -eq 1 ]] || { [[ "$priv_path_rc" -eq 2 ]] && { [[ "$row_uses_trash" = true ]] || has_positive_age "$age" || [[ "$TARGET_EXCLUDE_ACTIVE" == true ]]; }; }; }; then
+
+  if [[ "$path_rc" -ne 0 ]]; then
     printf "  %sError: Skipping '%s' ('%s'): path changed since analysis; left in place.%s\n" "$RED" "$name" "$path" "$NC" >&2
     OPERATION_FAILED=true
     target_failed=true
@@ -10952,6 +11007,10 @@ for i in "${!parsed_names[@]}"; do
             fi
           else
             with_sudo false mkdir -p "$q_target" || success=false
+          fi
+          if [[ "$success" = true ]] && ! cleanup_target_path_unchanged "$use_sudo" "$path" "$planned_identity"; then
+            echo "  ${RED}Error: Target path '$path' changed since analysis; refusing to move to quarantine.${NC}" >&2
+            success=false
           fi
           if [[ "$success" = true ]]; then
             stream_rc=""
@@ -11050,19 +11109,19 @@ for i in "${!parsed_names[@]}"; do
             fi
             if ! check_tree_mounts "$use_sudo" "$path" contents >&2; then
               success=false
-            elif [[ "$use_sudo" != true ]] || privileged_target_path_unchanged "$path"; then
+            elif cleanup_target_path_unchanged "$use_sudo" "$path" "$planned_identity"; then
               with_sudo "$use_sudo" find "$path" -xdev -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" -type d -empty -delete 2>/dev/null || true
             fi
           fi
         else
           # Single file or symlink
-          if ! quarantine_move_full "$path" "$q_target" "${i}_${safe_name}" "$use_sudo" "$owner_info"; then
+          if ! quarantine_move_full "$path" "$q_target" "${i}_${safe_name}" "$use_sudo" "$owner_info" "$planned_identity"; then
             success=false
           fi
         fi
       else
         # Full folder/file quarantine (no age limit, no exclusions)
-        if ! quarantine_move_full "$path" "$q_target" "${i}_${safe_name}" "$use_sudo" "$owner_info"; then
+        if ! quarantine_move_full "$path" "$q_target" "${i}_${safe_name}" "$use_sudo" "$owner_info" "$planned_identity"; then
           success=false
         fi
       fi
@@ -11089,13 +11148,13 @@ for i in "${!parsed_names[@]}"; do
         [[ "$use_sudo" = true ]] && via=" with sudo"
 
         status_echo "  Cleaning filtered files in ${YELLOW}$name${NC}${via}..."
-        if [[ "$use_sudo" = true ]] && ! privileged_target_path_unchanged "$path"; then
+        if ! cleanup_target_path_unchanged "$use_sudo" "$path" "$planned_identity"; then
           printf "  %sError: Refusing to clean '%s'%s: path changed since analysis.%s\n" "$RED" "$path" "$via" "$NC" >&2
           OPERATION_FAILED=true
           target_failed=true
         elif with_sudo "$use_sudo" find "$path" -xdev -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" \( -type f -o -type l \) "${find_mtime_args[@]}" -delete; then
           if check_tree_mounts "$use_sudo" "$path" contents >&2 \
-             && { [[ "$use_sudo" != true ]] || privileged_target_path_unchanged "$path"; }; then
+             && cleanup_target_path_unchanged "$use_sudo" "$path" "$planned_identity"; then
             with_sudo "$use_sudo" find "$path" -xdev -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" -type d -empty -delete 2>/dev/null || true
           fi
           total_deleted_bytes=$((total_deleted_bytes + size))
@@ -11106,11 +11165,11 @@ for i in "${!parsed_names[@]}"; do
         fi
       else
         # Single file or symlink deletion
-        delete_path_full "$path" "$name" "$use_sudo" "$size"
+        delete_path_full "$path" "$name" "$use_sudo" "$size" "$planned_identity"
       fi
     else
       # Full folder/file deletion
-      delete_path_full "$path" "$name" "$use_sudo" "$size"
+      delete_path_full "$path" "$name" "$use_sudo" "$size" "$planned_identity"
     fi
   fi
 

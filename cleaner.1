@@ -3267,6 +3267,11 @@ in text and JSON previews and cleanup, even with
 .BR \-\-force .
 This preserves quarantine sessions, operations.log, and the live cleaner.lock.
 .PP
+After confirmation, the cleaner verifies each ordinary target's filesystem
+identity and physical path again before changing permissions, deleting files or
+moving them to quarantine. It repeats the Git guard at this point.
+Replaced targets and newly tracked content are left in place.
+.PP
 Before recursive deletion, quarantine or Desktop Trash expiry, the cleaner
 checks the kernel mount table. It skips the entire target if it contains
 a mount point, including a bind mount on the same filesystem. A mount point

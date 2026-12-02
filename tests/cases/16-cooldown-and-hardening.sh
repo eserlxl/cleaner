@@ -473,7 +473,76 @@ if [[ "$xfs_sym_ok" != true ]] \
 fi
 echo -e "${GREEN}PASS: cross-filesystem quarantine_has_room refuses a symlinked quarantine base before reporting free space.${NC}"
 
-# Inner privileged_target_path_unchanged re-checks in quarantine_move_full,
+echo -e "\n${BOLD}Test Case: Ordinary Targets Rechecked After Confirmation${NC}"
+setup_mock_env
+python3 - "$CLEANER_SH" "$MOCK_HOME" "$TEST_ENV_DIR" <<'RECHECK_PY'
+import os, select, stat, subprocess, sys
+from pathlib import Path
+
+cleaner, home, work = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+env = {"HOME": str(home), "PATH": os.environ["PATH"], "TMPDIR": str(work), "NO_COLOR": "1"}
+parent, saved = home / "parent", home / "saved-parent"
+readonly = parent / "cache/readonly"
+readonly.mkdir(parents=True)
+(readonly / "keep").write_text("original")
+to_move = home / "to-quarantine"
+to_move.mkdir()
+(to_move / "keep").write_text("planned")
+repo = home / "repo"
+aged = repo / "build"
+aged.mkdir(parents=True)
+subprocess.run(["git", "init", "-q", repo], env=env, check=True)
+for name in ("source", "sibling"):
+    (aged / name).write_text(name)
+    os.utime(aged / name, (1, 1))
+(home / "control").write_bytes(b"ok")
+config = work / "recheck.conf"
+config.write_text(
+    "safe|Redirected|$HOME/parent/cache|full delete|0||\n"
+    "safe|Replaced|$HOME/to-quarantine|full move|0|||quarantine\n"
+    "safe|Newly tracked|$HOME/repo/build|aged delete|1||\n"
+    "safe|Control|$HOME/control|eligible file|0||\n"
+)
+with subprocess.Popen([cleaner, "--config", config, "--clean", "--interactive", "--no-sudo"],
+                      env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+    try:
+        output = b""
+        while b"Clean target 'Redirected'" not in output:
+            assert select.select([proc.stdout], [], [], 15)[0], output
+            chunk = os.read(proc.stdout.fileno(), 8192)
+            assert chunk, output
+            output += chunk
+        # The symlink still leads to the *same inode*. Only the ancestor check
+        # can stop the cleaner from unlocking and removing this directory.
+        parent.rename(saved)
+        parent.symlink_to(saved)
+        readonly.chmod(0o500)
+        to_move.rename(home / "planned-dir")
+        to_move.mkdir()
+        (to_move / "keep").write_text("replacement")
+        if os.geteuid() == 0:
+            # Root uses the repository-marker guard instead of querying Git.
+            subprocess.run(["git", "init", "-q", aged], env=env, check=True)
+        subprocess.run(["git", "-C", aged, "add", "--", "source"], env=env, check=True)
+        output += proc.communicate(b"y\ny\ny\ny\n", timeout=20)[0]
+        assert proc.returncode == 0, output
+        assert (readonly / "keep").read_text() == "original" and stat.S_IMODE(readonly.stat().st_mode) == 0o500
+    finally:
+        proc.kill()
+        if readonly.exists():
+            readonly.chmod(0o700)
+assert (to_move / "keep").read_text() == "replacement" and (home / "planned-dir/keep").read_text() == "planned"
+assert not (home / ".cache/linux-cleaner/quarantine").exists()
+assert (aged / "source").read_text() == "source" and (aged / "sibling").read_text() == "sibling"
+if os.geteuid() != 0:
+    assert b"Newly tracked: skipped: contains 1 git-tracked file(s)" in output, output
+assert not (home / "control").exists()
+assert b"Result: cleaned=1 skipped=3 failed=0 " in output, output
+assert b"Accounted bytes: quarantined=0 permanent=2" in output.splitlines(), output
+RECHECK_PY
+echo -e "${GREEN}PASS: redirected, replaced and newly tracked targets survive confirmation with their permissions and no credited bytes.${NC}"
+
+# Inner privileged path re-checks in quarantine_move_full,
 # delete_path_full, and aged find -delete must still refuse swaps occurring
 # after the outer execution-loop pre-check passes.
 if [[ "$EUID" -ne 0 ]]; then
@@ -620,7 +689,7 @@ EOF
     cat "$TEST_ENV_DIR/priv_inner_daged.log" "$in_da_log" 2>/dev/null || true
     exit 1
   fi
-  echo -e "${GREEN}PASS: inner privileged_target_path_unchanged rechecks in quarantine_move_full, delete_path_full, and aged find -delete refuse post-outer-check swaps.${NC}"
+  echo -e "${GREEN}PASS: inner privileged path rechecks in quarantine_move_full, delete_path_full, and aged find -delete refuse post-outer-check swaps.${NC}"
 fi
 
 # cleaner_lock_held_by_other must not follow a symlinked cleaner.lock (or
