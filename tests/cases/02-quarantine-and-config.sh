@@ -299,7 +299,7 @@ echo -e "${GREEN}PASS: a regular file at the quarantine base is refused by list,
 setup_mock_env
 cat << 'EOF' > "$TEST_ENV_DIR/bin/date"
 #!/usr/bin/env bash
-printf '%s\n' '2026-09-05_12-00-00'
+TZ='EST5EDT,M3.2.0,M11.1.0' exec /usr/bin/date -d "${MOCK_SESSION_UTC:-2026-09-05 16:00 UTC}" "$@"
 EOF
 chmod +x "$TEST_ENV_DIR/bin/date"
 cat << EOF > "$TEST_ENV_DIR/session_collision.conf"
@@ -344,6 +344,26 @@ if run_test_case "Restore Latest Collision-Suffixed Session" 0 "session_collisio
 else
   echo -e "${RED}FAIL: padded collision sessions did not preserve latest restore ordering.${NC}"
   cat "$TEST_ENV_DIR/session_collision_restore.log"
+  exit 1
+fi
+
+# The 01:10 session after the fall-back was created after the first 01:50.
+MOCK_SESSION_UTC='2026-11-01 05:50 UTC' run_test_case "Quarantine Before Clock Rollback" 0 "rollback_first.log" \
+  --config "$TEST_ENV_DIR/session_collision.conf" --trash --force
+sleep 1  # Separate the creation times even on a filesystem with whole-second timestamps.
+mkdir -p "$MOCK_HOME/.cache/session_collision"
+echo after-rollback > "$MOCK_HOME/.cache/session_collision/payload"
+MOCK_SESSION_UTC='2026-11-01 06:10 UTC' run_test_case "Quarantine After Clock Rollback" 0 "rollback_last.log" \
+  --config "$TEST_ENV_DIR/session_collision.conf" --trash --force
+rollback_first_dir="${collision_base%/*}/2026-11-01_01-50-00"
+if [[ "$(stat -c %W -- "$rollback_first_dir")" != 0 ]]; then
+  touch -m -d tomorrow "$rollback_first_dir"  # Later edits do not change creation time.
+fi
+if ! run_test_case "Restore Latest After Clock Rollback" 0 "rollback_restore.log" --restore latest \
+   || ! grep -qx after-rollback "$MOCK_HOME/.cache/session_collision/payload" \
+   || ! grep -qx second "$rollback_first_dir/0_Collision_Cache/payload"; then
+  echo -e "${RED}FAIL: latest restored the wrong payload after the local clock moved back.${NC}"
+  cat "$TEST_ENV_DIR/rollback_restore.log"
   exit 1
 fi
 

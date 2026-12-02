@@ -3964,24 +3964,42 @@ validate_quarantine_session_name() {
   fi
 }
 
-# Enumerate immediate child session directories under QUARANTINE_BASE (arg 2) into
-# array OUTARRAY (arg 1), sorted in C collation (ascending, or reverse when the
-# first optional arg is -r). Additional arguments are passed as find predicates.
-# Skips entries whose basename contains a newline or slash with a warning on stderr.
-# Returns non-zero if find fails.
+# Emit NUL-delimited session paths. Inventory, all and older-than use C name order.
+sorted_quarantine_session_paths() {
+  local -a scan=("$1" -mindepth 1 -maxdepth 1 -type d)
+  shift
+  if [[ "${1:-}" != --newest-first ]]; then
+    find "${scan[@]}" "$@" -print0 | sort -z
+    return
+  fi
+  shift
+
+  # stat reports a zero birth time on filesystems without one. Fall back to
+  # the directory mtime in whole seconds, as preserved by hold and restore.
+  # The second sort key breaks ties by name, including padded collision suffixes.
+  local record created modified
+  find "${scan[@]}" "$@" -exec stat --printf '%.9W\t%Y\t%n\0' -- {} + |
+    while IFS= read -r -d '' record; do
+      created=${record%%$'\t'*}
+      record=${record#*$'\t'}
+      modified=${record%%$'\t'*}
+      if [[ "$created" == 0 || "$created" == 0.000000000 ]]; then
+        created=$modified
+      fi
+      [[ "$created" =~ ^-?[0-9]+([.][0-9]+)?$ ]] || return 1
+      printf '%s\t%s\0' "$created" "${record#*$'\t'}"
+    done | sort -z -t $'\t' -k1,1nr -k2r | cut -z -f2-
+}
+
+# Collect only safe immediate children. The pipeline status covers enumeration,
+# timestamp reads and sorting, so a partial result cannot authorize a purge.
 collect_quarantine_sessions() {
   local -n _cqs_out="$1"
   local quarantine_base="$2"
   shift 2
-  local sort_rev=false
-  if [[ "${1:-}" == "-r" ]]; then
-    sort_rev=true
-    shift
-  fi
   _cqs_out=()
   local prefix="${quarantine_base%/}/"
   local entry="" stream_rc="" name
-  local -a kept=()
   while IFS= read -r -d '' entry; do
     if [[ -z "$entry" ]]; then
       IFS= read -r -d '' stream_rc
@@ -3996,15 +4014,11 @@ collect_quarantine_sessions() {
       echo "Warning: Skipping quarantine entry with a line feed in its name." >&2
       continue
     fi
-    kept+=("$prefix$name")
-  done < <(print0_with_status find "$quarantine_base" -mindepth 1 -maxdepth 1 -type d "$@" -print0 2>/dev/null)
-  [[ "$stream_rc" == 0 ]] || return 1
-  if (( ${#kept[@]} > 0 )); then
-    local -a sort_args=(-z)
-    [[ "$sort_rev" == true ]] && sort_args+=(-r)
-    while IFS= read -r -d '' entry; do
-      _cqs_out+=("$entry")
-    done < <(printf '%s\0' "${kept[@]}" | LC_ALL=C sort "${sort_args[@]}")
+    _cqs_out+=("$entry")
+  done < <(LC_ALL=C print0_with_status sorted_quarantine_session_paths "$quarantine_base" "$@" 2>/dev/null)
+  if [[ "$stream_rc" != 0 ]]; then
+    _cqs_out=()
+    return 1
   fi
 }
 
@@ -4031,7 +4045,7 @@ resolve_quarantine_session_dir() {
     exit 1
   fi
   if [[ "$target" == "latest" ]]; then
-    if ! collect_quarantine_sessions sessions "$quarantine_base"; then
+    if ! collect_quarantine_sessions sessions "$quarantine_base" --newest-first; then
       echo "Error: Failed to enumerate quarantine sessions." >&2
       exit 1
     fi
@@ -4039,7 +4053,7 @@ resolve_quarantine_session_dir() {
       printf '%b%s%b\n' "$RED" "Error: No quarantined sessions found in '$quarantine_base'." "$NC" >&2
       exit 1
     fi
-    printf -v "$outvar" '%s' "${sessions[${#sessions[@]}-1]}"
+    printf -v "$outvar" '%s' "${sessions[0]}"
   else
     resolve_named_quarantine_session_dir "$target" "$outvar"
   fi
@@ -4711,7 +4725,7 @@ purge_quarantine_sessions() {
     fi
   elif [[ "$target" == "latest" ]]; then
     local -a all_sessions=()
-    if ! collect_quarantine_sessions all_sessions "$quarantine_base"; then
+    if ! collect_quarantine_sessions all_sessions "$quarantine_base" --newest-first; then
       echo "Error: Failed to enumerate quarantine sessions." >&2
       return 1
     fi
@@ -4719,7 +4733,7 @@ purge_quarantine_sessions() {
       echo "${RED}Error: No quarantined sessions found in '$quarantine_base'.${NC}" >&2
       exit 1
     fi
-    targets+=("${all_sessions[${#all_sessions[@]}-1]}")
+    targets+=("${all_sessions[0]}")
   elif [[ "$target" == older-than:* ]]; then
     if ! collect_quarantine_sessions targets "$quarantine_base" -mtime +"$days"; then
       echo "Error: Failed to enumerate quarantine sessions." >&2
@@ -4737,7 +4751,7 @@ purge_quarantine_sessions() {
   elif [[ "$target" == max-size:* ]]; then
     local s sess_bytes running_bytes=0
     local -a all_sessions=() over_budget=()
-    if ! collect_quarantine_sessions all_sessions "$quarantine_base" -r; then
+    if ! collect_quarantine_sessions all_sessions "$quarantine_base" --newest-first; then
       echo "Error: Failed to enumerate quarantine sessions." >&2
       return 1
     fi
@@ -4764,7 +4778,7 @@ purge_quarantine_sessions() {
     done
   elif [[ "$target" == keep-latest:* ]]; then
     local -a all_sessions=() over_count=()
-    if ! collect_quarantine_sessions all_sessions "$quarantine_base" -r; then
+    if ! collect_quarantine_sessions all_sessions "$quarantine_base" --newest-first; then
       echo "Error: Failed to enumerate quarantine sessions." >&2
       return 1
     fi

@@ -104,6 +104,8 @@ fi
 echo -e "${GREEN}PASS: --clean --trash --trash-keep-latest 1 creates a new session and keeps only that session.${NC}"
 tkl_reset_sessions
 : > "$tkl_qbase/2026-01-02_00-00-00/.hold"
+# A real hold preserves the session mtime used on filesystems without birth times.
+touch -r "$tkl_qbase/2026-01-02_00-00-00/payload" "$tkl_qbase/2026-01-02_00-00-00"
 if ! run_test_case "Trash Keep Latest Skips Held" 0 "tkl_held.log" \
      --config "$TEST_ENV_DIR/tkl_idle.conf" --clean --trash --force --trash-keep-latest 1 \
    || [[ -d "$tkl_qbase/2026-01-01_00-00-00" ]] \
@@ -285,15 +287,17 @@ if ! run_test_case "Held Named Purge Refused" 1 "hold_purge_named.log" \
    || [[ ! -f "$hold_a/0_payload" ]]; then
   hold_fail "a named purge of a held session was not refused." "$TEST_ENV_DIR/hold_purge_named.log"
 fi
+# The 03 session survived keep-latest:1. Recreating 02 now makes it the latest,
+# even on a filesystem with whole-second timestamps.
+sleep 1
 hold_make_session 2020-01-02_00-00-00
-hold_make_session 2020-01-03_00-00-00
 if ! run_test_case "Hold Latest" 0 "hold_latest.log" --hold-session latest \
-   || [[ ! -f "$hold_qbase/2020-01-03_00-00-00/.hold" ]] \
+   || [[ ! -f "$hold_qbase/2020-01-02_00-00-00/.hold" ]] \
    || ! run_test_case "Held Latest Purge Refused" 1 "hold_purge_latest.log" --purge-sessions latest --force \
-   || ! grep -qF "Quarantine session '2020-01-03_00-00-00' is held" "$TEST_ENV_DIR/hold_purge_latest.log" \
+   || ! grep -qF "Quarantine session '2020-01-02_00-00-00' is held" "$TEST_ENV_DIR/hold_purge_latest.log" \
    || [[ ! -d "$hold_qbase/2020-01-02_00-00-00" || ! -d "$hold_qbase/2020-01-03_00-00-00" ]] \
    || ! run_test_case "Release Latest" 0 "hold_release_latest.log" --release-session latest \
-   || [[ -e "$hold_qbase/2020-01-03_00-00-00/.hold" ]]; then
+   || [[ -e "$hold_qbase/2020-01-02_00-00-00/.hold" ]]; then
   hold_fail "a latest purge of a held session was not refused, or picked another session." \
     "$TEST_ENV_DIR/hold_latest.log" "$TEST_ENV_DIR/hold_purge_latest.log" "$TEST_ENV_DIR/hold_release_latest.log"
 fi
@@ -870,6 +874,47 @@ for retention_journal in standalone selector preview min-reclaim min-free nothin
 done
 unset MOCK_RETENTION_MODE MOCK_RETENTION_OLD MOCK_RETENTION_TARGET
 echo -e "${GREEN}PASS: retention outcomes survive cleanup exits without changing target counters or historical reports.${NC}"
+
+# Legacy sessions on a filesystem without birth times, spanning both occurrences
+# of 01:00. Two sessions in the second hour also share an absolute second.
+setup_mock_env
+rollback_base="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+rollback_edt=2026-11-01_01-50-00
+rollback_est=2026-11-01_01-10-00
+rollback_tie="${rollback_est}_000001"
+for rollback_name in "$rollback_tie" "$rollback_est" "$rollback_edt"; do
+  mkdir -p "$rollback_base/$rollback_name"
+  printf '%s\n' "$rollback_name" > "$rollback_base/$rollback_name/payload"
+done
+touch -d '2026-11-01 05:50 UTC' "$rollback_base/$rollback_edt"
+touch -d '2026-11-01 06:10 UTC' "$rollback_base/$rollback_est" "$rollback_base/$rollback_tie"
+rollback_budget=$(du -sb -- "$rollback_base/$rollback_tie" | cut -f1)
+cat > "$TEST_ENV_DIR/bin/stat" <<'ROLLBACK_STAT'
+#!/usr/bin/env bash
+if [[ "$1" == --printf && "$2" == *%.9W* ]]; then
+  /usr/bin/stat --printf "${2//%.9W/0.000000000}" "${@:3}" || exit 1
+  [[ "${MOCK_SESSION_STAT_FAIL:-0}" == 0 ]]
+  exit
+fi
+exec /usr/bin/stat "$@"
+ROLLBACK_STAT
+chmod +x "$TEST_ENV_DIR/bin/stat"
+if ! run_test_case "Purge Latest After Clock Rollback" 0 "rollback_latest.log" --purge-sessions latest --dry-run \
+   || ! grep -qF "  $rollback_tie  size=" "$TEST_ENV_DIR/rollback_latest.log" \
+   || ! run_test_case "Size Retention After Clock Rollback" 0 "rollback_size.log" --purge-sessions "max-size:$rollback_budget" --dry-run \
+   || ! grep -qF "  $rollback_edt  size=" "$TEST_ENV_DIR/rollback_size.log" \
+   || ! grep -qF "  $rollback_est  size=" "$TEST_ENV_DIR/rollback_size.log" \
+   || grep -qF "  $rollback_tie  size=" "$TEST_ENV_DIR/rollback_size.log"; then
+  tkl_fail "Purge previews misordered sessions across the repeated hour." "$TEST_ENV_DIR"/rollback_*.log
+fi
+if ! MOCK_SESSION_STAT_FAIL=1 run_test_case "Retention Refuses Incomplete Session Times" 1 "rollback_stat.log" \
+       --purge-sessions keep-latest:1 --force \
+   || [[ ! -f "$rollback_base/$rollback_edt/payload" || ! -f "$rollback_base/$rollback_est/payload" || ! -f "$rollback_base/$rollback_tie/payload" ]] \
+   || ! run_test_case "Keep Latest After Clock Rollback" 0 "rollback_keep.log" --purge-sessions keep-latest:1 --force \
+   || [[ -e "$rollback_base/$rollback_edt" || -e "$rollback_base/$rollback_est" ]] \
+   || ! grep -qxF "$rollback_tie" "$rollback_base/$rollback_tie/payload"; then
+  tkl_fail "keep-latest:1 did not preserve the latest recoverable session." "$TEST_ENV_DIR"/rollback_*.log
+fi
 
 # --purge-sessions max-size:SIZE: keep newest sessions within a byte budget
 # and purge older ones; exit 0 when within budget or when no quarantine base

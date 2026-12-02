@@ -2290,6 +2290,11 @@ Permanently delete quarantine session(s) to reclaim space:
 .IR latest ", " all ", " older\-than:DAYS ", " max\-size:SIZE ", " keep\-latest:N ", or a specific timestamp."
 A named timestamp must likewise be an immediate child name (no path separators or
 .BR . / .. ).
+Latest, count-based retention, and size-based retention order sessions by the
+session directory's filesystem creation time. If the filesystem does not report
+creation time, they use its modification time in whole seconds. Equal times
+are ordered by session name in C collation, so a higher padded collision suffix
+is newer.
 The
 .I older\-than:DAYS
 selector purges every session last modified more than

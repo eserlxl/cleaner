@@ -1098,13 +1098,16 @@ try:
     assert not expired.exists() and not mid.exists() and fresh.is_dir()
     assert res2.stdout.count("Retention failed: false") == 1, res2.stdout
 
-    # Min-reclaim skip must also invoke env retention.
+    # Min-reclaim skip must also invoke env retention. The recreated session
+    # has an earlier local name but is now the newest and fits the entire budget.
     (tgt2 / "small.txt").write_text("hi\n", encoding="utf-8")
-    extra_old = make_session(q2, "2026-01-01_00-00-00", 16384)
-    res2_skip = run_cli(env2 | {"LINUX_CLEANER_TRASH_MAX_SIZE": "16K"},
+    time.sleep(1)  # Separate creation times on filesystems with whole-second timestamps.
+    recreated = make_session(q2, "2026-01-01_00-00-00", 16384)
+    budget = subprocess.check_output(["du", "-sb", str(recreated)], text=True).split()[0]
+    res2_skip = run_cli(env2 | {"LINUX_CLEANER_TRASH_MAX_SIZE": budget},
                         ["--config", str(cfg2), "--clean", "--force", "--min-reclaim", "1G"])
     assert res2_skip.returncode == 0, res2_skip
-    assert not extra_old.exists() and fresh.is_dir()
+    assert recreated.is_dir() and not fresh.exists(), res2_skip.stdout
     assert (tgt2 / "small.txt").is_file()
 
     # Fail-fast must skip inline --trash-max-size retention when cleanup fails.
