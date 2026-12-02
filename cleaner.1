@@ -2999,7 +2999,8 @@ and may also contain
 .B *
 or
 .B ?
-wildcards. Paths containing either wildcard cannot contain
+wildcards. Placeholders expand once. Dollar tokens, stars, and question marks
+in their values are literal path characters. Paths containing either wildcard cannot contain
 .B [
 or
 .BR ] ;
@@ -3105,10 +3106,10 @@ and the target directory remains. Wildcard rows retain normal ancestor pruning.
 Empty or blank patterns and patterns containing pipes or newlines are invalid.
 Field 7 holds one token: exclusions, filters, and actions cannot be combined.
 .PP
-Wildcard matches containing newlines, a pipe character, leading/trailing whitespace,
-or literal placeholders that would expand again are skipped with a warning. These
-names cannot be represented unchanged in the config record format; ordinary spaces
-inside directory names remain supported.
+Wildcard matches containing control characters, a backslash, a pipe character,
+or leading/trailing whitespace are skipped with a warning. A discovered name
+that introduces an expandable placeholder token is also skipped. Ordinary
+spaces inside directory names remain supported.
 .PP
 A path component written as
 .B **

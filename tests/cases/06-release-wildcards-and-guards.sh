@@ -742,6 +742,54 @@ else
   exit 1
 fi
 
+# Substituted path bytes stay literal in ordinary rows, fixed-depth walks, and
+# shared globstar walks, including substitutions after the first wildcard.
+echo -e "\n${BOLD}Test Case: Literal Placeholder Values In Target Discovery${NC}"
+python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'LITERAL_PLACEHOLDERS_PY'
+import json, os, pathlib, subprocess, sys
+
+cleaner, test_dir = sys.argv[1:]
+user = "acct?*-$HOME"
+for index, (name, decoy) in enumerate((("home-$USER", "home-" + user),
+                                       ("home?", "homeX"), ("home*", "homeXYZ"))):
+    root = pathlib.Path(test_dir) / f"placeholder-{index}"
+    home, sibling = root / name, root / decoy
+    cache = "xdg-$XDG_CONFIG_HOME"
+    rows = [
+        ("Literal", "$HOME/plain", "plain"),
+        ("Fixed", "~/fixed/*/build", "fixed/app/build"),
+        ("Fixed User", "$HOME/fixed/*/$USER-?", f"fixed/app/{user}-x"),
+        ("Recursive", "$XDG_CACHE_HOME/**/logs", f"{cache}/a/b/logs"),
+        ("User", "$XDG_CACHE_HOME/**/$USER-?", f"{cache}/a/b/{user}-x"),
+    ]
+    keep = [f"{cache}/a/b/acctXY-$HOME-x", f"{cache}/$USER/logs", "fixed/untrusted-$USER/build"]
+    for tree in (home, sibling):
+        for relative in [row[2] for row in rows] + keep:
+            directory = tree / relative
+            directory.mkdir(parents=True)
+            (directory / "payload").write_text("fixture\n")
+    config = root / "cleaner.conf"
+    config.write_text("".join(f"safe|{label}|{expr}|Fixture|0||\n" for label, expr, _ in rows))
+    env = dict(PATH=os.environ["PATH"], HOME=str(home), USER=user, XDG_CACHE_HOME=str(home / cache),
+               XDG_STATE_HOME=str(root / "state"))
+    def run(*args):
+        return subprocess.run([cleaner, "--config", config, *args], env=env, check=True,
+                              text=True, capture_output=True).stdout
+    for mode in ("--list-targets", "--dry-run"):
+        scope = ["--only-path", str(home)] if mode == "--list-targets" else []
+        targets = json.loads(run(mode, "--json", *scope))["targets"]
+        expected = [expr if mode == "--list-targets" and label == "Literal" else str(home / relative)
+                    for label, expr, relative in rows]
+        assert [target["path"] for target in targets] == expected, (name, mode, targets)
+    run("--clean", "--force")
+    for _, _, relative in rows:
+        assert not (home / relative).exists(), (name, relative)
+        assert (sibling / relative / "payload").is_file(), (sibling, relative)
+    for relative in keep:
+        assert (home / relative / "payload").is_file(), (name, relative)
+print("PASS: inventory, preview and cleanup preserve literal HOME, XDG and USER values.")
+LITERAL_PLACEHOLDERS_PY
+
 # Redundant slashes (trailing or doubled) in wildcard patterns must be collapsed and stripped.
 mkdir -p "$MOCK_HOME/slashproj/app/build"
 echo "artifact" > "$MOCK_HOME/slashproj/app/build/out.o"

@@ -1748,55 +1748,22 @@ set_default_config_candidates() {
     "$SCRIPT_DIR/cleaner.conf")
 }
 
-# Replace every whole-token occurrence of $NAME (arg 2) with VALUE (arg 3) in
-# STRING (arg 1). "Whole token" means the $NAME is not immediately followed by
-# an identifier character, so $HOMEDATA / $USERNAME are left literal -- only the
-# explicit $HOME / $USER / $XDG_*_HOME placeholders are resolved (no eval, no
-# substring creep).
-_expand_var_token() {
-  local str="$1" name="$2" value="$3"
-  local token="\$$name"
-  local out="" rest="$str" before after nextc
-  while [[ "$rest" == *"$token"* ]]; do
-    before="${rest%%"$token"*}"
-    after="${rest#*"$token"}"
-    nextc="${after:0:1}"
-    # Spelled out: before bash 5.2 (globasciiranges off), an A-Z range under tr_TR skips i and I.
-    if [[ -z "$nextc" || "$nextc" != [abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_] ]]; then
-      out+="$before$value"
-    else
-      out+="$before$token"
-    fi
-    rest="$after"
-  done
-  printf '%s' "$out$rest"
-}
-
-# Expand standard environment variables in a safe way (avoiding eval):
-# leading ~, $HOME, $USER, $XDG_CACHE_HOME, $XDG_CONFIG_HOME, $XDG_DATA_HOME,
-# and $XDG_STATE_HOME (XDG variables fall back to their spec default when unset
-# or relative).
+# Consume tokens from the expression only. A replacement is literal path data.
+# For the wildcard name check, mark a whole token's dollar with an LF instead
+# of inserting its value. Input paths cannot contain LF.
 expand_path_safe() {
-  local _eps_raw="$1"
-  local _eps_expanded="$_eps_raw" _eps_name _eps_value _eps_default
-  [[ "$_eps_raw" != *$'\n'* ]] || return 1
-
-  # Safe leading ~ expansion
-  # shellcheck disable=SC2088
-  if [[ "$_eps_expanded" == "~" ]]; then
-    _eps_expanded="$HOME"
-  elif [[ "$_eps_expanded" == "~/"* ]]; then
-    _eps_expanded="$HOME/${_eps_expanded:2}"
-  fi
-
-  # Replace $HOME, $USER, and the four XDG base-directory variables only as
-  # whole tokens (so $HOMEDATA / $USERNAME / $XDG_CACHE_HOMEX stay literal,
-  # matching the documented "explicit placeholders only" contract).
-  for _eps_name in HOME USER XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME; do
-    [[ "$_eps_expanded" == *"\$$_eps_name"* ]] || continue
+  local _eps_rest="$1" _eps_expanded="" _eps_text _eps_name _eps_value _eps_default
+  [[ "$_eps_rest" != *$'\n'* ]] || return 1
+  case "$_eps_rest" in \~|\~/*) _eps_rest="\$HOME${_eps_rest:1}" ;; esac
+  while [[ "$_eps_rest" == *'$'* ]]; do
+    _eps_text=${_eps_rest%%'$'*}
+    _eps_rest=${_eps_rest#*'$'}
+    # Spell out ASCII identifiers so token boundaries do not depend on locale.
+    _eps_name=${_eps_rest%%[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*}
+    _eps_rest=${_eps_rest#"$_eps_name"}
     case "$_eps_name" in
       HOME|USER) _eps_value="${!_eps_name:-}" ;;
-      *)
+      XDG_CACHE_HOME|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_STATE_HOME)
         case "$_eps_name" in
           XDG_CACHE_HOME) _eps_default="${HOME:-}/.cache" ;;
           XDG_CONFIG_HOME) _eps_default="${HOME:-}/.config" ;;
@@ -1806,13 +1773,16 @@ expand_path_safe() {
         _eps_value=$(_xdg_dir "$_eps_name" "$_eps_default" && printf '.') || return 1
         _eps_value=${_eps_value%.}
         ;;
+      *) _eps_expanded+="${_eps_text}\$$_eps_name"; continue ;;
     esac
-    # Helpers emit no delimiter; remove only the capture sentinel, preserving LF.
-    _eps_expanded=$(_expand_var_token "$_eps_expanded" "$_eps_name" "$_eps_value" && printf '.') || return 1
-    _eps_expanded=${_eps_expanded%.}
+    if [[ "${3:-}" == mark-tokens ]]; then
+      [[ "$_eps_value" == "\$$_eps_name" ]] || _eps_value=$'\n'$_eps_name
+    else
+      [[ "$_eps_value" != *$'\n'* ]] || return 1
+    fi
+    _eps_expanded+="$_eps_text$_eps_value"
   done
-
-  [[ "$_eps_expanded" != *$'\n'* ]] || return 1
+  _eps_expanded+="$_eps_rest"
   if [[ "$#" -gt 1 ]]; then
     printf -v "$2" '%s' "$_eps_expanded"
   else
@@ -2441,7 +2411,7 @@ select_target_name() {
 # zero-match row exits 0 while matched rows are judged strictly by their actual matches.
 record_configured_target_names() {
   local rec_idx row_key line pipes fields risk name raw_path custom_clean_cmd expanded stripped excl_lit
-  local prefix tail_part depth max_depth has_globstar leaf norm_raw_path
+  local prefix depth max_depth has_globstar leaf norm_raw_path find_pattern tail_part token_pattern
   if [[ "${_CFG_REC_LOADED:-false}" != true || "${_CFG_REC_LOADED_CONFIG:-}" != "$CONFIG_FILE" ]]; then
     load_config_lines || return 1
   fi
@@ -2465,11 +2435,10 @@ record_configured_target_names() {
     # zero-match rows must never satisfy exclude/action/age filters.
     [[ -n "$ONLY_PATH" ]] && continue
     if [[ -n "$EXCLUDE_PATH" ]]; then
-      expand_path_safe "$raw_path" expanded || continue
       strip_trailing_slashes_to excl_lit "$EXCLUDE_PATH"
       if [[ "$raw_path" == *[*?]* ]]; then
-        [[ "$expanded" == /* && "$expanded" != *'['* && "$expanded" != *']'* ]] || continue
-        _expand_glob_parse_pattern "$expanded"
+        _expand_glob_parse_pattern "$raw_path" || continue
+        [[ "$norm_raw_path" == /* && "$norm_raw_path" != *'['* && "$norm_raw_path" != *']'* ]] || continue
         [[ -n "$prefix" ]] || continue
         if [[ "$excl_lit" == / || "$prefix" == "$excl_lit" || "$prefix" == "$excl_lit"/* ]]; then
           continue
@@ -2479,6 +2448,7 @@ record_configured_target_names() {
           continue
         fi
       else
+        expand_path_safe "$raw_path" expanded || continue
         strip_trailing_slashes_to stripped "$expanded"
         if [[ "$excl_lit" == / || "$stripped" == "$excl_lit" || "$stripped" == "$excl_lit"/* || "$excl_lit" == "$stripped"/* ]]; then
           continue
@@ -2531,10 +2501,10 @@ path_matches_exclude_canonical() {
 }
 
 select_target_path() {
-  local expanded stripped excl_lit
+  local expanded="${3:-}" stripped excl_lit
   if [[ -n "$ONLY_PATH" ]]; then
     [[ "$2" == action:* ]] && return 1
-    expanded=$(expand_path_safe "$1") || return 1
+    [[ -n "$expanded" ]] || expand_path_safe "$1" expanded || return 1
     resolve_existing_path "$expanded" || return 1
     SELECTED_TARGET_PATH="$RESOLVED_PATH"
     if path_matches_only_canonical "$SELECTED_TARGET_PATH"; then
@@ -2545,7 +2515,7 @@ select_target_path() {
     fi
   fi
   if [[ -n "$EXCLUDE_PATH" ]]; then
-    if expanded=$(expand_path_safe "$1"); then
+    if [[ -n "$expanded" ]] || expand_path_safe "$1" expanded; then
       stripped=$(strip_trailing_slashes "$expanded")
       excl_lit=$(strip_trailing_slashes "$EXCLUDE_PATH")
       if [[ "$excl_lit" == / || "$stripped" == "$excl_lit" || "$stripped" == "$excl_lit"/* || "$excl_lit" == "$stripped"/* ]]; then
@@ -2759,7 +2729,7 @@ emit_dry_run_json() {
 
 emit_list_targets_json() {
   local -a lt_names=() lt_risks=() lt_paths=() lt_descs=() lt_min_ages=() lt_procs=() lt_actions=() lt_policies=()
-  local config_src_file config_lineno config_line
+  local config_src_file config_lineno config_line config_match
   local risk name raw_path desc min_age check_procs custom_clean_cmd trash_policy
   local i first=true
 
@@ -2783,7 +2753,8 @@ emit_list_targets_json() {
     done
   else
     _CFG_EMITTED_ROWS=()
-    while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && IFS= read -r -d '' config_line; do
+    while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && IFS= read -r -d '' config_line \
+      && IFS= read -r -d '' config_match; do
       _CFG_EMITTED_ROWS["${config_src_file}:${config_lineno}"]=1
       # validate_config_file already rejected malformed records before this runs.
       IFS='|' read -r risk name raw_path desc min_age check_procs custom_clean_cmd trash_policy <<< "$config_line"
@@ -2797,11 +2768,11 @@ emit_list_targets_json() {
       trim_to check_procs "${check_procs:-}"
       trim_to custom_clean_cmd "${custom_clean_cmd:-}"
       trim_to trash_policy "${trash_policy:-}"
-      select_target_path "$raw_path" "$custom_clean_cmd" || continue
+      select_target_path "$raw_path" "$custom_clean_cmd" "$config_match" || continue
       select_target_action "$custom_clean_cmd" || continue
       lt_names+=("$name")
       lt_risks+=("$risk")
-      lt_paths+=("$raw_path")
+      lt_paths+=("${config_match:-$raw_path}")
       lt_descs+=("$desc")
       lt_min_ages+=("$min_age")
       lt_procs+=("$check_procs")
@@ -2883,21 +2854,31 @@ is_cxx_build_dir() {
 # component via [[ "$comp" == $pat ]] (pattern matching, not pathname expansion).
 _glob_parts_match() {
   local ci="$1" pi="$2" cn="${#cand_parts[@]}" pn="${#pat_parts[@]}"
-  local pat rem
+  local pat rem limit
   while [[ "$pi" -lt "$pn" ]]; do
     pat="${pat_parts[$pi]}"
     if [[ "$pat" == "**" ]]; then
+      limit=$cn
+      if [[ "$check_tokens" == true ]]; then
+        # A recursive wildcard cannot supply a marked placeholder dollar.
+        for (( limit=ci; limit<cn; limit++ )); do
+          [[ "${cand_parts[limit]}" != *$'\n'* ]] || break
+        done
+      fi
       while [[ $((pi + 1)) -lt "$pn" && "${pat_parts[$((pi + 1))]}" == "**" ]]; do
         pi=$((pi + 1))
         ci=$((ci + 1))
       done
       # "**" must consume at least one component.
       ci=$((ci + 1))
-      [[ "$ci" -gt "$cn" ]] && return 1
+      [[ "$ci" -gt "$limit" ]] && return 1
       pi=$((pi + 1))
-      [[ "$pi" -eq "$pn" ]] && return 0
+      if [[ "$pi" -eq "$pn" ]]; then
+        [[ "$limit" -eq "$cn" ]]
+        return
+      fi
       rem=$((pn - pi))
-      while [[ "$ci" -le $((cn - rem)) ]]; do
+      while (( ci <= cn - rem && ci <= limit )); do
         _glob_parts_match "$ci" "$pi" && return 0
         ci=$((ci + 1))
       done
@@ -2914,7 +2895,7 @@ _glob_parts_match() {
 }
 
 glob_components_match() {
-  local rel_cand="$1" rel_pat="$2" _gcm_rest
+  local rel_cand="$1" rel_pat="$2" check_tokens="${3:-false}" _gcm_rest
   local -a cand_parts=() pat_parts=()
   # Split on '/' without read -a so paths containing newlines are not truncated.
   _gcm_rest="$rel_cand"
@@ -2932,63 +2913,101 @@ glob_components_match() {
   _glob_parts_match 0 0
 }
 
-# Split normalized wildcard path into literal prefix, relative pattern tail, min/max depth,
-# globstar presence, and trailing leaf name into caller locals in expand_config_globs.
+# Parse the original wildcards before expanding the literal spans between them.
+# The find pattern includes the prefix. The two component patterns start below
+# it. The stricter pattern checks dollars introduced by a discovered name.
 _expand_glob_parse_pattern() {
-  local raw="$1" head slashes
-  while [[ "$raw" == *//* ]]; do
-    raw="${raw//\/\//\/}"
+  local rest="$1" chunk literal quoted marked stars op slashes first=true
+  local marked_dollar=$'[$\n]' any_unmarked=$'[!\n]'
+  case "$rest" in \~/*) rest="\$HOME${rest:1}" ;; esac
+  norm_raw_path="" find_pattern="" tail_part="" token_pattern=""
+  prefix="" has_globstar=false
+  while :; do
+    chunk=${rest%%[*?]*}
+    rest=${rest#"$chunk"}
+    # A tilde at the start of a fragment has no special meaning.
+    expand_path_safe "/$chunk" literal || return 1
+    literal=${literal:1}
+    while [[ "$literal" == *//* ]]; do literal=${literal//\/\//\/}; done
+    [[ -n "$rest" ]] || literal=${literal%/}
+    quoted=${literal//\\/\\\\}
+    quoted=${quoted//\*/\\*}
+    quoted=${quoted//\?/\\?}
+    quoted=${quoted//\(/\\(}
+    norm_raw_path+="$literal"
+    find_pattern+="$quoted"
+    if [[ "$first" == true && "$literal" == */* ]]; then
+      prefix=${literal%/*}
+      quoted=${quoted##*/}
+    fi
+    tail_part+="$quoted"
+    if [[ "$quoted" == *'$'* ]]; then
+      expand_path_safe "/$quoted" marked mark-tokens || return 1
+      quoted=${marked:1}
+      quoted=${quoted//$'\n'/"$marked_dollar"}
+    fi
+    token_pattern+="$quoted"
+    [[ -n "$rest" ]] || break
+    if [[ "$rest" == '?'* ]]; then
+      op='?'
+      norm_raw_path+='?'
+      token_pattern+="$any_unmarked"
+      rest=${rest:1}
+    else
+      stars=${rest%%[!*]*}
+      rest=${rest#"$stars"}
+      norm_raw_path+="$stars"
+      if [[ "$stars" == '**' && ( "$chunk" == */ || "$first" == true && -z "$chunk" )
+            && ( -z "$rest" || "$rest" == /* ) ]]; then
+        op='**'
+        has_globstar=true
+        token_pattern+='**'
+      else
+        op='*'
+        token_pattern+="*($any_unmarked)"
+      fi
+    fi
+    first=false
+    find_pattern+="$op"
+    tail_part+="$op"
   done
-  if [[ "$raw" =~ ^/+$ ]]; then
-    raw="/"
-  else
-    while [[ "$raw" == */ ]]; do
-      raw="${raw%/}"
-    done
-  fi
-  head="${raw%%[*?]*}"
-  if [[ "$head" == */* ]]; then
-    prefix="${head%/*}"
-    tail_part="${raw#"$prefix"/}"
-    # A prefix such as "/." or "/tmp/.." still names the filesystem root; treat it
-    # as root so the root-wildcard refusal applies instead of a walk of "/".
-    [[ -n "$prefix" && "$(canonicalize_physical "$prefix" 2>/dev/null)" == / ]] && prefix=""
-  else
-    prefix=""
-    tail_part="$raw"
-  fi
-  slashes="${tail_part//[^\/]/}"
+  leaf=${find_pattern##*/}
+  slashes=${tail_part//[^\/]/}
   depth=$(( ${#slashes} + 1 ))
   max_depth="$depth"
-  has_globstar=false
-  if [[ "/$tail_part/" == *"/**/"* || "$tail_part" == "**" ]]; then
-    has_globstar=true
+  if [[ "$has_globstar" == true && "$max_depth" -lt "$GLOB_RECURSION_MAX_DEPTH" ]]; then
     max_depth="$GLOB_RECURSION_MAX_DEPTH"
-    [[ "$depth" -gt "$max_depth" ]] && max_depth="$depth"
   fi
-  leaf="${raw##*/}"
-  norm_raw_path="$raw"
+  # A literal prefix such as "/." or "/tmp/.." still names the filesystem root.
+  if [[ -n "$prefix" && "$(canonicalize_physical "$prefix" 2>/dev/null)" == / ]]; then
+    prefix=""
+  fi
+}
+
+_glob_match_tokens_safe() {
+  local marked
+  [[ "$1" == *'$'* ]] || return 0
+  expand_path_safe "/$1" marked mark-tokens || return 1
+  [[ "$marked" == "/$1" ]] || glob_components_match "${marked:1}" "$token_pattern" true
 }
 
 # Filter and emit one candidate directory for the current config row in expand_config_globs.
 _expand_glob_accept_match() {
-  local cand="$1" from_cache="$2" c_trimmed c_expanded c_rel c_slashes c_depth c_anc
+  local cand="$1" from_cache="$2" c_trimmed c_rel c_slashes c_depth c_anc
   [[ -z "$cand" ]] && return 0
+  c_rel="${cand#"$prefix"/}"
   if [[ "$from_cache" == true ]]; then
     # When reusing a shared prefix walk, filter leaf and depth before safety warnings.
     # shellcheck disable=SC2053
     [[ "${cand##*/}" == $leaf ]] || return 0
-    c_rel="${cand#"$prefix"/}"
     c_slashes="${c_rel//[^\/]/}"
     c_depth=$(( ${#c_slashes} + 1 ))
     (( c_depth >= depth && c_depth <= max_depth )) || return 0
   fi
-  glob_components_match "${cand#"$prefix"/}" "$tail_part" || return 0
+  glob_components_match "$c_rel" "$tail_part" || return 0
   trim_to c_trimmed "$cand"
-  # Config records are line/pipe-delimited and consumers trim and expand the
-  # path again. Refuse a match whose identity would change in that transport.
-  if ! expand_path_safe "$cand" c_expanded \
-     || [[ "$cand" == *'|'* || "$cand" == *[[:cntrl:]]* || "$cand" == *\\* || "$cand" != "$c_trimmed" || "$cand" != "$c_expanded" ]]; then
+  if [[ "$cand" == *'|'* || "$cand" == *[[:cntrl:]]* || "$cand" == *\\* || "$cand" != "$c_trimmed" ]] \
+     || ! _glob_match_tokens_safe "$c_rel"; then
     printf 'Warning: %s:%s: skipping wildcard match that cannot be represented safely: %q\n' \
       "$src_file" "$lineno" "$cand" >&2
     return 0
@@ -3004,7 +3023,7 @@ _expand_glob_accept_match() {
     is_cxx_build_dir "$cand" || return 0
   fi
   [[ "${#prune_args[@]}" -eq 0 ]] && accepted_matches["$cand"]=1
-  printf '%s\0%s\0%s|%s|%s|%s\0' "$src_file" "$lineno" "$f1" "$f2" "$cand" "$frest"
+  printf '%s\0%s\0%s\0%s\0' "$src_file" "$lineno" "$line" "$cand"
 }
 
 CONFIG_INCLUDE_MAX_DEPTH=8
@@ -3201,14 +3220,12 @@ load_config_lines() {
 
 # Stream the configuration file with wildcard PATH_EXPRESSION lines expanded into
 # one record per matching directory. Expansion runs through find, never a shell glob
-# and never eval, so the documented no-wildcard-eval contract still holds: only the
-# $HOME / ~ / $USER placeholders are substituted, and every expanded match re-enters
-# the same safety pipeline (check_path_safety, canonicalize_physical) as a literal
-# target. Each emitted NUL-delimited triple carries its physical source file, 1-based
-# line number, and record line so warnings and errors report against the real file:line.
+# and never eval. Each match goes through the same safety checks as a literal
+# target. The NUL-delimited fields are source file, line number, original record,
+# and literal matched path (empty for unexpanded rows).
 expand_config_globs() {
   local line src_file="" lineno=0 risk name raw_path f1 f2 f3 frest pipes fields expanded_glob_path norm_raw_path
-  local prefix depth max_depth tail_part leaf match target_filter has_globstar
+  local prefix depth max_depth leaf match target_filter has_globstar find_pattern tail_part token_pattern
   local p_min p_max cache_start cache_len cache_end cache_idx rec_idx
   local -a prune_args globstar_dirs=()
   local -A accepted_matches globstar_prefix_counts=() globstar_prefix_min=() globstar_prefix_max=() globstar_cache_start=() globstar_cache_len=()
@@ -3225,15 +3242,14 @@ expand_config_globs() {
     trim_to risk "$f1"
     [[ "$risk" == "protect" || -z "$risk" || "$risk" =~ ^# || "$fields" -lt 5 || "$fields" -gt 8 ]] && continue
     trim_to raw_path "$f3"
-    [[ "$raw_path" == *[*?]* ]] || continue
+    [[ "$raw_path" == *'**'* ]] || continue
     trim_to name "$f2"
     if ! target_name_included "$name" || target_name_excluded "$name"; then
       continue
     fi
-    expand_path_safe "$raw_path" expanded_glob_path || continue
-    [[ "$expanded_glob_path" == *'['* || "$expanded_glob_path" == *']'* ]] && continue
-    [[ "$expanded_glob_path" == /* ]] || continue
-    _expand_glob_parse_pattern "$expanded_glob_path"
+    _expand_glob_parse_pattern "$raw_path" || continue
+    [[ "$norm_raw_path" == *'['* || "$norm_raw_path" == *']'* ]] && continue
+    [[ "$norm_raw_path" == /* ]] || continue
     [[ -n "$prefix" && "$has_globstar" == true ]] || continue
     globstar_prefix_counts["$prefix"]=$(( ${globstar_prefix_counts[$prefix]:-0} + 1 ))
     if [[ -z "${globstar_prefix_min[$prefix]+set}" || "$depth" -lt "${globstar_prefix_min[$prefix]}" ]]; then
@@ -3256,7 +3272,7 @@ expand_config_globs() {
     trim_to raw_path "$f3"
     # Leave malformed lines intact for the field-count validator.
     if [[ -z "$risk" || "$risk" =~ ^# || "$fields" -lt 5 || "$fields" -gt 8 ]]; then
-      printf '%s\0%s\0%s\0' "$src_file" "$lineno" "$line"
+      printf '%s\0%s\0%s\0\0' "$src_file" "$lineno" "$line"
       continue
     fi
 
@@ -3274,31 +3290,30 @@ expand_config_globs() {
         fi
         is_cxx_build_dir "$expanded_glob_path" || continue
       fi
-      printf '%s\0%s\0%s\0' "$src_file" "$lineno" "$line"
+      printf '%s\0%s\0%s\0\0' "$src_file" "$lineno" "$line"
       continue
     fi
 
     trim_to name "$f2"
     if ! target_name_included "$name" || target_name_excluded "$name"; then
-      printf '%s\0%s\0%s\0' "$src_file" "$lineno" "$line"
+      printf '%s\0%s\0%s\0\0' "$src_file" "$lineno" "$line"
       continue
     fi
 
-    if ! expand_path_safe "$raw_path" expanded_glob_path; then
+    if ! _expand_glob_parse_pattern "$raw_path"; then
       printf 'Warning: %s:%s: skipping wildcard with unsafe path expansion\n' "$src_file" "$lineno" >&2
       continue
     fi
-    if [[ "$expanded_glob_path" == *'['* || "$expanded_glob_path" == *']'* ]]; then
+    if [[ "$norm_raw_path" == *'['* || "$norm_raw_path" == *']'* ]]; then
       printf 'Warning: %s:%s: skipping wildcard with bracket characters in expanded path\n' "$src_file" "$lineno" >&2
       continue
     fi
-    _expand_glob_parse_pattern "$expanded_glob_path"
 
     # Refuse relative wildcards so find never scans relative to $PWD; pass the
     # row through unexpanded so normal checks report missing without scanning.
-    if [[ "$expanded_glob_path" != /* ]]; then
+    if [[ "$norm_raw_path" != /* ]]; then
       printf '%bWarning: %s:%s: wildcard PATH must be absolute; leaving '\''%s'\'' unexpanded%b\n' "$YELLOW" "$src_file" "$lineno" "$norm_raw_path" "$NC" >&2
-      printf '%s\0%s\0%s\0' "$src_file" "$lineno" "$line"
+      printf '%s\0%s\0%s\0\0' "$src_file" "$lineno" "$line"
       continue
     fi
 
@@ -3308,13 +3323,13 @@ expand_config_globs() {
     # it warns and degrades rather than trying to abort the run from a subshell.
     if [[ -z "$prefix" ]]; then
       printf '%bWarning: %s:%s: wildcard must follow a literal directory, not the filesystem root; leaving '\''%s'\'' unexpanded%b\n' "$YELLOW" "$src_file" "$lineno" "$norm_raw_path" "$NC" >&2
-      printf '%s\0%s\0%s\0' "$src_file" "$lineno" "$line"
+      printf '%s\0%s\0%s\0\0' "$src_file" "$lineno" "$line"
       continue
     fi
 
     # Stop at unfiltered matches. When "**" widens the search depth or a filter is
     # active, find must walk through rejected parents so a candidate rejected by
-    # glob_components_match or the filter cannot prune a valid deeper match;
+    # the component matcher or the filter cannot prune a valid deeper match;
     # descendants of accepted matches are suppressed in bash below.
     prune_args=(-prune)
     [[ "$target_filter" == "filter:cxx_build" || "$has_globstar" == true ]] && prune_args=()
@@ -3341,7 +3356,7 @@ expand_config_globs() {
       while IFS= read -r -d '' match; do
         _expand_glob_accept_match "$match" false
       done < <(find "$prefix" -mindepth "$depth" -maxdepth "$max_depth" \
-                    -type d -name "$leaf" -path "$norm_raw_path" "${prune_args[@]}" -print0 2>/dev/null | sort -z)
+                    -type d -name "$leaf" -path "$find_pattern" "${prune_args[@]}" -print0 2>/dev/null | sort -z)
     fi
   done
 }
@@ -3730,7 +3745,7 @@ log_operation_event() {
 # Print configured cleanup targets (strictly read-only): NAME, risk, path, and
 # description for every active config line. No disk analysis or mutation.
 list_config_targets() {
-  local config_src_file config_lineno config_line
+  local config_src_file config_lineno config_line config_match
   local risk name raw_path desc min_age check_procs custom_clean_cmd
   local i
 
@@ -3755,7 +3770,8 @@ list_config_targets() {
     done
   else
     _CFG_EMITTED_ROWS=()
-    while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && IFS= read -r -d '' config_line; do
+    while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && IFS= read -r -d '' config_line \
+      && IFS= read -r -d '' config_match; do
       _CFG_EMITTED_ROWS["${config_src_file}:${config_lineno}"]=1
       # validate_config_file already rejected malformed records before this runs.
       # The trailing _ keeps an optional TRASH_POLICY (field 8) out of CUSTOM_ACTION.
@@ -3766,10 +3782,10 @@ list_config_targets() {
       select_target_name "$name" || continue
       trim_to raw_path "$raw_path"
       trim_to custom_clean_cmd "${custom_clean_cmd:-}"
-      select_target_path "$raw_path" "$custom_clean_cmd" || continue
+      select_target_path "$raw_path" "$custom_clean_cmd" "$config_match" || continue
       select_target_action "$custom_clean_cmd" || continue
       trim_to desc "$desc"
-      printf '%s\t%s\t%s\t%s\n' "$name" "$risk" "$raw_path" "$desc"
+      printf '%s\t%s\t%s\t%s\n' "$name" "$risk" "${config_match:-$raw_path}" "$desc"
     done < <(expand_config_globs)
     record_configured_target_names || return 1
   fi
@@ -9845,7 +9861,8 @@ status_echo "${BOLD}Analyzing targets...${NC}"
 _CFG_EMITTED_ROWS=()
 config_src_file="$CONFIG_FILE"
 config_lineno=0
-while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && IFS= read -r -d '' config_line; do
+while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && IFS= read -r -d '' config_line \
+      && IFS= read -r -d '' config_match; do
   _CFG_EMITTED_ROWS["${config_src_file}:${config_lineno}"]=1
   # validate_config_file already rejected malformed records (field count, empty
   # NAME/PATH, CHECK_PROCESSES, CUSTOM_ACTION, risk, MIN_AGE_DAYS) before this runs.
@@ -9865,7 +9882,7 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
   set_target_exclusions "$custom_clean_cmd"
 
   select_target_name "$name" || continue
-  select_target_path "$raw_path" "$custom_clean_cmd" || continue
+  select_target_path "$raw_path" "$custom_clean_cmd" "$config_match" || continue
   select_target_action "$custom_clean_cmd" || continue
   # --min-age skips action:* rows at every risk level, so they must leave before the
   # risk ceiling counts them as hidden, and a selected row above the ceiling still
@@ -9913,7 +9930,8 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
   fi
   
   # Safe path expansions & cleanup trailing slashes
-  if ! expanded_path=$(expand_path_safe "$raw_path"); then
+  expanded_path="$config_match"
+  if [[ -z "$expanded_path" ]] && ! expand_path_safe "$raw_path" expanded_path; then
     printf 'Error: %s:%s: target PATH has unsafe path expansion\n' "$config_src_file" "$config_lineno" >&2
     exit 1
   fi
