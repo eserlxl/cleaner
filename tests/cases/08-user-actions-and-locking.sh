@@ -1932,6 +1932,9 @@ printf 'full|0_Lock_Target|%s/.cache/lock_restored|false|%s|%s\n' \
   "$MOCK_HOME" "$(id -u)" "$(id -g)" > "$q_lock_sess/quarantine.meta"
 
 exec 8>"$lock_file"
+lock_contents="$TEST_ENV_DIR/expected-lock-contents"
+printf 'existing lock contents\n' > "$lock_contents"
+cat "$lock_contents" >&8
 if ! flock -n 8; then
   exec 8>&-
   echo -e "${RED}FAIL: test could not acquire initial flock on '$lock_file'.${NC}"
@@ -2069,6 +2072,27 @@ if ! run_test_case "Skip If Locked (free lock runs normally)" 0 "sil_free.log" \
   exit 1
 fi
 echo -e "${GREEN}PASS: --skip-if-locked leaves an uncontended cleanup unchanged.${NC}"
+
+if ! cmp -s -- "$lock_contents" "$lock_file"; then
+  echo -e "${RED}FAIL: lock contention or acquisition changed the existing lock contents.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: lock contents survive both contention and acquisition.${NC}"
+
+# No reader opens this FIFO. Bound the process group so a blocking open fails the test.
+rm -f "$lock_file"
+mkfifo "$lock_file"
+fifo_lock_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" timeout -k 1 5 "$CLEANER_SH" \
+  --config "$TEST_ENV_DIR/test_cleaner.conf" --clean --force --lock-wait 1 --skip-if-locked \
+  </dev/null >"$TEST_ENV_DIR/fifo_lock.log" 2>&1 || fifo_lock_ec=$?
+if [[ "$fifo_lock_ec" -ne 1 || ! -p "$lock_file" || ! -f "$MOCK_HOME/.npm/_cacache/cache1.txt" ]] \
+   || ! grep -qF "Failed to open lock file '$lock_file'." "$TEST_ENV_DIR/fifo_lock.log"; then
+  echo -e "${RED}FAIL: FIFO lock did not fail before cleanup (exit $fifo_lock_ec).${NC}"
+  cat "$TEST_ENV_DIR/fifo_lock.log"
+  exit 1
+fi
+echo -e "${GREEN}PASS: a FIFO lock is refused before cleanup.${NC}"
 
 # A symlinked lock file is refused before any deletion.
 rm -f "$lock_file"

@@ -1388,6 +1388,24 @@ try:
     assert rs4.stderr == "", f"unexpected stderr on 0200 append-only log: {rs4.stderr!r}"
     assert dir_log.read_text(encoding="utf-8").count("mode=delete") >= 2
 
+    # A FIFO without a reader disables logging while cleanup completes.
+    fifo = h4 / "fifo.log.1"
+    os.mkfifo(fifo)
+    t4.mkdir()
+    (t4 / "item").write_text("clean me\n")
+    rf = run_cli(env4, ["--config", str(cfg4), "--clean", "--force", "--log", str(fifo)])
+    assert rf.returncode == 0 and "logging disabled" in rf.stderr, rf
+    assert fifo.is_fifo() and not t4.exists()
+
+    # Rotation must also preserve a FIFO at .1 and keep appending to the active log.
+    active = h4 / "fifo.log"
+    active.write_text("existing log\n")
+    t4.mkdir()
+    (t4 / "item").write_text("clean me\n")
+    rf = run_cli(env4, ["--config", str(cfg4), "--clean", "--force", "--log", str(active), "--log-max-size", "1"])
+    assert rf.returncode == 0 and "refusing to rotate log to unsafe backup path" in rf.stderr, rf
+    assert fifo.is_fifo() and active.read_text().startswith("existing log\n") and "mode=delete" in active.read_text()
+
     # 5. Validation errors: missing/empty value, missing --log/LINUX_CLEANER_LOG, invalid size, overflow, tr_TR.UTF-8 digit.
     miss_sz = run_cli(env1, ["--config", str(cfg1), "--log", "--log-max-size"])
     assert miss_sz.returncode == 1 and "--log-max-size requires a size argument" in miss_sz.stderr, miss_sz

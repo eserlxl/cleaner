@@ -244,6 +244,8 @@ with tempfile.TemporaryDirectory() as td:
     existing_log_dir.mkdir()
     existing_dir_link = root / "existing-dir-link"
     existing_dir_link.symlink_to(existing_log_dir)
+    log_fifo = root / "log-fifo"
+    os.mkfifo(log_fifo)
     for bad_log in (
         "/var/log/cleaner.log",
         "$HOME/absent/../ops.log",
@@ -254,6 +256,7 @@ with tempfile.TemporaryDirectory() as td:
         ".",
         str(existing_log_dir),
         str(existing_dir_link),
+        str(log_fifo),
     ):
         env_path.write_text(f"LINUX_CLEANER_LOG={bad_log}\n", encoding="utf-8")
         r_blog_txt = run_doc("--strict")

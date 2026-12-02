@@ -318,8 +318,9 @@ Records cleanup outcomes and, for
 and
 .BR \-\-purge\-sessions ,
 one line per restored target or purged session.
-The cleaner warns on stderr and disables logging if the log path overlaps
-the saved report, mutation lock, or quarantine tree.
+The cleaner warns on stderr and disables logging if the path resolves to an
+existing non-regular file (including a FIFO) or overlaps the saved report,
+mutation lock, or quarantine tree.
 .TP
 .BI \-\-log\-max\-size " SIZE"
 With
@@ -334,8 +335,9 @@ bytes (suffixes
 .BR K ", " M ", " G ", " T ", or " 0
 to disable rotation). Symlinked active or
 .I .1
-paths are never rotated. If the backup overlaps the saved report, mutation lock,
-or quarantine tree, the cleaner warns and continues appending to the active log.
+paths are never rotated. If the backup is a non-regular file or overlaps the
+saved report, mutation lock, or quarantine tree, the cleaner warns and continues
+appending to the active log.
 Mirrors
 .BR LINUX_CLEANER_LOG_MAX_SIZE .
 .TP
@@ -1286,7 +1288,7 @@ when LINUX_CLEANER_LOCK_WAIT is a positive integer and flock(1) is not found on 
 (this and the timeout check apply to the clean timer env only: the monitor unit runs
 a dry run, which needs neither tool);
 .B "; invalid log"
-when LINUX_CLEANER_LOG fails safe placeholder expansion, cannot be physically canonicalized, resolves to or outside HOME, resolves to an existing directory, or overlaps a reserved state path;
+when LINUX_CLEANER_LOG fails safe placeholder expansion, cannot be physically canonicalized, resolves to or outside HOME, resolves to an existing non-regular file, or overlaps a reserved state path;
 .B "; log-max-size without log"
 when LINUX_CLEANER_LOG_MAX_SIZE is set without LINUX_CLEANER_LOG;
 .B "; invalid log-max-size"
@@ -2572,7 +2574,7 @@ and
 .B $XDG_STATE_HOME
 placeholders as configuration targets. A path resolving to or outside
 .BR $HOME ,
-or to an existing directory,
+or to an existing non-regular file,
 is refused and logging is disabled.
 .TP
 .B LINUX_CLEANER_LOG_MAX_SIZE
@@ -3332,6 +3334,7 @@ lock held by mutating runs
 and
 .BR \-\-release\-session ).
 The directory is created mode 0700 and symlinks are refused.
+An existing lock must be a regular file. Lock acquisition preserves its contents.
 .TP
 .I ~/.cache/linux\-cleaner/quarantine/
 Quarantine sessions for

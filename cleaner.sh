@@ -3699,8 +3699,10 @@ log_operation() {
     LOG_ENABLED=false
     return 0
   fi
-  if [[ -d "$resolved_target" ]]; then
-    printf '  [%bLOG%b] %s\n' "${YELLOW:-}" "${NC:-}" "Refusing to write log to directory '$target'; logging disabled." >&2
+  if [[ -e "$resolved_target" && ! -f "$resolved_target" ]]; then
+    local log_type="non-regular file"
+    [[ -d "$resolved_target" ]] && log_type="directory"
+    printf '  [%bLOG%b] %s\n' "${YELLOW:-}" "${NC:-}" "Refusing to write log to $log_type '$target'; logging disabled." >&2
     LOG_ENABLED=false
     return 0
   fi
@@ -3720,7 +3722,7 @@ log_operation() {
       log_bytes=$({ wc -c < "$resolved_target"; } 2>/dev/null || printf 0)
       log_bytes=${log_bytes//[[:space:]]/}
       if [[ "$log_bytes" =~ ^[[:digit:]]+$ ]] && (( log_bytes > 0 && log_bytes >= max_bytes )); then
-        if [[ -L "$rotated" || -d "$rotated" ]]; then
+        if [[ -L "$rotated" || ( -e "$rotated" && ! -f "$rotated" ) ]]; then
           printf '  [%bLOG%b] %s\n' "${YELLOW:-}" "${NC:-}" "Warning: refusing to rotate log to unsafe backup path '$rotated'." >&2
         elif ! resolved_rotated=$(canonicalize_physical "$rotated") || \
              [[ "$resolved_rotated" == "$resolved_home" || "$resolved_rotated" != "${resolved_home%/}"/* ]]; then
@@ -9195,7 +9197,8 @@ _collect_scheduler_env_problems() {
       [[ "$_log_exp" == /* ]] || _log_exp="$_cfg_base/$_log_exp"
       if ! _log_resolved=$(canonicalize_physical "$_log_exp") \
          || ! _home_resolved=$(canonicalize_physical "$_cfg_base") \
-         || [[ "$_log_resolved" == "$_home_resolved" || "$_log_resolved" != "${_home_resolved%/}"/* || -d "$_log_resolved" ]] \
+         || [[ "$_log_resolved" == "$_home_resolved" || "$_log_resolved" != "${_home_resolved%/}"/* ]] \
+         || [[ -e "$_log_resolved" && ! -f "$_log_resolved" ]] \
          || ! check_output_state_path "$_log_resolved" "operation log" 2>/dev/null; then
         _out_problems+=("invalid log")
       fi
@@ -9821,7 +9824,10 @@ if [[ ( ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" ) && "$DRY_RUN_EXPL
       printf '%b%s%b\n' "$RED" "Error: Refusing to open symlinked lock path '$lock_file'." "$NC" >&2
       exit 1
     fi
-    if ! (umask 077; : >> "$lock_file") 2>/dev/null || [[ -L "$lock_file" ]] || ! exec 9>"$lock_file"; then
+    # Only create a missing lock here. A write-open on an existing FIFO would
+    # block before flock could enforce --lock-wait.
+    if ! { [[ -e "$lock_file" ]] || (umask 077; : >> "$lock_file"); } 2>/dev/null ||
+       [[ -L "$lock_file" || ! -f "$lock_file" ]] || ! exec 9>>"$lock_file"; then
       printf '%b%s%b\n' "$RED" "Error: Failed to open lock file '$lock_file'." "$NC" >&2
       exit 1
     fi
