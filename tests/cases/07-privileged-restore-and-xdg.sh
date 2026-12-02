@@ -704,10 +704,11 @@ for restore_route in Direct Sudo; do
   cat > "$TEST_ENV_DIR/private_restore.conf" <<'PRIVATE_RESTORE'
 safe|Private Restore|$HOME/private restore|private aged directory|7||
 PRIVATE_RESTORE
+  # Remove the emptied directories so restore has to recreate them.
   if ! run_test_case "Trash For Private Restore ($restore_route)" 0 "private_restore_trash.log" \
          --config "$TEST_ENV_DIR/private_restore.conf" --clean --trash --force \
-     || [[ -e "$private_target/private" ]]; then
-    echo -e "${RED}FAIL: private restore fixture did not quarantine its aged directory.${NC}"
+     || ! rmdir "$private_target/private/deeper" "$private_target/private"; then
+    echo -e "${RED}FAIL: could not prepare the emptied private directories for restore.${NC}"
     exit 1
   fi
   private_session=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d)
@@ -1977,6 +1978,7 @@ if ! run_test_case "Quarantine Aged Sub Symlink" 0 "q_aged_sym_sub.log" \
 fi
 q_base="$MOCK_HOME/.cache/linux-cleaner/quarantine"
 aged_sub_sess=$(find "$q_base" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1)
+rmdir "$MOCK_HOME/aged_sym_sub/sub/nested" "$MOCK_HOME/aged_sym_sub/sub"
 ln -s "$MOCK_HOME/other_mock_dir" "$MOCK_HOME/aged_sym_sub/sub"
 if ! run_test_case "Restore Aged Subdir Symlink Conflict" 1 "r_aged_sym_sub_conflict.log" \
        --restore latest --log \
@@ -2016,7 +2018,7 @@ if ! run_test_case "Quarantine Aged Orig Symlink" 0 "q_aged_sym_orig.log" \
   exit 1
 fi
 aged_orig_sess=$(find "$q_base" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1)
-rmdir "$MOCK_HOME/aged_sym_orig"
+rmdir "$MOCK_HOME/aged_sym_orig/sub" "$MOCK_HOME/aged_sym_orig"
 ln -s "$MOCK_HOME/other_orig_dir" "$MOCK_HOME/aged_sym_orig"
 if ! run_test_case "Restore Aged Original Path Symlink Conflict" 1 "r_aged_sym_orig_conflict.log" \
        --restore latest --log \
@@ -2057,7 +2059,7 @@ if ! run_test_case "Quarantine Aged File Orig" 0 "q_aged_file_orig.log" \
   exit 1
 fi
 aged_file_orig_sess=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1)
-rmdir "$MOCK_HOME/aged_file_orig"
+rmdir "$MOCK_HOME/aged_file_orig/sub" "$MOCK_HOME/aged_file_orig"
 printf 'blocking-file\n' > "$MOCK_HOME/aged_file_orig"
 if ! run_test_case "Restore Aged Orig File Conflict Dry Run" 0 "r_aged_file_orig_dry.log" \
        --restore latest --dry-run --json \
@@ -2098,6 +2100,7 @@ if ! run_test_case "Quarantine Aged File Sub" 0 "q_aged_file_sub.log" \
   exit 1
 fi
 aged_file_sub_sess=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1)
+rmdir "$MOCK_HOME/aged_file_sub/sub/nested" "$MOCK_HOME/aged_file_sub/sub"
 printf 'blocking-sub\n' > "$MOCK_HOME/aged_file_sub/sub"
 if ! run_test_case "Restore Aged Subdir File Conflict Dry Run" 0 "r_aged_file_sub_dry.log" \
        --restore latest --dry-run --json \

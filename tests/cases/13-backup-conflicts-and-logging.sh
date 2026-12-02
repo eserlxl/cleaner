@@ -206,6 +206,7 @@ try:
     cfg4 = tmp / "case4.conf"
     cfg4.write_text(f"safe|Aged|{a4}|aged|7||\nsafe|Sib|{s4}|sib|0||\n", encoding="utf-8")
     assert run_cli(env4, ["--config", str(cfg4), "--clean", "--trash", "--force"]).returncode == 0
+    (a4 / "sub").rmdir()
     (a4 / "sub").write_text("blocking-file\n", encoding="utf-8")
     (a4 / "leaf.txt").write_text("live-leaf\n", encoding="utf-8")
 
@@ -236,6 +237,7 @@ try:
     cfg5.write_text(f"safe|FSym|{fsym}|fs|0||\nsafe|ASym|{asym}|as|7||\n", encoding="utf-8")
     assert run_cli(env5, ["--config", str(cfg5), "--clean", "--trash", "--force"]).returncode == 0
     fsym.symlink_to(ext)
+    (asym / "dir").rmdir()
     (asym / "dir").symlink_to(ext)
     al.symlink_to(ext / "keep.txt")
 
@@ -258,6 +260,8 @@ try:
     cfg6 = tmp / "case6.conf"
     cfg6.write_text(f"safe|AgedRB|{a6}|ar|7||\n", encoding="utf-8")
     assert run_cli(env6, ["--config", str(cfg6), "--clean", "--trash", "--force"]).returncode == 0
+    (a6 / "sub/deep").rmdir()
+    (a6 / "sub").rmdir()
     (a6 / "sub").write_text("BLOCK_ORIGINAL\n", encoding="utf-8")
     q6_deep = next(p for p in (h6 / ".cache/linux-cleaner/quarantine").rglob("deep") if p.is_dir() and p.parent.name == "sub")
     os.chmod(q6_deep, 0o555)

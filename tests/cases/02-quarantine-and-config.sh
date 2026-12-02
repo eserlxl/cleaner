@@ -529,9 +529,8 @@ else
   exit 1
 fi
 
-# Excluded empty directories must survive the follow-up directory sweep. Cover
-# permanent/quarantine and plain/mock-sudo branches; ordinary empty directories
-# should still be removed.
+# Permanent cleanup prunes ordinary empty directories. File-by-file quarantine
+# keeps both the ordinary and excluded directories in place.
 assert_excluded_empty_directory() {
   local test_name="$1" mode="$2" via_sudo="$3"
   local target="$MOCK_HOME/.cache/excluded-empty"
@@ -556,15 +555,20 @@ EOF
   if run_test_case "$test_name" 0 "${test_name// /_}.log" \
        --config "$TEST_ENV_DIR/excluded_empty.conf" --exclude keep-empty --force "${mode_args[@]}"; then
     unset MOCK_SUDO_UNLOCK_PATH || true
-    if [[ -d "$target/keep-empty" && ! -d "$target/drop-empty" && ! -e "$target/delete.txt" ]]; then
-      echo -e "${GREEN}PASS: $test_name preserved the excluded empty directory and removed ordinary empty content.${NC}"
-      return 0
+    if [[ -d "$target/keep-empty" && ! -e "$target/delete.txt" ]]; then
+      if [[ "$mode" == trash && -d "$target/drop-empty" ]]; then
+        echo -e "${GREEN}PASS: $test_name kept both empty directories.${NC}"
+        return 0
+      elif [[ "$mode" == permanent && ! -d "$target/drop-empty" ]]; then
+        echo -e "${GREEN}PASS: $test_name pruned only the ordinary empty directory.${NC}"
+        return 0
+      fi
     fi
   fi
 
   unset MOCK_SUDO_UNLOCK_PATH || true
   chmod u+rwx "$target" 2>/dev/null || true
-  echo -e "${RED}FAIL: $test_name did not preserve only the excluded empty directory.${NC}"
+  echo -e "${RED}FAIL: $test_name left unexpected source entries after $mode cleanup.${NC}"
   return 1
 }
 
@@ -2011,7 +2015,8 @@ fi
 
 # An aged row with TRASH_POLICY=quarantine creates an aged| metadata record without --trash.
 setup_mock_env
-mkdir -p "$MOCK_HOME/data/aged_target"
+tp_aged_empty="$MOCK_HOME/data/aged_target/empty-sibling"
+mkdir -p "$tp_aged_empty"
 printf 'old-payload\n' > "$MOCK_HOME/data/aged_target/old.txt"
 touch -d '14 days ago' "$MOCK_HOME/data/aged_target/old.txt"
 printf 'new-payload\n' > "$MOCK_HOME/data/aged_target/new.txt"
@@ -2035,6 +2040,15 @@ if [[ ! -e "$MOCK_HOME/data/aged_target/old.txt" && -f "$MOCK_HOME/data/aged_tar
 else
   echo -e "${RED}FAIL: aged row with TRASH_POLICY=quarantine did not record aged| metadata or retained wrong files.${NC}"
   cat "$TEST_ENV_DIR/tp_aged.log" 2>/dev/null || true
+  exit 1
+fi
+
+if [[ -d "$tp_aged_empty" ]] \
+   && run_test_case "Restore Aged Payload Beside Empty Sibling" 0 "tp_aged_restore.log" --restore latest \
+   && [[ -d "$tp_aged_empty" ]] && grep -qx 'old-payload' "$MOCK_HOME/data/aged_target/old.txt"; then
+  echo -e "${GREEN}PASS: the empty sibling survived both quarantine and restore of the aged file.${NC}"
+else
+  echo -e "${RED}FAIL: the aged file did not round-trip with its empty sibling in place.${NC}"
   exit 1
 fi
 

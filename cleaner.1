@@ -234,6 +234,8 @@ cannot half-delete the source; clean without
 or with
 .BR sudo );
 same-filesystem moves are renames and need no free-space check.
+When an age filter or exclusions select individual files, quarantine moves
+matching files and symlinks and leaves the source directories in place.
 When quarantine requires sudo, a non-directory entry with multiple hard links
 prevents a whole-target move. File-by-file quarantine leaves each such entry
 at its original path, continues with eligible siblings, and reports failure.

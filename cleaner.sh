@@ -11552,6 +11552,7 @@ for i in "${!parsed_names[@]}"; do
               fi
             done < <(print0_with_status with_sudo "$use_sudo" find "$path" -xdev -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" "${file_match_args[@]}" -print0)
             [[ "$stream_rc" == 0 ]] || success=false
+            # Only prune staging. The aged record cannot restore empty source directories.
             if check_tree_mounts "$use_sudo" "$QUARANTINE_DIR" >&2; then
               if [[ "$use_sudo" != true ]] || quarantine_dir_safe true "$q_target"; then
                 with_sudo "$use_sudo" find "$q_target" -xdev -depth -type d -empty -delete 2>/dev/null || true
@@ -11567,14 +11568,7 @@ for i in "${!parsed_names[@]}"; do
             else
               success=false
             fi
-            # A queued file may now be an empty directory. Leave the source
-            # directories alone if any match changed or could not be verified.
-            if ! check_tree_mounts "$use_sudo" "$path" contents >&2; then
-              success=false
-            elif [[ "$aged_match_changed" = false && "$success" = true ]] \
-                 && cleanup_target_path_unchanged "$use_sudo" "$path" "$planned_identity"; then
-              with_sudo "$use_sudo" find "$path" -xdev -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" -type d -empty -delete 2>/dev/null || true
-            fi
+            check_tree_mounts "$use_sudo" "$path" contents >&2 || success=false
             if [[ "$success" = true && "$aged_match_changed" = true && "$aged_moved" = false ]]; then
               status_echo "  [${YELLOW}SKIP${NC}] $name: no queued files still match."
               result_skipped=$((result_skipped + 1))

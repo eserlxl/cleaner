@@ -17,6 +17,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ### Changed
 
+- File-by-file quarantine (an age filter or exclusions) no longer prunes empty source directories, so an empty sibling that held no payload survives and a restore puts files back into the same tree. Permanent cleanup still prunes emptied directories.
 - `--dry-run --json` now escapes strings in the preview process, avoiding eight subshells per target.
 - Recursive wildcard rows that share a directory prefix now sort and cache only paths whose final name matches a selected row. This reduces memory use on trees with many unrelated directories, including the default `/opt` scan.
 

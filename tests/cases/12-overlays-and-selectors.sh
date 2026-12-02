@@ -594,7 +594,7 @@ EOF
 
   # Steady-state sudo cost for 20 files at depth 1: at most 2 sudo calls per file
   # plus a constant 25 covering analysis probes, session/staging setup, find,
-  # chown, and empty-dir sweep.
+  # chown, and staging cleanup.
   setup_mock_env
   ac_cost_src="$MOCK_HOME/.cache/priv_aged_cost"
   mkdir -p "$ac_cost_src/sub"
@@ -618,9 +618,9 @@ EOF
   ac_moved_count=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -type f -name 'f_*.txt' 2>/dev/null | wc -l)
   if [[ "$ac_cost_ok" != true ]] \
      || [[ "$ac_moved_count" -ne 20 ]] \
-     || [[ -e "$ac_cost_src/sub" ]] \
+     || [[ -z "$(find "$ac_cost_src/sub" -maxdepth 0 -type d -empty -print)" ]] \
      || [[ "$ac_sudo_calls" -gt "$ac_sudo_budget" ]]; then
-    echo -e "${RED}FAIL: privileged aged quarantine for 20 files used $ac_sudo_calls sudo calls (budget $ac_sudo_budget) or moved $ac_moved_count files.${NC}"
+    echo -e "${RED}FAIL: expected 20 quarantined files and an empty source subdirectory (moved $ac_moved_count, used $ac_sudo_calls of $ac_sudo_budget sudo calls).${NC}"
     cat "$TEST_ENV_DIR/priv_aged_cost.log" 2>/dev/null || true
     exit 1
   fi
