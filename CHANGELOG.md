@@ -50,6 +50,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 - Timer previews, `--env-file` and `--doctor` now preserve whitespace inside quoted environment values, matching systemd. Padded quoted risk, numeric and boolean values are no longer silently accepted after trimming.
 - `filter:cxx_build` now preserves unrelated files alongside build kits. A child marker qualifies the parent for cleanup only when every immediate entry is a kit directory with its own marker.
 - `--init-config` and `--init-env` now create each temporary file exclusively, preserving existing files, symlinks, and their targets beside the destination.
+- When rolling the repository changelog, `release-notes.sh roll` now refuses a missing coverage matrix. If the matrix rename fails, it restores the changelog so the same version can be retried.
 
 ## [1.11.0] - 2026-11-30
 

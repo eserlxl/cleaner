@@ -1134,6 +1134,66 @@ if ! env -u COVERAGE_MATRIX CHANGELOG="$rnm_cl" "$rnm_sh" roll 1.10.2 2026-12-01
 fi
 echo -e "${GREEN}PASS: release-notes.sh roll updates COVERAGE_MATRIX atomically alongside CHANGELOG, skips empty matrices, and fails closed without touching real repo files.${NC}"
 
+echo -e "\n${BOLD}Test Case: Release Notes Roll Recovery${NC}"
+setup_mock_env
+rnm_write_cl $'### Fixed\n\n- Retry this release.\n'
+rnm_write_mat $'| U-1 | Retry feature | Retry test |\n'
+chmod 0640 "$rnm_cl"
+rnm_repo="$MOCK_HOME/release repo"
+mkdir -p "$rnm_repo/docs" "$TEST_ENV_DIR/rnm-bin"
+cp -- "$rnm_sh" "$rnm_repo/"
+(
+  cd -- "$rnm_repo"
+  unset CHANGELOG COVERAGE_MATRIX
+  rnm_roll=(./release-notes.sh roll 1.10.0 2026-11-29)
+  rnm_log="$TEST_ENV_DIR/rnm-recovery.log"
+  rnm_default_mat=docs/test-coverage-matrix.md
+  cp -p -- "$rnm_cl" CHANGELOG.md
+  ln -- CHANGELOG.md "$TEST_ENV_DIR/rnm-original-link"
+  rnm_ec=0
+  "${rnm_roll[@]}" > "$rnm_log" 2>&1 || rnm_ec=$?
+  if [[ "$rnm_ec" -ne 1 || -e "$rnm_default_mat" ]] || ! grep -qF 'coverage matrix not found' "$rnm_log" \
+     || ! cmp -s -- "$rnm_cl" CHANGELOG.md; then
+    echo -e "${RED}FAIL: a missing repository matrix did not stop the roll before publication.${NC}"
+    cat "$rnm_log"
+    exit 1
+  fi
+
+  cp -- "$rnm_mat" "$rnm_default_mat"
+  cat > "$TEST_ENV_DIR/rnm-bin/mv" <<'RNM_MV'
+#!/usr/bin/env bash
+case "${!#}" in
+  */CHANGELOG.md|*/test-coverage-matrix.md)
+    echo publish >> "$TEST_ENV_DIR/rnm-renames"
+    if [[ "$(wc -l < "$TEST_ENV_DIR/rnm-renames")" -eq 2 ]]; then
+      echo 'injected second rename failure' >&2
+      exit 1
+    fi
+    ;;
+esac
+command -p mv "$@"
+RNM_MV
+  chmod +x "$TEST_ENV_DIR/rnm-bin/mv"
+  rnm_ec=0
+  PATH="$TEST_ENV_DIR/rnm-bin:$PATH" CHANGELOG=./CHANGELOG.md "${rnm_roll[@]}" > "$rnm_log" 2>&1 || rnm_ec=$?
+  if [[ "$rnm_ec" -ne 1 ]] || ! grep -qxF 'injected second rename failure' "$rnm_log" \
+     || [[ ! CHANGELOG.md -ef "$TEST_ENV_DIR/rnm-original-link" || "$(stat -c %a CHANGELOG.md)" != 640 ]] \
+     || ! cmp -s -- "$rnm_cl" CHANGELOG.md \
+     || ! cmp -s -- "$rnm_mat" "$rnm_default_mat"; then
+    echo -e "${RED}FAIL: a failed second rename did not preserve both release documents.${NC}"
+    cat "$rnm_log"
+    exit 1
+  fi
+
+  if ! "${rnm_roll[@]}" > "$rnm_log" 2>&1 || ! grep -qxF '## [1.10.0] - 2026-11-29' CHANGELOG.md \
+     || ! grep -qxF '## 1.10.0 shipped feature inventory' "$rnm_default_mat"; then
+    echo -e "${RED}FAIL: retrying the same release did not roll both documents.${NC}"
+    cat "$rnm_log"
+    exit 1
+  fi
+)
+echo -e "${GREEN}PASS: the same release can be retried after a missing matrix or failed second rename.${NC}"
+
 # Git-tracked guard isolates GIT_TRACE*/GIT_REDIRECT_STDERR, separates rev-parse stdout/stderr,
 # ignores stderr warning lines when classifying non-repos, and fails closed on non-boolean stdout.
 echo -e "\n${BOLD}Test Case: Git-Tracked Guard Isolates GIT_TRACE* And Separates Rev-Parse Stdout/Stderr${NC}"

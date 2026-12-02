@@ -9,6 +9,7 @@
 | U-205 | Equivalent cleanup rows count once toward reclaim thresholds. Conflicting policies and nested targets stop cleanup before any deletion. | Resolve Overlapping Cleanup Rows Before Reclaim Gates |
 | U-206 | `--init-env` refuses conflicting template assignments and staged profiles that override requested settings. Loading a generated profile applies the requested quarantine, retention and risk settings. | Init Env Verifies Staged Profile / Init Env Effective Settings / Preview Init Env Effective Settings |
 | U-207 | Manual previews and doctor read quoted and continued timer profile values. Timer initialization replaces complete assignments and preserves unrelated multiline text. | Preview Logical EnvironmentFile Assignments / Doctor Logical EnvironmentFile Assignments / Init Env Replaces Whole Logical Assignments |
+| U-208 | Repository rolls refuse a missing coverage matrix and restore the changelog after a failed matrix rename so the same version can be retried. | Release Notes Roll Recovery |
 
 ## 1.10.0 shipped feature inventory
 

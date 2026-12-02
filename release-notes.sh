@@ -49,6 +49,14 @@ check_changelog_file() {
   check_readable_file "$CHANGELOG" "changelog"
 }
 
+save_changelog_for_rollback() {
+  local backup="$1"
+  # Retain the original inode, including any other links to it. A standalone
+  # file can also be saved on filesystems without hard links.
+  ln -fPT -- "$CHANGELOG" "$backup" 2>/dev/null && return 0
+  [[ "$(stat -c %h -- "$CHANGELOG")" == 1 ]] && cp -aT -- "$CHANGELOG" "$backup"
+}
+
 # Print the changelog block for <version>. The block ends at the next '## [' heading,
 # at the trailing link-definition footer ('[1.0.0]: https://...'), or at EOF. The footer
 # stop is not cosmetic: a link definition does not start with '## [', so an extractor
@@ -80,11 +88,11 @@ extract() {
 # Move the [Unreleased] entries under "## [<version>] - <date>", rewrite the footer
 # (moving the [Unreleased] compare link base to v<version> and adding the <version> tag
 # link), and roll any Unreleased rows in docs/test-coverage-matrix.md (or COVERAGE_MATRIX)
-# under "## <version> shipped feature inventory". Every refusal happens before either file
-# is touched, and results replace atomically so a failed roll leaves files byte-identical.
+# under "## <version> shipped feature inventory". Stage both rewrites before publishing,
+# and keep the original changelog available until the matrix rename succeeds.
 roll() {
-  local version="$1" date base tmp
-  local matrix_file="" matrix_required=0 roll_matrix=0 matrix_tmp=""
+  local version="$1" date base tmp backup=""
+  local matrix_file="" roll_matrix=0 matrix_tmp=""
   if [[ $# -ge 2 ]]; then
     date="$2"
   else
@@ -125,18 +133,13 @@ roll() {
     exit 1
   fi
 
-  # Roll the repo's coverage matrix only when rolling the repo's CHANGELOG or when
-  # COVERAGE_MATRIX is explicitly supplied, so CHANGELOG-only fixture tests never
-  # mutate the repository's docs/test-coverage-matrix.md.
-  if [[ -n "${COVERAGE_MATRIX+x}" ]]; then
-    matrix_file="$COVERAGE_MATRIX"
-    matrix_required=1
-  elif [[ "$CHANGELOG" == "$SCRIPT_DIR/CHANGELOG.md" ]] \
-       && [[ -e "$SCRIPT_DIR/docs/test-coverage-matrix.md" || -L "$SCRIPT_DIR/docs/test-coverage-matrix.md" ]]; then
-    matrix_file="$SCRIPT_DIR/docs/test-coverage-matrix.md"
-  fi
-
-  if [[ -n "$matrix_file" || "$matrix_required" -eq 1 ]]; then
+  # Compare the directory entry that mv will replace. A relative path can name
+  # the repo changelog, while a linked fixture in another directory has its own entry.
+  local changelog_name="${CHANGELOG##*/}"
+  local changelog_dir="${CHANGELOG%"$changelog_name"}."
+  if [[ -n "${COVERAGE_MATRIX+x}" ||
+        ( "$changelog_name" == CHANGELOG.md && "$changelog_dir" -ef "$SCRIPT_DIR" ) ]]; then
+    matrix_file="${COVERAGE_MATRIX-$SCRIPT_DIR/docs/test-coverage-matrix.md}"
     check_readable_file "$matrix_file" "coverage matrix"
     local mh_rc=0
     LC_ALL=C grep -qE '^## Unreleased[[:space:]]*$' "$matrix_file" || mh_rc=$?
@@ -208,20 +211,30 @@ roll() {
       echo "Error: failed to rewrite '$matrix_file'." >&2
       exit 1
     fi
+    if ! backup=$(mktemp -- "$CHANGELOG.rollback.XXXXXX") || ! save_changelog_for_rollback "$backup"; then
+      rm -f -- "$tmp" "$matrix_tmp"
+      [[ -n "$backup" ]] && rm -f -- "$backup"
+      echo "Error: failed to back up '$CHANGELOG' before rolling." >&2
+      exit 1
+    fi
   fi
 
-  if ! mv -- "$tmp" "$CHANGELOG"; then
+  if ! mv -fT -- "$tmp" "$CHANGELOG"; then
     rm -f -- "$tmp"
-    [[ -n "$matrix_tmp" ]] && rm -f -- "$matrix_tmp"
+    [[ -n "$matrix_tmp" ]] && rm -f -- "$matrix_tmp" "$backup"
     echo "Error: failed to rewrite '$CHANGELOG'." >&2
     exit 1
   fi
   if [[ "$roll_matrix" -eq 1 ]]; then
-    if ! mv -- "$matrix_tmp" "$matrix_file"; then
+    if ! mv -fT -- "$matrix_tmp" "$matrix_file"; then
+      if ! mv -fT -- "$backup" "$CHANGELOG"; then
+        echo "Error: failed to restore '$CHANGELOG'. Its original is saved at '$backup'." >&2
+      fi
       rm -f -- "$matrix_tmp"
       echo "Error: failed to rewrite '$matrix_file'." >&2
       exit 1
     fi
+    rm -f -- "$backup"
   fi
   echo "Rolled [Unreleased] into [$version] - $date in $CHANGELOG"
   if [[ "$roll_matrix" -eq 1 ]]; then
