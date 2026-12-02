@@ -129,7 +129,8 @@ A named `SESSION` (anything other than `latest`) must be an immediate child of t
 Selective substring restore: `--restore latest --only PATTERN` (`Restore Only One Target`, `Full Restore After Selective Restore`).
 
 To recover `/cache` without also recovering `/cache-copy`, copy the exact original
-path from `--list-sessions` or JSON `sessions[].targets[].path`:
+path from the text `--list-sessions` inventory. For valid UTF-8 paths you can
+also use JSON `sessions[].targets[].path`.
 
 ```sh
 cleaner --restore latest --only-exact "/absolute/path/cache"

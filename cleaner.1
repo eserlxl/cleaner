@@ -524,6 +524,10 @@ or
 .BR \-\-doctor .
 .TP
 .B \-\-json
+JSON output and JSON operation logs preserve valid UTF-8 text.
+Each byte outside a valid UTF-8 sequence appears as the Unicode replacement
+character (U+FFFD). Selectors and filesystem operations use the original bytes.
+.IP
 With
 .BR \-\-dry\-run ,
 emit a machine-readable JSON summary instead of human-formatted output
@@ -1436,8 +1440,8 @@ Used with
 .BR \-\-restore :
 select records whose original path equals the nonempty literal
 .IR PATH .
-Copy the path shown by session inventory (or its JSON targets[].path),
-including any trailing whitespace in the filename.
+Copy the original path bytes from the text session inventory, including any
+trailing whitespace. For valid UTF-8 paths, you can also use its JSON targets[].path.
 The argument is not trimmed, expanded or normalized and need not be absolute
 or exist. Wildcards, descendants and comma lists have no special meaning.
 Unselected targets stay quarantined for a later restore. Exits 1 on no match

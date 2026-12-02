@@ -1447,6 +1447,54 @@ else
   exit 1
 fi
 
+echo -e "\n${BOLD}Test Case: JSON UTF-8 With Invalid Filename And Config Bytes${NC}"
+python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'JSON_UTF8_PY'
+import json, os, subprocess, sys
+from pathlib import Path
+
+cleaner, test_env = sys.argv[1:]
+home = Path(test_env) / "json-utf8"
+home.mkdir()
+target = home / os.fsdecode(b"cache-\xff")
+sibling = home / "cache-\ufffd"
+target.write_bytes(b"clean")
+sibling.write_bytes(b"keep")
+name = "Café 雪 😀".encode() + b"\xff"
+display_name = "Café 雪 😀\ufffd"
+invalid = [b"\x80", b"\xc0\xaf", b"\xe0\x9f\xbf", b"\xed\xa0\x80",
+           b"\xf0\x8f\xbf\xbf", b"\xf4\x90\x80\x80", b"\xe2\x82"]
+valid = "\u0800\ud7ff\ue000\U00010000\U0010ffff"
+description = b"/".join(invalid) + valid.encode()
+display_description = "/".join("\ufffd" * len(seq) for seq in invalid) + valid
+config = home / "cleaner.conf"
+config.write_bytes(b"|".join([b"safe", name, os.fsencode(target), description, b"0||\n"]))
+state = home / ".local/state/linux-cleaner"
+state.mkdir(parents=True)
+(state / "last-report.txt").write_bytes(b"Result: cleaned=0 skipped=0 failed=1\nFailed target: " + name + b"\n")
+env = dict(os.environ, HOME=str(home), XDG_STATE_HOME=str(state.parent))
+
+def read_json(*args, **env_overrides):
+    res = subprocess.run([cleaner, "--config", config, "--json", *args],
+                         env=env | env_overrides, capture_output=True, timeout=30)
+    assert res.returncode == 0, res.stderr
+    return json.loads(res.stdout.decode("utf-8"))
+
+for doc in (read_json("--list-targets", LC_ALL="C"), read_json("--dry-run")):
+    row, = doc["targets"]
+    assert (row["name"], row["path"], row["description"]) == (display_name, str(sibling), display_description), row
+assert read_json("--report")["failed_targets"] == [display_name]
+
+log = home / "operations.ndjson"
+assert read_json("--force", "--trash", "--retry-failed", "--log", log, "--log-format", "json")["cleaned"] == 1
+assert not target.exists() and sibling.read_bytes() == b"keep"
+event, = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+assert (event["target"], event["path"], event["outcome"]) == (display_name, str(sibling), "success"), event
+preview = read_json("--restore", "latest", "--only-exact", target, "--dry-run")
+record, = preview["records"]
+assert record["original_path"] == str(sibling) and record["status"] == "would_restore", record
+JSON_UTF8_PY
+echo -e "${GREEN}PASS: JSON preserves Unicode and quarantine uses the original filename bytes.${NC}"
+
 if run_test_case "JSON Refuses Interactive Cleanup" 1 "json_nodry.log" \
      --config "$TEST_ENV_DIR/test_cleaner.conf" --json --interactive; then
   if grep -q "json is valid only with a cleanup run (--dry-run preview, or --clean/--force without --interactive)" "$TEST_ENV_DIR/json_nodry.log"; then

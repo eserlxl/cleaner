@@ -2661,7 +2661,7 @@ debug_echo() {
 }
 
 json_escape() {
-  local s="$1" code octal control escaped
+  local LC_ALL=C s="$1" code octal control escaped
   if [[ "$s" == *[\\\"[:cntrl:]]* ]]; then
     s=${s//\\/\\\\}
     s=${s//\"/\\\"}
@@ -2681,6 +2681,25 @@ json_escape() {
         s=${s//"$control"/"$escaped"}
       done
     fi
+  fi
+  if [[ "$s" == *[![:ascii:]]* ]]; then
+    # Match runs of UTF-8 scalar values bytewise. The second-byte bounds
+    # exclude overlong encodings, surrogates and values above U+10FFFF.
+    local ascii=$'[\x01-\x7f]' cont=$'[\x80-\xbf]'
+    local utf8_2=$'[\xc2-\xdf]'$cont
+    local utf8_3=$'(\xe0[\xa0-\xbf]|[\xe1-\xec\xee-\xef][\x80-\xbf]|\xed[\x80-\x9f])'$cont
+    local utf8_4=$'(\xf0[\x90-\xbf]|[\xf1-\xf3][\x80-\xbf]|\xf4[\x80-\x8f])'$cont$cont
+    local prefix="^($ascii|$utf8_2|$utf8_3|$utf8_4)+" display=""
+    while [[ -n "$s" ]]; do
+      if [[ "$s" =~ $prefix ]]; then
+        display+=${BASH_REMATCH[0]}
+        s=${s:${#BASH_REMATCH[0]}}
+      else
+        display+='\ufffd'
+        s=${s:1}
+      fi
+    done
+    s=$display
   fi
   if [[ "$#" -gt 1 ]]; then
     printf -v "$2" '%s' "$s"
