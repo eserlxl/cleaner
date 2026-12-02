@@ -96,14 +96,10 @@ moves the target to the run's quarantine session, through the same session creat
 
 ## CHECK_PROCESSES: name tokens and cmdline tokens
 
-A bare token matches the kernel `comm` field exactly (`pgrep -x`). The kernel keeps only
+A bare token matches the whole kernel `comm` field. The kernel keeps only
 the first 15 bytes of that name, so a plain name longer than 15 bytes is compared on its
 longest whole-character prefix within 15 bytes (with `.*` appended when a multibyte
-character straddles byte 15). Because `pgrep` rewrites bytes it cannot decode in the
-current locale to `?`, any token (plain or `cmdline:`) containing non-ASCII bytes fails
-closed (`process check failed`, skipping the target) outside a UTF-8 `LC_CTYPE` locale
-or when it is not valid printable text in the current locale; pure ASCII tokens keep
-their existing behavior in every locale. That works only when the tool runs under its own name. It does not for a tool launched through a shared
+character straddles byte 15). A name guard works only when the tool runs under its own name. It does not for a tool launched through a shared
 runtime: `/usr/bin/cursor` execs `/usr/lib/electron42/electron`, and `cursor-agent` runs
 `exec -a "$0" node index.js` — measured to leave `comm` as `node-MainThread`, which
 matches neither `cursor-agent` nor `node`. An exact-name guard there fails **silently**,
@@ -117,6 +113,13 @@ otherwise block every target forever while nothing is running:
   script or scheduler carries the cleaner's arguments in its own command line;
 - its **descendants**, since a subshell or helper inherits the arguments;
 - any **already-exited PID**, which cannot be an application still running.
+
+A pattern with an ASCII control byte matches the bytes read from `/proc/<pid>/comm`
+or `/proc/<pid>/cmdline`. Argument separators become spaces, and a literal tab inside
+an argument stays a tab. Regular expressions retain their locale's character classes
+on text. Other patterns containing non-ASCII bytes
+require printable text in a UTF-8 `LC_CTYPE` locale. Invalid patterns and inconclusive
+reads skip the target with `process check failed`.
 
 Prefer an installation path (`cmdline:/usr/share/cursor`) over a bare word: a path cannot
 collide with an unrelated process the way a common word can. An empty pattern after the

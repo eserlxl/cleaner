@@ -8505,22 +8505,12 @@ save_last_cleanup_report() {
   write_cleanup_metrics
 }
 
-# Check if any specified process is running
-# True when some process OTHER than this run matches PATTERN on its command line.
+# Print the first matching command-line PID outside this run.
 # The whole ancestry is excluded, not just our own PID: an invoking shell, wrapper
 # script or scheduler carries our arguments in its command line too, so matching one
 # of those would block every target forever while nothing is actually running.
-_cmdline_match() {
-  local pattern="$1" pid ancestry=" " pids query_status=0
-  [[ -z "$pattern" ]] && return 1
-
-  pids=$(pgrep -f -- "$pattern" 2>/dev/null) || query_status=$?
-  case "$query_status" in
-    0) ;;
-    1) return 1 ;;
-    *) return 2 ;;
-  esac
-
+_first_external_cmdline_pid() {
+  local pids="$1" pid ancestry=" "
   # Seed from $$, not $BASHPID: at script level the two are equal, so seeding with
   # BASHPID would make the first loop test fail and the walk never start.
   pid=$$
@@ -8537,7 +8527,7 @@ _cmdline_match() {
     [[ -z "$pid" ]] && continue
     # A process that has already exited cannot be the application running, and the
     # match set routinely contains short-lived helpers (pgrep itself, subshells).
-    [[ -r "/proc/$pid/cmdline" ]] || continue
+    [[ -d "/proc/$pid" ]] || continue
     [[ "$ancestry" == *" $pid "* ]] && continue
     _is_own_descendant "$pid" && continue
     printf '%s\n' "$pid"
@@ -8559,7 +8549,6 @@ _is_own_descendant() {
   return 1
 }
 
-# Print the token and optional PID on separate lines; return 0 active, 1 idle, 2 unknown.
 # True when NAME is longer than the 15 bytes the kernel keeps of a process name.
 _process_name_over_comm_limit() {
   local LC_ALL=C
@@ -8570,6 +8559,11 @@ _process_name_over_comm_limit() {
 _has_non_ascii_bytes() {
   local LC_ALL=C
   [[ "$1" == *[![:ascii:]]* ]]
+}
+
+_has_ascii_control_bytes() {
+  local LC_ALL=C
+  [[ "$1" == *[[:cntrl:]]* ]]
 }
 
 # True when the active LC_CTYPE decodes UTF-8. procps-ng rewrites /proc bytes it
@@ -8593,16 +8587,6 @@ _ctype_is_utf8() {
   return 1
 }
 
-# True when a CHECK_PROCESSES token can be matched faithfully in the active
-# locale. Pure ASCII tokens pass untouched; non-ASCII tokens require UTF-8
-# LC_CTYPE and valid printable text (space is in [:print:], tab is not because
-# procps rewrites tabs in /proc to '?') so undecodable bytes never read as idle.
-_process_token_decodable() {
-  local token="$1"
-  _has_non_ascii_bytes "$token" || return 0
-  _ctype_is_utf8 && [[ "$token" =~ ^[[:print:]]+$ ]]
-}
-
 # pgrep -x pattern for a name the kernel cut at 15 bytes: the longest prefix of
 # whole characters that fits, plus ".*" only when that prefix is shorter than 15
 # bytes, for the partial character the kernel kept after it.
@@ -8619,46 +8603,85 @@ _process_comm_pattern_to() {
   fi
 }
 
-# Query one CHECK_PROCESSES token; prints matching PID(s) and returns 0/1/2.
-_query_process_token() {
-  local proc="$1" cmdline_pat comm
-  if [[ "$proc" == cmdline:* ]]; then
-    # A tool launched through a shared runtime (Electron, node) has a comm that is
-    # not its own name, so exact-comm matching silently never fires. Match the full
-    # command line instead -- but pgrep -f also matches THIS script whenever the
-    # pattern appears in our own argv (a config path, or --only-target naming the
-    # tool), which would block every target forever. Drop our own PIDs first and
-    # treat an otherwise-empty result as "not running".
-    # Whitespace after the colon is not part of the pattern: "cmdline: /path"
-    # and "cmdline:/path" name the same command line. A blank remainder is
-    # already rejected by validate_config_file.
-    trim_to cmdline_pat "${proc#cmdline:}"
-    _cmdline_match "$cmdline_pat"
-  else
-    # The kernel keeps only the first 15 BYTES of a process name, and pgrep -x
-    # refuses a longer plain name outright, so compare such a name on what the
-    # kernel kept. Count bytes, not characters: a multibyte name
-    # (İndirici_servisi) counted in characters stays over the limit and reads as
-    # idle. A plain name may contain '.' (python3.13-debug). Regex-bearing tokens
-    # are the user's own and pass unchanged.
-    comm="$proc"
-    if [[ "$comm" =~ ^[[:alnum:]._-]+$ ]] && _process_name_over_comm_limit "$comm"; then
-      _process_comm_pattern_to comm "$comm"
+# A comm pattern must cover the whole name. Preserve the user's ERE grouping.
+_process_field_matches() {
+  local field="$1" pattern="$2" value="$3"
+  [[ "$value" =~ $pattern ]] && [[ "$field" == cmdline || "${BASH_REMATCH[0]}" == "$value" ]]
+}
+
+# pgrep escapes control bytes and can omit unreadable processes from its output.
+# Inspect the PID directories directly so an incomplete read cannot establish idle.
+_match_process_bytes() {
+  local IFS=' ' field="$1" pattern="$2" pids pid value status=1
+  local -x LC_ALL="${LC_ALL:-${LC_CTYPE:-${LANG:-C}}}" 2>/dev/null
+  local -a fields
+  command -v pgrep >/dev/null 2>&1 || return 2
+  # A glob, not find: find reports PID directories that vanish during the walk
+  # as errors, so on a busy host the listing itself would read as unknown.
+  pids=$(printf '%s\n' /proc/[0123456789]*)
+  while IFS= read -r pid; do
+    pid=${pid#/proc/}
+    [[ "$pid" =~ ^[0123456789]+$ ]] || return 2
+    # Bash can hold each argument verbatim. Check the reader's exit status
+    # separately because mapfile treats a read error like EOF.
+    LC_ALL=C mapfile -d '' -t fields < <(cat -- "/proc/$pid/$field" 2>/dev/null) || return 2
+    if ! wait "$!"; then
+      [[ ! -d "/proc/$pid" ]] || status=2
+      continue
     fi
-    pgrep -x -- "$comm" 2>/dev/null
+    value="${fields[*]}"
+    # procfs adds one LF to comm. cmdline arguments are joined by one space.
+    if [[ "$field" == comm ]]; then value="${value%$'\n'}"; fi
+    _process_field_matches "$field" "$pattern" "$value" || {
+      (( $? == 1 )) || return 2
+      # Preserve locale character classes on text. Retry undecodable input as bytes.
+      [[ "$value" =~ ^[[:print:][:cntrl:]]*$ && "$pattern" =~ ^[[:print:][:cntrl:]]+$ ]] && continue
+      LC_ALL=C _process_field_matches "$field" "$pattern" "$value" || {
+        (( $? == 1 )) && continue
+        return 2
+      }
+    }
+    if [[ "$field" == cmdline ]]; then
+      _first_external_cmdline_pid "$pid" && return 0
+    else
+      printf '%s\n' "$pid"
+      return 0
+    fi
+  done <<< "$pids"
+  return "$status"
+}
+
+# Query one CHECK_PROCESSES token and print matching PID(s).
+_query_process_token() {
+  local pattern="$1" field=comm pids
+  if [[ "$pattern" == cmdline:* ]]; then
+    field=cmdline
+    trim_to pattern "${pattern#cmdline:}"
+  fi
+
+  if _has_ascii_control_bytes "$pattern"; then
+    _match_process_bytes "$field" "$pattern"
+    return
+  fi
+  if _has_non_ascii_bytes "$pattern"; then
+    # pgrep sets all locale categories together. An unavailable sibling
+    # category must not silently drop a UTF-8 process check back to C.
+    local -x LC_ALL="${LC_ALL:-${LC_CTYPE:-${LANG:-C}}}" 2>/dev/null
+    _ctype_is_utf8 && [[ "$pattern" =~ ^[[:print:]]+$ ]] || return 2
+  fi
+  if [[ "$field" == cmdline ]]; then
+    pids=$(pgrep -f -- "$pattern" 2>/dev/null) || return $?
+    _first_external_cmdline_pid "$pids"
+  else
+    # Truncate only a plain name to its kernel comm length. Regex patterns pass through.
+    if [[ "$pattern" =~ ^[[:alnum:]._-]+$ ]] && _process_name_over_comm_limit "$pattern"; then
+      _process_comm_pattern_to pattern "$pattern"
+    fi
+    pgrep -x -- "$pattern" 2>/dev/null
   fi
 }
 
-# Run decodability check, comm pattern build, and pgrep under one exported LC_ALL
-# equal to the effective LC_CTYPE: pgrep calls setlocale(LC_ALL, "") all-or-nothing,
-# so an uninstalled sibling category (e.g. LC_TIME) would drop pgrep back to C.
-_query_non_ascii_process_token() {
-  local proc="$1" eff_ctype="${LC_ALL:-${LC_CTYPE:-${LANG:-C}}}"
-  local -x LC_ALL="$eff_ctype" 2>/dev/null
-  _process_token_decodable "$proc" || return 2
-  _query_process_token "$proc"
-}
-
+# Print the token and optional PID on separate lines; return 0 active, 1 idle, 2 unknown.
 is_process_running() {
   local procs="$1"
   if [[ -z "$procs" ]]; then
@@ -8674,11 +8697,7 @@ is_process_running() {
   for proc in "${proc_list[@]}"; do
     trim_to proc "$proc"
     query_status=0
-    if _has_non_ascii_bytes "$proc"; then
-      pid=$(_query_non_ascii_process_token "$proc") || query_status=$?
-    else
-      pid=$(_query_process_token "$proc") || query_status=$?
-    fi
+    pid=$(_query_process_token "$proc") || query_status=$?
     case "$query_status" in
       0) printf '%s\n' "$proc" "${pid%%$'\n'*}"; return 0 ;;
       1) ;;

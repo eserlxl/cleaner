@@ -179,6 +179,53 @@ if [[ "$dash_proc_ec" -ne 0 ]] || grep -q 'BLOCKED\|process check failed' <<< "$
 fi
 echo -e "${GREEN}PASS: a process name starting with '-' is checked literally.${NC}"
 
+# procps can replace a literal tab in both comm and argv when displaying them.
+echo -e "\n${BOLD}Test Case: Process Check Matches ASCII Control Bytes${NC}"
+setup_mock_env
+tab_comm=$'lc\t'"$BASHPID"
+tab_arg=$'lc-test\targ-'"$BASHPID"
+cp -- "$(command -v sleep)" "$TEST_ENV_DIR/$tab_comm"
+for tab_target in comm cmdline invalid; do
+  printf 'guarded\n' > "$MOCK_HOME/$tab_target"
+done
+{
+  printf 'safe|Tab Comm|%s/comm|tab in process name|0|%s|\n' "$MOCK_HOME" "$tab_comm"
+  printf 'safe|Tab Cmdline|%s/cmdline|tab inside argv0|0|cmdline:^%s 60$|\n' "$MOCK_HOME" "$tab_arg"
+  printf 'safe|Invalid Tab Regex|%s/invalid|invalid process pattern|0|cmdline:%s[|\n' "$MOCK_HOME" "$tab_arg"
+} > "$TEST_ENV_DIR/tab.conf"
+mkdir -p "$TEST_ENV_DIR/tab-bin"
+cat > "$TEST_ENV_DIR/tab-bin/cat" <<'TAB_READ_ERROR'
+#!/usr/bin/env bash
+if [[ "${!#}" == "/proc/$TAB_PID/cmdline" ]]; then
+  printf 'partial\0'
+  exit 1
+fi
+exec /bin/cat "$@"
+TAB_READ_ERROR
+chmod +x "$TEST_ENV_DIR/tab-bin/cat"
+(exec -a "$tab_arg" "$TEST_ENV_DIR/$tab_comm" 60) &
+tab_pid=$!
+for _ in {1..50}; do
+  if IFS= read -r tab_seen < "/proc/$tab_pid/comm" && [[ "$tab_seen" == "$tab_comm" ]]; then break; fi
+  sleep 0.02
+done
+tab_rc=0
+tab_out=$(LC_ALL=C PATH=/usr/bin:/bin HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/tab.conf" --clean --force </dev/null 2>&1) || tab_rc=$?
+tab_error_out=$(LC_ALL=C PATH="$TEST_ENV_DIR/tab-bin:/usr/bin:/bin" TAB_PID="$tab_pid" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/tab.conf" --only-target-exact 'Tab Cmdline' --clean --force </dev/null 2>&1) || tab_rc=$?
+kill "$tab_pid" 2>/dev/null || true
+wait "$tab_pid" 2>/dev/null || true
+if [[ "$tab_rc" -ne 0 ]] || ! grep -q "BLOCKED.*Tab Comm.* (pid $tab_pid)$" <<< "$tab_out" \
+   || ! grep -q "BLOCKED.*Tab Cmdline.* (pid $tab_pid)$" <<< "$tab_out" \
+   || ! grep -q 'SKIP.*Invalid Tab Regex.*process check failed' <<< "$tab_out" \
+   || ! grep -q 'SKIP.*Tab Cmdline.*process check failed' <<< "$tab_error_out" \
+   || [[ ! -f "$MOCK_HOME/comm" || ! -f "$MOCK_HOME/cmdline" || ! -f "$MOCK_HOME/invalid" ]]; then
+  echo -e "${RED}FAIL: tab-bearing process checks did not preserve and report their guarded targets.${NC}"
+  printf '%s\n' "$tab_out" "$tab_error_out"
+  exit 1
+fi
+echo -e "${GREEN}PASS: live tab-bearing names and arguments block cleanup, and invalid patterns or incomplete reads preserve the target.${NC}"
+
 # The kernel keeps the first 15 BYTES of a process name: a multibyte name longer
 # than that must still block its target, not read as idle and get cleaned.
 echo -e "\n${BOLD}Test Case: Process Check Matches A Multibyte Name By Bytes${NC}"
@@ -228,7 +275,7 @@ fi
 
 # Non-ASCII CHECK_PROCESSES tokens cannot be matched reliably outside a UTF-8
 # locale or when containing invalid bytes; fail closed (skip as process check
-# failed) while leaving pure ASCII tokens unchanged.
+# failed) while leaving printable ASCII tokens unchanged.
 echo -e "\n${BOLD}Test Case: Process Check Fails Closed On Non-ASCII Names Outside UTF-8${NC}"
 setup_mock_env
 mb_fc_locale=""
@@ -306,16 +353,17 @@ else
     printf '%s\n' "$mb_fc_sibling_out"
     exit 1
   fi
-  mb_fc_tab_arg="/opt/${mb_fc_name}"$'\t'"dir/app"
+  mb_fc_tab_arg="/opt/${mb_fc_name}"$'\t'"dír/$BASHPID/app"
+  mb_fc_tab_pattern="/opt/${mb_fc_name}"$'\t'"d[[:alpha:]]r/$BASHPID/app"
   python3 -c 'import time; time.sleep(30)' "$mb_fc_tab_arg" &
   mb_fc_tab_pid=$!
   for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -r "/proc/$mb_fc_tab_pid/cmdline" ]] && break; sleep 0.1; done
-  printf 'safe|MB Tab Cmdline|%s/.cache/mb_fc_tab|non-ASCII tab in cmdline|0|cmdline:%s|\n' "$MOCK_HOME" "$mb_fc_tab_arg" > "$TEST_ENV_DIR/mb_fc_tab.conf"
+  printf 'safe|MB Tab Cmdline|%s/.cache/mb_fc_tab|non-ASCII tab in cmdline|0|cmdline:%s|\n' "$MOCK_HOME" "$mb_fc_tab_pattern" > "$TEST_ENV_DIR/mb_fc_tab.conf"
   mb_fc_tab_out=$(LC_ALL="$mb_fc_locale" PATH=/usr/bin:/bin HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/mb_fc_tab.conf" --clean --force </dev/null 2>&1) || true
   kill "$mb_fc_tab_pid" 2>/dev/null || true
   wait "$mb_fc_tab_pid" 2>/dev/null || true
-  if [[ ! -f "$MOCK_HOME/.cache/mb_fc_tab/f" ]] || ! grep -q 'SKIP.*MB Tab Cmdline.*process check failed' <<< "$mb_fc_tab_out"; then
-    echo -e "${RED}FAIL: non-ASCII cmdline token containing a tab did not fail closed and keep its target.${NC}"
+  if [[ ! -f "$MOCK_HOME/.cache/mb_fc_tab/f" ]] || ! grep -q "BLOCKED.*MB Tab Cmdline.* (pid $mb_fc_tab_pid)$" <<< "$mb_fc_tab_out"; then
+    echo -e "${RED}FAIL: the live non-ASCII argument containing a tab did not block cleanup of its target.${NC}"
     printf '%s\n' "$mb_fc_tab_out"
     exit 1
   fi
