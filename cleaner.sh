@@ -706,14 +706,18 @@ journal_error_line() {
   JOURNAL_ERROR_WRITTEN=true
 }
 
-# Invoke notify-send (bounded to 5s when timeout(1) is available) without passing
-# cleaner.lock fd 9 so spawned notification helpers cannot hold the lock after exit.
-_send_desktop_notification() {
+# With timeout(1), send TERM after five seconds and KILL after one more second.
+run_desktop_helper() {
   if command -v timeout >/dev/null 2>&1; then
-    timeout 5 notify-send "$@" >/dev/null 2>&1 9>&- 8>&- || true
+    timeout --kill-after=1 5 "$@"
   else
-    notify-send "$@" >/dev/null 2>&1 9>&- 8>&- || true
+    "$@"
   fi
+}
+
+# Keep notify-send's children from inheriting cleaner.lock or the JSON output fd.
+_send_desktop_notification() {
+  run_desktop_helper notify-send "$@" >/dev/null 2>&1 9>&- 8>&- || true
 }
 
 # --json on a mutating cleanup run: print the saved report's --report --json object on
@@ -8144,9 +8148,7 @@ _open_report_cooldown_age_to() {
   return 0
 }
 
-# Send an opt-in desktop notification summarizing the cleanup result.
-# Never fails or blocks: output and exit status are discarded, and a hanging
-# notifier is bounded to 5 seconds when timeout(1) is available.
+# Send an opt-in, best-effort desktop notification summarizing the cleanup result.
 notify_cleanup_result() {
   [[ "${NOTIFY:-false}" == true && "${DRY_RUN:-true}" != true ]] || return 0
   if ! command -v notify-send >/dev/null 2>&1; then
@@ -8186,11 +8188,7 @@ notify_cleanup_result() {
 user_unit_state() {
   command -v systemctl >/dev/null 2>&1 || return 0
   local state
-  if command -v timeout >/dev/null 2>&1; then
-    state=$(timeout 5 systemctl --user is-enabled "$1" 2>/dev/null || true)
-  else
-    state=$(systemctl --user is-enabled "$1" 2>/dev/null || true)
-  fi
+  state=$(run_desktop_helper systemctl --user is-enabled "$1" 2>/dev/null || true)
   trim_to state "${state%%$'\n'*}"
   printf '%s' "$state"
 }

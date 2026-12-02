@@ -372,7 +372,7 @@ if real_timeout:
     (timeout_bin / "timeout").symlink_to(real_timeout)
 else:
     t_stub = timeout_bin / "timeout"
-    t_stub.write_text('#!/usr/bin/env bash\nshift\nexec "$@"\n', encoding="utf-8")
+    t_stub.write_text('#!/usr/bin/env bash\nwhile [[ "${1:-}" == -* ]]; do shift; done\nshift\nexec "$@"\n', encoding="utf-8")
     t_stub.chmod(0o755)
 
 real_flock = shutil.which("flock")

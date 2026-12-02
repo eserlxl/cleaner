@@ -2078,7 +2078,7 @@ try:
         tb.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
         tb.chmod(0o755)
     tb_timeout = bin_dir / "timeout"
-    tb_timeout.write_text("#!/usr/bin/env bash\nshift\nexec \"$@\"\n", encoding="utf-8")
+    tb_timeout.write_text("#!/usr/bin/env bash\nwhile [[ \"${1:-}\" == -* ]]; do shift; done\nshift\nexec \"$@\"\n", encoding="utf-8")
     tb_timeout.chmod(0o755)
 
     sc = bin_dir / "systemctl"

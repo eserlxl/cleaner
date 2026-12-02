@@ -966,6 +966,34 @@ fi
 unset MOCK_NOTIFY_LOG MOCK_NOTIFY_EXIT
 echo -e "${GREEN}PASS: --notify and LINUX_CLEANER_NOTIFY send result notifications safely and reject non-cleanup modes.${NC}"
 
+# A finite sleep lets the regression fail even if timeout only sends TERM.
+setup_mock_env
+for desktop_helper in systemctl notify-send; do
+  cat > "$TEST_ENV_DIR/bin/$desktop_helper" <<'DESKTOP_HELPER'
+#!/usr/bin/env bash
+trap '' TERM
+printf '%s\n' "$$" > "$TEST_ENV_DIR/${0##*/}.pid"
+sleep 8
+: > "$TEST_ENV_DIR/${0##*/}.overran"
+DESKTOP_HELPER
+  chmod +x "$TEST_ENV_DIR/bin/$desktop_helper"
+done
+if ! run_test_case "TERM-Ignoring Desktop Helpers" 0 "desktop_helpers.log" \
+       --config "$TEST_ENV_DIR/test_cleaner.conf" --only-target-exact "Aurman Cache" --clean --force --notify \
+   || ! grep -q '^Result: cleaned=1 skipped=0 failed=0 ' "$TEST_ENV_DIR/desktop_helpers.log" \
+   || grep -q 'Killed' "$TEST_ENV_DIR/desktop_helpers.log"; then
+  echo -e "${RED}FAIL: timing out a desktop helper changed the cleanup result or leaked a kill diagnostic.${NC}"
+  cat "$TEST_ENV_DIR/desktop_helpers.log"
+  exit 1
+fi
+for desktop_helper in systemctl notify-send; do
+  if ! read -r helper_pid < "$TEST_ENV_DIR/$desktop_helper.pid" \
+     || [[ -e "/proc/$helper_pid/exe" || -e "$TEST_ENV_DIR/$desktop_helper.overran" ]]; then
+    echo -e "${RED}FAIL: $desktop_helper did not run and stop within the timeout and grace period.${NC}"
+    exit 1
+  fi
+done
+
 # Fail-fast stops only after a failed target is accounted and logged. All
 # payloads, retention sessions and command stubs stay in the disposable HOME.
 echo -e "\n${BOLD}Test Case: Fail Fast Cleanup${NC}"
