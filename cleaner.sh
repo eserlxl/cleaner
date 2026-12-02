@@ -8486,13 +8486,14 @@ _trash_valid_deletion_date() {
   (( d <= max_d ))
 }
 
-# Read [Trash Info] DeletionDate from a .trashinfo file in pure bash (no forks).
-_trash_read_deletion_date_to() {
-  local info_file="$1"
-  local -n _trdd_out="$2"
-  _trdd_out=""
-  [[ -r "$info_file" ]] || return 1
-  local line in_section=false val
+# Check a .trashinfo date against the optional cutoff. Mutating callers also
+# request a snapshot to compare at removal.
+_trash_check_info() {
+  local info_file="$1" cutoff_num="$2"
+  [[ ! -L "$info_file" && -f "$info_file" && -O "$info_file" && -r "$info_file" ]] || return 1
+  local line in_section=false val del_num identity
+  # The pathname test inside the loop only compares it with the open file.
+  # shellcheck disable=SC2094
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
     if [[ "$line" == "[Trash Info]" ]]; then
@@ -8501,14 +8502,28 @@ _trash_read_deletion_date_to() {
       in_section=false
     elif [[ "$in_section" == true && "$line" == DeletionDate=* ]]; then
       val="${line#DeletionDate=}"
-      if _trash_valid_deletion_date "$val"; then
-        _trdd_out="$val"
-        return 0
+      _trash_valid_deletion_date "$val" || return 1
+      if [[ -n "$cutoff_num" ]]; then
+        # Numeric comparison avoids locale-dependent collation.
+        del_num=${val//[!0123456789]/}
+        (( 10#$del_num < 10#$cutoff_num )) || return 1
       fi
-      return 1
+      if [[ -n "${3:-}" ]]; then
+        local -n _tci_snapshot="$3"
+        # stat - identifies the open file whose date we read.
+        identity=$(stat -c '%d:%i:%w' -- - 2>/dev/null) || return 1
+        [[ -n "$identity" && -f /dev/stdin && -O /dev/stdin && ! -L "$info_file" && "$info_file" -ef /dev/stdin ]] || return 1
+        _tci_snapshot="$identity|$val"
+      fi
+      return 0
     fi
   done < "$info_file"
   return 1
+}
+
+_trash_info_unchanged() {
+  local current
+  _trash_check_info "$1" "" current && [[ "$current" == "$2" ]]
 }
 
 # Refuse symlinked, non-directory, unreadable/unsearchable, or non-user-owned
@@ -8547,7 +8562,7 @@ _trash_validate_dir() {
 }
 
 # Collect expired .trashinfo files and their matching files/<name> paths into nameref arrays.
-# Computes the local-time cutoff once so per-entry checks do zero forks.
+# Compute the cutoff once. Only a mutating run requests per-entry snapshots.
 _trash_collect_expired() {
   local trash_dir="$1" age_days="$2"
   local -n _tce_infos="$3"
@@ -8556,6 +8571,12 @@ _trash_collect_expired() {
   _tce_infos=()
   _tce_payloads=()
   _tce_bad=""
+  local snapshot snapshot_out=""
+  if [[ -n "${6:-}" ]]; then
+    local -n _tce_snapshots="$6"
+    _tce_snapshots=()
+    snapshot_out=snapshot
+  fi
   local val_rc=0
   _trash_validate_dir "$trash_dir" _tce_bad || val_rc=$?
   [[ "$val_rc" -ne 0 ]] && return "$val_rc"
@@ -8579,7 +8600,7 @@ _trash_collect_expired() {
     return 1
   fi
 
-  local cutoff_num=${cutoff//[!0123456789]/} del_num=""
+  local cutoff_num=${cutoff//[!0123456789]/}
   local had_nullglob=0 had_dotglob=0
   shopt -q nullglob && had_nullglob=1
   shopt -q dotglob && had_dotglob=1
@@ -8588,36 +8609,38 @@ _trash_collect_expired() {
   (( had_nullglob )) || shopt -u nullglob
   (( had_dotglob )) || shopt -u dotglob
 
-  local info_file base entry_name del_date
+  local info_file base entry_name
   for info_file in "${_tc_candidates[@]}"; do
-    # Never follow a symlinked .trashinfo, non-regular entry, or another user's entry.
-    [[ -L "$info_file" || ! -f "$info_file" || ! -O "$info_file" ]] && continue
     base="${info_file##*/}"
     entry_name="${base%.trashinfo}"
     if [[ -z "$entry_name" || "$entry_name" == "." || "$entry_name" == ".." || "$entry_name" == */* ]]; then
       continue
     fi
-    del_date=""
-    _trash_read_deletion_date_to "$info_file" del_date || continue
-    # Compare the digits as numbers: [[ < ]] collates by the locale (tr_TR here).
-    del_num=${del_date//[!0123456789]/}
-    if (( 10#$del_num < 10#$cutoff_num )); then
-      _tce_infos+=("$info_file")
-      _tce_payloads+=("$files_dir/$entry_name")
+    _trash_check_info "$info_file" "$cutoff_num" "$snapshot_out" || continue
+    _tce_infos+=("$info_file")
+    _tce_payloads+=("$files_dir/$entry_name")
+    if [[ -n "$snapshot_out" ]]; then
+      _tce_snapshots+=("$snapshot")
     fi
   done
   return 0
 }
 
-# Measure apparent bytes of expired trash paths in one du call without following symlinks.
+# Keep each path's share of the batch so skipped entries receive no credit.
 _trash_measure_paths_to() {
-  local -n _tmp_out="$1"
+  local -n _tmp_sizes="$1"
   shift
-  _tmp_out=0
+  _tmp_sizes=()
   [[ $# -eq 0 ]] && return 0
-  local measured=""
-  measured=$(printf '%s\0' "$@" | du -sb -0 --files0-from=- 2>/dev/null | sum_du0_records) || return 1
-  _tmp_out="$measured"
+  local record size path
+  while IFS= read -r -d '' record; do
+    [[ -n "$record" ]] || return 0 # End marker from a successful du.
+    size=${record%%$'\t'*}
+    path=${record#*$'\t'}
+    [[ "$size" =~ ^[0123456789]+$ && "$path" != "$record" && -n "$path" ]] || return 1
+    _tmp_sizes["$path"]="$size"
+  done < <(printf '%s\0' "$@" | du -sb -0 --files0-from=- 2>/dev/null && printf '\0')
+  return 1
 }
 
 trash_expire_preview() {
@@ -8641,16 +8664,21 @@ trash_expire_preview() {
       _tep_du_paths+=("$payload")
     fi
   done
-  _trash_measure_paths_to _tep_bytes "${_tep_du_paths[@]}" || return 3
+  local -A sizes=()
+  local size
+  _trash_measure_paths_to sizes "${_tep_du_paths[@]}" || return 3
+  for size in "${sizes[@]}"; do
+    _tep_bytes=$((_tep_bytes + 10#$size))
+  done
 }
 
 trash_expire_run() {
   local trash_dir="$1" age_days="$2"
   local -n _ter_bytes="$3"
   _ter_bytes=0
-  local -a _ter_infos=() _ter_payloads=() _ter_du_paths=()
-  local rc=0 bad_path="" i info_file payload had_error=false
-  _trash_collect_expired "$trash_dir" "$age_days" _ter_infos _ter_payloads bad_path || rc=$?
+  local -a _ter_infos=() _ter_payloads=() _ter_du_paths=() _ter_snapshots=() rm_args=()
+  local rc=0 bad_path="" i info_file payload snapshot had_error=false
+  _trash_collect_expired "$trash_dir" "$age_days" _ter_infos _ter_payloads bad_path _ter_snapshots || rc=$?
   if [[ "$rc" -eq 2 ]]; then
     printf '  %b%s%b\n' "$RED" "Error: Refusing to expire trash: '$bad_path' is a symlink." "$NC" >&2
     return 1
@@ -8666,8 +8694,9 @@ trash_expire_run() {
       _ter_du_paths+=("$payload")
     fi
   done
-  local measured_bytes=0
-  if ! _trash_measure_paths_to measured_bytes "${_ter_du_paths[@]}"; then
+  local -A sizes=()
+  local removed_bytes=0
+  if ! _trash_measure_paths_to sizes "${_ter_du_paths[@]}"; then
     printf "  Error: Incomplete size scan for '%s'.\n" "$trash_dir" >&2
     return 1
   fi
@@ -8675,32 +8704,47 @@ trash_expire_run() {
   for i in "${!_ter_infos[@]}"; do
     info_file="${_ter_infos[$i]}"
     payload="${_ter_payloads[$i]}"
+    snapshot="${_ter_snapshots[$i]}"
     # Re-check the trash layout so an unsearchable or replaced files/ never
     # makes a payload look absent and strand it without its .trashinfo.
     if ! _trash_validate_dir "$trash_dir" bad_path; then
       had_error=true
       continue
     fi
-    [[ -L "$info_file" || ! -f "$info_file" || ! -O "$info_file" ]] && continue
-    if [[ -L "$payload" ]]; then
-      if ! rm -f -- "$payload"; then
+    if [[ -L "$payload" || -e "$payload" ]]; then
+      rm_args=(-f)
+      if [[ ! -L "$payload" ]]; then
+        _trash_info_unchanged "$info_file" "$snapshot" || continue
+        if ! prepare_tree_removal false "$payload"; then
+          had_error=true
+          continue
+        fi
+        rm_args=(-rf --one-file-system)
+      fi
+      _trash_info_unchanged "$info_file" "$snapshot" || continue
+      if ! rm "${rm_args[@]}" -- "$payload"; then
         had_error=true
         continue
       fi
-    elif [[ -e "$payload" ]]; then
-      if ! prepare_tree_removal false "$payload" || ! rm -rf --one-file-system -- "$payload"; then
+      removed_bytes=$((removed_bytes + 10#${sizes["$payload"]:-0}))
+      if ! _trash_validate_dir "$trash_dir" bad_path; then
         had_error=true
         continue
       fi
     fi
+    # The desktop can re-trash this name even between the two unlinks.
+    [[ -L "$payload" || -e "$payload" ]] && continue
+    _trash_info_unchanged "$info_file" "$snapshot" || continue
     if ! rm -f -- "$info_file"; then
       had_error=true
+    else
+      removed_bytes=$((removed_bytes + 10#${sizes["$info_file"]:-0}))
     fi
   done
   if [[ "$had_error" == true ]]; then
     return 1
   fi
-  _ter_bytes="$measured_bytes"
+  _ter_bytes="$removed_bytes"
   return 0
 }
 

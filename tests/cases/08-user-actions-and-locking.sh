@@ -1343,6 +1343,54 @@ if ! run_test_case "Trash Expire Accepts Positive Min Age" 0 "trash_age_ok.log" 
 fi
 echo -e "${GREEN}PASS: action:trash_expire expires by DeletionDate, refuses symlinks, requires MIN_AGE_DAYS > 0, and runs without sudo.${NC}"
 
+# Simulate the desktop reusing Trash names during expiry.
+setup_mock_env
+te_trash="$MOCK_HOME/.local/share/Trash"
+te_old_date=$(date -d "40 days ago" '+%Y-%m-%dT%H:%M:%S')
+te_today_date=$(date '+%Y-%m-%dT%H:%M:%S')
+mkdir -p "$te_trash/files" "$te_trash/info"
+for te_entry in a_retrashed b_replaced c_refreshed d_expired; do
+  printf 'old payload\n' > "$te_trash/files/$te_entry"
+  printf '[Trash Info]\nPath=/test/%s\nDeletionDate=%s\n' "$te_entry" "$te_old_date" > "$te_trash/info/$te_entry.trashinfo"
+done
+printf '[Trash Info]\nPath=/test/a_retrashed\nDeletionDate=%s\n' "$te_today_date" > "$TEST_ENV_DIR/new.trashinfo"
+cp -- "$te_trash/info/b_replaced.trashinfo" "$TEST_ENV_DIR/same-date.trashinfo"
+printf 'replacement payload\n' > "$TEST_ENV_DIR/new-payload"
+te_removed_bytes=$(cat "$te_trash/files/a_retrashed" "$te_trash/files/d_expired" "$te_trash/info/d_expired.trashinfo" | wc -c)
+
+# Publish fresh metadata after the first payload unlink and move its payload in later.
+# Also replace a queued inode with an identical date and refresh another date in place.
+cat > "$TEST_ENV_DIR/bin/rm" <<'RETRASH_RM'
+#!/usr/bin/env bash
+set -eu
+trash="$HOME/.local/share/Trash"
+real_rm=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v rm)
+"$real_rm" "$@"
+if [[ "${!#}" == "$trash/files/a_retrashed" ]]; then
+  mv -fT -- "$TEST_ENV_DIR/new.trashinfo" "$trash/info/a_retrashed.trashinfo"
+  mv -fT -- "$TEST_ENV_DIR/same-date.trashinfo" "$trash/info/b_replaced.trashinfo"
+  mv -fT -- "$TEST_ENV_DIR/new-payload" "$trash/files/b_replaced"
+  sed 's|/test/a_retrashed|/test/c_refreshed|' "$trash/info/a_retrashed.trashinfo" > "$trash/info/c_refreshed.trashinfo"
+elif [[ "${!#}" == "$trash/files/d_expired" ]]; then
+  printf 'fresh payload\n' > "$trash/files/a_retrashed"
+fi
+RETRASH_RM
+chmod +x "$TEST_ENV_DIR/bin/rm"
+if ! run_test_case "Trash Expire Preserves Re-Trashed Payload And Metadata" 0 "trash_reused.log" \
+       --config "$SCRIPT_DIR/cleaner.conf" --only-target-exact "System Trash" --risk medium --clean --force \
+   || ! grep -Fxq 'fresh payload' "$te_trash/files/a_retrashed" \
+   || ! grep -Fxq "DeletionDate=$te_today_date" "$te_trash/info/a_retrashed.trashinfo" \
+   || ! grep -Fxq 'replacement payload' "$te_trash/files/b_replaced" \
+   || ! grep -Fxq "DeletionDate=$te_old_date" "$te_trash/info/b_replaced.trashinfo" \
+   || [[ ! -f "$te_trash/files/c_refreshed" ]] \
+   || ! grep -Fxq "DeletionDate=$te_today_date" "$te_trash/info/c_refreshed.trashinfo" \
+   || [[ -e "$te_trash/files/d_expired" || -e "$te_trash/info/d_expired.trashinfo" ]] \
+   || ! grep -Fq "Total space permanently reclaimed: $te_removed_bytes B" "$TEST_ENV_DIR/trash_reused.log"; then
+  echo -e "${RED}FAIL: Trash expiry removed or credited a reused entry.${NC}"
+  cat "$TEST_ENV_DIR/trash_reused.log"
+  exit 1
+fi
+
 echo -e "\n${BOLD}Test Case: Trash Expire Blocked In-Use Bytes${NC}"
 setup_mock_env
 te_blk_old_date=$(date -d "40 days ago" '+%Y-%m-%dT%H:%M:%S')
