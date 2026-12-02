@@ -1073,17 +1073,25 @@ if [[ "$doc_tp_glob_ec" -ne 0 ]] || ! grep -q "config quarantines rows" "$TEST_E
   exit 1
 fi
 
-# 5. No env file: the probe falls back to the resolved --config.
+# 5. Without a profile, the service discovers its XDG config independently of --config.
 rm -f "$doc_tp_env_dir/env"
+doc_tp_xdg="$TEST_ENV_DIR/doc_tp_xdg"
+mkdir -p "$doc_tp_xdg/linux-cleaner"
+cp "$doc_tp_q_conf" "$doc_tp_xdg/linux-cleaner/cleaner.conf"
 doc_tp_noenv_ec=0
-PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
-  "$CLEANER_SH" --config "$doc_tp_q_conf" --doctor \
+XDG_CONFIG_HOME="$doc_tp_xdg" PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$doc_tp_plain_conf" --doctor \
   < /dev/null > "$TEST_ENV_DIR/doc_tp_noenv.log" 2>&1 || doc_tp_noenv_ec=$?
-if [[ "$doc_tp_noenv_ec" -ne 0 ]] || ! grep -q "config quarantines rows ($doc_tp_q_conf)" "$TEST_ENV_DIR/doc_tp_noenv.log"; then
-  echo -e "${RED}FAIL: without an env file --doctor did not probe the resolved --config (ec=$doc_tp_noenv_ec).${NC}"
+if [[ "$doc_tp_noenv_ec" -ne 0 ]] || ! grep -qF "config quarantines rows ($doc_tp_xdg/linux-cleaner/cleaner.conf)" "$TEST_ENV_DIR/doc_tp_noenv.log"; then
+  echo -e "${RED}FAIL: without an env file --doctor did not check the daily service's XDG config (ec=$doc_tp_noenv_ec).${NC}"
   cat "$TEST_ENV_DIR/doc_tp_noenv.log" 2>/dev/null || true
   exit 1
 fi
+# A profile without a config setting also uses discovery when only the manual config quarantines.
+printf 'LINUX_CLEANER_RISK=medium\n' > "$doc_tp_env_dir/env"
+cp "$doc_tp_plain_conf" "$doc_tp_xdg/linux-cleaner/cleaner.conf"
+XDG_CONFIG_HOME="$doc_tp_xdg" XDG_STATE_HOME='' run_test_case "Doctor Uses Plain Daily Config With Quarantining Manual Config" 0 doc_tp_plain_daily.log \
+  --config "$doc_tp_q_conf" --doctor --strict
 
 # 6. A relative LINUX_CLEANER_CONFIG resolves under $HOME, as the user service does.
 cp "$doc_tp_q_conf" "$MOCK_HOME/tp_rel.conf"

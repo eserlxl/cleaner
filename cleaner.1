@@ -1190,6 +1190,15 @@ an enabled retention timer; a WARN when
 is unreadable, combines LINUX_CLEANER_ONLY_PATH with LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, or LINUX_CLEANER_TRASH_KEEP_LATEST, or contains any of the startup\-fatal scheduler settings, unknown LINUX_CLEANER_* keys, or invalid boolean values validated for daily\-timer env files (exporting detected labels in JSON
 .BR monitor_env.problems );
 and the quarantine session count, noting held sessions when present).
+Timer checks treat both
+.B enabled
+and
+.B enabled\-runtime
+as enabled. The retention check uses
+.B LINUX_CLEANER_CONFIG
+from the daily service's env file, falling back to the normal config search order
+independently of a manual
+.BR \-\-config .
 After the timer states, prints
 .B "INFO: last cleanup: <Saved> <Result>"
 using the Saved and Result header values from

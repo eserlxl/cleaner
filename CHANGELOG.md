@@ -24,6 +24,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 ### Fixed
 
 - Cleanup now refuses the physical paths of protected system directories, including `/usr/bin` and `/usr/lib` when `/bin` and `/lib` point there.
+- `--doctor` now checks the daily service's config for unbounded quarantine independently of a manual `--config`. Timer diagnostics also recognize systemd's `enabled-runtime` state for both cleanup and retention.
 - Bash, zsh and fish completions now skip quarantine session names containing a line feed.
 - JSON inventories, previews, and reports now assign IDs in linear time when many target names share a slug.
 - When `timeout` is available, `notify-send` and `systemctl --user is-enabled` now receive `SIGKILL` if they are still running one second after the five-second `SIGTERM` deadline. Cleanup keeps its original exit status.

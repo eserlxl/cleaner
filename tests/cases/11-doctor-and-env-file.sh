@@ -262,6 +262,8 @@ doc_retention_case "trash with keep days" none
 printf 'LINUX_CLEANER_TRASH=yes\n' > "$doc_env_dir/env"
 doc_retention_state=enabled
 doc_retention_case "trash with retention timer" none
+doc_retention_state=enabled-runtime
+doc_retention_case "trash with runtime-enabled retention timer" none
 doc_retention_state=disabled
 printf 'LINUX_CLEANER_TRASH=1\nLINUX_CLEANER_TRASH=0\n' > "$doc_env_dir/env"
 doc_retention_case "trash disabled by a later line" none
@@ -667,7 +669,7 @@ mon_file.write_text("LINUX_CLEANER_ONLY_PATH=/tmp\nLINUX_CLEANER_TRASH_KEEP_DAYS
     "#!/usr/bin/env bash\n"
     "if [[ \"${1:-}\" == \"--user\" && \"${2:-}\" == \"is-enabled\" ]]; then\n"
     "  case \"${3:-}\" in\n"
-    "    linux-cleaner-clean.timer) echo enabled; exit 0 ;;\n"
+    '    linux-cleaner-clean.timer) echo "${MOCK_CLEAN_TIMER_STATE:-enabled}"; exit 0 ;;\n'
     "    linux-cleaner-retention.timer) echo disabled; exit 1 ;;\n"
     "    linux-cleaner-monitor.timer) echo disabled; exit 1 ;;\n"
     "  esac\n"
@@ -715,6 +717,14 @@ assert dw["quarantine_retention"] == {"warn": True, "env_file": str(env_file)}, 
 assert dw["monitor_env"]["status"] == "conflict", dw["monitor_env"]
 assert dw["quarantine"]["status"] == "symlinked" and dw["quarantine"]["session_count"] is None and dw["quarantine"]["held_count"] is None, dw["quarantine"]
 assert len(dw["warnings"]) == 5, dw["warnings"]
+
+# Runtime enablement preserves the raw state and runs the same profile and report checks.
+runtime = run_doc(["--json"], {"MOCK_CLEAN_TIMER_STATE": "enabled-runtime"})
+assert runtime.returncode == 0, runtime
+dr = json.loads(runtime.stdout)
+assert dr["timers"]["clean"] == "enabled-runtime", dr["timers"]
+for key in ("daily_timer_plan", "quarantine_retention", "last_cleanup", "warnings"):
+    assert dr[key] == dw[key], (key, dr[key], dw[key])
 
 # Check only-path + invalid keep-days warnings when LINUX_CLEANER_TRASH_KEEP_DAYS is set.
 env_file.write_text(

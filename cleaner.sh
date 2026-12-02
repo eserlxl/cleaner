@@ -1825,16 +1825,23 @@ _xdg_dir() {
   fi
 }
 
-# Default config search order into CONFIG_CANDIDATES: XDG user config >
-# system config > dev-checkout config beside the script.
+# Set the output variable to the first regular config in search order. Keep
+# the candidates and the paths actually searched for discovery diagnostics.
 set_default_config_candidates() {
-  local xdg_config_parent
+  local xdg_config_parent candidate
   xdg_config_parent=$(_xdg_dir XDG_CONFIG_HOME "$HOME/.config" && printf '.') || return 1
   xdg_config_parent=${xdg_config_parent%.}
   CONFIG_CANDIDATES=(
     "$xdg_config_parent/linux-cleaner/cleaner.conf"
     "/etc/linux-cleaner/cleaner.conf"
     "$SCRIPT_DIR/cleaner.conf")
+  CHECK_CONFIG_SEARCHED=()
+  for candidate in "${CONFIG_CANDIDATES[@]}"; do
+    CHECK_CONFIG_SEARCHED+=("$candidate")
+    [[ -f "$candidate" ]] && break
+  done
+  # With no match, the last candidate gives an actionable not-found path.
+  printf -v "$1" '%s' "$candidate"
 }
 
 # Consume tokens from the expression only. A replacement is literal path data.
@@ -2353,16 +2360,7 @@ if [[ -z "${RESTORE_TARGET:-}" && -z "${PURGE_TARGET:-}" && -z "$HOLD_TARGET" &&
   # Search only when neither the CLI nor the environment selected a config.
   [[ -n "$CONFIG_FILE" ]] && CONFIG_EXPLICIT=true
   if [[ -z "$CONFIG_FILE" ]]; then
-    set_default_config_candidates || exit 1
-    for candidate in "${CONFIG_CANDIDATES[@]}"; do
-      CHECK_CONFIG_SEARCHED+=("$candidate")
-      if [[ -f "$candidate" ]]; then
-        CONFIG_FILE="$candidate"
-        break
-      fi
-    done
-    # No candidate exists: keep the dev path so the not-found error is actionable.
-    [[ -z "$CONFIG_FILE" ]] && CONFIG_FILE="$SCRIPT_DIR/cleaner.conf"
+    set_default_config_candidates CONFIG_FILE || exit 1
     if [[ "$CONFIG_FILE" != "${CONFIG_CANDIDATES[0]}" ]]; then
       CONFIG_DISCOVERED=true
     fi
@@ -8187,6 +8185,10 @@ user_unit_state() {
   printf '%s' "$state"
 }
 
+unit_state_is_enabled() {
+  [[ "$1" == enabled || "$1" == enabled-runtime ]]
+}
+
 # A manual run ignores the env file the daily timer reads unless loaded via
 # --env-file, so its risk can differ from the timer's; name the timer's state
 # and risk (and point at --env-file when the env file is readable and not
@@ -9442,7 +9444,7 @@ _collect_scheduler_env_problems() {
 # Exits 0 when cleanup can run, or 1 when the config is missing, unreadable,
 # or invalid, or GNU userland is missing.
 run_doctor() {
-  local doctor_rc=0 cfg_path="$CONFIG_FILE" cfg_source="explicit" bin_path i cfg_err="" cfg_rc=0
+  local doctor_rc=0 cfg_path="$CONFIG_FILE" cfg_source="explicit" bin_path cfg_err="" cfg_rc=0
   local -a doc_warnings=()
   local cfg_status="ok" cfg_has_err=false
   local gnu_ok=true gnu_detail="GNU userland available (du -sb, stat -c, find -print0/-quit, realpath, mv -T)"
@@ -9452,15 +9454,7 @@ run_doctor() {
   local sudo_avail=false
 
   if [[ -z "$cfg_path" ]]; then
-    set_default_config_candidates || return 1
-    # Same fallback as discovery: the checkout path when no candidate exists.
-    cfg_path="${CONFIG_CANDIDATES[2]}"
-    for i in 0 1 2; do
-      if [[ -f "${CONFIG_CANDIDATES[i]}" ]]; then
-        cfg_path="${CONFIG_CANDIDATES[i]}"
-        break
-      fi
-    done
+    set_default_config_candidates cfg_path || return 1
   fi
   resolve_config_source "$cfg_path" cfg_source || return 1
   if [[ ! -f "$cfg_path" ]]; then
@@ -9568,6 +9562,9 @@ run_doctor() {
     done
   fi
   [[ "$JSON_OUTPUT" == true ]] || printf 'INFO: timers (systemctl --user is-enabled): clean=%s retention=%s monitor=%s\n' "$clean_timer" "$retention_timer" "$monitor_timer"
+  local clean_timer_enabled=false retention_timer_enabled=false
+  unit_state_is_enabled "$clean_timer" && clean_timer_enabled=true
+  unit_state_is_enabled "$retention_timer" && retention_timer_enabled=true
 
   local state_dir report_file report_fd report_line saved="" result="" last_level=INFO report_mtime now
   local last_status="none_recorded" last_has_fields=false last_interrupted=false last_budget_stopped=false last_fail_fast_stopped=false last_retention_failed=false last_stale=false
@@ -9612,14 +9609,14 @@ run_doctor() {
        && now=$(date +%s 2>/dev/null) \
        && [[ "$report_mtime" =~ ^-?[0123456789]+$ && "$now" =~ ^[0123456789]+$ ]]; then
       if [[ "$report_mtime" == -* ]]; then
-        if [[ "$clean_timer" == enabled ]]; then
+        if [[ "$clean_timer_enabled" == true ]]; then
           last_level=WARN
           last_stale=true
         fi
       elif (( 10#$report_mtime > 10#$now )); then
         last_level=WARN
         last_notes+="; report dated in the future"
-      elif [[ "$clean_timer" == enabled ]] \
+      elif [[ "$clean_timer_enabled" == true ]] \
            && (( 10#$now - 10#$report_mtime > 2 * 24 * 60 * 60 )); then
         last_level=WARN
         last_stale=true
@@ -9665,7 +9662,7 @@ run_doctor() {
     # shellcheck disable=SC2034
     doc_mon_vars["$_doc_env_key"]=""
   done
-  if [[ "$clean_timer" == enabled && -f "$timer_env" && -r "$timer_env" ]] \
+  if [[ "$clean_timer_enabled" == true && -f "$timer_env" && -r "$timer_env" ]] \
      && read_systemd_env_file "$timer_env" doc_timer_vars doc_timer_unknown; then
     timer_env_source="$timer_env"
     plan_has_env=true
@@ -9687,7 +9684,7 @@ run_doctor() {
     case "$env_trash" in
       1|true|TRUE|yes|YES)
         timer_deletion=quarantine
-        if [[ "$env_keep_valid" != true && "$env_max_size_valid" != true && "$env_keep_latest_valid" != true && "$retention_timer" != enabled ]]; then
+        if [[ "$env_keep_valid" != true && "$env_max_size_valid" != true && "$env_keep_latest_valid" != true && "$retention_timer_enabled" != true ]]; then
           ret_warn=true
           ret_warn_env=true
           doc_warnings+=("quarantine retention: $timer_env enables LINUX_CLEANER_TRASH for the daily timer but none of LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, LINUX_CLEANER_TRASH_KEEP_LATEST, or linux-cleaner-retention.timer bounds the quarantine")
@@ -9696,14 +9693,15 @@ run_doctor() {
         ;;
     esac
   fi
-  if [[ "$clean_timer" == enabled && "$timer_deletion" != quarantine && ( ! -e "$timer_env" || "$plan_has_env" == true ) ]]; then
-    local timer_cfg_path="$cfg_path" _pol=""
-    if [[ -n "$env_config" ]]; then
-      timer_cfg_path="$env_config"
-      [[ "$timer_cfg_path" == /* ]] || timer_cfg_path="$HOME/$timer_cfg_path"
+  if [[ "$clean_timer_enabled" == true && "$timer_deletion" != quarantine && ( ! -e "$timer_env" || "$plan_has_env" == true ) ]] \
+     && [[ "$env_keep_valid" != true && "$env_max_size_valid" != true && "$env_keep_latest_valid" != true && "$retention_timer_enabled" != true ]]; then
+    local timer_cfg_path="$env_config" _pol=""
+    if [[ -z "$timer_cfg_path" ]]; then
+      set_default_config_candidates timer_cfg_path || return 1
+    elif [[ "$timer_cfg_path" != /* ]]; then
+      timer_cfg_path="$HOME/$timer_cfg_path"
     fi
-    if [[ "$env_keep_valid" != true && "$env_max_size_valid" != true && "$env_keep_latest_valid" != true && "$retention_timer" != enabled ]] \
-       && [[ -f "$timer_cfg_path" && -r "$timer_cfg_path" ]] \
+    if [[ -f "$timer_cfg_path" && -r "$timer_cfg_path" ]] \
        && (
          CONFIG_FILE="$timer_cfg_path" validate_config_file >/dev/null 2>&1 || exit 1
          for _pol in "${CFG_TGT_POLICIES[@]}"; do
@@ -9716,7 +9714,7 @@ run_doctor() {
       [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: quarantine retention: daily timer config quarantines rows (%s) but none of LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, LINUX_CLEANER_TRASH_KEEP_LATEST, or linux-cleaner-retention.timer bounds the quarantine\n' "$timer_cfg_path"
     fi
   fi
-  if [[ "$clean_timer" == enabled && -e "$timer_env" && "$timer_env_source" == "no env file" ]]; then
+  if [[ "$clean_timer_enabled" == true && -e "$timer_env" && "$timer_env_source" == "no env file" ]]; then
     # systemd's EnvironmentFile=- skips only a missing file, so every timer run fails.
     plan_status="warn"
     plan_has_env=true
@@ -9724,7 +9722,7 @@ run_doctor() {
     plan_problem_list+=("env file not readable")
     doc_warnings+=("daily timer plan: env file not readable ($timer_env)")
     [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: daily timer plan: env file not readable (%s)\n' "$timer_env"
-  elif [[ "$clean_timer" == enabled ]]; then
+  elif [[ "$clean_timer_enabled" == true ]]; then
     local plan_level=INFO plan_config="" plan_max_size="" plan_keep_latest="" plan_problems="" plan_prob=""
     [[ -n "$env_max_size" ]] && plan_max_size=" max-size=$env_max_size"
     [[ -n "$env_keep_latest" ]] && plan_keep_latest=" keep-latest=$env_keep_latest"
@@ -9865,7 +9863,7 @@ run_doctor() {
       "$(_json_str_or_null "$last_has_fields" "$saved")" \
       "$(_json_str_or_null "$last_has_fields" "$result")" \
       "$last_interrupted" "$last_budget_stopped" "$last_fail_fast_stopped" "$last_retention_failed" "$last_stale"
-    if [[ "$clean_timer" != enabled ]]; then
+    if [[ "$clean_timer_enabled" != true ]]; then
       printf '"daily_timer_plan":null,'
     else
       local plan_read_json="null" plan_has_risk=false plan_has_del=false plan_has_keep=false plan_has_max_size=false plan_has_keep_latest=false plan_has_cfg=false
