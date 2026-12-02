@@ -2943,6 +2943,8 @@ RISK_LEVEL|NAME|PATH_EXPRESSION|DESCRIPTION|MIN_AGE_DAYS|CHECK_PROCESSES|CUSTOM_
 .PP
 The first five fields are required; the last three are optional. A malformed line is
 rejected with a line-numbered error.
+A NUL byte anywhere in the main config or an included file stops loading
+with an error naming the file and line.
 .PP
 .B TRASH_POLICY
 is empty (inherit

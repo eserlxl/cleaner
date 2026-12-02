@@ -16,6 +16,8 @@ See [`cleaner.conf`](../cleaner.conf) for the authoritative list of targets, age
 
 ## Row format
 
+The main config and all included files must be free of NUL bytes. The cleaner reports the file and line of the first NUL before analyzing targets.
+
 Each active target row in `cleaner.conf` has **5 to 8 pipe-delimited fields** (`RISK_LEVEL`, `NAME`, `PATH_EXPRESSION`, `DESCRIPTION`, and `MIN_AGE_DAYS` are required; `CHECK_PROCESSES`, `CUSTOM_ACTION`, and `TRASH_POLICY` are optional):
 
 ```text

@@ -3083,7 +3083,7 @@ _config_file_identity() {
 _collect_config_lines_walk() {
   local src_file="$1" depth="$2"
   local canon_cur line lineno=0 pipes field_count risk inc_raw inc_exp inc_canon stack_item
-  local seen_canon walked_seen=false
+  local seen_canon walked_seen=false config_text read_rc=0
   local -a walk_lines=()
   if (( depth > CONFIG_INCLUDE_MAX_DEPTH )); then
     _cfg_report_error "$src_file" "" true "Error: ${src_file}: include depth exceeds limit (${CONFIG_INCLUDE_MAX_DEPTH})"
@@ -3114,8 +3114,25 @@ _collect_config_lines_walk() {
     _CFG_WALKED_CANON+=("$canon_cur")
     _CFG_WALKED_FILES+=("$src_file")
   fi
+  # Read once so mapfile parses the same bytes we checked. With an empty
+  # delimiter, read succeeds only at a NUL. Pipefail also catches cat errors.
+  config_text=$(cat -- "$src_file" 2>/dev/null | {
+    if IFS= LC_ALL=C read -r -d '' line; then
+      printf '%s\n' "$line" | wc -l
+      exit 65
+    fi
+    printf '%s.' "$line"
+  }) || read_rc=$?
+  if (( read_rc == 65 )); then
+    lineno="$config_text"
+    _cfg_report_error "$src_file" "$lineno" true "Error: ${src_file}:${lineno}: NUL byte in configuration file"
+    return 1
+  elif (( read_rc != 0 )); then
+    _cfg_report_error "$src_file" "" true "Error: Could not read configuration file '${src_file}'"
+    return 1
+  fi
+  mapfile -t walk_lines < <(printf '%s' "${config_text%.}")
   _CFG_INCLUDE_STACK+=("$canon_cur")
-  mapfile -t walk_lines < "$src_file"
   for line in "${walk_lines[@]}"; do
     lineno=$((lineno + 1))
     pipes="${line//[^|]/}"

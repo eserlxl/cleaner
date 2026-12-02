@@ -20,6 +20,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 - Desktop Trash expiry rechecks each entry's `.trashinfo` identity and deletion date before removal. A freshly re-trashed file keeps its payload and metadata when the desktop reuses its name during cleanup.
 - Target discovery treats placeholder values as literal paths. A home directory name containing `$USER`, `*`, or `?` can no longer redirect cleanup to a sibling directory.
 - Relative wildcards such as `build*` and wildcards whose literal directory prefix resolves to `/` now produce no cleanup targets, even when a file or directory with the exact spelling exists.
+- A NUL byte in the main config or an included file now stops validation, inventory, preview, and cleanup before a truncated row can lose its quarantine policy.
 - After confirmation, cleanup rechecks each ordinary target's identity, physical path and Git status. It skips a replacement or newly tracked content before deleting files, changing directory permissions or moving anything to quarantine.
 - Quarantine inventory and restore preserve trailing whitespace in recorded paths. A filename ending in a space can be selected and restored without touching its unspaced sibling.
 - Restore rejects records that use the session index (`quarantine.meta`), the hold marker (`.hold`), or a path beneath either as payload. Inventory counts each such record as a problem.

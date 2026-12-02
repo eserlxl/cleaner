@@ -1729,6 +1729,24 @@ else
   exit 1
 fi
 
+# A NUL can hide a trailing quarantine policy, even on the final unterminated row.
+setup_mock_env
+nul_config="$TEST_ENV_DIR/nul.conf"
+printf '%s\n' "safe|Earlier|$MOCK_HOME/.cache/aurman|Earlier target|0||" > "$nul_config"
+printf 'safe|Keep|%s|Restorable target|0||\0|quarantine' "$MOCK_HOME/.cache/yarn" >> "$nul_config"
+printf 'include|%s\n' "$nul_config" > "$TEST_ENV_DIR/nul_overlay.conf"
+for cfg in "$nul_config" "$TEST_ENV_DIR/nul_overlay.conf"; do
+  for mode in --check-config --list-targets --dry-run --force; do
+    if ! run_test_case "Reject NUL in ${cfg##*/} with $mode" 1 "nul.log" --config "$cfg" "$mode" \
+       || ! grep -Fxq "Error: $nul_config:2: NUL byte in configuration file" "$TEST_ENV_DIR/nul.log" \
+       || [[ ! -f "$MOCK_HOME/.cache/aurman/pkg1.tar.zst" || ! -f "$MOCK_HOME/.cache/yarn/yarn-cache.json" ]]; then
+      echo -e "${RED}FAIL: $mode did not reject the damaged config before acting.${NC}"
+      cat "$TEST_ENV_DIR/nul.log"
+      exit 1
+    fi
+  done
+done
+
 # 25c. TRASH_POLICY (optional field 8): 'quarantine' is the only accepted value,
 # never on an action:* row, and an empty field 8 inherits --trash.
 setup_mock_env
