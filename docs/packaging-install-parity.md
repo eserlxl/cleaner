@@ -18,5 +18,6 @@ Both `Makefile` (`check-binname`, `check-pkgname`, `check-paths`) and `install.s
 
 - `BINNAME` and `PKGNAME` must be plain ASCII basenames (`[A-Za-z0-9._-]`, not empty, `.`, `..`, or leading `-`).
 - `PREFIX`, `BINDIR`, `SYSCONFDIR`, `MANDIR`, `DATADIR`, and `SYSTEMDUSERUNITDIR` must be non-empty absolute paths (starting with `/`). Explicit empty values are rejected rather than falling back to defaults so a misconfigured invocation (such as `BINDIR="" make uninstall`) cannot collapse paths to `/` or act on `$PWD`; `DESTDIR` may remain empty.
+- When `DESTDIR` is non-empty, each of those six paths must also omit `..` components. For example, `BINDIR=/../bin` would place the command outside the staging directory.
 
 Aligned on HEAD.

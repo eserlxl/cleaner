@@ -785,8 +785,7 @@ then
 fi
 echo -e "${GREEN}PASS: action:* rows ignore --exclude/--exclude-from so dry-run sizing and credited bytes agree while ordinary rows still exclude.${NC}"
 
-# Installer path variable guard: empty or relative PREFIX/BINDIR/SYSCONFDIR/MANDIR/DATADIR/SYSTEMDUSERUNITDIR
-# must fail non-zero before creating or removing anything in DESTDIR or $PWD.
+# Invalid install paths must fail before creating or removing anything in or beside DESTDIR.
 echo -e "\n${BOLD}Test Case: Installer Non-Empty Absolute Path Variable Validation${NC}"
 setup_mock_env
 path_installers=(install.sh)
@@ -796,7 +795,9 @@ mkdir -p "$path_cwd/rel/path"
 printf 'keep-cwd\n' > "$path_cwd/rel/path/cleaner"
 
 for path_var in PREFIX BINDIR SYSCONFDIR MANDIR DATADIR SYSTEMDUSERUNITDIR; do
-  for path_bad in '' 'rel/path' '.'; do
+  for path_bad in '' 'rel/path' '.' '/../path_guard_cwd/rel/path' '/..'; do
+    path_error='must be a non-empty absolute path'
+    [[ "$path_bad" == /* ]] && path_error="must not contain '..' components"
     for path_inst in "${path_installers[@]}"; do
       path_modes=(env)
       [[ "$path_inst" == make ]] && path_modes=(env cli)
@@ -826,7 +827,8 @@ for path_var in PREFIX BINDIR SYSCONFDIR MANDIR DATADIR SYSTEMDUSERUNITDIR; do
         if [[ "$path_in_rc" -eq 0 ]] || { [[ "$path_inst" == install.sh ]] && [[ "$path_in_rc" -ne 1 ]]; } \
            || [[ -e "$path_in_root" ]] \
            || [[ -e "$path_cwd/bin" ]] || [[ -e "$path_cwd/share" ]] || [[ -e "$path_cwd/etc" ]] \
-           || ! grep -qF "must be a non-empty absolute path" "$TEST_ENV_DIR/path_guard.log"; then
+           || ! grep -qxF 'keep-cwd' "$path_cwd/rel/path/cleaner" \
+           || ! grep -qF "$path_error" "$TEST_ENV_DIR/path_guard.log"; then
           echo -e "${RED}FAIL: $path_inst ($path_mode) install accepted $path_var='$path_bad' or touched filesystem (rc=$path_in_rc).${NC}"
           cat "$TEST_ENV_DIR/path_guard.log"
           exit 1
@@ -868,7 +870,7 @@ for path_var in PREFIX BINDIR SYSCONFDIR MANDIR DATADIR SYSTEMDUSERUNITDIR; do
            || [[ ! -f "$path_un_root/etc/linux-cleaner/cleaner.conf.example" ]] \
            || [[ ! -f "$path_un_root/rel/path/cleaner" ]] \
            || [[ ! -f "$path_cwd/rel/path/cleaner" ]] \
-           || ! grep -qF "must be a non-empty absolute path" "$TEST_ENV_DIR/path_guard_un.log"; then
+           || ! grep -qF "$path_error" "$TEST_ENV_DIR/path_guard_un.log"; then
           echo -e "${RED}FAIL: $path_inst ($path_mode) uninstall accepted $path_var='$path_bad' or removed files (rc=$path_un_rc).${NC}"
           cat "$TEST_ENV_DIR/path_guard_un.log"
           exit 1
@@ -878,18 +880,20 @@ for path_var in PREFIX BINDIR SYSCONFDIR MANDIR DATADIR SYSTEMDUSERUNITDIR; do
   done
 done
 
-# 3. make install-man also enforces check-paths on empty/relative MANDIR and PREFIX.
+# 3. make install-man also enforces check-paths.
 if command -v make >/dev/null 2>&1; then
-  for man_pair in 'MANDIR|' 'MANDIR|rel/man' 'PREFIX|'; do
+  for man_pair in 'MANDIR|' 'MANDIR|rel/man' 'PREFIX|' 'MANDIR|/./../path_guard_cwd'; do
     man_var="${man_pair%%|*}"
     man_val="${man_pair#*|}"
+    man_error='must be a non-empty absolute path'
+    [[ "$man_val" == /* ]] && man_error="must not contain '..' components"
     man_root="$TEST_ENV_DIR/path_guard_man"
     rm -rf "$man_root"
     man_rc=0
     env "$man_var=$man_val" make -s -C "$SCRIPT_DIR" install-man DESTDIR="$man_root" \
       > "$TEST_ENV_DIR/path_guard_man.log" 2>&1 || man_rc=$?
-    if [[ "$man_rc" -eq 0 ]] || [[ -e "$man_root" ]] \
-       || ! grep -qF "must be a non-empty absolute path" "$TEST_ENV_DIR/path_guard_man.log"; then
+    if [[ "$man_rc" -eq 0 ]] || [[ -e "$man_root" || -e "$path_cwd/man1" ]] \
+       || ! grep -qF "$man_error" "$TEST_ENV_DIR/path_guard_man.log"; then
       echo -e "${RED}FAIL: make install-man accepted $man_var='$man_val' or created DESTDIR (rc=$man_rc).${NC}"
       cat "$TEST_ENV_DIR/path_guard_man.log"
       exit 1
@@ -918,7 +922,7 @@ for path_inst in "${path_installers[@]}"; do
     exit 1
   fi
 done
-echo -e "${GREEN}PASS: Makefile and install.sh reject empty or relative install path variables before touching the filesystem.${NC}"
+echo -e "${GREEN}PASS: Makefile and install.sh reject empty, relative, and parent-traversing staged paths before touching the filesystem.${NC}"
 
 # release-notes.sh roll: rolls docs/test-coverage-matrix.md (via COVERAGE_MATRIX copy) alongside CHANGELOG.md.
 echo -e "\n${BOLD}Test Case: Release Notes Roll Coverage Matrix${NC}"

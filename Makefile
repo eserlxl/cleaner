@@ -52,6 +52,11 @@ check-paths:
 	    /*) ;; \
 	    *) printf "Error: %s '%s' must be a non-empty absolute path.\n" "$$var" "$$val" >&2; exit 1 ;; \
 	  esac; \
+	  if [ -n "$(DESTDIR)" ]; then \
+	    case "$$val/" in \
+	      */../*) printf "Error: %s '%s' must not contain '..' components when DESTDIR is set.\n" "$$var" "$$val" >&2; exit 1 ;; \
+	    esac; \
+	  fi; \
 	done
 
 install: check-binname check-pkgname check-paths install-man

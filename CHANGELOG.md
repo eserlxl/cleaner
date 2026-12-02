@@ -20,6 +20,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 - `--init-env` checks the effective value of every requested setting before publishing the timer profile. A template assignment such as `LINUX_CLEANER_TRASH = 0` now makes `--init-env --trash` fail before it can install a profile that deletes files permanently.
 - The dry-run `Next:` command now reloads the supplied `--env-file` and keeps explicit confirmation and target-selection overrides. A profile that disables inherited force still requires confirmation on replay.
 - Quarantine `latest`, `keep-latest`, and `max-size` use the session directory's creation time, with its modification time as a fallback. A daylight-saving clock rollback no longer makes retention purge a newer session first.
+- With `DESTDIR` set, `make` and `install.sh` reject install directories containing a `..` component before writing or removing files.
 - Desktop Trash expiry rechecks each entry's `.trashinfo` identity and deletion date before removal. A freshly re-trashed file keeps its payload and metadata when the desktop reuses its name during cleanup.
 - Target discovery treats placeholder values as literal paths. A home directory name containing `$USER`, `*`, or `?` can no longer redirect cleanup to a sibling directory.
 - Relative wildcards such as `build*` and wildcards whose literal directory prefix resolves to `/` now produce no cleanup targets, even when a file or directory with the exact spelling exists.

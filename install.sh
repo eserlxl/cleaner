@@ -15,14 +15,13 @@ BINNAME="${BINNAME-cleaner}"
 PKGNAME="${PKGNAME-linux-cleaner}"
 UNITS="linux-cleaner-clean.service linux-cleaner-clean.timer linux-cleaner-retention.service linux-cleaner-retention.timer linux-cleaner-monitor.service linux-cleaner-monitor.timer"
 
-SRC_DIR="$(CDPATH='' cd -- "$(dirname "$0")" && pwd)"
-
 usage() {
   echo "Usage: $0 [install|uninstall]"
   echo "Vars: PREFIX (=$PREFIX) DESTDIR BINDIR SYSCONFDIR MANDIR DATADIR SYSTEMDUSERUNITDIR BINNAME (=$BINNAME) PKGNAME (=$PKGNAME)"
 }
 
 do_install() {
+  SRC_DIR="$(CDPATH='' cd -- "$(dirname "$0")" && pwd)"
   install -d "$DESTDIR$BINDIR"
   install -m 0755 "$SRC_DIR/cleaner.sh" "$DESTDIR$BINDIR/$BINNAME"
   install -d "$DESTDIR$SYSCONFDIR/$PKGNAME"
@@ -127,6 +126,14 @@ check_paths() {
         exit 1
         ;;
     esac
+    if [ -n "$DESTDIR" ]; then
+      case "$val/" in
+        */../*)
+          printf "Error: %s '%s' must not contain '..' components when DESTDIR is set.\n" "$var" "$val" >&2
+          exit 1
+          ;;
+      esac
+    fi
   done
 }
 
