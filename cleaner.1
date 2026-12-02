@@ -1212,7 +1212,9 @@ to
 .BR warn ,
 failing
 .BR \-\-strict )
-when the result has failed>0 or is incomplete, the report is missing a recognized Result line (for example a 0-byte, truncated, or malformed report, appending
+when either path is symlinked, a non-directory or inaccessible parent blocks report lookup,
+the report path holds a non-regular file,
+the result has failed>0 or is incomplete, the report is missing a recognized Result line (for example a 0-byte, truncated, or malformed report, appending
 .B "; missing result"
 or
 .BR "; unrecognized result" ),

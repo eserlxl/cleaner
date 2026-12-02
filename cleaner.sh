@@ -9567,17 +9567,32 @@ run_doctor() {
   unit_state_is_enabled "$retention_timer" && retention_timer_enabled=true
 
   local state_dir report_file report_fd report_line saved="" result="" last_level=INFO report_mtime now
-  local last_status="none_recorded" last_has_fields=false last_interrupted=false last_budget_stopped=false last_fail_fast_stopped=false last_retention_failed=false last_stale=false
+  local last_status="warn" last_has_fields=false last_interrupted=false last_budget_stopped=false last_fail_fast_stopped=false last_retention_failed=false last_stale=false
   local last_result_kind="" last_result_failed="null" last_notes="" last_summary="" last_detail=""
   state_dir=$(_xdg_dir XDG_STATE_HOME "$HOME/.local/state" && printf '.') || return 1
   state_dir="${state_dir%.}/linux-cleaner"
   report_file="${state_dir}/last-report.txt"
-  if [[ -L "$state_dir" || -L "$report_file" || ! -f "$report_file" ]]; then
-    [[ "$JSON_OUTPUT" == true ]] || printf 'INFO: last cleanup: none recorded\n'
+  if [[ -L "$state_dir" ]]; then
+    last_detail="state directory is symlinked"
+  elif [[ -L "$report_file" ]]; then
+    last_detail="report is symlinked"
+  elif [[ ! -e "$report_file" ]]; then
+    # A failed lookup can also mean a parent is not a searchable directory.
+    local report_parent="$state_dir"
+    while [[ -n "$report_parent" && ! -L "$report_parent" && ! -e "$report_parent" ]]; do
+      report_parent=${report_parent%/*}
+    done
+    if [[ -d "${report_parent:-/}" && -x "${report_parent:-/}" ]]; then
+      last_status="none_recorded"
+      last_detail="none recorded"
+    else
+      last_detail="state path is not a searchable directory"
+    fi
+  elif [[ ! -f "$report_file" ]]; then
+    last_detail="report is not a regular file"
   elif [[ ! -r "$report_file" ]] || ! { exec {report_fd}< "$report_file"; } 2>/dev/null; then
     last_status="unreadable"
-    doc_warnings+=("last cleanup: report not readable")
-    [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: last cleanup: report not readable\n'
+    last_detail="report not readable"
   else
     last_has_fields=true
     last_status="ok"
@@ -9588,15 +9603,15 @@ run_doctor() {
           result="${report_line#Result: }"
           _parse_report_result_line "$report_line" last_result_kind "" "" last_result_failed ""
           ;;
-        Interrupted:*) last_level=WARN; last_interrupted=true ;;
+        Interrupted:*) last_status="warn"; last_interrupted=true ;;
         "Budget stopped: true") last_budget_stopped=true ;;
         "Stopped early: --fail-fast "*) last_fail_fast_stopped=true ;;
-        "Retention failed: true") last_level=WARN; last_retention_failed=true ;;
+        "Retention failed: true") last_status="warn"; last_retention_failed=true ;;
       esac
     done <&"$report_fd"
     [[ "$last_retention_failed" == true ]] && last_notes+="; retention failed"
     if ! _report_result_is_ok "$last_result_kind" "$last_result_failed"; then
-      last_level=WARN
+      last_status="warn"
       if [[ "$last_result_kind" != incomplete && ! ( "$last_result_kind" == completed && "$last_result_failed" != null && "$last_result_failed" != 0 ) ]]; then
         if [[ -z "$result" ]]; then
           last_notes+="; missing result"
@@ -9610,19 +9625,19 @@ run_doctor() {
        && [[ "$report_mtime" =~ ^-?[0123456789]+$ && "$now" =~ ^[0123456789]+$ ]]; then
       if [[ "$report_mtime" == -* ]]; then
         if [[ "$clean_timer_enabled" == true ]]; then
-          last_level=WARN
+          last_status="warn"
           last_stale=true
         fi
       elif (( 10#$report_mtime > 10#$now )); then
-        last_level=WARN
+        last_status="warn"
         last_notes+="; report dated in the future"
       elif [[ "$clean_timer_enabled" == true ]] \
            && (( 10#$now - 10#$report_mtime > 2 * 24 * 60 * 60 )); then
-        last_level=WARN
+        last_status="warn"
         last_stale=true
       fi
     else
-      last_level=WARN
+      last_status="warn"
       last_notes+="; cannot read report age"
     fi
     exec {report_fd}<&-
@@ -9638,12 +9653,12 @@ run_doctor() {
     else
       last_detail="${last_notes#; }"
     fi
-    if [[ "$last_level" == WARN ]]; then
-      last_status="warn"
-      doc_warnings+=("last cleanup: ${last_detail}")
-    fi
-    [[ "$JSON_OUTPUT" == true ]] || printf '%s: last cleanup: %s\n' "$last_level" "$last_detail"
   fi
+  if [[ "$last_status" == warn || "$last_status" == unreadable ]]; then
+    last_level=WARN
+    doc_warnings+=("last cleanup: ${last_detail}")
+  fi
+  [[ "$JSON_OUTPUT" == true ]] || printf '%s: last cleanup: %s\n' "$last_level" "$last_detail"
 
   # The clean unit reads this env file; trash mode there needs a retention bound.
   # The monitor unit reads monitor.env beside it, under $HOME even when XDG_CONFIG_HOME differs.

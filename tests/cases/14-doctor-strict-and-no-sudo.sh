@@ -563,6 +563,32 @@ with tempfile.TemporaryDirectory() as td:
     d_ok = json.loads(r_ok_json.stdout)
     assert d_ok["warnings"] == [] and d_ok["ready"] is True and d_ok["exit_code"] == 0, d_ok
 
+    # Invalid report storage alone fails strict doctor, even for dangling links.
+    def assert_report_warning(detail):
+        r = run_cmd("--config", str(cfg), "--doctor", "--strict", "--json")
+        assert r.returncode == 1, r
+        d = json.loads(r.stdout)
+        assert d["ready"] is False and d["exit_code"] == 1, d
+        assert d["warnings"] == [f"last cleanup: {detail}"], d["warnings"]
+        last = d["last_cleanup"]
+        assert last["status"] == "warn" and last["saved"] is None and last["result"] is None, last
+
+    report = state_dir / "last-report.txt"
+    report.mkdir()
+    assert_report_warning("report is not a regular file")
+    report.rmdir()
+    report.symlink_to(root / "missing-report")
+    assert_report_warning("report is symlinked")
+    report.unlink()
+    state_dir.rmdir()
+    state_dir.symlink_to(root / "missing-state")
+    assert_report_warning("state directory is symlinked")
+    state_dir.unlink()
+    state_dir.touch()
+    assert_report_warning("state path is not a searchable directory")
+    state_dir.unlink()
+    state_dir.mkdir()
+
     # 3. Any warning (quarantine_retention, daily_timer_plan, monitor_env, last_cleanup, symlinked quarantine)
     # makes --doctor --strict exit 1 with ready=False, exit_code=1 while plain --doctor keeps exit 0.
     (cfg_dir / "monitor.env").write_text("LINUX_CLEANER_ONLY_PATH=/tmp\nLINUX_CLEANER_TRASH_KEEP_DAYS=7\n", encoding="utf-8")

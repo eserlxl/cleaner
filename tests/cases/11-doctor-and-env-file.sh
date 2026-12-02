@@ -119,13 +119,13 @@ doc_last_case stale "WARN: last cleanup: $doc_saved $doc_result"
 doc_last_case stale_disabled "INFO: last cleanup: $doc_saved $doc_result" disabled
 mv "$doc_report" "$doc_state/report-target.txt"
 ln -s "$doc_state/report-target.txt" "$doc_report"
-doc_last_case symlink 'INFO: last cleanup: none recorded'
+doc_last_case symlink 'WARN: last cleanup: report is symlinked'
 rm "$doc_report"
 rmdir "$doc_state/linux-cleaner"
 mkdir "$doc_state/report-dir"
 mv "$doc_state/report-target.txt" "$doc_state/report-dir/last-report.txt"
 ln -s "$doc_state/report-dir" "$doc_state/linux-cleaner"
-doc_last_case symlink_directory 'INFO: last cleanup: none recorded'
+doc_last_case symlink_directory 'WARN: last cleanup: state directory is symlinked'
 rm -rf "$doc_state"
 echo -e "${GREEN}PASS: --doctor reports missing, successful, failed, interrupted and stale cleanups, refuses report symlinks, and preserves exit codes.${NC}"
 

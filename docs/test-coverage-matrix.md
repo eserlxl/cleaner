@@ -12,6 +12,7 @@
 | U-208 | Repository rolls refuse a missing coverage matrix and restore the changelog after a failed matrix rename so the same version can be retried. | Release Notes Roll Recovery |
 | U-209 | Whole files and aged directory contents can be quarantined, listed and restored with long ASCII and multibyte target names. | Quarantine Long Target Names / List Quarantined Long Target Names / Restore Long Target Names |
 | U-210 | Shared recursive wildcard scans keep only directories matching a selected row's leaf pattern before sorting and preserve inventory order. | Shared Globstar Leaf Candidates |
+| U-211 | `--doctor` reports `none recorded` for a missing report. A symlinked report or state directory, a non-directory state path, or a non-regular report produces a warning in text and JSON and makes `--strict` exit `1`. | Doctor Last Cleanup Outcome / Doctor Strict Mode |
 
 ## 1.10.0 shipped feature inventory
 
