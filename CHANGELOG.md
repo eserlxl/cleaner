@@ -18,6 +18,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 ### Fixed
 
 - Cleanup and quarantine commands now warn once on stderr when a lock, quarantine, or report directory they use resolves outside the physical home directory. Cleanup and timer runs can still use a relocated cache or report directory. `--doctor` reports the location warning and `--doctor --strict` exits `1`.
+- `--trash` cleanup now names each selected action that bypasses quarantine and its target on stderr before asking for confirmation, even with `--quiet`.
 - `--env-file`, manual timer previews and `--doctor` now read multiline values and backslash escapes in timer profiles. A setting written inside a quoted note can no longer raise the cleanup risk. `--init-env` replaces a requested multiline assignment in full.
 - Mutating runs preserve existing lock-file contents and refuse a non-regular lock before cleanup. A FIFO at the operation log disables logging without delaying cleanup, and log rotation preserves special files at the backup path.
 - Mutating runs now report the lock path and `flock` status and exit `1` on a lock acquisition error, even with `--skip-if-locked`.

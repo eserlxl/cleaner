@@ -50,6 +50,41 @@ chmod 755 "$OUTSIDE_DIR/nix_parent"
 unset MOCK_USER_ACTION_LOG
 echo -e "${GREEN}PASS: user-level prune actions run with exact argv, zero sudo calls, and no 'requires root'.${NC}"
 
+# Decline every prompt. Both permanent actions must be disclosed before the
+# first decision, even when the first interactive target would be quarantined.
+setup_mock_env
+mkdir -p "$MOCK_HOME/.cache/uv" "$MOCK_HOME/.cache/pnpm"
+cat > "$TEST_ENV_DIR/action_consent.conf" <<'EOF'
+safe|Plain Cache|$HOME/.cache/aurman|Restorable files|0||
+safe|UV Cache|$HOME/.cache/uv|Prune uv cache|0||action:uv_cache_prune
+safe|PNPM Store|$HOME/.cache/pnpm|Prune pnpm store|0||action:pnpm_store_prune
+safe|Blocked Cache|$HOME/.cache/yarn|Busy cache|0|mock_running_proc|action:hf_cache_prune
+EOF
+for consent_mode in --clean --interactive; do
+  consent_prompt='Do you want to clean all the found items?'
+  [[ "$consent_mode" == --interactive ]] && consent_prompt="Clean target 'Plain Cache'"
+  run_test_case "Trash Action Warnings Before Consent ($consent_mode)" 0 "action_consent.log" \
+    --config "$TEST_ENV_DIR/action_consent.conf" "$consent_mode" --trash --quiet
+  consent_output=$(<"$TEST_ENV_DIR/action_consent.log")
+  before_consent=${consent_output%%"$consent_prompt"*}
+  if [[ "$before_consent" == "$consent_output" || "$before_consent" != *"irreversible deletion"* \
+     || "$before_consent" != *"UV Cache (action:uv_cache_prune)"* || "$before_consent" != *"PNPM Store (action:pnpm_store_prune)"* \
+     || "$before_consent" == *"Plain Cache"* || "$before_consent" == *"Blocked Cache"* ]]; then
+    echo -e "${RED}FAIL: --quiet $consent_mode did not disclose the eligible permanent actions before consent.${NC}"
+    printf '%s\n' "$consent_output"
+    exit 1
+  fi
+done
+if ! PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/action_consent.conf" --force --trash --json \
+     </dev/null > "$TEST_ENV_DIR/action_consent.json" 2> "$TEST_ENV_DIR/action_consent.err" \
+   || ! grep -qF 'irreversible deletion' "$TEST_ENV_DIR/action_consent.err" \
+   || ! python3 -c 'import json, sys; assert json.load(sys.stdin)["cleaned"] == 3' < "$TEST_ENV_DIR/action_consent.json"; then
+  echo -e "${RED}FAIL: trash action warnings must reach stderr and leave the JSON cleanup result readable.${NC}"
+  cat "$TEST_ENV_DIR/action_consent.err" "$TEST_ENV_DIR/action_consent.json"
+  exit 1
+fi
+echo -e "${GREEN}PASS: trash cleanup names permanent actions before consent under --quiet and keeps JSON stdout clean.${NC}"
+
 # A user-level action:* row runs as the invoking user, never sudo, even when its
 # target path is unreadable to that user (docs/safety.md).
 echo -e "\n${BOLD}Test Case: User-Level Action Never Probes Sudo On Unreadable Path${NC}"

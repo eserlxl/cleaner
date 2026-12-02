@@ -242,8 +242,15 @@ Without this flag, rows whose optional
 field is
 .B quarantine
 are still quarantined this way while every other row is deleted permanently;
-no row can opt out of
+no ordinary row can opt out of
 .BR \-\-trash .
+Predefined
+.B action:*
+commands bypass quarantine. During cleanup with
+.BR \-\-trash ,
+a warning on stderr names each eligible action and its target before
+confirmation, even with
+.BR \-\-quiet .
 .TP
 .BR \-r ", " \-\-risk " " \fILEVEL\fR
 Maximum risk level to clean: safe, medium, or danger (default: safe).

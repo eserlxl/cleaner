@@ -50,7 +50,7 @@ Options:
   -i, --interactive          Prompt for confirmation before cleaning each target.
   -f, --force                Perform cleaning immediately without any confirmation prompts (except danger level).
   --yes-danger               Bypass manual confirmation prompt for danger risk targets.
-  -t, --trash                Move files to quarantine instead of permanent deletion.
+  -t, --trash                Quarantine ordinary targets. Predefined actions still delete permanently.
   -r, --risk LEVEL           Max risk level to clean: safe, medium, danger (default: safe).
   -e, --exclude PATTERNS     Comma-separated glob patterns to exclude (Warning: Incorrect patterns can affect deletion semantics or exclude everything).
   --exclude-from FILE        File of literal glob patterns to exclude, one per line (# comments and blank lines ignored; env: LINUX_CLEANER_EXCLUDE_FROM).
@@ -10622,10 +10622,14 @@ done
 
 # User-level prune rows count as cleanable even at 0 B.
 has_cleanable_target=false
+permanent_actions=()
 for i in "${!parsed_exists[@]}"; do
   if [[ "${parsed_exists[$i]}" == true && "${parsed_safety[$i]}" -ne 1 ]]; then
     has_cleanable_target=true
     total_reclaimable_bytes=$((total_reclaimable_bytes + parsed_sizes[i]))
+    if [[ "$TRASH_MODE" == true && "${parsed_cmds[$i]}" == action:* ]]; then
+      permanent_actions+=("${parsed_names[$i]} (${parsed_cmds[$i]})")
+    fi
   fi
 done
 
@@ -10853,6 +10857,11 @@ if [[ "$total_reclaimable_bytes" -eq 0 && "$has_cleanable_target" != true ]]; th
   exit 0
 fi
 
+if (( ${#permanent_actions[@]} )); then
+  printf '%sWARNING:%s The following actions bypass quarantine and run directly (irreversible deletion).\n' "$YELLOW" "$NC" >&2
+  printf '  %s\n' "${permanent_actions[@]}" >&2
+fi
+
 # Determine whether to proceed based on options
 proceed_all=false
 if [[ "$FORCE" = true ]]; then
@@ -11032,11 +11041,7 @@ for i in "${!parsed_names[@]}"; do
       result_skipped=$((result_skipped + 1))
       continue
     fi
-    if [[ "$TRASH_MODE" = true ]]; then
-      status_echo "  ${YELLOW}WARNING:${NC} Target '$name' uses a predefined action. This action will bypass quarantine and run directly (irreversible deletion)!"
-    else
-      status_echo "  Executing action for ${YELLOW}$name${NC}..."
-    fi
+    status_echo "  Executing action for ${YELLOW}$name${NC}..."
     avail_before=0
     if action_is_user_level "$custom_clean_cmd" && [[ "$custom_clean_cmd" != "action:trash_expire" ]]; then
       avail_before=$(get_fs_avail_bytes "$path")
