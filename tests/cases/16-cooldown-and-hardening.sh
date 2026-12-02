@@ -156,6 +156,53 @@ try:
     assert r_fut.returncode == 0, r_fut
     assert json.loads(r_fut.stdout)["would_skip"] is None
 
+    print("Test Case: Atomic Report Replacement Keeps Contents And Age Together", flush=True)
+    # Publish the other run once the reader has opened the report for parsing
+    # (--report/--doctor) or obtained its mtime (--min-interval).
+    hook = tmp / "replace-report.bash"
+    hook.write_text("""\
+replace_report() {
+  if [[ -f "$RACE_REPORT.next" && ( /dev/stdin -ef "$RACE_REPORT" || "$1" -ef "$RACE_REPORT" ) ]]; then
+    mv -fT -- "$RACE_REPORT.next" "$RACE_REPORT" || exit 1
+  fi
+}
+read() {
+  replace_report /dev/stdin
+  builtin read "$@"
+}
+stat() {
+  command stat "$@" || return 1
+  if [[ " $* " == *' %Y '* ]]; then replace_report "${!#}"; fi
+}
+""", encoding="utf-8")
+    future_success = ("Saved: success\nResult: cleaned=1 skipped=0 failed=0 elapsed=1s\n\n", future)
+    fresh_failure = ("Saved: failure\nResult: cleaned=0 skipped=0 failed=1 elapsed=2s\n", int(time.time()))
+    next_report = report_file.with_name("last-report.txt.next")
+
+    def run_replacing(args, original=future_success, replacement=fresh_failure):
+        for path, (body, mtime) in ((report_file, original), (next_report, replacement)):
+            path.write_text(body, encoding="utf-8")
+            os.utime(path, (mtime, mtime))
+        result = run_cli(args, {"BASH_ENV": str(hook), "RACE_REPORT": str(report_file)})
+        assert not next_report.exists(), ("report was never replaced", args)
+        return result
+
+    for fmt in ([], ["--json"]):
+        checked = run_replacing(["--report", "--check-health", "60", *fmt])
+        assert checked.returncode == 1 and "dated in the future" in checked.stderr, checked
+        if fmt:
+            summary = json.loads(checked.stdout)
+            assert (summary["saved"], summary["cleaned"], summary["failed"]) == ("success", 1, 0), summary
+        else:
+            assert checked.stdout == future_success[0], checked
+    doctor = run_replacing(["--doctor", "-c", str(cfg)])
+    assert doctor.returncode == 0, doctor
+    assert "WARN: last cleanup: success cleaned=1 skipped=0 failed=0 elapsed=1s; report dated in the future" in doctor.stdout, doctor
+    preview = run_replacing(["--dry-run", "-c", str(cfg), "--min-interval", "3600", "--json"],
+                            fresh_failure, future_success)
+    assert preview.returncode == 0 and json.loads(preview.stdout)["would_skip"] is None, preview
+    print("PASS: report health, doctor and cooldown use the opened report's contents and age.")
+
     # 6. Failed, interrupted, retention-failed, incomplete, and prior skip-gate reports do not suppress cleanup.
     non_suppressing_reports = [
         "Saved: 2026-01-01T00:00:00\nPlan: mode=clean\n\nResult: cleaned=0 skipped=0 failed=1 elapsed=0s\n",

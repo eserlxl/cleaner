@@ -18,6 +18,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 ### Fixed
 
 - Cleanup and preview metrics, operation logs, and rotated logs now refuse paths that overlap the saved report, mutation lock, or quarantine tree. A misconfigured output can no longer replace the latest report or break lock contention.
+- `--report --check-health`, `--doctor`, and `--min-interval` now use the saved result and age of a single report even when another cleanup replaces `last-report.txt` during the read.
 - `--init-env` checks the effective value of every requested setting before publishing the timer profile. A template assignment such as `LINUX_CLEANER_TRASH = 0` now makes `--init-env --trash` fail before it can install a profile that deletes files permanently.
 - The dry-run `Next:` command now reloads the supplied `--env-file` and keeps explicit confirmation and target-selection overrides. A profile that disables inherited force still requires confirmation on replay.
 - Quarantine `latest`, `keep-latest`, and `max-size` use the session directory's creation time, with its modification time as a fallback. A daylight-saving clock rollback no longer makes retention purge a newer session first.

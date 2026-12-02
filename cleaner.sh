@@ -7684,6 +7684,11 @@ show_last_report() {
     echo "Error: Cannot read cleanup report '$report_file'." >&2
     return 1
   fi
+  _show_open_report < "$report_file"
+}
+
+# stdin pins one run even if another cleanup replaces last-report.txt.
+_show_open_report() {
   if [[ "$JSON_OUTPUT" == true || -n "$CHECK_HEALTH" ]]; then
     local line saved="" result="" cleaned="null" skipped="null" failed="null" elapsed_seconds="null"
     local failed_raw="" rest item first=true quarantine_session="" interrupted="" budget_stopped=null fail_fast_stopped=null retention_failed=null
@@ -7740,7 +7745,7 @@ show_last_report() {
           fi
           ;;
       esac
-    done < "$report_file" || {
+    done || {
       echo "Error: Cannot read cleanup report." >&2
       return 1
     }
@@ -7784,14 +7789,16 @@ show_last_report() {
       fi
       printf ',"budget_stopped":%s,"fail_fast_stopped":%s,"retention_failed":%s,"quarantined_bytes":%s,"permanent_bytes":%s}\n' \
         "$budget_stopped" "$fail_fast_stopped" "$retention_failed" "$quarantined_bytes" "$permanent_bytes"
+    else
+      # Replay the checked report from the start, including its original line endings.
+      cat -- /dev/stdin || return 1
     fi
-  fi
-  if [[ "$JSON_OUTPUT" != true ]]; then
-    cat -- "$report_file" || return 1
+  else
+    cat || return 1
   fi
   if [[ -n "$CHECK_HEALTH" ]]; then
     local mtime now reason=""
-    if ! mtime=$(stat -c '%Y' -- "$report_file" 2>/dev/null) \
+    if ! mtime=$(stat -c '%Y' -- - 2>/dev/null) \
        || ! now=$(date +%s 2>/dev/null) \
        || [[ ! "$mtime" =~ ^[[:digit:]]+$ || ! "$now" =~ ^[[:digit:]]+$ ]]; then
       reason="cannot read cleanup report age"
@@ -7824,16 +7831,20 @@ show_last_report() {
 # plus Result: cleaned=... failed=0 without Interrupted: or Retention failed: true.
 # Writes elapsed age in seconds into $1 and returns 0 when within cooldown; returns 1 otherwise.
 min_interval_cooldown_age_to() {
-  local _out_var="$1"
   [[ -n "$MIN_INTERVAL" && "$MIN_INTERVAL" != 0 ]] || return 1
-  local state_dir report_file mtime now age
+  local state_dir report_file
   state_dir=$(_xdg_dir XDG_STATE_HOME "$HOME/.local/state" && printf '.') || return 1
   state_dir="${state_dir%.}/linux-cleaner"
   report_file="${state_dir}/last-report.txt"
   if [[ -L "$state_dir" || -L "$report_file" || ! -f "$report_file" || ! -r "$report_file" ]]; then
     return 1
   fi
-  mtime=$(stat -c '%Y' -- "$report_file" 2>/dev/null) || return 1
+  _open_report_cooldown_age_to "$1" 2>/dev/null < "$report_file"
+}
+
+_open_report_cooldown_age_to() {
+  local _out_var="$1" mtime now age
+  mtime=$(stat -c '%Y' -- - 2>/dev/null) || return 1
   now=$(date +%s 2>/dev/null) || return 1
   if [[ ! "$mtime" =~ ^[0123456789]+$ || ! "$now" =~ ^[0123456789]+$ ]]; then
     return 1
@@ -7863,7 +7874,7 @@ min_interval_cooldown_age_to() {
         budget_stopped=true
         ;;
     esac
-  done < "$report_file" 2>/dev/null || return 1
+  done || return 1
   # A run that --max-duration stopped early left targets unattempted: never a cooldown.
   if [[ "$result" != completed || "$failed" != 0 || -n "$interrupted" || "$retention_failed" == true || "$budget_stopped" == true ]]; then
     return 1
@@ -9276,7 +9287,7 @@ run_doctor() {
   fi
   [[ "$JSON_OUTPUT" == true ]] || printf 'INFO: timers (systemctl --user is-enabled): clean=%s retention=%s monitor=%s\n' "$clean_timer" "$retention_timer" "$monitor_timer"
 
-  local state_dir report_file report_line saved="" result="" last_level=INFO report_mtime now
+  local state_dir report_file report_fd report_line saved="" result="" last_level=INFO report_mtime now
   local last_status="none_recorded" last_has_fields=false last_interrupted=false last_budget_stopped=false last_fail_fast_stopped=false last_retention_failed=false last_stale=false
   local last_result_kind="" last_result_failed="null" last_notes="" last_summary="" last_detail=""
   state_dir=$(_xdg_dir XDG_STATE_HOME "$HOME/.local/state" && printf '.') || return 1
@@ -9284,7 +9295,7 @@ run_doctor() {
   report_file="${state_dir}/last-report.txt"
   if [[ -L "$state_dir" || -L "$report_file" || ! -f "$report_file" ]]; then
     [[ "$JSON_OUTPUT" == true ]] || printf 'INFO: last cleanup: none recorded\n'
-  elif [[ ! -r "$report_file" ]]; then
+  elif [[ ! -r "$report_file" ]] || ! { exec {report_fd}< "$report_file"; } 2>/dev/null; then
     last_status="unreadable"
     doc_warnings+=("last cleanup: report not readable")
     [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: last cleanup: report not readable\n'
@@ -9303,7 +9314,7 @@ run_doctor() {
         "Stopped early: --fail-fast "*) last_fail_fast_stopped=true ;;
         "Retention failed: true") last_level=WARN; last_retention_failed=true ;;
       esac
-    done < "$report_file"
+    done <&"$report_fd"
     [[ "$last_retention_failed" == true ]] && last_notes+="; retention failed"
     if ! _report_result_is_ok "$last_result_kind" "$last_result_failed"; then
       last_level=WARN
@@ -9315,7 +9326,7 @@ run_doctor() {
         fi
       fi
     fi
-    if report_mtime=$(stat -c '%Y' -- "$report_file" 2>/dev/null) \
+    if report_mtime=$(stat -c '%Y' -- - <&"$report_fd" 2>/dev/null) \
        && now=$(date +%s 2>/dev/null) \
        && [[ "$report_mtime" =~ ^-?[0123456789]+$ && "$now" =~ ^[0123456789]+$ ]]; then
       if [[ "$report_mtime" == -* ]]; then
@@ -9335,6 +9346,7 @@ run_doctor() {
       last_level=WARN
       last_notes+="; cannot read report age"
     fi
+    exec {report_fd}<&-
     if [[ -n "$saved" && -n "$result" ]]; then
       last_summary="${saved} ${result}"
     elif [[ -n "$saved" ]]; then
