@@ -47,7 +47,7 @@ sudo make install PREFIX=/usr # install under /usr (standard distro layout)
 sudo ./install.sh install     # POSIX-sh alternative (honors PREFIX and DESTDIR)
 ```
 
-Both installers copy the systemd user units **without enabling them**. `cleaner` needs `bash`, GNU `coreutils`, and GNU `findutils`. Install variables, uninstalling, switching from `make install` to a package, and the configuration lookup order are in [docs/installation.md](docs/installation.md).
+Both installers copy the systemd user units **without enabling them**. To run `cleaner` on Linux, install Bash 4.4 or later, GNU `coreutils`, GNU `findutils`, `awk`, and `sed`. Install variables, uninstalling, switching from `make install` to a package, and the configuration lookup order are in [docs/installation.md](docs/installation.md).
 
 ---
 
@@ -173,7 +173,11 @@ make lint                             # shellcheck every tracked shell file (SHE
 make check                            # runbook example validation + full safety suite (test_cleaner.sh)
 ```
 
-The test suite (`test_cleaner.sh`) is hermetic: it stubs `sudo`, the package managers, and the user-level prune tools (full list in [docs/hermetic-test-guards.md](docs/hermetic-test-guards.md)) and builds a mock `$HOME`, requiring only `bash`, GNU `coreutils`, GNU `findutils`, and `shellcheck` (no root, network, or Arch-specific tooling). Its shared harness lives in `tests/lib/harness.sh` and its per-area test cases in `tests/cases/`, all sourced in order by `test_cleaner.sh`. After cutting a release tag, verify it on the tagged HEAD; see [RELEASING.md](RELEASING.md#post-tag-local-verification).
+Both gates use GNU Make. `make lint` requires ShellCheck. `make check` uses the runtime tools, Git (`git`), Python 3.9 or later (`python3`), and the Linux utilities listed in [Development gates](CONTRIBUTING.md#development-gates).
+
+`test_cleaner.sh` sources the shared harness in `tests/lib/harness.sh` and the cases in `tests/cases/` in order. The suite runs offline as a regular user with a mock `$HOME` and stubs for `sudo`, package managers, and user-level prune tools. See [Hermetic test guards](docs/hermetic-test-guards.md).
+
+After cutting a release tag, verify it on the tagged HEAD as described in [RELEASING.md](RELEASING.md#post-tag-local-verification).
 
 ---
 

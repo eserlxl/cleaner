@@ -264,6 +264,7 @@ Rows below moved here after the 1.5.0 release; add new unreleased rows only whil
 | Changelog/Version Consistency | version sync | cleaner.sh, cleaner.1, CHANGELOG.md |
 | Package Install Scriptlet Is Hint Only | install messages name shipped timer units and define no post_upgrade | aur/aurgen.install.yaml, examples/systemd |
 | ShellCheck Single Source | one shellcheck list (`SHELLCHECK_FILES`) covering every tracked shell file; every lint step runs `make lint` | Makefile, ci.yml, release.yml, README.md, RELEASING.md, CONTRIBUTING.md, docs/DOC_REVIEW_CHECKLIST.md, docs/contract-baseline.md |
+| Documented Runtime and Gate Prerequisites | Installation instructions name the runtime text tools and contributor instructions distinguish full-suite requirements from optional integration probes | README.md, CONTRIBUTING.md, docs/installation.md |
 | Makefile Pre-Release Gate Parity | `pre-release` runs `scripts/validate-runbook-examples.sh` (`check-runbook-examples`), `shellcheck`, and `bash test_cleaner.sh` in order | Makefile |
 | Version/Tag/Changelog Consistency | on a `v*` tag, the tag, `cleaner.sh --version` and the newest CHANGELOG section agree and nothing is left under `[Unreleased]` | cleaner.sh, CHANGELOG.md |
 | Config Guide Target Count | docs/configuration.md quotes the shipped config's `--check-config` count | docs/configuration.md, cleaner.conf |

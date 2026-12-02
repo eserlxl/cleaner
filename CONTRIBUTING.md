@@ -7,18 +7,27 @@ a change ship without both gates green.
 
 ## Development gates
 
-Every change must pass both gate commands locally before it is merged or pushed:
+Every change must pass both gates locally before merge or push. Run them as a regular Linux user with GNU Make (`make`) and a POSIX `sh`.
 
 ```bash
 make lint                             # shellcheck every tracked shell file — must be clean
 make check                            # runbook example validation + full safety suite
-make check-package                    # seconds-long packaging smoke test (the AUR check())
 ```
 
-The suite is hermetic: it builds a mock `$HOME` and stubs `sudo`, the package
-managers, and the user-level prune tools (full list in
-[docs/hermetic-test-guards.md](docs/hermetic-test-guards.md)), so it needs no
-root, network, or Arch tooling.
+`make lint` requires ShellCheck (`shellcheck`). For `make check`, install Bash 4.4 or later, GNU `coreutils` and `findutils`, `awk`, and GNU `sed`, plus these tools.
+
+- Git (`git`) for repository fixtures and Python 3.9 or later (`python3`, standard library) for test assertions.
+- GNU `grep` for runbook validation and GNU `diffutils` (`cmp`, `diff`) for file comparisons.
+- `pgrep` (`procps` or `procps-ng`) for process checks. The suite uses `flock`, `script`, and `setsid` (util-linux) to hold a lock, allocate a terminal, and start a helper in a new session.
+- `getconf` and `locale` (libc utilities) for filesystem name limits and locale discovery.
+
+The suite runs offline with a mock `$HOME` and stubs for `sudo`, package managers, and user-level prune tools. See [Hermetic test guards](docs/hermetic-test-guards.md).
+
+`make check-package` runs the separate packaging smoke test used by the AUR `check()` function.
+
+### Optional integration checks
+
+The suite tests completions with `zsh` and `fish` when each shell is available. It uses `fakeroot` for additional ownership checks when installed, and renders the man page when it finds `groff`, `mandoc`, or `man`. Locale-specific probes run when their locales are installed.
 
 ## Safety invariants (do not break)
 

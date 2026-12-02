@@ -223,6 +223,25 @@ else
   exit 1
 fi
 
+echo -e "\n${BOLD}Test Case: Documented Runtime and Gate Prerequisites${NC}"
+check_documented_tools() {
+  local doc=$1 heading=$2 section tool
+  shift 2
+  section=$(awk -v heading="$heading" '/^##+ / {sub(/^#+ /, ""); show = ($0 == heading)} show' "$SCRIPT_DIR/$doc")
+  for tool in "$@"; do
+    if ! grep -Fqiw -- "$tool" <<< "$section"; then
+      printf 'FAIL: %s (%s) is missing %s\n' "$doc" "$heading" "$tool" >&2
+      return 1
+    fi
+  done
+}
+check_documented_tools README.md Installation awk sed
+check_documented_tools docs/installation.md 'Supported platforms and requirements' awk sed
+check_documented_tools README.md Development git python3
+check_documented_tools CONTRIBUTING.md 'Development gates' shellcheck git python3 grep cmp diff pgrep flock script setsid getconf locale
+check_documented_tools CONTRIBUTING.md 'Optional integration checks' zsh fish fakeroot groff mandoc man
+echo -e "${GREEN}PASS: runtime and gate prerequisites are documented.${NC}"
+
 # 33. Test Case: the man page and CLI reference document every show_usage short and long option (drift guard)
 setup_mock_env
 help_out="$TEST_ENV_DIR/help_flags.txt"

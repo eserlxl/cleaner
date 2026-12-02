@@ -54,16 +54,20 @@ Run `cleaner --init-config --overlay` to create a thin `include|` user overlay o
 
 ## Supported platforms and requirements
 
-`cleaner` requires Linux with a **GNU userland** (`bash`, GNU `coreutils` for `du -sb`, `stat -c`, `realpath`, `mv -T`, and GNU `findutils` for `find -print0`/`-quit`). On a non-GNU userland it refuses every real cleanup (`--clean`, `--force`, `--interactive`, or `LINUX_CLEANER_FORCE=1`, quarantine included) with an error while still allowing a best-effort `--dry-run` preview. Run `cleaner --doctor` to check the requirements below on your system: it reports the config file it would use, GNU userland support, the optional helper tools, and the systemd user timer states without needing a config or changing anything.
+`cleaner` requires Linux with Bash 4.4 or later, GNU `coreutils`, GNU `findutils`, `awk`, and `sed`. On a non-GNU userland it refuses every real cleanup (`--clean`, `--force`, `--interactive`, or `LINUX_CLEANER_FORCE=1`, quarantine included) with an error while still allowing a best-effort `--dry-run` preview. Run `cleaner --doctor` to see which config file it would use, which GNU userland features and optional helpers it finds, and the systemd user timer states. This works without a config file and makes no changes.
 
 | Requirement | Source | Notes |
 |-------------|--------|-------|
 | `bash` | `aur/aurgen.install.yaml` depends | Script interpreter, 4.4 or later (waits on process substitutions) |
-| `findutils` | runtime | Age filter and bounded wildcard discovery |
-| `coreutils` | runtime | `du`, `stat`, `realpath`, `rm`, etc. |
+| `findutils` | runtime | Uses `find -print0` and `-quit` for age filters and bounded wildcard discovery |
+| `coreutils` | runtime | Uses GNU tools including `du -sb`, `stat -c`, `realpath`, and `mv -T` |
+| `awk` (e.g. `gawk` or `mawk`) | runtime | Reads mount information and available disk space |
+| `sed` | runtime | Strips terminal color codes from saved reports |
 | `pgrep` (`procps`/`procps-ng`) | conditional runtime | Required for targets with `CHECK_PROCESSES`; missing or failed queries skip those targets before sizing, sudo or cleanup. Targets without process checks still work. |
 | `pacman-contrib` | `aur/aurgen.install.yaml` optdepends | Required for `action:paccache_keep*` (`paccache` binary) |
 | `notify-send` (`libnotify`) | `aur/aurgen.install.yaml` optdepends | Required for `--notify` / `LINUX_CLEANER_NOTIFY`; without it the cleanup runs and prints one warning |
-| `sudo` | runtime | Required for root-owned paths and predefined `action:*` system package-cache commands; see the [privilege matrix](safety.md#privilege-matrix) for every operation |
+| `sudo` | conditional runtime | Used by non-root users for paths that require elevated privileges and predefined system package-cache actions. See the [privilege matrix](safety.md#privilege-matrix) |
 | `git` | `aur/aurgen.install.yaml` optdepends | Enables the git-tracked target guard; without it that guard is skipped and targets inside a Git work tree are cleaned like any other |
 | `flock` (`util-linux`) | optional runtime | Takes the run lock for mutating runs; without it they proceed unlocked, and a positive `--lock-wait` exits `1` |
+
+The full test suite exercises Git, process detection, and locking with the real `git`, `pgrep`, and `flock` commands. For the complete contributor tool list, see [Development gates](../CONTRIBUTING.md#development-gates).

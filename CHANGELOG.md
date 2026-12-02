@@ -18,6 +18,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 ### Fixed
 
 - `--check-config --json` and `--doctor` now report `explicit` for paths supplied by `--config` or `LINUX_CLEANER_CONFIG`, even when the path matches a default config location.
+- The prerequisite lists now identify `awk` and `sed` as runtime tools and document the additional tools for `make lint` and `make check`, including Git and Python 3 for the full suite.
 - An installed `cleaner --init-env` now uses the timer template under the configured `DATADIR` and `PKGNAME`, including after a staged package is deployed.
 - `--report --check-health` now rejects malformed `--min-reclaim`, `--max-reclaim`, and `--min-free` skip results, including missing or overflowing sizes and trailing text. `--doctor` flags these results as unrecognized.
 - Quarantine now stores targets under their row index alone when adding the display name would exceed the filesystem's filename limit. Long names can be quarantined, listed and restored.
