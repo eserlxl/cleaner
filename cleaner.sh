@@ -11206,17 +11206,17 @@ for i in "${!parsed_names[@]}"; do
     trash_reclaimed_bytes=0
     case "$custom_clean_cmd" in
       action:paccache_keep1)
-        if run_action sudo paccache -rk1; then
+        if run_action sudo paccache -rk1 --cachedir "$path"; then
           action_success=true
         fi
         ;;
       action:paccache_keep2)
-        if run_action sudo paccache -rk2; then
+        if run_action sudo paccache -rk2 --cachedir "$path"; then
           action_success=true
         fi
         ;;
       action:paccache_keep3)
-        if run_action sudo paccache -rk3; then
+        if run_action sudo paccache -rk3 --cachedir "$path"; then
           action_success=true
         fi
         ;;

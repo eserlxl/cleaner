@@ -721,6 +721,42 @@ else
   exit 1
 fi
 
+# paccache has its own default cache when invoked without --cachedir.
+setup_mock_env
+paccache_dir="$OUTSIDE_DIR/named cache"
+paccache_default="$TEST_ENV_DIR/default cache"
+mkdir -p "$paccache_dir" "$paccache_default"
+printf 'default package\n' > "$paccache_default/old.pkg.tar.zst"
+ln -s "$OUTSIDE_DIR" "$MOCK_HOME/cache-root"
+cat > "$TEST_ENV_DIR/bin/paccache" <<'MOCK_PACCACHE'
+#!/usr/bin/env bash
+cache="$TEST_ENV_DIR/default cache"
+if (( $# != 1 )); then
+  [[ $# == 3 && $2 == --cachedir && $3 == "$TEST_ENV_DIR/outside_dir/named cache" ]] || exit 1
+  cache="$3"
+fi
+rm -- "$cache/old.pkg.tar.zst"
+MOCK_PACCACHE
+for keep in 1 2 3; do
+  truncate -s "$((keep * 4096))" "$paccache_dir/old.pkg.tar.zst"
+  for cache in "$paccache_dir" "$paccache_default"; do
+    printf 'keep\n' > "$cache/version-$keep.pkg.tar.zst"
+  done
+  cat > "$TEST_ENV_DIR/paccache.conf" <<EOF
+medium|Pacman Cache|$MOCK_HOME/cache-root/named cache|Package cache|0||action:paccache_keep$keep
+EOF
+  before=$(du -sb -- "$paccache_dir" | cut -f1)
+  run_test_case "Paccache Keep $keep Prunes Only the Configured Cache" 0 "paccache.log" \
+    --config "$TEST_ENV_DIR/paccache.conf" --clean --force --risk medium
+  after=$(du -sb -- "$paccache_dir" | cut -f1)
+  if [[ -e "$paccache_dir/old.pkg.tar.zst" || ! -f "$paccache_dir/version-$keep.pkg.tar.zst" || ! -f "$paccache_default/old.pkg.tar.zst" ]] \
+     || ! grep -qxF "Accounted bytes: quarantined=0 permanent=$((before - after))" "$XDG_STATE_HOME/linux-cleaner/last-report.txt"; then
+    echo -e "${RED}FAIL: paccache keep $keep pruned the wrong cache or credited the wrong size change.${NC}"
+    cat "$TEST_ENV_DIR/paccache.log"
+    exit 1
+  fi
+done
+
 # 38. Test Case: a package-cache action safely degrades when its manager is absent
 setup_mock_env
 rm -f "$TEST_ENV_DIR/bin/dnf"   # simulate a host without dnf
@@ -828,7 +864,7 @@ EOF
 if MOCK_PACCACHE_PRUNE="$OUTSIDE_DIR/outside.txt" run_test_case "Trash Action Warning" 0 "trash_action.log" --config "$TEST_ENV_DIR/trash_action_config.conf" --trash --force --risk medium; then
   trash_action_session_count=$(find "$trash_action_qbase" -mindepth 1 -maxdepth 1 -type d | wc -l)
   if grep -q "bypass quarantine and run directly (irreversible deletion)" "$TEST_ENV_DIR/trash_action.log" \
-     && grep -q "Mock paccache called with: -rk1" "$TEST_ENV_DIR/trash_action.log" \
+     && grep -qxF "Mock paccache called with: -rk1 --cachedir $OUTSIDE_DIR" "$TEST_ENV_DIR/trash_action.log" \
      && grep -q "Total space quarantined: 0 B; permanently reclaimed by actions:" "$TEST_ENV_DIR/trash_action.log" \
      && ! grep -q "permanently reclaimed by actions: 0 B" "$TEST_ENV_DIR/trash_action.log" \
      && [[ "$trash_action_session_count" -eq 1 ]] \

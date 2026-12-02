@@ -23,6 +23,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ### Fixed
 
+- The three `paccache` keep actions now prune the configured cache directory. Previously, they could delete packages from pacman's default cache while reporting bytes from the configured directory.
 - Cleanup now refuses the physical paths of protected system directories, including `/usr/bin` and `/usr/lib` when `/bin` and `/lib` point there.
 - `--doctor` now checks the daily service's config for unbounded quarantine independently of a manual `--config`. Timer diagnostics also recognize systemd's `enabled-runtime` state for both cleanup and retention.
 - `--doctor` now warns when the saved report or its state directory is a symlink, the report path holds a non-regular file, or a non-directory or inaccessible parent blocks report lookup. These warnings make `--doctor --strict` exit `1`.

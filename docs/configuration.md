@@ -31,7 +31,7 @@ RISK_LEVEL|NAME|PATH_EXPRESSION|DESCRIPTION|MIN_AGE_DAYS|CHECK_PROCESSES|CUSTOM_
 - **`MIN_AGE_DAYS`**: Numeric minimum age in days (`find -mtime +N`), or `0`/empty to clean the target regardless of age. When paired with `filter:cxx_build`, `MIN_AGE_DAYS > 0` is an idle threshold for the directory as a whole. `action:trash_expire` requires `MIN_AGE_DAYS > 0` (applied to each `.trashinfo` `DeletionDate`, not file mtime); every other `action:*` row must use `0` because the action runs its own command over the whole cache and cannot honor a file age, so validation rejects a positive value.
 - **`CHECK_PROCESSES`**: (Optional) Comma-separated process names (`pgrep -x`) or `cmdline:<pattern>` tokens matching the full command line. The kernel stores only the first 15 bytes of a process name, so a plain name (letters, digits, `.`, `_`, and `-`) longer than 15 bytes is compared on its longest whole-character prefix within 15 bytes (with `.*` appended when a multibyte character straddles byte 15); any other token is passed to `pgrep -x` unchanged. Because `pgrep` rewrites bytes it cannot decode in the current locale to `?`, any token (plain or `cmdline:`) containing non-ASCII bytes fails closed (`process check failed`, skipping the target) outside a UTF-8 `LC_CTYPE` locale or when it is not valid printable text in the current locale; pure ASCII tokens are unaffected. Whitespace after `cmdline:` is ignored, so `cmdline: /path` and `cmdline:/path` match the same pattern. Use `cmdline:<install-path>` (e.g. `cmdline:/usr/share/cursor`) for Electron or Node apps that do not run under their own binary name. For `cmdline:` tokens the cleaner excludes its own process ancestry, descendants, and exited PIDs so its own invocation never self-blocks.
 - **`CUSTOM_ACTION`**: (Optional) Holds at most **one** token — a predefined action, a build filter, or a per-row exclusion list (they cannot be combined):
-  - `action:paccache_keep1` (`sudo paccache -rk1`), `action:paccache_keep2` (`sudo paccache -rk2`), `action:paccache_keep3` (`sudo paccache -rk3`)
+  - `action:paccache_keep1`, `action:paccache_keep2`, and `action:paccache_keep3` keep the newest one, two, or three versions of each package in the row's resolved cache directory (`sudo paccache -rkN --cachedir PATH`).
   - `action:pacman_clean` (`sudo pacman -Sc --noconfirm`)
   - `action:apt_clean` (`sudo apt-get clean`)
   - `action:dnf_clean` (`sudo dnf clean all`)
@@ -58,9 +58,9 @@ Dry runs and cleanup compare the physical paths of eligible rows before applying
 
 | `action:*` | `cleaner.sh` command | `cleaner.conf` target | `cleaner.1` |
 |------------|---------------------|------------------------|-------------|
-| `action:paccache_keep1` | `sudo paccache -rk1` | `Pacman Cache (Keep 1)` | CONFIGURATION |
-| `action:paccache_keep2` | `sudo paccache -rk2` | (supported) | CONFIGURATION |
-| `action:paccache_keep3` | `sudo paccache -rk3` | header comment example | CONFIGURATION |
+| `action:paccache_keep1` | `sudo paccache -rk1 --cachedir PATH` | `Pacman Cache (Keep 1)` | CONFIGURATION |
+| `action:paccache_keep2` | `sudo paccache -rk2 --cachedir PATH` | (supported) | CONFIGURATION |
+| `action:paccache_keep3` | `sudo paccache -rk3 --cachedir PATH` | header comment example | CONFIGURATION |
 | `action:pacman_clean` | `sudo pacman -Sc --noconfirm` | `Pacman Cache (Purge All)` (commented) | CONFIGURATION |
 | `action:apt_clean` | `sudo apt-get clean` | `APT Cache Clean` (commented) | CONFIGURATION |
 | `action:dnf_clean` | `sudo dnf clean all` | `DNF Cache Clean` (commented) | CONFIGURATION |

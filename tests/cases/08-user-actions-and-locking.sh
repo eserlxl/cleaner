@@ -1053,7 +1053,7 @@ medium|Pacman Cache (Keep 1)|$OUTSIDE_DIR/paccache_pkg|pacman cache|0||action:pa
 EOF
 if ! run_test_case "System Action Still Uses Sudo Alongside User Action" 0 "mixed_actions.log" \
        --config "$TEST_ENV_DIR/mixed_actions.conf" --clean --force --risk medium \
-   || ! grep -qx "paccache -rk1" "$MOCK_SUDO_LOG" \
+   || ! grep -qxF "paccache -rk1 --cachedir $OUTSIDE_DIR/paccache_pkg" "$MOCK_SUDO_LOG" \
    || grep -q "uv" "$MOCK_SUDO_LOG" \
    || ! grep -qx "uv cache prune --cache-dir $(realpath "$MOCK_HOME/.cache/uv")" "$MOCK_USER_ACTION_LOG" \
    || ! grep -q '^Result: cleaned=2 skipped=0 failed=0 ' "$TEST_ENV_DIR/mixed_actions.log"; then
