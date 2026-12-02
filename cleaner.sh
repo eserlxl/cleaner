@@ -2464,9 +2464,8 @@ select_target_name() {
   name_filter_kept=true
 }
 
-# Record selection-filter matches for expandable rows (wildcard or filter:cxx_build)
-# that expand_config_globs did not emit (true zero-match rows), so selecting a valid
-# zero-match row exits 0 while matched rows are judged strictly by their actual matches.
+# Record selection-filter matches for expandable rows that emitted no targets.
+# Rows with matches are judged strictly by those matches.
 record_configured_target_names() {
   local rec_idx row_key line pipes fields risk name raw_path custom_clean_cmd expanded stripped excl_lit
   local prefix depth max_depth has_globstar leaf norm_raw_path find_pattern tail_part token_pattern
@@ -2743,6 +2742,18 @@ target_ids_to() {
   _tid_out=("${__ids[@]}")
 }
 
+emit_incomplete_discovery_json() {
+  (( ${#incomplete_discovery[@]} )) || return 0
+  local i escaped_issue
+  printf ',"incomplete_discovery":['
+  for i in "${!incomplete_discovery[@]}"; do
+    [[ "$i" == 0 ]] || printf ','
+    json_escape "${incomplete_discovery[$i]}" escaped_issue
+    printf '"%s"' "$escaped_issue"
+  done
+  printf ']'
+}
+
 emit_dry_run_json() {
   local i first=true size_human
   local -a dr_ids=()
@@ -2781,8 +2792,9 @@ emit_dry_run_json() {
       "$(json_escape "${json_reasons[$i]:-}")" \
       "${json_trash_policies[$i]:-inherit}"
   done
-  printf ']}'
-  printf '\n'
+  printf ']'
+  emit_incomplete_discovery_json
+  printf '}\n'
 }
 
 emit_list_targets_json() {
@@ -2811,8 +2823,7 @@ emit_list_targets_json() {
     done
   else
     _CFG_EMITTED_ROWS=()
-    while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && IFS= read -r -d '' config_line \
-      && IFS= read -r -d '' config_match; do
+    while read_expanded_config_row; do
       _CFG_EMITTED_ROWS["${config_src_file}:${config_lineno}"]=1
       # validate_config_file already rejected malformed records before this runs.
       IFS='|' read -r risk name raw_path desc min_age check_procs custom_clean_cmd trash_policy <<< "$config_line"
@@ -2862,8 +2873,9 @@ emit_list_targets_json() {
     printf '{"name":"%s","id":"%s","risk":"%s","path":"%s","description":"%s","min_age_days":"%s","check_processes":"%s","custom_action":"%s","trash_policy":"%s"}' \
       "$name" "${lt_ids[$i]}" "$risk" "$raw_path" "$desc" "$min_age" "$check_procs" "$custom_clean_cmd" "${lt_policies[$i]}"
   done
-  printf ']}'
-  printf '\n'
+  printf ']'
+  emit_incomplete_discovery_json
+  printf '}\n'
 }
 
 # How many directory levels below the literal prefix a "**" pattern component may
@@ -3089,6 +3101,7 @@ CFG_REC_FILES=()
 CFG_REC_LINENOS=()
 CFG_REC_LINES=()
 declare -A _CFG_EMITTED_ROWS=()
+incomplete_discovery=()
 _CFG_INCLUDE_STACK=()
 _CFG_WALKED_FILES=()
 _CFG_WALKED_CANON=()
@@ -3293,6 +3306,65 @@ load_config_lines() {
   _CFG_REC_LOADED_CONFIG="$CONFIG_FILE"
 }
 
+# sort -z terminates even a partial final input record. Append a slash before
+# sorting so a fragment from find cannot become a candidate. A child path
+# printed by find never ends in '/'.
+_sorted_glob_paths() {
+  local rc=0
+  {
+    find "$@" -print0 || rc=$?
+    printf '/\0'
+    return "$rc"
+  } | sort -z
+}
+
+_expand_glob_walk() {
+  local cache="$1" match detail lookup_error
+  shift
+  # A failed prefix lookup can also mean EACCES (including through a symlink).
+  # Only a genuinely missing path or non-directory ancestor is an empty scan.
+  if [[ ! -e "$1" && ! -L "$1" ]] && ! lookup_error=$(LC_ALL=C stat -- "$1" 2>&1 >/dev/null); then
+    case "$lookup_error" in
+      *': No such file or directory'|*': Not a directory') scan_error=""; return 0 ;;
+    esac
+  fi
+  scan_error="scan did not finish"
+  while IFS= LC_ALL=C read -r -d '' match; do
+    case "$match" in
+      status=*) scan_error=${match#status=}; break ;;
+      */) continue ;;
+    esac
+    if [[ "$cache" == true ]]; then
+      globstar_dirs+=("$match")
+    else
+      _expand_glob_accept_match "$match" false
+    fi
+  done < <(
+    # fd 3 carries only paths. Pipefail covers both find and sort, while their
+    # first diagnostic identifies an unreadable subtree without flooding stderr.
+    exec 3>&1
+    if detail=$(_sorted_glob_paths "$@" 2>&1 >&3 | sed -n '1p'); then
+      detail=""
+    else
+      detail=${detail:-"find or sort exited with status $?"}
+    fi
+    # Discard any fragment from sort as well. The status record is distinct
+    # from every candidate because the scan prefix is absolute.
+    printf '/\0status=%s\0' "$detail"
+  )
+}
+
+# An empty source field carries a discovery warning, never a cleanup target.
+read_expanded_config_row() {
+  while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno \
+     && IFS= read -r -d '' config_line && IFS= read -r -d '' config_match; do
+    [[ -z "$config_src_file" ]] || return 0
+    incomplete_discovery+=("$config_line")
+    printf 'Warning: wildcard discovery incomplete: %s\n' "$config_line" >&2
+  done
+  return 1
+}
+
 # Stream the configuration file with wildcard PATH_EXPRESSION lines expanded into
 # one record per matching directory. Expansion runs through find, never a shell glob
 # and never eval. Each match goes through the same safety checks as a literal
@@ -3300,10 +3372,12 @@ load_config_lines() {
 # and literal matched path (empty for unexpanded rows).
 expand_config_globs() {
   local line src_file="" lineno=0 risk name raw_path f1 f2 f3 frest pipes fields expanded_glob_path norm_raw_path
-  local prefix depth max_depth leaf match target_filter has_globstar find_pattern tail_part token_pattern
+  local prefix depth max_depth leaf target_filter has_globstar find_pattern tail_part token_pattern
   local p_min p_max cache_start cache_len cache_end cache_idx rec_idx
+  local scan_error issue
   local -a prune_args globstar_dirs=()
   local -A accepted_matches globstar_prefix_counts=() globstar_prefix_min=() globstar_prefix_max=() globstar_cache_start=() globstar_cache_len=()
+  local -A globstar_scan_errors=() warned_rows=()
 
   if [[ "${_CFG_REC_LOADED:-false}" != true || "${_CFG_REC_LOADED_CONFIG:-}" != "$CONFIG_FILE" ]]; then
     load_config_lines || return 1
@@ -3407,12 +3481,10 @@ expand_config_globs() {
         p_min="${globstar_prefix_min[$prefix]}"
         p_max="${globstar_prefix_max[$prefix]}"
         cache_start="${#globstar_dirs[@]}"
-        while IFS= read -r -d '' match; do
-          [[ -z "$match" ]] && continue
-          globstar_dirs+=("$match")
-        done < <(find "$prefix" -mindepth "$p_min" -maxdepth "$p_max" -type d -print0 2>/dev/null | sort -z)
+        _expand_glob_walk true "$prefix" -mindepth "$p_min" -maxdepth "$p_max" -type d
         globstar_cache_start["$prefix"]="$cache_start"
         globstar_cache_len["$prefix"]=$(( ${#globstar_dirs[@]} - cache_start ))
+        globstar_scan_errors["$prefix"]="$scan_error"
       fi
       cache_start="${globstar_cache_start[$prefix]}"
       cache_len="${globstar_cache_len[$prefix]}"
@@ -3420,11 +3492,16 @@ expand_config_globs() {
       for (( cache_idx = cache_start; cache_idx < cache_end; cache_idx++ )); do
         _expand_glob_accept_match "${globstar_dirs[$cache_idx]}" true
       done
+      scan_error="${globstar_scan_errors[$prefix]}"
     else
-      while IFS= read -r -d '' match; do
-        _expand_glob_accept_match "$match" false
-      done < <(find "$prefix" -mindepth "$depth" -maxdepth "$max_depth" \
-                    -type d -name "$leaf" -path "$find_pattern" "${prune_args[@]}" -print0 2>/dev/null | sort -z)
+      _expand_glob_walk false "$prefix" -mindepth "$depth" -maxdepth "$max_depth" \
+        -type d -name "$leaf" -path "$find_pattern" "${prune_args[@]}"
+    fi
+    if [[ -n "$scan_error" && -z "${warned_rows[$src_file:$lineno]+set}" ]]; then
+      warned_rows["$src_file:$lineno"]=1
+      issue="$src_file:$lineno ($name) under $prefix: $scan_error"
+      [[ "$issue" != *[![:print:]]* ]] || printf -v issue '%q' "$issue"
+      printf '\0\0%s\0\0' "$issue"
     fi
   done
 }
@@ -3875,8 +3952,7 @@ list_config_targets() {
     done
   else
     _CFG_EMITTED_ROWS=()
-    while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && IFS= read -r -d '' config_line \
-      && IFS= read -r -d '' config_match; do
+    while read_expanded_config_row; do
       _CFG_EMITTED_ROWS["${config_src_file}:${config_lineno}"]=1
       # validate_config_file already rejected malformed records before this runs.
       # The trailing _ keeps an optional TRASH_POLICY (field 8) out of CUSTOM_ACTION.
@@ -7558,6 +7634,9 @@ print_plan_report() {
     fi
   done
   printf '%s\n' "Targets: found=${found} clean/missing=${clean_missing} skipped=${skipped} blocked=${blocked} protected=${protected_n} unsafe/symlink=${unsafe_symlink} root=${root_n}"
+  for reason in "${incomplete_discovery[@]}"; do
+    printf 'Wildcard discovery incomplete: %s\n' "$reason"
+  done
   printf '%s\n' "Reclaimable by risk: safe=$(format_bytes "$safe_b") medium=$(format_bytes "$med_b") danger=$(format_bytes "$dang_b")"
   if [[ $((hidden_medium + hidden_danger)) -gt 0 ]]; then
     # danger also covers medium, so one valid --risk value previews every hidden target.
@@ -7724,6 +7803,9 @@ _parse_report_result_line() {
     "Result: nothing to clean")
       _res="nothing_to_clean"
       ;;
+    "Result: wildcard discovery incomplete")
+      _res="discovery_incomplete"
+      ;;
     "Result: skipped below --min-reclaim"*)
       _res="skipped_below_min_reclaim"
       ;;
@@ -7759,7 +7841,7 @@ _parse_report_result_line() {
 _report_result_is_ok() {
   local _res="$1" _fa="$2"
   case "$_res" in
-    nothing_to_clean|skipped_below_min_reclaim|skipped_above_max_reclaim|skipped_at_or_above_min_free)
+    nothing_to_clean|discovery_incomplete|skipped_below_min_reclaim|skipped_above_max_reclaim|skipped_at_or_above_min_free)
       return 0
       ;;
     completed)
@@ -7807,7 +7889,7 @@ _show_open_report() {
     local line saved="" result="" cleaned="null" skipped="null" failed="null" elapsed_seconds="null"
     local failed_raw="" rest item first=true quarantine_session="" interrupted="" budget_stopped=null fail_fast_stopped=null retention_failed=null
     local quarantined_bytes=null permanent_bytes=null
-    local -a failed_targets=() exact_failed_targets=()
+    local -a failed_targets=() exact_failed_targets=() incomplete_discovery=()
     while IFS= read -r line || [[ -n "$line" ]]; do
       case "$line" in
         "Saved: "*)
@@ -7815,6 +7897,9 @@ _show_open_report() {
           ;;
         "Result: "*)
           _parse_report_result_line "$line" result cleaned skipped failed elapsed_seconds
+          ;;
+        "Wildcard discovery incomplete: "*)
+          incomplete_discovery+=("${line#Wildcard discovery incomplete: }")
           ;;
         "Failed targets: "*)
           failed_raw="${line#Failed targets: }"
@@ -7901,8 +7986,10 @@ _show_open_report() {
       else
         printf 'null'
       fi
-      printf ',"budget_stopped":%s,"fail_fast_stopped":%s,"retention_failed":%s,"quarantined_bytes":%s,"permanent_bytes":%s}\n' \
+      printf ',"budget_stopped":%s,"fail_fast_stopped":%s,"retention_failed":%s,"quarantined_bytes":%s,"permanent_bytes":%s' \
         "$budget_stopped" "$fail_fast_stopped" "$retention_failed" "$quarantined_bytes" "$permanent_bytes"
+      emit_incomplete_discovery_json
+      printf '}\n'
     else
       # Replay the checked report from the start, including its original line endings.
       cat -- /dev/stdin || return 1
@@ -10086,8 +10173,7 @@ status_echo "${BOLD}Analyzing targets...${NC}"
 _CFG_EMITTED_ROWS=()
 config_src_file="$CONFIG_FILE"
 config_lineno=0
-while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && IFS= read -r -d '' config_line \
-      && IFS= read -r -d '' config_match; do
+while read_expanded_config_row; do
   _CFG_EMITTED_ROWS["${config_src_file}:${config_lineno}"]=1
   # validate_config_file already rejected malformed records (field count, empty
   # NAME/PATH, CHECK_PROCESSES, CUSTOM_ACTION, risk, MIN_AGE_DAYS) before this runs.
@@ -10680,6 +10766,9 @@ elif [[ "$MIN_FREE_BYTES" -gt 0 && "$home_free_bytes" -ge "$MIN_FREE_BYTES" ]]; 
   preview_would_skip='"skipped_at_or_above_min_free"'
 elif [[ "$total_reclaimable_bytes" -eq 0 && "$has_cleanable_target" != true ]]; then
   preview_would_skip='"nothing_to_clean"'
+  if (( ${#incomplete_discovery[@]} )); then
+    preview_would_skip='"discovery_incomplete"'
+  fi
 fi
 if [[ "$DRY_RUN" == true ]]; then
   write_preview_metrics
@@ -10843,9 +10932,14 @@ fi
 
 # Check if there is anything to clean
 if [[ "$total_reclaimable_bytes" -eq 0 && "$has_cleanable_target" != true ]]; then
-  echo -e "${GREEN}No files need cleaning. Everything is already clean!${NC}"
   # Overwrite the previous report so --report never shows a stale run as the last one.
-  RESULT_REPORT_TEXT="Result: nothing to clean"
+  if (( ${#incomplete_discovery[@]} )); then
+    echo "No cleanable targets were found. Wildcard discovery was incomplete."
+    RESULT_REPORT_TEXT="Result: wildcard discovery incomplete"
+  else
+    echo -e "${GREEN}No files need cleaning. Everything is already clean!${NC}"
+    RESULT_REPORT_TEXT="Result: nothing to clean"
+  fi
   RESULT_REPORT_TEXT+=$'\nAccounted bytes: quarantined=0 permanent=0'
   save_last_cleanup_report
   run_retention_trapped

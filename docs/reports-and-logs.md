@@ -43,7 +43,7 @@ Run `cleaner --report --check-health 86400` to require a successful cleanup repo
 modified within the last day. Add `--json` for the usual JSON summary. Both forms
 keep their normal stdout unchanged and exit `0` only when the report's file mtime
 is at most the requested number of seconds old and its recorded result succeeded.
-Skipped targets, nothing-to-clean, minimum-reclaim, maximum-reclaim and minimum-free skips succeed.
+Skipped targets, nothing-to-clean, minimum-reclaim, maximum-reclaim and minimum-free skips succeed. An empty plan with a wildcard discovery warning also counts as a skip (`discovery_incomplete`).
 The probe does not require a config file or an enabled timer.
 
 A missing, unreadable, symlinked, stale, future-dated, failed (`failed>0`), interrupted,

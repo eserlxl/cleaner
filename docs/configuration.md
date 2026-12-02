@@ -84,6 +84,7 @@ A `PATH_EXPRESSION` containing `*` or `?` expands into **one independent target 
 - **Fixed depth by default**: Matches must sit at the exact depth after the literal prefix (e.g. `$HOME/src/*/build*` matches `~/src/app/build` but not `~/src/a/b/build`).
 - **`**` spans nesting levels**: A `**` component matches one or more directory levels, searched at least **10 levels** (`GLOB_RECURSION_MAX_DEPTH=10`) below the literal prefix, or as deep as the pattern itself when it has more components.
 - **Directories only**: Wildcard expansion matches directories (`-type d`), never individual files.
+- A missing literal prefix or a pattern with no matches contributes zero targets. If traversal or sorting fails, cleaner warns once per affected config row, names its scan prefix, and continues with every complete match it received. Each match passes the usual safety checks. The plan and saved report identify the affected rows.
 - **Safe path identity**: After placeholder expansion, cleaner warns and skips a wildcard row if its path is relative or its literal directory prefix resolves to `/` (such as `/*/build` or `/./*/build`). The row contributes no targets, even if a path with its literal spelling exists. Matches containing control characters (including newlines), backslashes (`\`), `|`, or leading/trailing whitespace are skipped with a warning. A discovered name that introduces an expandable placeholder token is also skipped. A pattern with no matches is not an error.
 
 > [!WARNING]

@@ -838,6 +838,94 @@ else
   exit 1
 fi
 
+echo -e "\n${BOLD}Test Case: Partial Wildcard Discovery${NC}"
+python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'PARTIAL_DISCOVERY_PY'
+import json, os, pathlib, shutil, subprocess, sys
+
+cleaner, test_dir = sys.argv[1:]
+root = pathlib.Path(test_dir) / "partial-discovery"
+home = root / "home"
+prefix = home / "projects"
+build, protected = (prefix / name / "build" for name in ("open", "keep"))
+cache = prefix / "open" / "cache"
+locked = prefix / "locked"
+for directory in (build, protected, cache, locked / "nested", home / "empty"):
+    directory.mkdir(parents=True)
+    (directory / "payload").write_text("fixture\n")
+config = root / "cleaner.conf"
+config.write_text(
+    f"protect|{protected}\n"
+    "safe|Builds|$HOME/projects/*/build|Builds|0||\n"
+    "safe|Logs|$HOME/projects/**/logs|Logs|0||\n"
+    "safe|Caches|$HOME/projects/**/cache|Caches|0||\n"
+    "safe|Absent|$HOME/absent/nested/*|Missing prefix|0||\n"
+    "safe|Unmatched|$HOME/empty/missing*|No matches|0||\n"
+    "safe|Nested|$HOME/projects/locked/nested/*|Hidden prefix|0||\n"
+)
+env = dict(PATH=os.environ["PATH"], HOME=str(home), LC_ALL="C", NO_COLOR="1")
+
+def run(*args, warnings=()):
+    p = subprocess.run([cleaner, "--config", config, *args], env=env, capture_output=True, text=True)
+    assert p.returncode == 0, (args, p)
+    lines = [line for line in p.stderr.splitlines() if line.startswith("Warning:")]
+    assert len(lines) == len(warnings), (args, p.stderr)
+    for line, (number, path) in zip(lines, warnings):
+        assert "wildcard discovery incomplete" in line and f"{config}:{number} " in line and str(path) in line, line
+    return json.loads(p.stdout) if "--json" in args else p.stdout
+
+for name in ("Absent", "Unmatched"):
+    preview = run("--dry-run", "--json", "--only-target-exact", name)
+    assert preview["would_skip"] == "nothing_to_clean" and not preview.get("incomplete_discovery"), preview
+
+locked.chmod(0)
+try:
+    if not os.access(locked, os.X_OK):
+        # Builds uses a fixed-depth walk. Logs and Caches share a recursive one.
+        warnings = [(2, locked), (3, locked), (4, locked), (7, locked)]
+        inventory = run("--list-targets", "--json", warnings=warnings)
+        assert {t["path"] for t in inventory["targets"]} == {str(build), str(protected), str(cache)}, inventory
+        issues = inventory["incomplete_discovery"]
+        assert len(issues) == len(warnings), issues
+        assert all(f"{config}:{n} " in issue and str(path) in issue for issue, (n, path) in zip(issues, warnings)), issues
+        plan = run("--dry-run", warnings=warnings)
+        assert all(f"Wildcard discovery incomplete: {issue}" in plan for issue in issues), plan
+        preview = run("--dry-run", "--json", warnings=warnings)
+        assert preview["incomplete_discovery"] == issues and preview["would_skip"] is None, preview
+        statuses = {t["path"]: t["status"] for t in preview["targets"]}
+        assert statuses == {str(build): "found", str(protected): "protected", str(cache): "found"}, preview
+        result = run("--force", "--json", warnings=warnings)
+        assert result["cleaned"] == 2 and result["failed"] == 0 and result["incomplete_discovery"] == issues, result
+        assert not build.exists() and not cache.exists() and (protected / "payload").is_file()
+        saved = run("--report")
+        assert result == run("--report", "--json") and all(issue in saved for issue in issues), saved
+
+        select = ("--only-target-exact", "Nested")
+        preview = run("--dry-run", "--json", "--exit-code", *select, warnings=[warnings[-1]])
+        assert preview["would_skip"] == "discovery_incomplete" and preview["targets"] == [], preview
+        result = run("--force", "--json", *select, warnings=[warnings[-1]])
+        assert result["result"] == "discovery_incomplete" and result["incomplete_discovery"] == [issues[-1]], result
+finally:
+    locked.chmod(0o700)
+assert (locked / "nested" / "payload").is_file()
+
+# Either program can fail after writing part of a path. The fragment even
+# names a real file, which a directory wildcard must never promote to a target.
+fragment = prefix / "fragment" / "build"
+fragment.parent.mkdir()
+fragment.write_text("keep\n")
+env["PATH"] = f"{root}:{env['PATH']}"
+expected = {str(path) for path in (build, protected) if path.exists()}
+for program in ("find", "sort"):
+    env["REAL_TOOL"] = shutil.which(program)
+    stub = root / program
+    stub.write_text('#!/bin/sh\n"$REAL_TOOL" "$@" || exit 1\nprintf %s "$HOME/projects/fragment/build"\nexit 1\n')
+    stub.chmod(0o755)
+    inventory = run("--list-targets", "--json", "--only-target-exact", "Builds", warnings=[(2, prefix)])
+    assert {t["path"] for t in inventory["targets"]} == expected and len(inventory["incomplete_discovery"]) == 1, inventory
+    stub.unlink()
+print("PASS: partial wildcard discovery reports affected rows and preserves complete, guarded matches.")
+PARTIAL_DISCOVERY_PY
+
 # A wildcard in the first component would make find walk the whole filesystem.
 cat > "$TEST_ENV_DIR/glob_root.conf" <<'GLOBROOT'
 safe|Root Wildcard|/*/build|Wildcard at the filesystem root|0||

@@ -1172,11 +1172,12 @@ unset MOCK_USER_ACTION_LOG
 cat > "$TEST_ENV_DIR/flatpak_pos_age.conf" <<'EOF'
 safe|Flatpak Unused Runtimes|$XDG_DATA_HOME/flatpak|Flatpak unused|1|flatpak|action:flatpak_unused
 EOF
+# A shipped wildcard can warn on stderr. Read the JSON inventory from stdout.
 if ! run_test_case "Flatpak Refused By --only-path" 1 "flatpak_only_path.log" \
        --config "$SCRIPT_DIR/cleaner.conf" --only-target-exact "Flatpak Unused Runtimes" --only-path "$MOCK_HOME/.local/share" --dry-run \
    || ! grep -qF "Error: No eligible config target resolves at or below '--only-path $MOCK_HOME/.local/share'." "$TEST_ENV_DIR/flatpak_only_path.log" \
-   || ! run_test_case "Flatpak Excluded By --skip-actions" 0 "flatpak_skip_actions.log" \
-       --config "$SCRIPT_DIR/cleaner.conf" --skip-actions --list-targets --json \
+   || ! PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+       --config "$SCRIPT_DIR/cleaner.conf" --skip-actions --list-targets --json > "$TEST_ENV_DIR/flatpak_skip_actions.log" \
    || ! python3 - "$TEST_ENV_DIR/flatpak_skip_actions.log" <<'PY'; then
 import json, sys
 d = json.load(open(sys.argv[1]))

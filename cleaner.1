@@ -542,11 +542,14 @@ names the gate a cleanup run would stop at
 .BR skipped_below_min_reclaim ,
 .BR skipped_above_max_reclaim ,
 .BR skipped_at_or_above_min_free ,
-or
 .BR nothing_to_clean ,
+or
+.BR discovery_incomplete ,
 checked in that order), or is
 .B null
 when cleanup would proceed; runtime-sized prune actions count as cleanable.
+An empty plan after a failed wildcard scan yields
+.BR discovery_incomplete .
 The top-level
 .B hidden_by_risk
 object holds
@@ -603,7 +606,7 @@ emit a JSON summary of the saved last cleanup report
 .RB ( saved ,
 .BR result
 as
-.BR completed ", " nothing_to_clean ", " skipped_below_min_reclaim ", " skipped_above_max_reclaim ", " skipped_at_or_above_min_free ", or " incomplete ,
+.BR completed ", " nothing_to_clean ", " discovery_incomplete ", " skipped_below_min_reclaim ", " skipped_above_max_reclaim ", " skipped_at_or_above_min_free ", or " incomplete ,
 .BR cleaned / skipped / failed / elapsed_seconds ,
 .BR failed_targets ,
 .B failed_target_ids
@@ -759,7 +762,7 @@ Requires
 .BR \-\-report ;
 keep the normal text or JSON output, then exit 0 only for a saved successful result
 whose file modification time is at most SECONDS old. Skipped targets,
-nothing-to-clean, minimum-reclaim, maximum-reclaim and minimum-free skips count as success.
+nothing-to-clean, discovery_incomplete, minimum-reclaim, maximum-reclaim and minimum-free skips count as success.
 Missing, unreadable, symlinked, stale, future-dated, failed (failed>0), interrupted,
 incomplete (Result: incomplete, written provisionally before the cleanup pass and
 overwritten when the run finishes or is interrupted),
@@ -3157,8 +3160,18 @@ A path component written as
 .B **
 matches one or more intervening directories, so one line covers a directory
 class that occurs at several depths; that recursion is bounded at 10 levels
-below the literal prefix. A pattern matching nothing contributes no target and
-is not an error. After placeholder expansion, a relative wildcard
+below the literal prefix. A missing literal prefix or a pattern matching nothing
+contributes zero targets. If traversal or sorting fails, the cleaner warns once
+per affected config row and continues checking the matches it found. The plan
+and saved report name those rows and their scan prefixes. Inventory, preview,
+and report JSON include these descriptions in the optional
+.B incomplete_discovery
+array. If the cleaner finds no cleanable targets and no earlier skip gate applies,
+the preview and saved result report
+.BR discovery_incomplete .
+Discovery warnings preserve the usual exit status.
+.PP
+After placeholder expansion, a relative wildcard
 .B PATH_EXPRESSION
 or a wildcard whose literal directory prefix resolves to
 .B /
