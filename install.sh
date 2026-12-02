@@ -13,6 +13,7 @@ DATADIR="${DATADIR-$PREFIX/share}"
 SYSTEMDUSERUNITDIR="${SYSTEMDUSERUNITDIR-$PREFIX/lib/systemd/user}"
 BINNAME="${BINNAME-cleaner}"
 PKGNAME="${PKGNAME-linux-cleaner}"
+ENV_TEMPLATE="$DATADIR/$PKGNAME/linux-cleaner.env.example"
 UNITS="linux-cleaner-clean.service linux-cleaner-clean.timer linux-cleaner-retention.service linux-cleaner-retention.timer linux-cleaner-monitor.service linux-cleaner-monitor.timer"
 
 usage() {
@@ -25,9 +26,27 @@ do_install_man() {
   install -m 0644 "$SRC_DIR/cleaner.1" "$DESTDIR$MANDIR/man1/$BINNAME.1"
 }
 
+install_binary() (
+  tmp=$(mktemp -- "$DESTDIR$BINDIR/.cleaner.XXXXXXXX")
+  trap 'rm -f -- "$tmp"' EXIT
+  # GNU printf %q renders one literal Bash array element, including for multiline paths.
+  quoted_template=$(LC_ALL=C env printf '%q' "$ENV_TEMPLATE")
+  QUOTED_TEMPLATE="$quoted_template" awk '
+    $0 == "    # @installed_env_template@" { $0 = "    " ENVIRON["QUOTED_TEMPLATE"]; count++ }
+    { print }
+    END { if (count != 1) exit 1 }
+  ' "$SRC_DIR/cleaner.sh" > "$tmp"
+  chmod 0755 "$tmp"
+  mv -fT -- "$tmp" "$DESTDIR$BINDIR/$BINNAME"
+)
+
 do_install() {
   install -d "$DESTDIR$BINDIR"
-  install -m 0755 "$SRC_DIR/cleaner.sh" "$DESTDIR$BINDIR/$BINNAME"
+  # Keep install(1)'s refusal to replace the source script itself.
+  if [ "$BINNAME" = cleaner.sh ] && [ "$DESTDIR$BINDIR" -ef "$SRC_DIR" ]; then
+    echo "Error: the installed command would overwrite the source cleaner.sh." >&2
+    return 1
+  fi
   install -d "$DESTDIR$SYSCONFDIR/$PKGNAME"
   if [ -f "$DESTDIR$SYSCONFDIR/$PKGNAME/cleaner.conf" ]; then
     echo "Existing config found; installing cleaner.conf.example instead."
@@ -39,7 +58,7 @@ do_install() {
   install -d "$DESTDIR$DATADIR/licenses/$PKGNAME"
   install -m 0644 "$SRC_DIR/LICENSE" "$DESTDIR$DATADIR/licenses/$PKGNAME/LICENSE"
   install -d "$DESTDIR$DATADIR/$PKGNAME"
-  install -m 0644 "$SRC_DIR/examples/linux-cleaner.env.example" "$DESTDIR$DATADIR/$PKGNAME/linux-cleaner.env.example"
+  install -m 0644 "$SRC_DIR/examples/linux-cleaner.env.example" "$DESTDIR$ENV_TEMPLATE"
   install -d "$DESTDIR$SYSTEMDUSERUNITDIR"
   for unit in $UNITS; do
     install -m 0644 "$SRC_DIR/examples/systemd/$unit" "$DESTDIR$SYSTEMDUSERUNITDIR/$unit"
@@ -61,6 +80,7 @@ do_install() {
       sed -i "s|^ExecStart=/usr/bin/env cleaner |ExecStart=/usr/bin/env $BINNAME |" "$DESTDIR$SYSTEMDUSERUNITDIR/$unit"
     done
   fi
+  install_binary
   printf 'Installed %s to %s\n' "$BINNAME" "$DESTDIR$BINDIR"
 }
 
@@ -70,7 +90,7 @@ do_uninstall() {
   rm -f "$DESTDIR$SYSCONFDIR/$PKGNAME/cleaner.conf.example"
   rm -f "$DESTDIR$DATADIR/licenses/$PKGNAME/LICENSE"
   rmdir "$DESTDIR$DATADIR/licenses/$PKGNAME" 2>/dev/null || true
-  rm -f "$DESTDIR$DATADIR/$PKGNAME/linux-cleaner.env.example"
+  rm -f "$DESTDIR$ENV_TEMPLATE"
   rmdir "$DESTDIR$DATADIR/$PKGNAME" 2>/dev/null || true
   rm -f "$DESTDIR$DATADIR/bash-completion/completions/$BINNAME"
   rmdir "$DESTDIR$DATADIR/bash-completion/completions" 2>/dev/null || true

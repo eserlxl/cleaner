@@ -2170,11 +2170,14 @@ init_timer_env() {
 
   _check_user_file_dest "$dest_parent" "$dest_dir" "$dest" "Timer env file" "timer env" || return 1
 
-  for candidate in \
-    "$SCRIPT_DIR/examples/linux-cleaner.env.example" \
-    "$SCRIPT_DIR/../share/linux-cleaner/linux-cleaner.env.example" \
-    "/usr/local/share/linux-cleaner/linux-cleaner.env.example" \
-    "/usr/share/linux-cleaner/linux-cleaner.env.example"; do
+  local -a template_paths=(
+    # @installed_env_template@
+    "$SCRIPT_DIR/examples/linux-cleaner.env.example"
+    "$SCRIPT_DIR/../share/linux-cleaner/linux-cleaner.env.example"
+    "/usr/local/share/linux-cleaner/linux-cleaner.env.example"
+    "/usr/share/linux-cleaner/linux-cleaner.env.example"
+  )
+  for candidate in "${template_paths[@]}"; do
     if [[ -f "$candidate" && ! -L "$candidate" && -r "$candidate" ]]; then
       src="$candidate"
       break

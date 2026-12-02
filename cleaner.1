@@ -1019,7 +1019,9 @@ ignoring
 to match systemd's
 .BR EnvironmentFile=\-%h/.config/linux\-cleaner/env ,
 never overwriting an existing file or following symlinks) and exit without
-requiring a configuration file. Searches
+requiring a configuration file. An installed command first tries
+.I $DATADIR/$PKGNAME/linux\-cleaner.env.example
+using the values chosen at installation. Fallback locations are
 .IR examples/linux\-cleaner.env.example ,
 .IR ../share/linux\-cleaner/linux\-cleaner.env.example ,
 .IR /usr/local/share/linux\-cleaner/linux\-cleaner.env.example ,

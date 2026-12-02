@@ -1894,6 +1894,28 @@ if command -v make > /dev/null 2>&1; then
       exit 1
     fi
     echo -e "${GREEN}PASS: $template_installer honors custom template paths and preserves user files on uninstall.${NC}"
+
+    echo -e "\n${BOLD}Test Case: Installed Timer Template Lookup ($template_installer)${NC}"
+    runtime_prefix="$TEST_ENV_DIR/deployed-$template_installer"
+    runtime_datadir="$runtime_prefix/timer 'data' & \$files"
+    runtime_stage="$TEST_ENV_DIR/stage-$template_installer"
+    runtime_home="$TEST_ENV_DIR/home-$template_installer"
+    DESTDIR="$runtime_stage" PREFIX="$runtime_prefix" DATADIR="$runtime_datadir" PKGNAME=custom-cleaner \
+      "${template_command[@]}" install > "$TEST_ENV_DIR/runtime-$template_installer.log" 2>&1
+    mv -- "$runtime_stage$runtime_prefix" "$runtime_prefix"
+    runtime_template="$runtime_datadir/custom-cleaner/linux-cleaner.env.example"
+    # Distinguish the deployed template from both the checkout fallback and any host copy.
+    mkdir -p "$runtime_home" "$runtime_prefix/bin/examples"
+    cp -- "$runtime_template" "$runtime_prefix/bin/examples/"
+    printf '\n# deployed template\n' >> "$runtime_template"
+    if grep -Fq -- "$runtime_stage" "$runtime_prefix/bin/cleaner" \
+       || ! HOME="$runtime_home" "$runtime_prefix/bin/cleaner" --init-env >> "$TEST_ENV_DIR/runtime-$template_installer.log" 2>&1 \
+       || ! cmp -s -- "$runtime_template" "$runtime_home/.config/linux-cleaner/env"; then
+      echo -e "${RED}FAIL: $template_installer embedded DESTDIR or --init-env missed its installed template.${NC}"
+      cat "$TEST_ENV_DIR/runtime-$template_installer.log"
+      exit 1
+    fi
+    echo -e "${GREEN}PASS: --init-env copied the deployed $template_installer template.${NC}"
   done
 else
   echo -e "${GREEN}PASS (skipped): make is not installed; cannot cross-check the Makefile tree.${NC}"
