@@ -5679,8 +5679,10 @@ set_session_hold() {
 # Sets RESTORE_RECORD_ERROR to the failed rule description when returning non-zero.
 validate_restore_record() {
   local rel_path="$1" original_path="$2" use_sudo="$3" uid="$4" gid="$5"
+  local top_rel="${rel_path%%/*}"
   RESTORE_RECORD_ERROR=""
   if [[ -z "$rel_path" || "$rel_path" == /* \
+        || "$top_rel" == "quarantine.meta" || "$top_rel" == ".hold" \
         || "$rel_path" == "." || "$rel_path" == ./* || "$rel_path" == */. || "$rel_path" == */./* \
         || "$rel_path" == ".." || "$rel_path" == ../* || "$rel_path" == */.. || "$rel_path" == */../* ]]; then
     RESTORE_RECORD_ERROR="invalid relative path '$rel_path'"

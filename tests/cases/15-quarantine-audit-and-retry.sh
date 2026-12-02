@@ -389,6 +389,57 @@ PY
 fi
 echo -e "${GREEN}PASS: --list-sessions and --doctor flag corrupted quarantine sessions read-only and keep already-restored records healthy.${NC}"
 
+echo -e "\n${BOLD}Test Case: Reject Session Bookkeeping As Quarantine Payload${NC}"
+setup_mock_env
+if ! HOME="$MOCK_HOME" python3 - "$CLEANER_SH" <<'PY'; then
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+def run(*args, expected=0):
+    result = subprocess.run([sys.argv[1], *args], stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == expected, result
+    return result
+
+home = Path.home()
+session = home / ".cache/linux-cleaner/quarantine/20260101-000000-1"
+session.mkdir(parents=True)
+index = session / "quarantine.meta"
+marker = session / ".hold"
+marker.write_bytes(b"held\n")
+rejected = home / "rejected"
+invalid = ("quarantine.meta", ".hold", "quarantine.meta/child", ".hold/child")
+records = [f"full|{rel}|{rejected}/{rel}|false||\n" for rel in invalid]
+valid = (".hold.bak/quarantine.meta", "quarantine.meta.bak/.hold")
+for rel in valid:
+    (session / rel).parent.mkdir()
+    (session / rel).touch()
+    records.append(f"full|{rel}|{home}/{rel}|false||\n")
+metadata = "".join(records).encode()
+index.write_bytes(metadata)
+
+listed, = json.loads(run("--list-sessions", "--json").stdout)["sessions"]
+assert listed["healthy"] is False and listed["problem_record_count"] == len(invalid), listed
+preview = json.loads(run("--restore", "latest", "--dry-run", "--json").stdout)
+statuses = {r["relative_path"]: r["status"] for r in preview["records"]}
+for rel in invalid:
+    assert statuses[rel] == "invalid_record", statuses
+for rel in valid:
+    assert statuses[rel] == "would_restore", statuses
+
+result = run("--restore", "latest", "--force", "--only", str(rejected), expected=1)
+for rel in invalid:
+    assert f"invalid relative path '{rel}'" in result.stderr, result
+assert index.read_bytes() == metadata and marker.read_bytes() == b"held\n"
+assert not rejected.exists(), rejected
+PY
+  echo -e "${RED}FAIL: session bookkeeping payload validation failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: inventory and restore reject session bookkeeping and preserve the index and hold marker.${NC}"
+
 # A payload-less full record whose original path is a symlink (including a
 # dangling symlink) or sits below a symlinked ancestor must be flagged unhealthy
 # to match --restore, and a record-less session with payload must not be flagged

@@ -2206,6 +2206,11 @@ or
 .TP
 .B \-\-restore \fISESSION\fR
 Restore files from a quarantine session (latest or a timestamp).
+Restore rejects a record whose relative payload path has
+.B quarantine.meta
+or
+.B .hold
+as its first component. Session inventory counts each such record as a problem.
 Add an explicit
 .B \-\-dry\-run
 to print one outcome per selected original path:
