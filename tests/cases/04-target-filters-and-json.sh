@@ -1331,6 +1331,36 @@ else
   exit 1
 fi
 
+echo -e "\n${BOLD}Test Case: Duplicate JSON Target ID Allocation${NC}"
+(
+  # shellcheck source=/dev/null
+  source <(awk '/^(target_name_slug_to|target_ids_to)\(\) \{/,/^}/' "$CLEANER_SH")
+  ids=()
+  target_ids_to ids Cache 'Cache 4' Cache 'Cache 2' CACHE 'Cache 2' Cache
+  if [[ "${ids[*]}" != 'cache cache_4 cache_2 cache_2_2 cache_3 cache_2_3 cache_5' ]]; then
+    echo "FAIL: unexpected target IDs with natural suffixes: ${ids[*]}"
+    exit 1
+  fi
+
+  # Count executed shell commands so the growth check is independent of host speed.
+  allocation_steps() (
+    steps=0
+    set -o functrace
+    trap 'steps=$((steps + 1))' DEBUG
+    target_ids_to ids "$@"
+    echo "$steps"
+  )
+  names=()
+  for ((i=0; i<32; i++)); do names+=(X); done
+  single=$(allocation_steps "${names[@]}")
+  double=$(allocation_steps "${names[@]}" "${names[@]}")
+  if (( double > 3 * single )); then
+    echo "FAIL: doubling equal names increased allocator steps from $single to $double."
+    exit 1
+  fi
+)
+echo -e "${GREEN}PASS: duplicate target IDs preserve suffix order and scale linearly.${NC}"
+
 # JSON previews report cleanup gates in the same order as cleanup, including empty plans.
 for json_gate_case in "Min Reclaim" "Max Reclaim" "Min Free" "Nothing To Clean" "Proceed" \
                       "Empty Min Reclaim" "Empty Max Reclaim" "Empty Min Free" "Runtime Sized"; do

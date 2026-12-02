@@ -2758,16 +2758,17 @@ target_ids_to() {
   local -n _tid_out="$1"
   local __name __base __id __n
   shift
-  local -A __used=()
+  local -A __used=() __next_suffix=()
   local -a __ids=()
   for __name in "$@"; do
     target_name_slug_to __base "$__name"
     __id="$__base"
-    __n=1
+    __n=${__next_suffix[$__base]:-2}
     while [[ -n "${__used[$__id]+set}" ]]; do
-      __n=$((__n + 1))
       __id="${__base}_${__n}"
+      __n=$((__n + 1))
     done
+    __next_suffix[$__base]=$__n
     __used[$__id]=1
     __ids+=("$__id")
   done
