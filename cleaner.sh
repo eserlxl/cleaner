@@ -5371,12 +5371,12 @@ restore_chown_leaf() {
   with_sudo "$use_sudo" bash -c "$script" _ "$owner" "$file" 2>/dev/null || true
 }
 
-# Move one aged/filtered file into quarantine in a single root process so
-# per-file checks stay atomic with mv -T and cost one sudo invocation per file.
+# Move one aged/filtered file into quarantine, checking the file and both
+# paths in the same sudo call as mv -T. Args after DEST_FILE are find predicates.
 # Exit codes: 0 moved, 10 staging dir unsafe/mkdir failed, 11 target root
 # changed, 12 source ancestor chain unsafe, 13 destination exists,
 # 14 mv failed (partial copy absent or removed), 15 mv failed and partial copy
-# removal failed, 16 source link count is not verifiably one.
+# removal failed, 16 source link count is not verifiably one, 17 no longer matches.
 quarantine_privileged_aged_move() {
   local clean_path="" file="$2" clean_q_target="" dest_file="$4" script=""
   strip_trailing_slashes_to clean_path "$1"
@@ -5395,8 +5395,7 @@ quarantine_privileged_aged_move() {
     script+='cur=$path; rest=$rel; while [[ "$rest" == */* ]]; do comp=${rest%%/*}; rest=${rest#*/}; '
     script+='[[ -n "$comp" && "$comp" != "." && "$comp" != ".." ]] || exit 12; '
     script+='cur="$cur/$comp"; [[ ! -L "$cur" && -d "$cur" ]] || exit 12; done; '
-    script+='[[ -n "$rest" && "$rest" != "." && "$rest" != ".." ]] || exit 12; [[ -L "$file" || ! -d "$file" ]] || exit 12; '
-    script+='links=$(stat -c %h -- "$file") && [[ "$links" == 1 ]] || exit 16; '
+    script+='[[ -n "$rest" && "$rest" != "." && "$rest" != ".." ]] || exit 12; '
     script+='[[ "$dest_file" == "$q_target/$rel" ]] || exit 10; [[ ! -L "$q_target" && -d "$q_target" ]] || exit 10; '
     script+='cur=$q_target; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
     script+='if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then exit 10; fi; done; '
@@ -5404,6 +5403,8 @@ quarantine_privileged_aged_move() {
     script+='cur="$cur/$comp"; if [[ -e "$cur" || -L "$cur" ]]; then [[ ! -L "$cur" && -d "$cur" ]] || exit 10; '
     script+='else mkdir -- "$cur" || exit 10; fi; done; '
     script+='if [[ -e "$dest_file" || -L "$dest_file" ]]; then exit 13; fi; '
+    script+='links=$(find -P "$file" -maxdepth 0 "${@:5}" -printf %n) || exit 16; '
+    script+='[[ -n "$links" ]] || exit 17; [[ "$links" == 1 ]] || exit 16; '
     script+='if mv -T -- "$file" "$dest_file"; then exit 0; fi; '
     # A failed cross-fs mv of a symlink leaves a copied leaf link; rm -f never follows it.
     script+='if [[ ( -e "$file" || -L "$file" ) && ( -e "$dest_file" || -L "$dest_file" ) && ( ! -L "$dest_file" || -L "$file" ) ]]; then '
@@ -5412,7 +5413,7 @@ quarantine_privileged_aged_move() {
     script+='if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then ok_rm=false; break; fi; done; fi; '
     script+='if [[ "$ok_rm" == true ]]; then rm -f -- "$dest_file" || exit 15; fi; fi; exit 14'
   }
-  with_sudo true bash -c "$script" _ "$clean_path" "$file" "$clean_q_target" "$dest_file"
+  with_sudo true bash -c "$script" _ "$clean_path" "$file" "$clean_q_target" "$dest_file" "${@:5}"
 }
 
 # True when SRC and DEST_DIR sit on different filesystems or mounts and SRC is
@@ -10987,12 +10988,13 @@ for i in "${!parsed_names[@]}"; do
       if has_positive_age "$age" || [[ "$TARGET_EXCLUDE_ACTIVE" == true ]]; then
         # File-by-file quarantine
         if path_is_real_dir "$use_sudo" "$path"; then
-          find_mtime_args=()
+          file_match_args=( \( -type f -o -type l \) )
           if has_positive_age "$age"; then
-            find_mtime_args+=("-mtime" "+$age")
+            file_match_args+=(-mtime "+$age")
           fi
           
           aged_moved=false
+          aged_match_changed=false
           if [[ "$use_sudo" = true ]]; then
             if ! quarantine_new_dest_safe true "$q_target"; then
               echo "  ${RED}Error: Quarantine staging path '$q_target' already exists or has a symlinked/non-directory ancestor; leaving '$name' in place.${NC}" >&2
@@ -11019,7 +11021,7 @@ for i in "${!parsed_names[@]}"; do
               # ${dest_file%/*}, not $(dirname): keep a trailing line feed in a directory name.
               if [[ "$use_sudo" = true ]]; then
                 mv_rc=0
-                quarantine_privileged_aged_move "$path" "$file" "$q_target" "$dest_file" || mv_rc=$?
+                quarantine_privileged_aged_move "$path" "$file" "$q_target" "$dest_file" "${file_match_args[@]}" || mv_rc=$?
                 case "$mv_rc" in
                   0) ;;
                   10)
@@ -11052,6 +11054,10 @@ for i in "${!parsed_names[@]}"; do
                     success=false
                     continue
                     ;;
+                  17)
+                    aged_match_changed=true
+                    continue
+                    ;;
                   *)
                     success=false
                     continue
@@ -11060,6 +11066,13 @@ for i in "${!parsed_names[@]}"; do
               else
                 if ! with_sudo false mkdir -p "${dest_file%/*}"; then
                   success=false
+                  continue
+                fi
+                if ! match=$(with_sudo false find -P "$file" -maxdepth 0 "${file_match_args[@]}" -printf 1); then
+                  success=false
+                  continue
+                elif [[ "$match" != 1 ]]; then
+                  aged_match_changed=true
                   continue
                 fi
                 mv_rc=0
@@ -11085,7 +11098,7 @@ for i in "${!parsed_names[@]}"; do
                   fi
                 fi
               fi
-            done < <(print0_with_status with_sudo "$use_sudo" find "$path" -xdev -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" \( -type f -o -type l \) "${find_mtime_args[@]}" -print0)
+            done < <(print0_with_status with_sudo "$use_sudo" find "$path" -xdev -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" "${file_match_args[@]}" -print0)
             [[ "$stream_rc" == 0 ]] || success=false
             if check_tree_mounts "$use_sudo" "$QUARANTINE_DIR" >&2; then
               if [[ "$use_sudo" != true ]] || quarantine_dir_safe true "$q_target"; then
@@ -11102,10 +11115,18 @@ for i in "${!parsed_names[@]}"; do
             else
               success=false
             fi
+            # A queued file may now be an empty directory. Leave the source
+            # directories alone if any match changed or could not be verified.
             if ! check_tree_mounts "$use_sudo" "$path" contents >&2; then
               success=false
-            elif cleanup_target_path_unchanged "$use_sudo" "$path" "$planned_identity"; then
+            elif [[ "$aged_match_changed" = false && "$success" = true ]] \
+                 && cleanup_target_path_unchanged "$use_sudo" "$path" "$planned_identity"; then
               with_sudo "$use_sudo" find "$path" -xdev -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" -type d -empty -delete 2>/dev/null || true
+            fi
+            if [[ "$success" = true && "$aged_match_changed" = true && "$aged_moved" = false ]]; then
+              status_echo "  [${YELLOW}SKIP${NC}] $name: no queued files still match."
+              result_skipped=$((result_skipped + 1))
+              continue
             fi
           fi
         else

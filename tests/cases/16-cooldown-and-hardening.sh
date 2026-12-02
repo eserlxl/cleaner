@@ -542,6 +542,53 @@ assert b"Accounted bytes: quarantined=0 permanent=2" in output.splitlines(), out
 RECHECK_PY
 echo -e "${GREEN}PASS: redirected, replaced and newly tracked targets survive confirmation with their permissions and no credited bytes.${NC}"
 
+# Change matched entries after find has selected them. Sort the saved stream so
+# the unchanged controls reach the mover after the two stale matches.
+for queued_sudo in false true; do
+  [[ "$queued_sudo" == false || "$EUID" -ne 0 ]] || continue
+  setup_mock_env
+  queued_root="$MOCK_HOME/queued"
+  mkdir -- "$queued_root"
+  printf 'keep\n' > "$queued_root/refreshed"
+  touch "$queued_root/replaced"
+  printf 'move\n' > "$queued_root/still-old"
+  ln -s missing "$queued_root/still-link"
+  touch -h -d '20 days ago' "$queued_root/"*
+  cat > "$TEST_ENV_DIR/queued.conf" <<'EOF'
+safe|Queued|$HOME/queued|Queued aged files|1||
+EOF
+  cat > "$TEST_ENV_DIR/bin/find" <<'QUEUED_FIND'
+#!/usr/bin/env bash
+set -eu
+if [[ "$1" == "$HOME/queued" && "${!#}" == -print0 ]]; then
+  /usr/bin/find "$@" > "$TEST_ENV_DIR/queued.paths"
+  # Still older than the configured day, but not a match for -mtime +7.
+  touch -d '7 days ago' "$1/refreshed"
+  mv -- "$1/replaced" "$TEST_ENV_DIR/original"
+  mkdir -- "$1/replaced"
+  touch -d '20 days ago' "$1/replaced"
+  exec sort -z "$TEST_ENV_DIR/queued.paths"
+fi
+exec /usr/bin/find "$@"
+QUEUED_FIND
+  chmod +x "$TEST_ENV_DIR/bin/find"
+  if [[ "$queued_sudo" == true ]]; then
+    chmod 000 "$queued_root"
+  fi
+  MOCK_SUDO_UNLOCK_PATH="$queued_root" run_test_case "Queued Aged Quarantine Rechecks Type And Age (sudo=$queued_sudo)" 0 queued.log \
+    --config "$TEST_ENV_DIR/queued.conf" --min-age 7 --clean --trash --force
+  queued_meta=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -name quarantine.meta -print -quit)
+  queued_payload="${queued_meta%/*}/0_Queued"
+  if ! grep -qx 'keep' "$queued_root/refreshed" || [[ ! -d "$queued_root/replaced" ]] \
+     || [[ -e "$queued_payload/refreshed" || -e "$queued_payload/replaced" ]] \
+     || [[ -e "$queued_root/still-old" || -L "$queued_root/still-link" ]] \
+     || ! grep -qx 'move' "$queued_payload/still-old" || [[ "$(readlink "$queued_payload/still-link")" != missing ]] \
+     || ! grep -qF "aged|0_Queued|$queued_root|$queued_sudo|" "$queued_meta"; then
+    echo -e "${RED}FAIL: aged quarantine did not keep the changed entries and move the unchanged matches (sudo=$queued_sudo).${NC}"
+    exit 1
+  fi
+done
+
 # Inner privileged path re-checks in quarantine_move_full,
 # delete_path_full, and aged find -delete must still refuse swaps occurring
 # after the outer execution-loop pre-check passes.
