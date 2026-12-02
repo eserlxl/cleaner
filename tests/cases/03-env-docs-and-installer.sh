@@ -111,9 +111,19 @@ fi
 # NO_COLOR disables ANSI escapes for log-friendly cron output.
 echo -e "\n${BOLD}Test Case: NO_COLOR Disables ANSI${NC}"
 setup_mock_env
-script -q -c "NO_COLOR=1 PATH=\"$TEST_ENV_DIR/bin:$PATH\" HOME=\"$MOCK_HOME\" \"$CLEANER_SH\" --config \"$TEST_ENV_DIR/test_cleaner.conf\" --dry-run" /dev/null \
-  > "$TEST_ENV_DIR/no_color.log" 2>&1 || true
-if grep -q $'\033' "$TEST_ENV_DIR/no_color.log"; then
+# shellcheck disable=SC2016  # The child shell expands the fixture paths.
+NO_COLOR=1 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" CLEANER_SH="$CLEANER_SH" \
+  script -q -e -c 'test -t 1 && exec "$CLEANER_SH" --config "$TEST_ENV_DIR/test_cleaner.conf" --dry-run' /dev/null \
+  < /dev/null > "$TEST_ENV_DIR/no_color.log" 2>&1 || {
+    echo -e "${RED}FAIL: NO_COLOR terminal dry-run exited with status $?.${NC}"
+    cat "$TEST_ENV_DIR/no_color.log"
+    exit 1
+  }
+if ! grep -Fq 'Total potential space savings:' "$TEST_ENV_DIR/no_color.log"; then
+  echo -e "${RED}FAIL: NO_COLOR terminal dry-run did not print its summary.${NC}"
+  cat "$TEST_ENV_DIR/no_color.log"
+  exit 1
+elif grep -q $'\033' "$TEST_ENV_DIR/no_color.log"; then
   echo -e "${RED}FAIL: NO_COLOR=1 still emitted ANSI escape sequences.${NC}"
   cat "$TEST_ENV_DIR/no_color.log"
   exit 1
