@@ -6,7 +6,10 @@ _cleaner() {
   local -a sessions=()
   local quarantine_dir="${HOME:-}/.cache/linux-cleaner/quarantine"
   if [[ -n "${HOME:-}" && ! -L "$quarantine_dir" && -d "$quarantine_dir" ]]; then
-    sessions=("$quarantine_dir/"*(ND/:t))
+    local session
+    for session in "$quarantine_dir/"*(ND/:t); do
+      [[ "$session" == *$'\n'* ]] || sessions+=("$session")
+    done
   fi
   _arguments \
     '(-c --config)'{-c,--config}'[Path to a configuration file (default search order: XDG user config, then /etc/linux-cleaner/cleaner.conf, then cleaner.conf beside the script)]:file:_files' \

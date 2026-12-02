@@ -22,6 +22,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ### Fixed
 
+- Bash, zsh and fish completions now skip quarantine session names containing a line feed.
 - JSON inventories, previews, and reports now assign IDs in linear time when many target names share a slug.
 - When `timeout` is available, `notify-send` and `systemctl --user is-enabled` now receive `SIGKILL` if they are still running one second after the five-second `SIGTERM` deadline. Cleanup keeps its original exit status.
 - `--check-config --json` and `--doctor` now report `explicit` for paths supplied by `--config` or `LINUX_CLEANER_CONFIG`, even when the path matches a default config location.

@@ -418,6 +418,12 @@ BASH_COLON_PTY
 fi
 echo -e "${GREEN}PASS: completions/cleaner.bash preserves directory slashes on ~/ colon paths and strips dequoted colon prefixes accurately.${NC}"
 
+# All three names share a completion prefix. Only the spaced name is a valid session.
+make_spaced_and_newline_sessions() {
+  local base="$1/.cache/linux-cleaner/quarantine"
+  mkdir -p "$base/my session" "$base/"$'my\nsplit' "$base/"$'my trailing\n'
+}
+
 # Zsh and fish completion functional test: the zsh --purge-sessions selectors must
 # complete (an unescaped ':' in the _arguments spec made zsh report a parse error and
 # offer nothing), the prefix selectors must not gain a trailing space, and fish must
@@ -441,10 +447,12 @@ for i in {1..100}; do [[ -s $out ]] && break; sleep 0.1; done
 zpty -d z
 [[ -s $out ]]
 ZSH_PROBE
+  make_spaced_and_newline_sessions "$MOCK_HOME"
   zsh_comp_failed=""
   for zcase in "ol|<cleaner --purge-sessions older-than:>" "ma|<cleaner --purge-sessions max-size:>" \
                "ke|<cleaner --purge-sessions keep-latest:>" \
-               "la|<cleaner --purge-sessions latest >" "al|<cleaner --purge-sessions all >"; do
+               "la|<cleaner --purge-sessions latest >" "al|<cleaner --purge-sessions all >" \
+               'my|<cleaner --purge-sessions my\ session >'; do
     rm -f "$TEST_ENV_DIR/zsh_comp.out"
     if ! HOME="$MOCK_HOME" timeout 20 zsh -f "$TEST_ENV_DIR/zsh_comp_probe.zsh" "$TEST_ENV_DIR/comp_fn" "$TEST_ENV_DIR/zsh_comp.out" \
            "cleaner --purge-sessions ${zcase%%|*}" > /dev/null 2>&1 \
@@ -500,6 +508,7 @@ if command -v fish > /dev/null 2>&1; then
   rm -rf "$MOCK_HOME/.cache/linux-cleaner/quarantine" "$TEST_ENV_DIR/fish_sym_session_target" "$TEST_ENV_DIR/fish_real_quarantine"
   for session_layout in absent present symlink_base; do
     if [[ "$session_layout" == present ]]; then
+      make_spaced_and_newline_sessions "$MOCK_HOME"
       mkdir -p "$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-10-18_12-34-56/nested" "$TEST_ENV_DIR/fish_sym_session_target"
       touch "$MOCK_HOME/.cache/linux-cleaner/quarantine/not-a-session"
       ln -s "$TEST_ENV_DIR/fish_sym_session_target" "$MOCK_HOME/.cache/linux-cleaner/quarantine/sym-session"
@@ -519,7 +528,7 @@ if command -v fish > /dev/null 2>&1; then
           set -a expected all older-than: max-size: keep-latest:
         end
         if test "$argv[2]" = present
-          set -a expected 2026-10-18_12-34-56
+          set -a expected 2026-10-18_12-34-56 "my session"
         end
         set candidates (string split -f 1 \t -- (complete -C "cleaner $option "))
         test (count $candidates) -eq (count $expected); or exit 1
@@ -594,7 +603,8 @@ fi
 echo -e "\n${BOLD}Test Case: Completion Quoting And Short Options${NC}"
 setup_mock_env
 cq_home="$TEST_ENV_DIR/o'q home"
-mkdir -p "$cq_home/.cache/linux-cleaner/quarantine/my session" "$cq_home/.cache/linux-cleaner/quarantine/20260101-000000-1"
+make_spaced_and_newline_sessions "$cq_home"
+mkdir -p "$cq_home/.cache/linux-cleaner/quarantine/20260101-000000-1"
 cq_out=$(HOME="$cq_home" bash -c 'source "$1"; for w in my "my\\ " 2026; do COMP_WORDS=(cleaner --restore "$w"); COMP_CWORD=2; COMP_LINE="cleaner --restore $w"; COMP_POINT=${#COMP_LINE}; _cleaner; printf "<%s>" "${COMPREPLY[@]}"; printf "\n"; done' _ "$SCRIPT_DIR/completions/cleaner.bash" 2>&1)
 cq_expected=$'<my\\ session>\n<my\\ session>\n<20260101-000000-1>'
 cq_fish_ok=true

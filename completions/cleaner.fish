@@ -7,8 +7,9 @@ function __cleaner_sessions
   test -L "$quarantine_dir"; and return 0
   test -d "$quarantine_dir"; or return 0
   for session in "$quarantine_dir/"*/ "$quarantine_dir/".*/
-    if not test -L (string replace -r '/$' '' -- $session)
-      string replace -r '^.*/([^/]+)/$' '$1' -- $session
+    set -l name (string match -rg -- '/([^/\n]+)/\z' "$session"); or continue
+    if not test -L "$quarantine_dir/$name"
+      printf '%s\n' "$name"
     end
   end
 end

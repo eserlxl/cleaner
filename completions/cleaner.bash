@@ -100,6 +100,7 @@ _cleaner() {
       for session in "${session_dirs[@]}"; do
         [[ -d "$session" && ! -L "$session" ]] || continue
         session="${session##*/}"
+        [[ "$session" != *$'\n'* ]] || continue
         printf -v quoted '%q' "$session"
         [[ "$session" == "$cur"* || "$quoted" == "$cur"* ]] && sessions+=("$quoted")
       done
