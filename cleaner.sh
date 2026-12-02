@@ -2343,10 +2343,10 @@ fi
 CHECK_CONFIG_PRE_STATUS=""
 CHECK_CONFIG_PRE_ERROR=""
 CHECK_CONFIG_SEARCHED=()
+CONFIG_CANDIDATES=()
 # Check if config file exists (only if not restoring, purging, or listing sessions)
 if [[ -z "${RESTORE_TARGET:-}" && -z "${PURGE_TARGET:-}" && -z "$HOLD_TARGET" && -z "$RELEASE_TARGET" && "$LIST_SESSIONS" != true && "$REPORT" != true && "$DOCTOR" != true && "$INIT_ENV" != true ]]; then
-  # Resolve the default config by search order when -c/--config was not given.
-  CONFIG_CANDIDATES=()
+  # Search only when neither the CLI nor the environment selected a config.
   [[ -n "$CONFIG_FILE" ]] && CONFIG_EXPLICIT=true
   if [[ -z "$CONFIG_FILE" ]]; then
     set_default_config_candidates || exit 1
@@ -9123,20 +9123,17 @@ _json_str_or_null() {
   fi
 }
 
-# Resolve config origin label ("XDG", "/etc", "checkout", or "explicit") for a
-# config path using CONFIG_CANDIDATES ordering without clobbering callers.
+# Explicit selections leave CONFIG_CANDIDATES empty. Only discovery populates it.
 resolve_config_source() {
   local cfg_path="$1" out_var="$2"
-  local -a saved_candidates=("${CONFIG_CANDIDATES[@]}") cfg_labels=(XDG /etc checkout)
+  local -a cfg_labels=(XDG /etc checkout)
   local i resolved_src="explicit"
-  set_default_config_candidates || { CONFIG_CANDIDATES=("${saved_candidates[@]}"); return 1; }
-  for i in 0 1 2; do
+  for i in "${!CONFIG_CANDIDATES[@]}"; do
     if [[ "$cfg_path" == "${CONFIG_CANDIDATES[i]}" ]]; then
       resolved_src="${cfg_labels[i]}"
       break
     fi
   done
-  CONFIG_CANDIDATES=("${saved_candidates[@]}")
   printf -v "$out_var" '%s' "$resolved_src"
 }
 
@@ -9437,8 +9434,8 @@ run_doctor() {
   local timeout_avail=false timeout_path=""
   local sudo_avail=false
 
-  set_default_config_candidates || return 1
   if [[ -z "$cfg_path" ]]; then
+    set_default_config_candidates || return 1
     # Same fallback as discovery: the checkout path when no candidate exists.
     cfg_path="${CONFIG_CANDIDATES[2]}"
     for i in 0 1 2; do

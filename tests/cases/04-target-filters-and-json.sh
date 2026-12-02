@@ -2218,6 +2218,16 @@ for args, extra in (
     assert d_xdg["searched"] == [str(xdg_conf)], d_xdg
     assert d_xdg["error"] is None and d_xdg["error_file"] is None and d_xdg["error_line"] is None, d_xdg
 
+# Naming a discovery candidate through the CLI or environment skips the search.
+for args, env, path in (
+    (["--config", shipped_conf], {}, shipped_conf),
+    ([], {"XDG_CONFIG_HOME": str(xdg_root), "LINUX_CLEANER_CONFIG": str(xdg_conf)}, str(xdg_conf)),
+):
+    res = run_cc([*args, "--json"], env)
+    assert res.returncode == 0 and res.stderr == "", res
+    selected = json.loads(res.stdout)
+    assert selected["config_file"] == path and selected["source"] == "explicit" and selected["searched"] == [], selected
+
 # Non-JSON text mode remains unchanged.
 res_txt = run_cc(["--config", str(xdg_conf)])
 assert res_txt.returncode == 0 and res_txt.stdout == f"OK: 4 targets in {xdg_conf}\n", res_txt

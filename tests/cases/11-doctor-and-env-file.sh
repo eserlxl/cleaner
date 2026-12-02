@@ -642,6 +642,14 @@ for mode_args, extra in (
     assert not (home_p / ".cache/linux-cleaner/cleaner.lock").exists()
     assert not state_p.exists()
 
+# The same XDG file can also be selected explicitly with either path spelling.
+xdg_path = f"{xdg_cfg}/linux-cleaner/cleaner.conf"
+for path in (xdg_path, os.path.relpath(xdg_path)):
+    res = run_doc(["--json"], {"LINUX_CLEANER_CONFIG": path})
+    assert res.returncode == 0 and res.stderr == "", res
+    config = json.loads(res.stdout)["config"]
+    assert config["path"] == path and config["source"] == "explicit", config
+
 # 2. Warnings: enabled clean timer, bad env values, retention unbounded, conflicting monitor.env, stale failed report, symlinked quarantine.
 doc_env_dir = home_p / ".config/linux-cleaner"
 doc_env_dir.mkdir(parents=True, exist_ok=True)
