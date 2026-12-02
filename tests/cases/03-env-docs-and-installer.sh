@@ -2,6 +2,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # shellcheck source=tests/lib/harness.sh
 [[ -n "${CLEANER_TEST_HARNESS_LOADED:-}" ]] || source "$(dirname "${BASH_SOURCE[0]}")/../lib/harness.sh"
+
+fixture_tags() {
+  # An unpacked source tree may have no enclosing Git repository.
+  if [[ -e "$1/.git" ]] || git -C "$1" rev-parse --git-dir >/dev/null 2>&1; then
+    git -C "$1" tag --list --sort=refname 'v9.9.*'
+  fi
+}
+checkout_tags_before=$(fixture_tags "$SCRIPT_DIR")
+
 # LINUX_CLEANER_QUIET env mirrors --quiet for cron wrappers.
 echo -e "\n${BOLD}Test Case: LINUX_CLEANER_QUIET Env${NC}"
 setup_mock_env
@@ -649,11 +658,29 @@ if [[ "$(unreleased_entry_count "$SCRIPT_DIR/CHANGELOG.md")" -eq 0 ]] \
   echo -e "${RED}FAIL: docs/test-coverage-matrix.md still has Unreleased rows while CHANGELOG.md [Unreleased] is empty.${NC}"
   exit 1
 fi
-# Belt and braces: this suite must never create a tag in the real repository.
-if [[ -n "$(git -C "$SCRIPT_DIR" tag -l 'v9.9.*' 2>/dev/null)" ]]; then
-  echo -e "${RED}FAIL: a test fixture leaked a v9.9.* tag into the real repository.${NC}"
+assert_fixture_tags_unchanged() {
+  local current_tags
+  current_tags=$(fixture_tags "$1") || return 1
+  if [[ "$current_tags" != "$2" ]]; then
+    echo -e "${RED}FAIL: the fixture changed the v9.9.* tags in $1.${NC}" >&2
+    return 1
+  fi
+}
+
+echo -e "\n${BOLD}Test Case: Fixture Tag Leak Detection${NC}"
+tag_repo="$TEST_ENV_DIR/tag-guard.git"
+git init -q --bare "$tag_repo"
+tag_target=$(git --git-dir="$tag_repo" mktree < /dev/null)
+git --git-dir="$tag_repo" tag v9.9.1 "$tag_target"
+tags_before=$(fixture_tags "$tag_repo")
+assert_fixture_tags_unchanged "$tag_repo" "$tags_before"
+git --git-dir="$tag_repo" tag v9.9.2 "$tag_target"
+if assert_fixture_tags_unchanged "$tag_repo" "$tags_before" 2>/dev/null; then
+  echo -e "${RED}FAIL: the tag guard accepted the newly created v9.9.2 tag.${NC}"
   exit 1
 fi
+assert_fixture_tags_unchanged "$SCRIPT_DIR" "$checkout_tags_before"
+echo -e "${GREEN}PASS: the tag guard accepts a pre-existing release tag and detects a new tag.${NC}"
 
 # 37. Test Case: apt/dnf/zypper actions invoke their exact commands (and no other manager)
 setup_mock_env
