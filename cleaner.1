@@ -72,11 +72,17 @@ file before reading environment mirrors, without shell sourcing.
 must be a readable regular file (relative paths resolve against the current
 working directory); otherwise
 .B cleaner
-exits 1 before anything else runs. Whitespace outside a matching outer quote
-pair is trimmed; whitespace inside quotes is preserved, as with systemd
-.B EnvironmentFile=
-(last assignment per key wins; shell metacharacters are taken literally and
-never executed). Each recognized key overrides any ambient environment value of
+exits 1 before anything else runs. Timer profiles use LF or CRLF line endings.
+A NUL byte or bare carriage return makes the file unreadable to cleaner.
+Single and double quotes preserve whitespace, including newlines. An unclosed
+quote extends to the end of the file. A line
+inside a value remains part of that value even when it looks like an assignment.
+A backslash followed by LF joins unquoted or double\-quoted text across lines.
+Backslashes in single quotes are literal. In unquoted text a backslash escapes
+the next character. In double quotes it escapes a double quote, backslash,
+dollar sign, or backtick. Leading and trailing unescaped spaces and tabs outside quotes are
+ignored. Shell variables and commands are never expanded.
+The last assignment to each recognized key overrides any ambient value of
 the same key, while explicit CLI flags still win over both (for example,
 .B "cleaner \-\-env\-file ~/.config/linux\-cleaner/env \-\-dry\-run"
 previews the timer's plan even when the file sets
@@ -97,7 +103,7 @@ whose non\-empty value is not
 or
 .B YES
 likewise print one warning each on stderr (and remain off at run time);
-comments and non\-LINUX_CLEANER_ lines are ignored. CLI\-only (no environment
+comments and assignments to other variables are ignored. CLI\-only (no environment
 mirror);
 repeating
 .B \-\-env\-file
@@ -1049,9 +1055,11 @@ also sets
 .BI LINUX_CLEANER_LOCK_WAIT= SECONDS ,
 and
 .B LINUX_CLEANER_SKIP_IF_LOCKED=1
-in the same staged file: the one active line for each key is replaced, otherwise
-its first commented example is uncommented, otherwise the line is appended; two
-active lines for a requested key fail closed with exit 1 and nothing is written.
+in the same staged file. The one active assignment for each key is replaced
+in full, including continuation lines. For an absent key the first top\-level
+commented example is uncommented, or the setting is appended if there is no
+example. Two active assignments for a requested key fail closed with exit 1
+and nothing is written.
 .BR \-\-skip\-actions ,
 .BI \-\-trash\-keep\-days " " DAYS ,
 .BI \-\-trash\-max\-size " " SIZE ,

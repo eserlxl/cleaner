@@ -326,27 +326,77 @@ trim_to() {
   printf -v "$1" '%s' "$trimmed"
 }
 
-# Parse a systemd EnvironmentFile value: trim outer whitespace and strip at most
-# one matching outer '...' or "..." pair while preserving all quoted bytes.
+# Decode one logical EnvironmentFile value. Physical lines include their endings
+# so a quoted newline (even at EOF) survives. Leave the line number at its end.
 unquote_env_value() {
-  local _uenv_out="$1" _uenv_val
-  trim_to _uenv_val "$2"
-  if [[ ${#_uenv_val} -ge 2 ]]; then
-    if [[ ( "${_uenv_val:0:1}" == '"' && "${_uenv_val: -1}" == '"' ) \
-       || ( "${_uenv_val:0:1}" == "'" && "${_uenv_val: -1}" == "'" ) ]]; then
-      _uenv_val="${_uenv_val:1:${#_uenv_val}-2}"
-    fi
-  fi
-  printf -v "$_uenv_out" '%s' "$_uenv_val"
+  local -n _uv_out=$1 _uv_lines=$3 _uv_lineno=$4
+  local _uv_text=$2 _uv_state=leading _uv_literal _uv_char
+  _uv_out=""
+  while true; do
+    while [[ -n "$_uv_text" ]]; do
+      if [[ "$_uv_state" == leading ]]; then
+        _uv_text=${_uv_text#"${_uv_text%%[![:blank:]]*}"}
+        case "${_uv_text:0:1}" in
+          "'"|'"')
+            _uv_state=${_uv_text:0:1}
+            _uv_text=${_uv_text:1}
+            continue
+            ;;
+          *) _uv_state=unquoted ;;
+        esac
+      fi
+      # Consume the literal text up to a closing quote, escape, or line ending.
+      case "$_uv_state" in
+        "'") _uv_literal=${_uv_text%%\'*} ;;
+        '"') _uv_literal=${_uv_text%%[\"\\]*} ;;
+        unquoted) _uv_literal=${_uv_text%%[\\$'\r\n']*} ;;
+      esac
+      _uv_text=${_uv_text:${#_uv_literal}}
+      if [[ "$_uv_state" == unquoted && "$_uv_text" != \\* ]]; then
+        _uv_out+=${_uv_literal%"${_uv_literal##*[![:blank:]]}"}
+        return 0
+      fi
+      _uv_out+="$_uv_literal"
+      case "$_uv_text" in
+        '') break ;; # Still quoted across the physical line ending.
+        \\*)
+          _uv_char=${_uv_text:1:1}
+          _uv_text=${_uv_text:2}
+          case "$_uv_char" in
+            ''|$'\n') ;;
+            '"'|\\|'$'|'`') _uv_out+="$_uv_char" ;;
+            *)
+              if [[ "$_uv_state" == '"' ]]; then
+                _uv_out+="\\$_uv_char"
+              elif [[ "$_uv_char" != $'\r' ]]; then
+                _uv_out+="$_uv_char"
+              fi
+              ;;
+          esac
+          ;;
+        *) # Closing quote. Another quoted segment may follow.
+          _uv_state=leading
+          _uv_text=${_uv_text:1}
+          ;;
+      esac
+    done
+    (( _uv_lineno < ${#_uv_lines[@]} )) || return 0
+    _uv_text=${_uv_lines[_uv_lineno]}
+    ((++_uv_lineno))
+  done
 }
 
 # Read requested LINUX_CLEANER_* entries from a systemd EnvironmentFile (last wins).
 # When an optional third array name is given, record every unrecognized
 # LINUX_CLEANER_* key (deduplicated, preserving first-seen order).
-# The optional fourth map records a requested key's line number, or 0 if repeated.
+# The optional fourth map records a requested key's starting line, or 0 if repeated.
 # An absent key stays unset, so even empty assignments can override ambient env.
+# For template edits the fifth array collects start:end ranges of multiline values.
 read_systemd_env_file() {
-  local _rs_file="$1" _rs_line _rs_key _rs_val _rs_lineno=0 _rs_track_unknown=false _rs_track_assigned=false
+  local LC_ALL=C _rs_file="$1" _rs_line _rs_key _rs_val _rs_start _rs_lineno=0
+  local _rs_assignment='^[[:blank:]]*([^[:blank:]#;][^=]*)='
+  local _rs_text _rs_track_unknown=false _rs_track_assigned=false
+  local -a _rs_lines=()
   local -n _rs_out="$2"
   local -A _rs_seen_unknown=()
   if [[ $# -ge 3 && -n "$3" ]]; then
@@ -357,28 +407,45 @@ read_systemd_env_file() {
     local -n _rs_assigned="$4"
     _rs_track_assigned=true
   fi
-  while IFS= read -r _rs_line || [[ -n "$_rs_line" ]]; do
-    _rs_lineno=$((_rs_lineno + 1))
-    trim_to _rs_line "$_rs_line"
-    [[ "$_rs_line" == *=* ]] || continue
-    # systemd strips whitespace around '=', so "KEY = value" assigns KEY too.
-    trim_to _rs_key "${_rs_line%%=*}"
+  if [[ -n "${5:-}" ]]; then
+    local -n _rs_ranges=$5
+  fi
+  # Read the same bytes we validate. Bash line reads silently drop NULs, and
+  # a bare CR could hide another assignment on a single line of the template.
+  _rs_text=$(cat -- "$_rs_file" | {
+    if IFS= read -r -d '' _rs_line; then exit 1; fi
+    printf '%s.' "$_rs_line"
+  }) || return 1
+  _rs_text=${_rs_text%.}
+  if [[ "${_rs_text//$'\r\n'/}" == *$'\r'* ]]; then return 1; fi
+  mapfile _rs_lines < <(printf '%s' "$_rs_text") || return 1
+  while (( _rs_lineno < ${#_rs_lines[@]} )); do
+    _rs_line=${_rs_lines[_rs_lineno]}
+    ((++_rs_lineno))
+    [[ "$_rs_line" =~ $_rs_assignment ]] || continue
+    _rs_key=${BASH_REMATCH[1]}
+    _rs_key=${_rs_key%"${_rs_key##*[![:blank:]]}"}
+    _rs_start=$_rs_lineno
+    # Even an unrelated key owns all of its continuation lines.
+    unquote_env_value _rs_val "${_rs_line:${#BASH_REMATCH[0]}}" _rs_lines _rs_lineno
+    if [[ -n "${5:-}" && $_rs_start -lt $_rs_lineno ]]; then
+      _rs_ranges+=("$_rs_start:$_rs_lineno")
+    fi
     [[ "$_rs_key" =~ ^LINUX_CLEANER_[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*$ ]] || continue
     if [[ -n "${_rs_out[$_rs_key]+set}" ]]; then
-      unquote_env_value _rs_val "${_rs_line#*=}"
       _rs_out["$_rs_key"]="$_rs_val"
       if [[ "$_rs_track_assigned" == true ]]; then
         if [[ -n "${_rs_assigned[$_rs_key]+set}" ]]; then
           _rs_assigned["$_rs_key"]=0
         else
-          _rs_assigned["$_rs_key"]=$_rs_lineno
+          _rs_assigned["$_rs_key"]=$_rs_start
         fi
       fi
     elif [[ "$_rs_track_unknown" == true && -z "${_rs_seen_unknown[$_rs_key]+set}" ]]; then
       _rs_seen_unknown["$_rs_key"]=1
       _rs_unknown+=("$_rs_key")
     fi
-  done < "$_rs_file"
+  done
 }
 
 # A missing value must not swallow the next flag: "-e $EMPTY --dry-run" would
@@ -395,7 +462,7 @@ require_non_option_value() {
 # Load recognized LINUX_CLEANER_* variables from a systemd-style KEY=value file
 # without shell sourcing. Overrides ambient values of assigned keys; warns once
 # on stderr per unrecognized LINUX_CLEANER_* key or invalid assigned boolean
-# value; ignores non-LINUX_CLEANER_ lines.
+# value; ignores assignments to other variables.
 load_cli_env_file() {
   local _ef_path="$1" _ef_key="" _ef_unk=""
   if [[ "$_ef_path" == *$'\n'* ]]; then
@@ -2144,14 +2211,14 @@ init_timer_env() {
 
   if [[ "${#settings[@]}" -gt 0 ]]; then
     local -A values=() assigned_lines=()
-    local -a active_lines=()
-    local tmp_set="$dest.tmp-set.$$" keep_days_pattern='^0*30$'
+    local -a active_lines=() multiline_ranges=()
+    local tmp_set="$dest.tmp-set.$$" keep_days_pattern='^0*30$' newlines
     # An explicit day count can replace an existing valid count.
     [[ "$TRASH_KEEP_DAYS_CLI" == true ]] && keep_days_pattern='^[0123456789]+$'
     for setting in "${settings[@]}"; do
       values["${setting%%=*}"]=""
     done
-    if ! read_systemd_env_file "$tmp" values "" assigned_lines; then
+    if ! read_systemd_env_file "$tmp" values "" assigned_lines multiline_ranges; then
       rm -f -- "$tmp" || true
       printf '%b%s%b\n' "$RED" "Error: Failed to read staged timer environment file '$tmp'." "$NC" >&2
       return 1
@@ -2169,22 +2236,34 @@ init_timer_env() {
       fi
     done
 
-    # Replace the line identified by the runtime reader. For an absent key, use
-    # the first commented example or append the setting at the end.
-    if ! LC_ALL=C awk -v settings="${settings[*]}" -v lines="${active_lines[*]}" '
+    # Replace whole assignments. A continuation also stays part of its value
+    # when it happens to look like a commented example of an absent key.
+    if ! newlines=$(wc -l < "$tmp") || ! LC_ALL=C awk -v newlines="$newlines" \
+      -v settings="${settings[*]}" -v lines="${active_lines[*]}" -v ranges="${multiline_ranges[*]}" '
       BEGIN {
         n = split(settings, entry, " ")
         split(lines, active, " ")
+        m = split(ranges, span, " ")
+        for (i = 1; i <= m; i++) {
+          split(span[i], bounds, ":")
+          last[bounds[1]] = bounds[2]
+        }
         for (i = 1; i <= n; i++) {
           key = substr(entry[i], 1, index(entry[i], "=") - 1)
-          example[i] = "^[[:space:]]*#[[:space:]]*" key "[[:space:]]*="
+          example[i] = "^[[:blank:]]*#[[:blank:]]*" key "[[:blank:]]*="
         }
       }
+      NR <= through && replaced { next }
+      # At EOF a newline inside an open quote would change the value.
+      NR > newlines { ORS = "" }
+      NR <= through { print; next }
       {
+        through = last[NR] + 0
+        replaced = 0
         for (i = 1; i <= n; i++) {
           if (NR == active[i] || (!active[i] && !done[i] && $0 ~ example[i])) {
             print entry[i]
-            done[i] = 1
+            replaced = done[i] = 1
             next
           }
         }
@@ -2192,7 +2271,10 @@ init_timer_env() {
       }
       END {
         for (i = 1; i <= n; i++) {
-          if (!done[i]) { print entry[i] }
+          if (!done[i]) {
+            if (ORS == "") { ORS = "\n"; print "" }
+            print entry[i]
+          }
         }
       }
     ' "$tmp" > "$tmp_set" || ! mv -f -- "$tmp_set" "$tmp"; then
@@ -7952,13 +8034,11 @@ print_timer_note() {
   [[ -z "$state" || "$state" == not-found ]] && return 0
   if [[ ! -e "$env_file" ]]; then
     env_label=none
-  elif [[ ! -f "$env_file" || ! -r "$env_file" ]]; then
+  elif [[ ! -f "$env_file" || ! -r "$env_file" ]] || ! read_systemd_env_file "$env_file" timer_note_vars; then
     risk=unknown
     env_label="$env_file (not readable)"
   else
     env_label="$env_file"
-    # Like systemd's EnvironmentFile, the last assignment wins.
-    read_systemd_env_file "$env_file" timer_note_vars
     risk="${timer_note_vars[LINUX_CLEANER_RISK]}"
     [[ -z "$risk" ]] && risk=safe
   fi
@@ -8943,7 +9023,7 @@ run_check_config() {
 }
 
 # Collect startup-fatal and env-audit scheduler problems from an associative array
-# of LINUX_CLEANER_* variables (outer-trimmed/unquoted by read_systemd_env_file),
+# of LINUX_CLEANER_* variables (decoded by read_systemd_env_file),
 # an optional array of unknown LINUX_CLEANER_* keys, and the probed timeout/flock
 # availability booleans into _out_problems.
 # Shared by daily_timer_plan and monitor.env in run_doctor.
@@ -9383,10 +9463,10 @@ run_doctor() {
     # shellcheck disable=SC2034
     doc_mon_vars["$_doc_env_key"]=""
   done
-  if [[ "$clean_timer" == enabled && -f "$timer_env" && -r "$timer_env" ]]; then
+  if [[ "$clean_timer" == enabled && -f "$timer_env" && -r "$timer_env" ]] \
+     && read_systemd_env_file "$timer_env" doc_timer_vars doc_timer_unknown; then
     timer_env_source="$timer_env"
     plan_has_env=true
-    read_systemd_env_file "$timer_env" doc_timer_vars doc_timer_unknown
     env_risk="${doc_timer_vars[LINUX_CLEANER_RISK]}"
     env_config="${doc_timer_vars[LINUX_CLEANER_CONFIG]}"
     env_trash="${doc_timer_vars[LINUX_CLEANER_TRASH]}"
@@ -9458,11 +9538,11 @@ run_doctor() {
     fi
     [[ "$JSON_OUTPUT" == true ]] || printf '%s: daily timer plan: risk=%s deletion=%s keep-days=%s%s%s%s (%s)%s\n' "$plan_level" "${env_risk:-safe}" "$timer_deletion" "${env_keep:-none}" "$plan_max_size" "$plan_keep_latest" "$plan_config" "$timer_env_source" "$plan_problems"
   fi
-  if [[ -f "$monitor_env" && -r "$monitor_env" ]]; then
+  if [[ -f "$monitor_env" && -r "$monitor_env" ]] \
+     && read_systemd_env_file "$monitor_env" doc_mon_vars doc_mon_unknown; then
     mon_present=true
     mon_readable=true
     mon_status="ok"
-    read_systemd_env_file "$monitor_env" doc_mon_vars doc_mon_unknown
     # The monitor unit runs a dry run, which needs neither timeout(1) nor flock.
     _collect_scheduler_env_problems doc_mon_vars "$HOME" mon_problems doc_mon_unknown true true
     local mon_other_problems=""

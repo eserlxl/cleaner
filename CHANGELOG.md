@@ -17,6 +17,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ### Fixed
 
+- `--env-file`, manual timer previews and `--doctor` now read multiline values and backslash escapes in timer profiles. A setting written inside a quoted note can no longer raise the cleanup risk. `--init-env` replaces a requested multiline assignment in full.
 - Cleanup and preview metrics, operation logs, and rotated logs now refuse paths that overlap the saved report, mutation lock, or quarantine tree. A misconfigured output can no longer replace the latest report or break lock contention.
 - `--report --check-health`, `--doctor`, and `--min-interval` now use the saved result and age of a single report even when another cleanup replaces `last-report.txt` during the read.
 - `--init-env` checks the effective value of every requested setting before publishing the timer profile. A template assignment such as `LINUX_CLEANER_TRASH = 0` now makes `--init-env --trash` fail before it can install a profile that deletes files permanently.

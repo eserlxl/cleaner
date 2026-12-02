@@ -1660,6 +1660,62 @@ fi
 rm -f "$envq_env_dir/env" "$TEST_ENV_DIR/bin/systemctl"
 echo -e "${GREEN}PASS: systemd EnvironmentFile outer quotes are stripped without corrupting embedded quotes, and spaced assignments are read.${NC}"
 
+regression_env_logical_assignments() {
+  setup_mock_env
+  local dir="$MOCK_HOME/.config/linux-cleaner" conf="$TEST_ENV_DIR/test_cleaner.conf"
+  local preview="$TEST_ENV_DIR/logical_preview.log" doctor="$TEST_ENV_DIR/logical_doctor.log"
+  local quoted_config="$TEST_ENV_DIR/"$'profile\\\nLINUX_CLEANER_RISK=danger' separator
+  local -A separators=([CR]='\r' [NUL]='\0')
+  mkdir -p "$dir"
+  printf '#!/bin/sh\necho enabled\n' > "$TEST_ENV_DIR/bin/systemctl"
+  chmod +x "$TEST_ENV_DIR/bin/systemctl"
+  cat > "$dir/env" <<'LOGICAL_ENV'
+LINUX_CLEANER_RISK=me\
+dium
+NOTE="An escaped quote \" stays in the note.
+LINUX_CLEANER_RISK=danger
+LINUX_CLEANER_UNKNOWN_IN_NOTE=1
+" 'Single quotes preserve the backslash and newline here: \
+LINUX_CLEANER_ONLY_TARGET=no such target
+'
+LINUX_CLEANER_TRASH="y\
+es"
+OTHER=continued\
+LINUX_CLEANER_TRASH=0
+LINUX_CLEANER_TRASH_KEEP_DAYS=3\0
+LOGICAL_ENV
+  cp -- "$dir/env" "$dir/monitor.env"
+  run_test_case "Preview Logical EnvironmentFile Assignments" 0 logical_preview.log \
+    --env-file "$dir/env" --config "$conf" --dry-run || return 1
+  run_test_case "Doctor Logical EnvironmentFile Assignments" 0 logical_doctor.log \
+    --config "$conf" --doctor || return 1
+  if ! grep -qxF 'Max Risk Level: medium' "$preview" \
+     || ! grep -qxF 'Trash mode: ON (Quarantine)' "$preview" \
+     || ! grep -qxF "Daily timer: enabled risk=medium env=$dir/env" "$preview" \
+     || ! grep -qxF "INFO: daily timer plan: risk=medium deletion=quarantine keep-days=30 ($dir/env)" "$doctor" \
+     || grep -qF LINUX_CLEANER_UNKNOWN_IN_NOTE "$preview" "$doctor"; then
+    cat "$preview" "$doctor"
+    return 1
+  fi
+
+  # A single-quoted backslash and LF are both part of this config filename.
+  cp -- "$conf" "$quoted_config"
+  printf "LINUX_CLEANER_CONFIG='%s'" "$quoted_config" > "$dir/env"
+  run_test_case "Quoted Newline In EnvironmentFile Value" 0 logical_preview.log \
+    --env-file "$dir/env" --dry-run || return 1
+  [[ "$(<"$preview")" == *"Config file: $quoted_config"$'\n'* ]] || return 1
+
+  for separator in CR NUL; do
+    printf 'LINUX_CLEANER_RISK=medium\nNOTE=text%bLINUX_CLEANER_FORCE=1\n' "${separators[$separator]}" > "$dir/env"
+    run_test_case "Refuse Unsupported Profile Separator $separator" 1 logical_preview.log \
+      --env-file "$dir/env" --config "$conf" --dry-run || return 1
+    run_test_case "Doctor Refuses Unsupported Profile Separator $separator" 0 logical_doctor.log \
+      --config "$conf" --doctor || return 1
+    grep -qxF "WARN: daily timer plan: env file not readable ($dir/env)" "$doctor" || return 1
+  done
+}
+regression_env_logical_assignments
+
 echo -e "\n${BOLD}Test Case: --env-file Loads Systemd Profiles Safely Without Shell Sourcing${NC}"
 setup_mock_env
 if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'ENV_FILE_PY'; then
@@ -2498,3 +2554,37 @@ STAGED_ENV_AWK
   fi
 }
 regression_init_env_effective_settings
+
+regression_init_env_multiline_settings() {
+  setup_mock_env
+  local checkout="$TEST_ENV_DIR/init-env" dest="$MOCK_HOME/.config/linux-cleaner/env"
+  local expected="$TEST_ENV_DIR/expected.env"
+  mkdir -p "$checkout/examples"
+  cp -- "$CLEANER_SH" "$checkout/cleaner.sh"
+  local CLEANER_SH="$checkout/cleaner.sh"
+  cat > "$checkout/examples/linux-cleaner.env.example" <<'TEMPLATE'
+NOTE="Keep these examples as text.
+# LINUX_CLEANER_NOTIFY=0
+LINUX_CLEANER_RISK=danger
+"
+LINUX_CLEANER_RISK='old value
+LINUX_CLEANER_YES_DANGER=1
+'
+# LINUX_CLEANER_NOTIFY=0
+TEMPLATE
+  cat > "$expected" <<'EXPECTED'
+NOTE="Keep these examples as text.
+# LINUX_CLEANER_NOTIFY=0
+LINUX_CLEANER_RISK=danger
+"
+LINUX_CLEANER_RISK=safe
+LINUX_CLEANER_NOTIFY=1
+EXPECTED
+  # systemd accepts a quote through EOF. Adding an LF here would disable trash.
+  printf '%s' 'LINUX_CLEANER_TRASH="1' >> "$checkout/examples/linux-cleaner.env.example"
+  printf '%s' 'LINUX_CLEANER_TRASH="1' >> "$expected"
+  run_test_case "Init Env Replaces Whole Logical Assignments" 0 init_env_logical.log \
+    --init-env --risk safe --notify || return 1
+  diff -u "$expected" "$dest"
+}
+regression_init_env_multiline_settings
