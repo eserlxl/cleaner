@@ -224,7 +224,10 @@ cannot half-delete the source; clean without
 .B \-\-trash
 or with
 .BR sudo );
-same-filesystem moves are renames and need no check.
+same-filesystem moves are renames and need no free-space check.
+When quarantine requires sudo, a non-directory entry with multiple hard links
+prevents a whole-target move. File-by-file quarantine leaves each such entry
+at its original path, continues with eligible siblings, and reports failure.
 Without this flag, rows whose optional
 .B TRASH_POLICY
 field is
@@ -2253,6 +2256,9 @@ It takes no lock, invokes no sudo, and leaves payload, logs, metadata and sessio
 Probes use the current user's access; a preview does not guarantee permissions or free space for a later restore.
 Each target records one UID/GID pair, applied on a best-effort basis during
 restore. Distinct ownership within a mixed-owner tree is not preserved.
+For a privileged restore, a non-directory entry with multiple hard links keeps
+the whole target in quarantine for a full record, or just the affected entry
+for an aged record. An unprivileged restore preserves the ownership of such entries.
 A named session must be an immediate child of the quarantine directory;
 path separators and
 .BR . / ..

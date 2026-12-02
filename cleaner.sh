@@ -5169,6 +5169,7 @@ _restore_mkdir_components() {
 #   14 destination leaf is a symlink
 #   15 destination leaf exists (not a symlink)
 #   16 mkdir failed
+#   17 source link count is not verifiably one
 _aged_restore_prepare_privileged() {
   local restore_dir="$1" src_path="$2" file="$3" clean_aged_orig="$4" file_rel="$5" dest_file="$6"
   local prep_tag="" prep_val="" prep_rc=""
@@ -5185,7 +5186,7 @@ _aged_restore_prepare_privileged() {
       C) AGED_PREP_CREATED+=("$prep_val") ;;
       E) RESTORE_PREP_CONFLICT="$prep_val" ;;
     esac
-  done < <(print0_with_status with_sudo true bash -c 'clean_dir=$1; clean_src_root=$2; file=$3; aged_root=$4; file_rel=$5; dest_file=$6; clean_src=$file; while [[ "$clean_src" == */ || "$clean_src" == */. ]]; do clean_src=${clean_src%/}; clean_src=${clean_src%/.}; done; if [[ -z "$clean_dir" || "$clean_dir" == "/" || "$clean_src" != "$clean_dir/"?* || "$clean_src" != "$clean_src_root/"?* ]] || [[ "$clean_src" == */. || "$clean_src" == */./* || "$clean_src" == */.. || "$clean_src" == */../* ]]; then printf "E\0%s\0" "$file"; exit 10; fi; cur=$clean_src; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 10; fi; done; cur=$aged_root; if [[ -L "$cur" ]] || [[ ! -d "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 11; fi; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 11; fi; done; umask 077; if [[ "$file_rel" == */* ]]; then rel_dir=${file_rel%/*}; cur=$aged_root; while [[ -n "$rel_dir" ]]; do if [[ "$rel_dir" == */* ]]; then part=${rel_dir%%/*}; rel_dir=${rel_dir#*/}; else part=$rel_dir; rel_dir=""; fi; [[ -n "$part" && "$part" != "." ]] || continue; if [[ "$part" == ".." ]]; then printf "E\0%s\0" "$cur/$part"; exit 11; fi; cur="$cur/$part"; if [[ -L "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 12; elif [[ -d "$cur" ]]; then continue; elif [[ -e "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 13; else if ! mkdir -- "$cur"; then if [[ -L "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 12; elif [[ -e "$cur" && ! -d "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 13; fi; printf "E\0%s\0" "$cur"; exit 16; fi; printf "C\0%s\0" "$cur"; fi; done; fi; if [[ -L "$dest_file" ]]; then printf "E\0%s\0" "$dest_file"; exit 14; elif [[ -e "$dest_file" ]]; then printf "E\0%s\0" "$dest_file"; exit 15; fi; exit 0' _ "$restore_dir" "$src_path" "$file" "$clean_aged_orig" "$file_rel" "$dest_file")
+  done < <(print0_with_status with_sudo true bash -c 'clean_dir=$1; clean_src_root=$2; file=$3; aged_root=$4; file_rel=$5; dest_file=$6; clean_src=$file; while [[ "$clean_src" == */ || "$clean_src" == */. ]]; do clean_src=${clean_src%/}; clean_src=${clean_src%/.}; done; if [[ -z "$clean_dir" || "$clean_dir" == "/" || "$clean_src" != "$clean_dir/"?* || "$clean_src" != "$clean_src_root/"?* ]] || [[ "$clean_src" == */. || "$clean_src" == */./* || "$clean_src" == */.. || "$clean_src" == */../* ]]; then printf "E\0%s\0" "$file"; exit 10; fi; cur=$clean_src; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 10; fi; done; links=$(stat -c %h -- "$file") && [[ "$links" == 1 ]] || exit 17; cur=$aged_root; if [[ -L "$cur" ]] || [[ ! -d "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 11; fi; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 11; fi; done; umask 077; if [[ "$file_rel" == */* ]]; then rel_dir=${file_rel%/*}; cur=$aged_root; while [[ -n "$rel_dir" ]]; do if [[ "$rel_dir" == */* ]]; then part=${rel_dir%%/*}; rel_dir=${rel_dir#*/}; else part=$rel_dir; rel_dir=""; fi; [[ -n "$part" && "$part" != "." ]] || continue; if [[ "$part" == ".." ]]; then printf "E\0%s\0" "$cur/$part"; exit 11; fi; cur="$cur/$part"; if [[ -L "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 12; elif [[ -d "$cur" ]]; then continue; elif [[ -e "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 13; else if ! mkdir -- "$cur"; then if [[ -L "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 12; elif [[ -e "$cur" && ! -d "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 13; fi; printf "E\0%s\0" "$cur"; exit 16; fi; printf "C\0%s\0" "$cur"; fi; done; fi; if [[ -L "$dest_file" ]]; then printf "E\0%s\0" "$dest_file"; exit 14; elif [[ -e "$dest_file" ]]; then printf "E\0%s\0" "$dest_file"; exit 15; fi; exit 0' _ "$restore_dir" "$src_path" "$file" "$clean_aged_orig" "$file_rel" "$dest_file")
   [[ "$prep_rc" =~ ^[[:digit:]]+$ ]] || return 1
   return "$prep_rc"
 }
@@ -5316,12 +5317,53 @@ privileged_target_path_unchanged() {
   with_sudo true bash -c "$script" _ "$clean_path"
 }
 
+# A non-directory with multiple names may have a name outside the target.
+# Require a complete, physical walk before moving a whole payload for handoff.
+check_payload_hard_links() {
+  local use_sudo="$1" path="$2" linked
+  if ! linked=$(with_sudo "$use_sudo" find -P "$path" -xdev ! -type d ! -links 1 -printf '%p.' -quit); then
+    echo "${RED}Error: Could not verify hard link counts for '$path'.${NC}" >&2
+    return 1
+  fi
+  if [[ -n "$linked" ]]; then
+    echo "${RED}Error: '${linked%.}' has multiple hard links. Leaving '$path' in place.${NC}" >&2
+    return 1
+  fi
+}
+
+# Inspect each name in its opened parent immediately before chown. A directory
+# can be replaced while find walks its children, and links can appear after mv.
+chown_unshared_tree() {
+  local use_sudo="$1" owner="$2" path="$3" script
+  # shellcheck disable=SC2016
+  {
+    script='owner=$1; shift; rc=0; for entry do '
+    script+='if [[ ! -L "$entry" && -d "$entry" ]] || { links=$(stat -c %h -- "$entry") && [[ "$links" == 1 ]]; }; then '
+    script+='chown -h -- "$owner" "$entry" || rc=1; '
+    script+='else printf "Could not verify a single hard link for %s. Skipping ownership change.\n" "$entry" >&2; rc=1; fi; done; exit "$rc"'
+  }
+  with_sudo "$use_sudo" find -P "$path" -xdev -depth -execdir bash -c "$script" _ "$owner" {} +
+}
+
+# Best-effort ownership restore for an aged leaf. Keep the ancestor and link
+# count checks in the same sudo call as chown, including for a dangling symlink.
+restore_chown_leaf() {
+  local use_sudo="$1" owner="$2" file="$3" script
+  # shellcheck disable=SC2016
+  {
+    script='cur=$2; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
+    script+='if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then exit 1; fi; done; '
+    script+='links=$(stat -c %h -- "$2") && [[ "$links" == 1 ]] && chown -h "$1" -- "$2"'
+  }
+  with_sudo "$use_sudo" bash -c "$script" _ "$owner" "$file" 2>/dev/null || true
+}
+
 # Move one aged/filtered file into quarantine in a single root process so
 # per-file checks stay atomic with mv -T and cost one sudo invocation per file.
 # Exit codes: 0 moved, 10 staging dir unsafe/mkdir failed, 11 target root
 # changed, 12 source ancestor chain unsafe, 13 destination exists,
 # 14 mv failed (partial copy absent or removed), 15 mv failed and partial copy
-# removal failed.
+# removal failed, 16 source link count is not verifiably one.
 quarantine_privileged_aged_move() {
   local clean_path="" file="$2" clean_q_target="" dest_file="$4" script=""
   strip_trailing_slashes_to clean_path "$1"
@@ -5341,6 +5383,7 @@ quarantine_privileged_aged_move() {
     script+='[[ -n "$comp" && "$comp" != "." && "$comp" != ".." ]] || exit 12; '
     script+='cur="$cur/$comp"; [[ ! -L "$cur" && -d "$cur" ]] || exit 12; done; '
     script+='[[ -n "$rest" && "$rest" != "." && "$rest" != ".." ]] || exit 12; [[ -L "$file" || ! -d "$file" ]] || exit 12; '
+    script+='links=$(stat -c %h -- "$file") && [[ "$links" == 1 ]] || exit 16; '
     script+='[[ "$dest_file" == "$q_target/$rel" ]] || exit 10; [[ ! -L "$q_target" && -d "$q_target" ]] || exit 10; '
     script+='cur=$q_target; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
     script+='if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then exit 10; fi; done; '
@@ -5394,6 +5437,8 @@ quarantine_move_full() {
 
   check_tree_mounts "$use_sudo" "$src" >&2 || return 1
   if [[ "$use_sudo" = true ]]; then
+    # Finish the tree walk before the final path checks guarding mv.
+    check_payload_hard_links true "$src" || return 1
     if ! privileged_target_path_unchanged "$src"; then
       echo "  ${RED}Error: Target path '$src' changed since analysis; refusing to move to quarantine.${NC}" >&2
       return 1
@@ -5420,7 +5465,7 @@ quarantine_move_full() {
         echo "  ${RED}Error: Quarantine destination '$dest' or an ancestor became a symlink; refusing to chown.${NC}" >&2
         ok=false
       else
-        with_sudo true chown -hR -- "$(id -u):$(id -g)" "$dest" || ok=false
+        chown_unshared_tree true "$(id -u):$(id -g)" "$dest" || ok=false
       fi
     fi
   else
@@ -5930,6 +5975,8 @@ restore_quarantine() {
       elif [[ "$NO_SUDO" == true && "$use_sudo" == true ]]; then
         # Real --restore --no-sudo refuses privileged records before probing destinations.
         preview_status="requires root"
+      elif [[ "$type" == full && "$use_sudo" == true ]] && ! check_payload_hard_links false "$src_path" 2>/dev/null; then
+        preview_status="conflict"
       elif restore_ancestor_conflict false "$original_path"; then
         preview_status="conflict"
       elif [[ "$type" == full ]]; then
@@ -5941,7 +5988,7 @@ restore_quarantine() {
           fi
         fi
       elif [[ "$type" == aged ]]; then
-        local preview_hard_conflict=false preview_backup_conflict=false
+        local preview_hard_conflict=false preview_backup_conflict=false preview_links
         if [[ -L "$clean_prev_orig" ]]; then
           preview_hard_conflict=true
         elif [[ -e "$clean_prev_orig" && ! -d "$clean_prev_orig" ]]; then
@@ -5959,6 +6006,11 @@ restore_quarantine() {
             if [[ -z "$preview_file" ]]; then
               IFS= read -r -d '' stream_rc
               break
+            fi
+            IFS= read -r -d '' preview_links || break
+            if [[ "$use_sudo" == true && "$preview_links" != 1 ]]; then
+              preview_hard_conflict=true
+              continue
             fi
             preview_dest="$clean_prev_orig/${preview_file#"$src_path"/}"
             if [[ -L "$preview_dest" ]]; then
@@ -5983,7 +6035,7 @@ restore_quarantine() {
               fi
               preview_parent="${preview_parent%/*}"
             done
-          done < <(print0_with_status find "$src_path" -mindepth 1 \( -type f -o -type l \) -print0)
+          done < <(print0_with_status find "$src_path" -mindepth 1 \( -type f -o -type l \) -print0 -printf '%n\0')
           if [[ "$stream_rc" != 0 ]]; then
             preview_status="missing"
           elif [[ "$preview_hard_conflict" == true ]]; then
@@ -6118,6 +6170,12 @@ restore_quarantine() {
     fi
     if [[ "$type" == "full" ]]; then
       local full_backup="" RESTORE_BACKUP_PATH="" clean_full_orig=""
+      # Check legacy and newly linked payloads before backing up a full target.
+      if [[ "$use_sudo" == true ]] && ! check_payload_hard_links true "$src_path"; then
+        overall_success=false
+        log_restore_outcome "$restore_dir" "$original_path" conflict
+        continue
+      fi
       clean_full_orig=$(strip_trailing_slashes "$original_path")
       if restore_ancestor_conflict "$use_sudo" "$clean_full_orig"; then
         echo "${RED}Error: Restore destination ancestor '$RESTORE_ANCESTOR_CONFLICT' for '$original_path' is a symlink or not a directory. Conflict detected, skipping.${NC}" >&2
@@ -6186,10 +6244,10 @@ restore_quarantine() {
           had_conflict=true
         elif _restore_move_noreplace "$use_sudo" "$src_path" "$original_path" payload; then
           # Re-check ancestors after the move so a user-owned parent swapped for
-          # a symlink mid-restore cannot redirect chown -hR outside the destination.
+          # a symlink mid-restore cannot redirect chown outside the destination.
           if ! restore_ancestor_conflict "$use_sudo" "$clean_full_orig" \
              && ! with_sudo "$use_sudo" test -L "$clean_full_orig"; then
-            with_sudo "$use_sudo" chown -hR "$uid:$gid" -- "$original_path" 2>/dev/null || true
+            chown_unshared_tree "$use_sudo" "$uid:$gid" "$original_path" 2>/dev/null || true
           fi
         else
           move_rc=$?
@@ -6387,6 +6445,11 @@ restore_quarantine() {
                     had_conflict=true
                     break
                     ;;
+                  17)
+                    echo "${RED}Error: Could not verify a single hard link for '$file'. Keeping it in quarantine.${NC}" >&2
+                    had_conflict=true
+                    break
+                    ;;
                   *)
                     break
                     ;;
@@ -6398,10 +6461,7 @@ restore_quarantine() {
                 continue
               fi
               if _restore_move_noreplace true "$file" "$dest_file" payload; then
-                # Re-check ancestors as root in the same process as chown -h so a
-                # mid-restore swap cannot redirect chown without a 4th sudo call.
-                # shellcheck disable=SC2016
-                with_sudo true bash -c 'cur=$2; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then exit 1; fi; done; chown -h "$1" -- "$2"' _ "$uid:$gid" "$dest_file" 2>/dev/null || true
+                restore_chown_leaf true "$uid:$gid" "$dest_file"
               else
                 move_rc=$?
                 success=false
@@ -6533,9 +6593,7 @@ restore_quarantine() {
                 continue
               fi
               if _restore_move_noreplace false "$file" "$dest_file" payload; then
-                if ! restore_ancestor_conflict false "$dest_file"; then
-                  with_sudo false chown -h "$uid:$gid" -- "$dest_file" 2>/dev/null || true
-                fi
+                restore_chown_leaf false "$uid:$gid" "$dest_file"
               else
                 move_rc=$?
                 success=false
@@ -10935,6 +10993,11 @@ for i in "${!parsed_names[@]}"; do
                     success=false
                     continue
                     ;;
+                  16)
+                    echo "  ${RED}Error: Could not verify a single hard link for '$file'. Leaving it in place.${NC}" >&2
+                    success=false
+                    continue
+                    ;;
                   *)
                     success=false
                     continue
@@ -10976,7 +11039,7 @@ for i in "${!parsed_names[@]}"; do
               fi
               if [[ "$aged_moved" = true && "$use_sudo" = true ]]; then
                 if quarantine_dir_safe true "$q_target"; then
-                  with_sudo true chown -hR -- "$(id -u):$(id -g)" "$q_target" || success=false
+                  chown_unshared_tree true "$(id -u):$(id -g)" "$q_target" || success=false
                 else
                   echo "  ${RED}Error: Quarantine staging directory '$q_target' or an ancestor became a symlink; refusing to chown.${NC}" >&2
                   success=false

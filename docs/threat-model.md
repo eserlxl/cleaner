@@ -39,13 +39,16 @@ cleaner re-verifies as root and refuses on any mismatch, keeping the data:
 - quarantine: the session directory and every staging directory must be real
   directories with no symlinked ancestor; new staging directories are created one by
   one without `mkdir -p`, files move with `mv -T` into destinations that must not exist,
-  and ownership is handed back with `chown -hR` only after the same re-check;
+  and a non-directory entry must have a single hard link before a privileged move
+  and again before ownership changes.
 - restore: the quarantined source must stay inside its session with no symlinked
   component (per file for aged records), `.` and `..` record components are refused,
-  and each `chown` re-checks the destination's ancestors first.
+  and ownership changes require a safe destination ancestor chain and a single
+  hard link for each non-directory entry.
 
-Residual risk: Bash has no `openat`/`O_NOFOLLOW`, so a swap in the short window between
-a re-check and the command it guards is not prevented. Malware running as the user can
+Residual risk: Bash has no `openat`/`O_NOFOLLOW`, and the link-count check and
+`chown` are separate operations. A rename or a new hard link can occur between
+the final check and the command it guards. Malware running as the user can
 also replace `sudo` itself (through `PATH` or a shell alias); that is outside what the
 cleaner can defend.
 

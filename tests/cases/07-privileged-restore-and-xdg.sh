@@ -2,6 +2,77 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # shellcheck source=tests/lib/harness.sh
 [[ -n "${CLEANER_TEST_HARNESS_LOADED:-}" ]] || source "$(dirname "${BASH_SOURCE[0]}")/../lib/harness.sh"
+
+# Even a same-UID/GID chown clears setuid on Linux. Check it alongside the
+# numeric owners so the real inode exposes a handoff under the unprivileged sudo shim.
+setup_mock_env
+hl_canary="$OUTSIDE_DIR/shared"
+printf 'shared payload\n' > "$hl_canary"
+touch -d '10 days ago' "$hl_canary"
+chmod 4755 "$hl_canary"
+hl_attrs=$(stat -c '%u:%g:%a' -- "$hl_canary")
+if [[ "$EUID" -ne 0 ]]; then
+  cat > "$TEST_ENV_DIR/unlock_link_target" <<'HL_UNLOCK'
+#!/bin/sh
+[ ! -d "$HL_TARGET" ] || chmod u+rwx -- "$HL_TARGET"
+HL_UNLOCK
+  chmod +x "$TEST_ENV_DIR/unlock_link_target"
+  for hl_age in 0 5; do
+    hl_target="$MOCK_HOME/.cache/linked-$hl_age"
+    mkdir -p "$hl_target/sub"
+    ln -- "$hl_canary" "$hl_target/sub/shared"
+    printf 'ordinary payload\n' > "$hl_target/sub/ordinary"
+    touch -d '10 days ago' "$hl_target/sub/ordinary"
+    printf 'safe|Linked|%s|Hard link test|%s||\n' "$hl_target" "$hl_age" > "$TEST_ENV_DIR/linked.conf"
+    chmod 000 "$hl_target"
+    HL_TARGET="$hl_target" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/unlock_link_target" \
+      run_test_case "Privileged Quarantine With External Hard Link (age $hl_age)" 1 link_clean.log \
+        --config "$TEST_ENV_DIR/linked.conf" --clean --trash --force
+    if [[ ! "$hl_target/sub/shared" -ef "$hl_canary" || "$(stat -c '%u:%g:%a' -- "$hl_canary")" != "$hl_attrs" ]] \
+       || ! grep -q 'hard link' "$TEST_ENV_DIR/link_clean.log"; then
+      echo -e "${RED}FAIL: privileged quarantine moved or changed the shared inode, or missed the refusal.${NC}"
+      exit 1
+    fi
+    if [[ "$hl_age" == 0 ]]; then
+      [[ -f "$hl_target/sub/ordinary" ]]
+      [[ -z $(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -name quarantine.meta -print -quit) ]]
+    else
+      [[ ! -e "$hl_target/sub/ordinary" ]]
+      run_test_case "Restore Unshared Sibling From Partial Aged Quarantine" 0 link_retry.log --restore latest
+      grep -qx 'ordinary payload' "$hl_target/sub/ordinary"
+    fi
+  done
+fi
+
+# Links can also appear after quarantine, including in older sessions. Keep
+# privileged payloads for retry and preserve the inode on ordinary restores.
+hl_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-02-06_00-00-00"
+mkdir -p "$hl_session"
+for hl_type in full aged; do
+  for hl_sudo in true false; do
+    hl_rel="$hl_type-$hl_sudo"
+    mkdir -p "$hl_session/$hl_rel/sub"
+    ln -- "$hl_canary" "$hl_session/$hl_rel/sub/shared"
+    printf '%s|%s|%s/%s|%s|%s|%s\n' "$hl_type" "$hl_rel" "$MOCK_HOME" "$hl_rel" \
+      "$hl_sudo" "$(id -u)" "$(id -g)" >> "$hl_session/quarantine.meta"
+  done
+done
+run_test_case "Preview Restore With External Hard Links" 0 link_preview.log --restore "${hl_session##*/}" --dry-run
+run_test_case "Restore With External Hard Links" 1 link_restore.log --restore "${hl_session##*/}"
+for hl_type in full aged; do
+  if [[ -e "$MOCK_HOME/$hl_type-true/sub/shared" || ! "$hl_session/$hl_type-true/sub/shared" -ef "$hl_canary" \
+        || ! "$MOCK_HOME/$hl_type-false/sub/shared" -ef "$hl_canary" ]] \
+     || ! grep -qxF "conflict  $MOCK_HOME/$hl_type-true" "$TEST_ENV_DIR/link_preview.log" \
+     || ! grep -qxF "would restore  $MOCK_HOME/$hl_type-false" "$TEST_ENV_DIR/link_preview.log" \
+     || ! grep -qF "$hl_type|$hl_type-true|" "$hl_session/quarantine.meta" \
+     || grep -qF "$hl_type|$hl_type-false|" "$hl_session/quarantine.meta"; then
+    echo -e "${RED}FAIL: $hl_type restore mishandled a shared inode or its recovery record.${NC}"
+    exit 1
+  fi
+done
+[[ "$(stat -c '%u:%g:%a' -- "$hl_canary")" == "$hl_attrs" ]]
+echo -e "${GREEN}PASS: quarantine and restore preserve ownership through external hard links.${NC}"
+
 # A privileged restore must never move or chown a root-owned path reached through
 # a symlinked payload or ancestor inside the user-owned quarantine session, nor
 # accept a "." component (such as "0_aged/.") in quarantine.meta; --dry-run must
@@ -87,7 +158,7 @@ echo -e "${GREEN}PASS: privileged restore and preview refuse symlinked payload p
 
 # If a user-owned ancestor above a privileged restore destination is renamed aside
 # and swapped for a symlink mid-restore, neither deferred directory chown nor the
-# post-move full-record chown -hR may follow the symlink into a canary tree.
+# post-move full-record chown may follow the symlink into a canary tree.
 echo -e "\n${BOLD}Test Case: Privileged Restore Chown Rechecks Ancestors${NC}"
 setup_mock_env
 # (a) Aged restore: fire the swap from MOCK_SUDO_BEFORE at the first chown call
@@ -135,7 +206,6 @@ rc_aged_ok=true
 run_test_case "Privileged Restore Chown Rechecks Ancestors (Aged)" 0 "rc_aged_restore.log" \
   --restore 2020-02-06_00-00-02 || rc_aged_ok=false
 unset MOCK_SUDO_LOG MOCK_SUDO_BEFORE RC_MV_SEEN RC_MARKER RC_ANCESTOR RC_CANARY
-rm -f "$TEST_ENV_DIR/bin/chown"
 if [[ "$rc_aged_ok" != true ]] \
    || [[ ! -e "$rc_marker" ]] \
    || [[ ! -L "$rc_ancestor" ]] \
@@ -152,7 +222,8 @@ if [[ "$rc_aged_ok" != true ]] \
   exit 1
 fi
 # (b) Full record: swap the user-owned ancestor right after mv so the post-move
-# chown -hR must see the symlinked ancestor and skip chowning through it.
+# ownership check must see the symlinked ancestor. Keep logging each chown
+# so the assertion covers commands invoked by find as well.
 rc_full_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-02-06_00-00-03"
 rc_full_canary="$OUTSIDE_DIR/etc_full_chown_canary"
 rc_full_ancestor="$MOCK_HOME/swap_full_parent"
@@ -186,17 +257,18 @@ rc_full_ok=true
 run_test_case "Privileged Restore Chown Rechecks Ancestors (Full)" 0 "rc_full_restore.log" \
   --restore 2020-02-06_00-00-03 || rc_full_ok=false
 unset MOCK_SUDO_LOG MOCK_SUDO_BEFORE RC_FULL_MV_SEEN RC_FULL_SWAPPED RC_FULL_ANCESTOR RC_FULL_CANARY
+rm -f "$TEST_ENV_DIR/bin/chown"
 if [[ "$rc_full_ok" != true ]] \
    || [[ ! -e "$rc_full_swapped" ]] \
    || [[ ! -L "$rc_full_ancestor" ]] \
    || ! grep -qx 'root-full-only' "$rc_full_canary/target/secret.txt" \
    || ! grep -qx 'full-payload' "${rc_full_ancestor}.aside/target/item.txt" \
    || grep -q '^chown ' "$rc_full_sudo_log"; then
-  echo -e "${RED}FAIL: full-record post-move chown -hR followed a symlinked ancestor into the canary tree.${NC}"
+  echo -e "${RED}FAIL: full-record post-move chown followed a symlinked ancestor into the canary tree.${NC}"
   cat "$TEST_ENV_DIR/rc_full_restore.log" "$rc_full_sudo_log" 2>/dev/null || true
   exit 1
 fi
-echo -e "${GREEN}PASS: privileged restore chown rechecks ancestors before deferred directory chown and full-record chown -hR.${NC}"
+echo -e "${GREEN}PASS: privileged restore chown rechecks ancestors before deferred directory chown and full-record chown.${NC}"
 
 # Deferred directory chown for a privileged aged restore must batch all created
 # directories into one root call (deepest first) instead of 4 sudo calls per dir.
