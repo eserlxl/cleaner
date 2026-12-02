@@ -1667,6 +1667,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1950,6 +1951,43 @@ try:
     )
     assert r_gb.returncode == 0, (r_gb.returncode, r_gb.stdout, r_gb.stderr)
     assert "ignoring invalid boolean value" not in r_gb.stderr, r_gb.stderr
+
+    # 12. Replay the printed command with the same parent environment and closed stdin.
+    profile = tmp / "apply profile.env"
+    ambient = {"LINUX_CLEANER_FORCE": "1", "LINUX_CLEANER_CONFIG": conf.name}
+
+    def replay_profile(file_force, *overrides, only_target=""):
+        profile.write_text(
+            f"LINUX_CLEANER_FORCE={file_force}\n"
+            "LINUX_CLEANER_RISK=medium\n"
+            f"LINUX_CLEANER_ONLY_TARGET_EXACT={only_target}\n"
+            "LINUX_CLEANER_YES_DANGER=0\n"
+            "LINUX_CLEANER_LOG_FORMAT=json\n",
+            encoding="utf-8",
+        )
+        preview = run_ef(
+            ["--env-file", profile.name, "--log", *overrides, "--dry-run"], extra_env=ambient, cwd=tmp,
+        )
+        assert preview.returncode == 0, preview
+        line = next(line for line in preview.stdout.splitlines() if line.startswith("  cleaner --clean"))
+        replay = run_ef(shlex.split(line)[1:], extra_env=ambient, cwd=tmp)
+        assert replay.returncode == 0, replay
+        return replay.stdout
+
+    summary = replay_profile(0, "--risk", "safe", "--show-matches")
+    assert "Cleanup aborted." in summary and "Targets: found=1 " in summary, summary
+    assert (safe_dir / "s.dat").is_file() and (med_dir / "m.dat").is_file()
+
+    interactive = replay_profile(1, "--interactive", "--only-target-exact", "EF Safe", only_target="EF Medium")
+    assert "Clean target 'EF Safe'" in interactive and (safe_dir / "s.dat").is_file(), interactive
+
+    danger_file = home / "danger.dat"
+    danger_file.write_text("danger fixture", encoding="utf-8")
+    with conf.open("a", encoding="utf-8") as config:
+        config.write(f"danger|--exact|{danger_file}|Danger fixture|0||\n")
+    # This profile selector is a literal NAME that the CLI would reject as an option argument.
+    replay_profile(0, "--force", "--yes-danger", "--risk", "danger", only_target="--exact")
+    assert not danger_file.exists() and (safe_dir / "s.dat").is_file() and (med_dir / "m.dat").is_file()
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 ENV_FILE_PY

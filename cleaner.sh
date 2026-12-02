@@ -449,6 +449,7 @@ load_cli_env_file() {
 
 # Pre-scan argv for --env-file before reading LINUX_CLEANER_* env mirrors so the
 # file overrides ambient env while explicit CLI flags still win over both.
+# Keep the other explicit arguments for replay with --clean and the loaded profile.
 _pre_args=("$@")
 _pre_i=0
 _pre_argc=${#_pre_args[@]}
@@ -474,7 +475,12 @@ while (( _pre_i < _pre_argc )); do
       require_non_option_value "$_pre_tok" "${_pre_args[_pre_i + 1]}"
       ENV_FILE="${_pre_args[_pre_i + 1]}"
       ENV_FILE_CLI=true
+      unset '_pre_args[_pre_i]' '_pre_args[_pre_i + 1]'
       _pre_i=$((_pre_i + 2))
+      ;;
+    -d|--dry-run|--clean|--show-matches|--exit-code)
+      unset '_pre_args[_pre_i]'
+      _pre_i=$((_pre_i + 1))
       ;;
     --init-env)
       _pre_init_env=true
@@ -501,6 +507,7 @@ if [[ "$ENV_FILE_CLI" == true && "$_pre_info" != true ]]; then
     exit 1
   fi
   load_cli_env_file "$ENV_FILE"
+  env_file_apply_args=("${_pre_args[@]}")
 fi
 unset _pre_args _pre_i _pre_argc _pre_init_env _pre_info _pre_tok
 
@@ -10458,39 +10465,43 @@ if [[ "$DRY_RUN" = true ]]; then
   elif [[ "$total_reclaimable_bytes" -gt 0 || "$has_cleanable_target" == true ]]; then
     # Repeat the options that shaped this preview, so the apply run plans the same targets.
     next_args=(cleaner --clean)
-    [[ "$CONFIG_EXPLICIT" == true ]] && next_args+=(--config "$CONFIG_FILE")
-    # A CLI --risk safe that overrides LINUX_CLEANER_RISK must be repeated too.
-    [[ "$MAX_RISK" != safe || -n "${LINUX_CLEANER_RISK:-}" ]] && next_args+=(--risk "$MAX_RISK")
-    [[ "$TRASH_MODE" == true ]] && next_args+=(--trash)
-    [[ -n "$EXCLUDE_PATTERNS" ]] && next_args+=(--exclude "$EXCLUDE_PATTERNS")
-    [[ -n "$EXCLUDE_FROM" ]] && next_args+=(--exclude-from "$EXCLUDE_FROM")
-    [[ -n "$ONLY_TARGET" ]] && next_args+=(--only-target "$ONLY_TARGET")
-    [[ -n "$ONLY_TARGET_EXACT" ]] && next_args+=(--only-target-exact "$ONLY_TARGET_EXACT")
-    [[ "$RETRY_FAILED" == true ]] && next_args+=(--retry-failed)
-    [[ -n "$EXCLUDE_TARGET" ]] && next_args+=(--exclude-target "$EXCLUDE_TARGET")
-    [[ -n "$EXCLUDE_TARGET_EXACT" ]] && next_args+=(--exclude-target-exact "$EXCLUDE_TARGET_EXACT")
-    [[ -n "$ONLY_PATH" ]] && next_args+=(--only-path "$ONLY_PATH")
-    [[ -n "$EXCLUDE_PATH" ]] && next_args+=(--exclude-path "$EXCLUDE_PATH")
-    [[ -n "$MIN_RECLAIM" ]] && next_args+=(--min-reclaim "$MIN_RECLAIM")
-    [[ -n "$MAX_RECLAIM" ]] && next_args+=(--max-reclaim "$MAX_RECLAIM")
-    [[ -n "$MIN_FREE" ]] && next_args+=(--min-free "$MIN_FREE")
-    [[ -n "$MIN_FREE_PATH" ]] && next_args+=(--min-free-path "$MIN_FREE_PATH")
-    [[ -n "$MIN_INTERVAL" ]] && next_args+=(--min-interval "$MIN_INTERVAL")
-    [[ -n "$MIN_AGE_OVERRIDE" ]] && next_args+=(--min-age "$MIN_AGE_OVERRIDE")
-    [[ -n "$TRASH_KEEP_DAYS" ]] && next_args+=(--trash-keep-days "$TRASH_KEEP_DAYS")
-    [[ -n "$TRASH_MAX_SIZE" ]] && next_args+=(--trash-max-size "$TRASH_MAX_SIZE")
-    [[ -n "$TRASH_KEEP_LATEST" ]] && next_args+=(--trash-keep-latest "$TRASH_KEEP_LATEST")
-    [[ "$NOTIFY" == true ]] && next_args+=(--notify)
-    [[ "$FAIL_FAST" == true ]] && next_args+=(--fail-fast)
-    [[ "$SKIP_ACTIONS" == true ]] && next_args+=(--skip-actions)
-    [[ "$NO_SUDO" == true ]] && next_args+=(--no-sudo)
-    # An explicit 0 must survive replay over an inherited LINUX_CLEANER_LOCK_WAIT.
-    [[ "$LOCK_WAIT_CLI" == true || -n "${LINUX_CLEANER_LOCK_WAIT:-}" ]] && next_args+=(--lock-wait "$LOCK_WAIT")
-    [[ "$SKIP_IF_LOCKED" == true ]] && next_args+=(--skip-if-locked)
-    # An explicit 0 must survive replay over an inherited LINUX_CLEANER_ACTION_TIMEOUT.
-    [[ -n "$ACTION_TIMEOUT" ]] && next_args+=(--action-timeout "$ACTION_TIMEOUT")
-    # An explicit 0 must survive replay over an inherited LINUX_CLEANER_MAX_DURATION.
-    [[ -n "$MAX_DURATION" ]] && next_args+=(--max-duration "$MAX_DURATION")
+    if [[ "$ENV_FILE_CLI" == true ]]; then
+      next_args+=(--env-file "$ENV_FILE" "${env_file_apply_args[@]}")
+    else
+      [[ "$CONFIG_EXPLICIT" == true ]] && next_args+=(--config "$CONFIG_FILE")
+      # A CLI --risk safe that overrides LINUX_CLEANER_RISK must be repeated too.
+      [[ "$MAX_RISK" != safe || -n "${LINUX_CLEANER_RISK:-}" ]] && next_args+=(--risk "$MAX_RISK")
+      [[ "$TRASH_MODE" == true ]] && next_args+=(--trash)
+      [[ -n "$EXCLUDE_PATTERNS" ]] && next_args+=(--exclude "$EXCLUDE_PATTERNS")
+      [[ -n "$EXCLUDE_FROM" ]] && next_args+=(--exclude-from "$EXCLUDE_FROM")
+      [[ -n "$ONLY_TARGET" ]] && next_args+=(--only-target "$ONLY_TARGET")
+      [[ -n "$ONLY_TARGET_EXACT" ]] && next_args+=(--only-target-exact "$ONLY_TARGET_EXACT")
+      [[ "$RETRY_FAILED" == true ]] && next_args+=(--retry-failed)
+      [[ -n "$EXCLUDE_TARGET" ]] && next_args+=(--exclude-target "$EXCLUDE_TARGET")
+      [[ -n "$EXCLUDE_TARGET_EXACT" ]] && next_args+=(--exclude-target-exact "$EXCLUDE_TARGET_EXACT")
+      [[ -n "$ONLY_PATH" ]] && next_args+=(--only-path "$ONLY_PATH")
+      [[ -n "$EXCLUDE_PATH" ]] && next_args+=(--exclude-path "$EXCLUDE_PATH")
+      [[ -n "$MIN_RECLAIM" ]] && next_args+=(--min-reclaim "$MIN_RECLAIM")
+      [[ -n "$MAX_RECLAIM" ]] && next_args+=(--max-reclaim "$MAX_RECLAIM")
+      [[ -n "$MIN_FREE" ]] && next_args+=(--min-free "$MIN_FREE")
+      [[ -n "$MIN_FREE_PATH" ]] && next_args+=(--min-free-path "$MIN_FREE_PATH")
+      [[ -n "$MIN_INTERVAL" ]] && next_args+=(--min-interval "$MIN_INTERVAL")
+      [[ -n "$MIN_AGE_OVERRIDE" ]] && next_args+=(--min-age "$MIN_AGE_OVERRIDE")
+      [[ -n "$TRASH_KEEP_DAYS" ]] && next_args+=(--trash-keep-days "$TRASH_KEEP_DAYS")
+      [[ -n "$TRASH_MAX_SIZE" ]] && next_args+=(--trash-max-size "$TRASH_MAX_SIZE")
+      [[ -n "$TRASH_KEEP_LATEST" ]] && next_args+=(--trash-keep-latest "$TRASH_KEEP_LATEST")
+      [[ "$NOTIFY" == true ]] && next_args+=(--notify)
+      [[ "$FAIL_FAST" == true ]] && next_args+=(--fail-fast)
+      [[ "$SKIP_ACTIONS" == true ]] && next_args+=(--skip-actions)
+      [[ "$NO_SUDO" == true ]] && next_args+=(--no-sudo)
+      # An explicit 0 must survive replay over an inherited LINUX_CLEANER_LOCK_WAIT.
+      [[ "$LOCK_WAIT_CLI" == true || -n "${LINUX_CLEANER_LOCK_WAIT:-}" ]] && next_args+=(--lock-wait "$LOCK_WAIT")
+      [[ "$SKIP_IF_LOCKED" == true ]] && next_args+=(--skip-if-locked)
+      # An explicit 0 must survive replay over an inherited LINUX_CLEANER_ACTION_TIMEOUT.
+      [[ -n "$ACTION_TIMEOUT" ]] && next_args+=(--action-timeout "$ACTION_TIMEOUT")
+      # An explicit 0 must survive replay over an inherited LINUX_CLEANER_MAX_DURATION.
+      [[ -n "$MAX_DURATION" ]] && next_args+=(--max-duration "$MAX_DURATION")
+    fi
     if [[ ${#next_args[@]} -eq 2 ]]; then
       status_echo "Next: run 'cleaner --clean' to apply this plan, or 'cleaner --clean --trash' to quarantine instead of deleting."
     else

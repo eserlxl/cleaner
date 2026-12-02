@@ -117,7 +117,11 @@ A text preview that found something to clean ends with a
 .B Next:
 line. A bare preview names
 .BR "cleaner \-\-clean" .
-When the preview used an explicit
+When the preview used
+.BR \-\-env\-file ,
+the suggested command reloads that file and repeats the explicit cleanup options,
+including confirmation flags.
+Without a profile, the suggested command repeats an explicit
 .BR \-\-config ,
 a non-default or environment-overridden
 .BR \-\-risk ,
@@ -149,10 +153,9 @@ a non-default or environment-overridden
 .BR \-\-action\-timeout ,
 or
 .B \-\-max\-duration
-(from the command line or their environment variables), the next line
-prints the full apply command with those options, each value quoted with
-.BR "printf %q" ,
-so it applies the same plan.
+(from the command line or their environment variables).
+When any of these options apply, the next line shows the full command with each value quoted using
+.BR "printf %q" .
 .B \-\-quiet
 and
 .B \-\-json
