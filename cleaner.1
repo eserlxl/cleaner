@@ -1808,6 +1808,8 @@ or
 .BR 20G ;
 .B 0
 skips any positive plan).
+If a target size scan fails, the cleaner skips that target and excludes its
+bytes from the planned total, even when no reclaim limit is set.
 User-level prune actions
 .RB ( uv / pnpm / hf / nix\-store / flatpak )
 are sized at run time and do not count toward the threshold. Checked after

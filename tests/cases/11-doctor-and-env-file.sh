@@ -1288,14 +1288,25 @@ PY
   touch -d "10 days ago" "$aged_prune_dir/writable_again/old2.bin"
   printf 'blocked!' > "$aged_prune_dir/blocked_sub/old3.bin"
   touch -d "10 days ago" "$aged_prune_dir/blocked_sub/old3.bin"
-  chmod 0000 "$aged_prune_dir/blocked_sub"
+  # Revoke access at deletion time so a complete planning scan still exercises
+  # the error path for a failed destructive find.
+  cat > "$TEST_ENV_DIR/bin/find" <<'AGED_PRUNE_FIND'
+#!/usr/bin/env bash
+if [[ "${!#}" == -delete && "$1" -ef "$HOME/.cache/aged_ro_prune" ]]; then
+  chmod 0000 "$1/blocked_sub"
+fi
+real_find=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v find)
+exec "$real_find" "$@"
+AGED_PRUNE_FIND
+  chmod +x "$TEST_ENV_DIR/bin/find"
   if ! run_test_case "Permanent Aged Unsearchable Subdir Fails" 1 "aged_ro_blocked.log" \
        --config "$TEST_ENV_DIR/aged_ro_prune.conf" --clean --force; then
     chmod 0755 "$aged_prune_dir/blocked_sub" 2>/dev/null || true
     exit 1
   fi
   chmod 0755 "$aged_prune_dir/blocked_sub"
-  if [[ ! -f "$aged_prune_dir/blocked_sub/old3.bin" ]]; then
+  if [[ ! -f "$aged_prune_dir/blocked_sub/old3.bin" ]] \
+     || ! grep -qF 'Failed to completely clean aged/filtered files' "$TEST_ENV_DIR/aged_ro_blocked.log"; then
     echo -e "${RED}FAIL: unsearchable 0000 subdirectory did not preserve blocked payload and fail cleanup.${NC}"
     exit 1
   fi

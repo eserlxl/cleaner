@@ -7042,36 +7042,26 @@ has_positive_age() {
   [[ "$1" =~ [123456789] ]]
 }
 
-# Check if there are files that match the age filter criteria
+# Return 0 for a match, 1 for no match, or 2 if find failed.
 has_matching_files() {
   local target_path="$1"
   local age_days="$2"
   local use_sudo="${3:-false}"
-
-  # Check if the target itself is excluded
-  if [[ "$TARGET_EXCLUDE_ACTIVE" == true ]]; then
-    if [[ -z $(with_sudo "$use_sudo" find "$target_path" "${EXCLUDE_FIND_ARGS[@]}" -print -quit 2>/dev/null) ]]; then
-      return 1
-    fi
-  fi
-
-  local -a mtime_args=()
-  if has_positive_age "$age_days"; then
-    mtime_args=(-mtime "+$age_days")
-  fi
+  local match
+  local -a find_args=()
 
   if path_is_real_dir "$use_sudo" "$target_path" && { has_positive_age "$age_days" || [[ "$TARGET_EXCLUDE_ACTIVE" == true ]]; }; then
     # Exclusions switch MIN_AGE_DAYS=0 directories to file-by-file cleanup, so only
     # eligible files or symlinks inside make the target cleanable.
-    [[ -n $(with_sudo "$use_sudo" find "$target_path" -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" \( -type f -o -type l \) "${mtime_args[@]}" -print -quit 2>/dev/null) ]] && return 0
-    return 1
-  elif has_positive_age "$age_days"; then
-    # Single file or symlink
-    [[ -n $(with_sudo "$use_sudo" find "$target_path" -mtime +"$age_days" -print -quit 2>/dev/null) ]] && return 0
-    return 1
+    find_args=(-mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" \( -type f -o -type l \))
+  else
+    find_args=(-maxdepth 0 "${EXCLUDE_FIND_ARGS[@]}")
   fi
-
-  path_present "$use_sudo" "$target_path"
+  if has_positive_age "$age_days"; then
+    find_args+=(-mtime "+$age_days")
+  fi
+  match=$(with_sudo "$use_sudo" find "$target_path" "${find_args[@]}" -print -quit 2>/dev/null) || return 2
+  [[ -n "$match" ]]
 }
 
 # List the same eligible files/symlinks as has_matching_files; whole targets stay compact.
@@ -7109,11 +7099,12 @@ path_still_older_than() {
   [[ -n $(with_sudo "$use_sudo" find "$target_path" -maxdepth 0 -mtime +"$age_days" -print -quit 2>/dev/null) ]]
 }
 
-# Calculate size in bytes using du (takes into account min_age and exclusions if set)
+# Print eligible bytes only after the entire du or find scan succeeds.
 get_size_bytes() {
   local target_path="$1"
   local age_days="${2:-0}"
   local use_sudo="${3:-false}"
+  local size match
 
   if ! path_present "$use_sudo" "$target_path"; then
     echo 0
@@ -7122,41 +7113,34 @@ get_size_bytes() {
   
   # Check if the target itself is excluded
   if [[ "$TARGET_EXCLUDE_ACTIVE" == true ]]; then
-    if [[ -z $(with_sudo "$use_sudo" find "$target_path" "${EXCLUDE_FIND_ARGS[@]}" -print -quit 2>/dev/null) ]]; then
+    match=$(with_sudo "$use_sudo" find "$target_path" -maxdepth 0 "${EXCLUDE_FIND_ARGS[@]}" -print -quit 2>/dev/null) || return 1
+    if [[ -z "$match" ]]; then
       echo 0
       return
     fi
   fi
 
-  if path_is_real_dir "$use_sudo" "$target_path"; then
-    # Sum size of files/symlinks older than age_days within the directory
-    # Exclusions require file-by-file handling even when age_days is 0.
-    # du -0 keeps a line feed in a file name from adding a bogus size record.
-    if [[ "$TARGET_EXCLUDE_ACTIVE" == true ]]; then
-      local find_mtime_args=()
-      if has_positive_age "$age_days"; then
-        find_mtime_args+=("-mtime" "+$age_days")
-      fi
-      { with_sudo "$use_sudo" find "$target_path" -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" \( -type f -o -type l \) "${find_mtime_args[@]}" -exec du -sb -0 {} + 2>/dev/null || true; } | sum_du0_records
-    else
-      if has_positive_age "$age_days"; then
-        { with_sudo "$use_sudo" find "$target_path" -mindepth 1 \( -type f -o -type l \) -mtime +"$age_days" -exec du -sb -0 {} + 2>/dev/null || true; } | sum_du0_records
-      else
-        { with_sudo "$use_sudo" du -sb "$target_path" 2>/dev/null || true; } | awk '{s=$1} END {print s+0}'
-      fi
-    fi
-  else
-    # If target is a file or symlink, check if it's older than age_days
-    if has_positive_age "$age_days"; then
-      if [[ -n $(with_sudo "$use_sudo" find "$target_path" -mtime +"$age_days" -print -quit 2>/dev/null) ]]; then
-        { with_sudo "$use_sudo" du -sb "$target_path" 2>/dev/null || true; } | awk '{s=$1} END {print s+0}'
-      else
-        echo 0
-      fi
-    else
-      { with_sudo "$use_sudo" du -sb "$target_path" 2>/dev/null || true; } | awk '{s=$1} END {print s+0}'
-    fi
+  local -a mtime_args=()
+  if has_positive_age "$age_days"; then
+    mtime_args=(-mtime "+$age_days")
   fi
+  if path_is_real_dir "$use_sudo" "$target_path" && { (( ${#mtime_args[@]} )) || [[ "$TARGET_EXCLUDE_ACTIVE" == true ]]; }; then
+    # find -exec ... {} + also fails if any du batch fails. With pipefail,
+    # discard the sum even if earlier batches produced valid records.
+    size=$(with_sudo "$use_sudo" find "$target_path" -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" \( -type f -o -type l \) "${mtime_args[@]}" -exec du -sb -0 {} + 2>/dev/null | sum_du0_records) || return 1
+  else
+    if (( ${#mtime_args[@]} )); then
+      match=$(with_sudo "$use_sudo" find "$target_path" "${mtime_args[@]}" -print -quit 2>/dev/null) || return 1
+      if [[ -z "$match" ]]; then
+        echo 0
+        return
+      fi
+    fi
+    size=$(with_sudo "$use_sudo" du -sb -- "$target_path" 2>/dev/null) || return 1
+    size=${size%%$'\t'*}
+    [[ "$size" =~ ^(0|[123456789][0123456789]*)$ ]] || return 1
+  fi
+  printf '%s\n' "$size"
 }
 
 # Print "<bytes> <true|false>": the get_size_bytes count, and whether the same
@@ -7164,10 +7148,12 @@ get_size_bytes() {
 # actions, missing paths, and idle-recent trees. Exclusions are active when TARGET_EXCLUDE_ACTIVE is true.
 measure_eligible_size() {
   local target_path="$1" age_days="$2" use_sudo="$3" size_bytes should_clean=false
-  size_bytes=$(get_size_bytes "$target_path" "$age_days" "$use_sudo")
+  size_bytes=$(get_size_bytes "$target_path" "$age_days" "$use_sudo") || return 1
   if has_positive_age "$age_days" || [[ "$TARGET_EXCLUDE_ACTIVE" == true ]]; then
     if has_matching_files "$target_path" "$age_days" "$use_sudo"; then
       should_clean=true
+    elif [[ $? -ne 1 ]]; then
+      return 1
     fi
   elif ! path_is_real_dir "$use_sudo" "$target_path" || [[ "$size_bytes" -gt 0 ]]; then
     should_clean=true
@@ -7181,7 +7167,7 @@ measure_eligible_size() {
 # unreadable, or recently idle path is 0.
 blocked_in_use_bytes() {
   local path="$1" effective_age="$2" idle_age="$3" custom_clean_cmd="$4"
-  local size_bytes should_clean
+  local measurement size_bytes should_clean
   if [[ "$custom_clean_cmd" == "action:trash_expire" ]]; then
     local trash_count=0 trash_bytes=0
     # shellcheck disable=SC2034
@@ -7208,12 +7194,14 @@ blocked_in_use_bytes() {
     echo 0
     return
   fi
-  read -r size_bytes should_clean < <(measure_eligible_size "$path" "$effective_age" false)
-  if [[ "$should_clean" == true ]]; then
-    echo "$size_bytes"
-  else
-    echo 0
+  if measurement=$(measure_eligible_size "$path" "$effective_age" false); then
+    read -r size_bytes should_clean <<< "$measurement"
+    if [[ "$should_clean" == true ]]; then
+      echo "$size_bytes"
+      return
+    fi
   fi
+  echo 0
 }
 
 # Format bytes to human readable format using pure-bash arithmetic (no awk forks;
@@ -8528,8 +8516,8 @@ _trash_measure_paths_to() {
   _tmp_out=0
   [[ $# -eq 0 ]] && return 0
   local measured=""
-  measured=$({ printf '%s\0' "$@" | du -sb -0 --files0-from=- 2>/dev/null || true; } | sum_du0_records)
-  _tmp_out="${measured:-0}"
+  measured=$(printf '%s\0' "$@" | du -sb -0 --files0-from=- 2>/dev/null | sum_du0_records) || return 1
+  _tmp_out="$measured"
 }
 
 trash_expire_preview() {
@@ -8553,8 +8541,7 @@ trash_expire_preview() {
       _tep_du_paths+=("$payload")
     fi
   done
-  _trash_measure_paths_to _tep_bytes "${_tep_du_paths[@]}"
-  return 0
+  _trash_measure_paths_to _tep_bytes "${_tep_du_paths[@]}" || return 3
 }
 
 trash_expire_run() {
@@ -8580,7 +8567,10 @@ trash_expire_run() {
     fi
   done
   local measured_bytes=0
-  _trash_measure_paths_to measured_bytes "${_ter_du_paths[@]}"
+  if ! _trash_measure_paths_to measured_bytes "${_ter_du_paths[@]}"; then
+    printf "  Error: Incomplete size scan for '%s'.\n" "$trash_dir" >&2
+    return 1
+  fi
   check_tree_mounts false "$trash_dir" contents >&2 || return 1
   for i in "${!_ter_infos[@]}"; do
     info_file="${_ter_infos[$i]}"
@@ -10052,16 +10042,22 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
           target_reason="$git_tracked_count git-tracked file(s)"
           status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: contains $git_tracked_count git-tracked file(s) under '$path'."
         elif [[ "$DRY_RUN" = true ]] && [[ "$requires_sudo" = true ]] && [[ "$use_sudo" = false ]]; then
-          # Try to get size without sudo. If it's readable, we show it, but warn that sudo is required for cleanup
-          size_bytes=$(get_size_bytes "$path" "$effective_age" false)
-          readable_size=$(format_bytes "$size_bytes")
-          target_status=root
-          if [[ "$size_bytes" -gt 0 ]]; then
-            eligible_message="  [${YELLOW}ROOT${NC}] $name ($readable_size): Requires sudo; size may be inaccurate and sudo is required for cleanup."
+          # The preview cannot prompt for sudo. Count only a complete unprivileged scan.
+          if size_bytes=$(get_size_bytes "$path" "$effective_age" false); then
+            target_status=root
+            exists=true
+            if [[ "$size_bytes" -gt 0 ]]; then
+              readable_size=$(format_bytes "$size_bytes")
+              eligible_message="  [${YELLOW}ROOT${NC}] $name ($readable_size): Requires sudo; size may be inaccurate and sudo is required for cleanup."
+            else
+              eligible_message="  [${YELLOW}ROOT${NC}] $name: Requires sudo; size is unavailable in dry-run."
+            fi
           else
-            eligible_message="  [${YELLOW}ROOT${NC}] $name: Requires sudo; size is unavailable in dry-run."
+            size_bytes=0
+            target_status=skipped
+            target_reason="incomplete size scan"
+            status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: $target_reason (requires sudo)."
           fi
-          exists=true
         else
           if path_present "$use_sudo" "$path"; then
             activity_out=""
@@ -10081,7 +10077,11 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
                 safety_status=1
               elif [[ "$trash_scan_rc" -ne 0 ]]; then
                 target_status=skipped
-                target_reason="invalid trash directory '$trash_bad_path'"
+                if [[ "$trash_scan_rc" -eq 3 ]]; then
+                  target_reason="incomplete size scan"
+                else
+                  target_reason="invalid trash directory '$trash_bad_path'"
+                fi
                 status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: $target_reason."
                 safety_status=1
               elif [[ "$trash_expired_count" -gt 0 ]]; then
@@ -10111,8 +10111,12 @@ while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno && 
               target_status=skipped
               target_reason="activity check failed"
               status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: $target_reason."
+            elif ! measurement=$(measure_eligible_size "$path" "$effective_age" "$use_sudo"); then
+              target_status=skipped
+              target_reason="incomplete size scan"
+              status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: $target_reason."
             else
-              read -r size_bytes should_clean < <(measure_eligible_size "$path" "$effective_age" "$use_sudo")
+              read -r size_bytes should_clean <<< "$measurement"
               readable_size=$(format_bytes "$size_bytes")
 
               if [[ "$should_clean" = true ]]; then
@@ -10766,9 +10770,13 @@ for i in "${!parsed_names[@]}"; do
       else
         # A package-cache action keeps part of the cache (paccache -rk1 keeps the newest
         # version of every package), so credit only what left the planned directory.
-        size_after=$(get_size_bytes "$path" "$age" "$use_sudo")
-        credited_bytes=$((size - size_after))
-        if [[ "$credited_bytes" -lt 0 ]]; then
+        if size_after=$(get_size_bytes "$path" "$age" "$use_sudo"); then
+          credited_bytes=$((size - size_after))
+          if [[ "$credited_bytes" -lt 0 ]]; then
+            credited_bytes=0
+          fi
+        else
+          printf "  Warning: Incomplete size scan after '%s'. Credited 0 bytes.\n" "$name" >&2
           credited_bytes=0
         fi
       fi

@@ -1838,9 +1838,8 @@ FILTERED_NESTED
   echo -e "${GREEN}PASS: filtered recursive $filtered_mode discovers nested builds without overlap or source loss.${NC}"
 done
 
-# A readable target holding an unreadable subdirectory must still be measured as
-# one integer (du/find exit non-zero there under pipefail). Human session listing
-# remains best-effort; JSON must reject a session that du cannot fully measure.
+# An incomplete target size skips the target. Human session listing remains
+# best-effort; JSON must reject a session that du cannot fully measure.
 setup_mock_env
 unreadable_root="$MOCK_HOME/.cache/partly-unreadable"
 unreadable_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-01-01_00-00-00"
@@ -1857,9 +1856,16 @@ cat > "$TEST_ENV_DIR/unreadable_aged.conf" <<'UNREADABLE'
 safe|Partly Unreadable Aged|$HOME/.cache/partly-unreadable|partly unreadable cache|5||
 UNREADABLE
 unreadable_ok=true
+if du -sb -- "$unreadable_root" > /dev/null 2>&1; then
+  unreadable_whole_pattern='FOUND.*Partly Unreadable ([1-9]'
+  unreadable_aged_pattern='FOUND.*Partly Unreadable Aged'
+else
+  unreadable_whole_pattern='SKIP.*Partly Unreadable: skipped: incomplete size scan'
+  unreadable_aged_pattern='SKIP.*Partly Unreadable Aged: skipped: incomplete size scan'
+fi
 if ! run_test_case "Partly Unreadable Dry Run" 0 "unreadable_dry.log" --debug --config "$TEST_ENV_DIR/unreadable.conf" \
    || grep -q 'syntax error' "$TEST_ENV_DIR/unreadable_dry.log" \
-   || ! grep -q 'FOUND.*Partly Unreadable ([1-9]' "$TEST_ENV_DIR/unreadable_dry.log"; then
+   || ! grep -q "$unreadable_whole_pattern" "$TEST_ENV_DIR/unreadable_dry.log"; then
   unreadable_ok=false
 fi
 if ! run_test_case "Partly Unreadable JSON" 0 "unreadable_json.log" --config "$TEST_ENV_DIR/unreadable.conf" --dry-run --json \
@@ -1867,7 +1873,7 @@ if ! run_test_case "Partly Unreadable JSON" 0 "unreadable_json.log" --config "$T
   unreadable_ok=false
 fi
 if ! run_test_case "Partly Unreadable Aged Dry Run" 0 "unreadable_aged.log" --debug --config "$TEST_ENV_DIR/unreadable_aged.conf" \
-   || ! grep -q 'FOUND.*Partly Unreadable Aged' "$TEST_ENV_DIR/unreadable_aged.log"; then
+   || ! grep -q "$unreadable_aged_pattern" "$TEST_ENV_DIR/unreadable_aged.log"; then
   unreadable_ok=false
 fi
 if ! run_test_case "Partly Unreadable Session List" 0 "unreadable_sessions.log" --list-sessions \
@@ -1891,7 +1897,7 @@ if [[ "$unreadable_ok" != true ]]; then
   cat "$TEST_ENV_DIR"/unreadable_*.log
   exit 1
 fi
-echo -e "${GREEN}PASS: target estimates and human listing tolerate unreadable paths; JSON requires a complete size.${NC}"
+echo -e "${GREEN}PASS: target estimates and JSON session listing require a complete size; human session listing tolerates unreadable paths.${NC}"
 
 # A CHECK_PROCESSES token carrying glob characters must reach pgrep verbatim,
 # whatever files exist in the directory the cleaner is started from.

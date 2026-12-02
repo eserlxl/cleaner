@@ -906,6 +906,56 @@ try:
 
     r_mode_err = run_cmd("--max-reclaim", "1G", "--restore", "latest")
     assert r_mode_err.returncode == 1 and "--max-reclaim applies only to cleanup runs" in r_mode_err.stderr, r_mode_err
+
+    # A partial du or find can report less than the ceiling, then cleanup can
+    # unlock the hidden subtree. Only the fully measured target may be removed.
+    if os.geteuid() != 0:
+        control = home / "measurable"
+        control.write_bytes(b"abc")
+        rows = []
+        locked_dirs = []
+        try:
+            for name, age, action in (("Whole", 0, ""), ("Aged", 7, ""),
+                                      ("Filtered", 0, "exclude:*.keep"), ("Trash", 7, "action:trash_expire")):
+                path = home / name
+                payload = path
+                if action == "action:trash_expire":
+                    payload = path / "files" / "expired"
+                    (path / "info").mkdir(parents=True)
+                    (path / "info" / "expired.trashinfo").write_text("[Trash Info]\nDeletionDate=2000-01-01T00:00:00\n")
+                locked = payload / "locked"
+                locked.mkdir(parents=True)
+                (payload / "visible").write_bytes(b"visible")
+                with (locked / "hidden").open("wb") as f:
+                    f.truncate(1024 * 1024)
+                os.utime(payload / "visible", (1, 1))
+                os.utime(locked / "hidden", (1, 1))
+                locked_dirs.append(locked)
+                locked.chmod(0)
+                rows.append(f"safe|{name}|{path}|partial scan|{age}||{action}\n")
+            cfg.write_text("".join(rows) + f"safe|Control|{control}|complete scan|0||\n")
+
+            preview = run_cmd("--dry-run", "--json", "--max-reclaim", "64K")
+            assert preview.returncode == 0, preview
+            plan = json.loads(preview.stdout)
+            assert plan["total_reclaimable_bytes"] == 3 and plan["would_skip"] is None, plan
+            partial = [t for t in plan["targets"] if t["name"] != "Control"]
+            assert len(partial) == len(locked_dirs), partial
+            assert all((t["status"], t["reason"], t["bytes"]) == ("skipped", "incomplete size scan", 0) for t in partial), partial
+
+            clean = run_cmd("--clean", "--force", "--json", "--max-reclaim", "64K")
+            assert clean.returncode == 0, clean
+            report = json.loads(clean.stdout)
+            assert (report["cleaned"], report["skipped"], report["permanent_bytes"]) == (1, len(partial), 3), report
+            assert not control.exists()
+            for locked in locked_dirs:
+                assert locked.stat().st_mode & 0o777 == 0 and (locked.parent / "visible").read_bytes() == b"visible", locked
+        finally:
+            for locked in locked_dirs:
+                if locked.is_dir():
+                    locked.chmod(0o700)
+        assert all((locked / "hidden").stat().st_size == 1024 * 1024 for locked in locked_dirs)
+        assert (home / "Trash" / "info" / "expired.trashinfo").is_file()
 finally:
     shutil.rmtree(root, ignore_errors=True)
 MAX_RECLAIM_PY

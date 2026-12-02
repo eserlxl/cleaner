@@ -1508,7 +1508,6 @@ printf 'ext-ro\n' > "$xro_ext/ext.txt"
 ln -s "$xro_ext" "$xro_empty/ext_link"
 printf 'samefs-ro\n' > "$xro_samefs/ro_sub/keep.txt"
 chmod 0555 "$xro_nonempty/ro_sub" "$xro_bind/ro_sub" "$xro_empty/ro_empty_sub" "$xro_samefs/ro_sub" "$xro_ext"
-chmod 0300 "$xro_unreadable/unreadable_sub"
 cat > "$TEST_ENV_DIR/xro_nonempty.conf" <<EOF
 safe|XFS ReadOnly|$xro_nonempty|Cross-fs target holding non-empty 0555 dir|0||
 EOF
@@ -1528,6 +1527,10 @@ cat > "$TEST_ENV_DIR/bin/stat" <<'XRO_STAT'
 #!/usr/bin/env bash
 real_stat=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v stat)
 if [[ "${1:-}" == "-c" && ( "${2:-}" == "%d" || "${2:-}" == "%d %m" ) ]]; then
+  # Revoke access after sizing, when the cross-filesystem move checks its mounts.
+  if [[ "$2" == "%d %m" && "$3" -ef "$TEST_ENV_DIR/outside_dir/xro_unreadable" ]]; then
+    chmod 0300 "$3/unreadable_sub"
+  fi
   case "${3:-}" in
     *xro_nonempty*|*xro_unreadable*|*xro_empty*)
       if [[ "${2:-}" == "%d %m" ]]; then echo "999991 /mnt/xro"; else echo 999991; fi
