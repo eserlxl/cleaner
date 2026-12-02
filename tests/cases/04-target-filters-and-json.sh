@@ -1331,6 +1331,20 @@ else
   exit 1
 fi
 
+# Record the shell that returned from each escape and from the serializer itself.
+cat > "$TEST_ENV_DIR/trace_json_escape.bash" <<'EOF'
+set -o functrace
+trap 'case ${FUNCNAME[0]:-} in
+  json_escape|emit_dry_run_json) echo "$BASHPID" >> "$TEST_ENV_DIR/json_escape.pids" ;;
+esac' RETURN
+EOF
+BASH_ENV="$TEST_ENV_DIR/trace_json_escape.bash" run_test_case "Dry Run JSON Escapes In Process" 0 "json_escape_process.log" \
+  --config "$TEST_ENV_DIR/test_cleaner.conf" --json --dry-run
+if [[ $(sort -u "$TEST_ENV_DIR/json_escape.pids" | wc -l) -ne 1 ]]; then
+  echo -e "${RED}FAIL: dry-run JSON escaping must run in the serializer's shell.${NC}"
+  exit 1
+fi
+
 echo -e "\n${BOLD}Test Case: Duplicate JSON Target ID Allocation${NC}"
 (
   # shellcheck source=/dev/null

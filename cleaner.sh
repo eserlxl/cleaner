@@ -2792,18 +2792,22 @@ emit_incomplete_discovery_json() {
 }
 
 emit_dry_run_json() {
-  local i first=true size_human
+  local i first=true config total_human
+  local name path risk size_human status desc min_age reason
   local -a dr_ids=()
   target_ids_to dr_ids "${json_names[@]}"
+  json_escape "$CONFIG_FILE" config
+  json_escape "$(format_bytes "$total_reclaimable_bytes")" total_human
   printf '{'
-  printf '"config":"%s",' "$(json_escape "$CONFIG_FILE")"
+  printf '"config":"%s",' "$config"
   printf '"total_reclaimable_bytes":%s,' "$total_reclaimable_bytes"
-  printf '"total_reclaimable_human":"%s",' "$(json_escape "$(format_bytes "$total_reclaimable_bytes")")"
+  printf '"total_reclaimable_human":"%s",' "$total_human"
   printf '"would_skip":%s,' "$preview_would_skip"
   printf '"hidden_by_risk":{"medium":%s,"danger":%s,"names":[' "$hidden_medium" "$hidden_danger"
   for i in "${!hidden_risk_name_list[@]}"; do
     [[ "$i" -gt 0 ]] && printf ','
-    printf '"%s"' "$(json_escape "${hidden_risk_name_list[$i]}")"
+    json_escape "${hidden_risk_name_list[$i]}" name
+    printf '"%s"' "$name"
   done
   printf ']},'
   printf '"targets":['
@@ -2815,19 +2819,17 @@ emit_dry_run_json() {
     fi
     size_human=$(format_bytes "${json_bytes[$i]}")
     [[ "${json_runtime_sized[$i]:-false}" == true ]] && size_human="size at run time"
+    json_escape "${json_names[$i]}" name
+    json_escape "${json_paths[$i]}" path
+    json_escape "${json_risks[$i]}" risk
+    json_escape "$size_human" size_human
+    json_escape "${json_statuses[$i]}" status
+    json_escape "${json_descs[$i]}" desc
+    json_escape "${json_ages[$i]}" min_age
+    json_escape "${json_reasons[$i]:-}" reason
     printf '{"name":"%s","id":"%s","path":"%s","risk":"%s","bytes":%s,"size_human":"%s","status":"%s","description":"%s","min_age_days":"%s","size_at_run_time":%s,"reason":"%s","trash_policy":"%s"}' \
-      "$(json_escape "${json_names[$i]}")" \
-      "${dr_ids[$i]}" \
-      "$(json_escape "${json_paths[$i]}")" \
-      "$(json_escape "${json_risks[$i]}")" \
-      "${json_bytes[$i]}" \
-      "$(json_escape "$size_human")" \
-      "$(json_escape "${json_statuses[$i]}")" \
-      "$(json_escape "${json_descs[$i]}")" \
-      "$(json_escape "${json_ages[$i]}")" \
-      "${json_runtime_sized[$i]:-false}" \
-      "$(json_escape "${json_reasons[$i]:-}")" \
-      "${json_trash_policies[$i]:-inherit}"
+      "$name" "${dr_ids[$i]}" "$path" "$risk" "${json_bytes[$i]}" "$size_human" "$status" "$desc" \
+      "$min_age" "${json_runtime_sized[$i]:-false}" "$reason" "${json_trash_policies[$i]:-inherit}"
   done
   printf ']'
   emit_incomplete_discovery_json
