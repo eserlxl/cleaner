@@ -48,6 +48,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 - Restore now preserves a destination created during a restore, backup, or rollback move. The record logs a conflict and keeps the quarantined payload for retry.
 - Timer previews, `--env-file` and `--doctor` now preserve whitespace inside quoted environment values, matching systemd. Padded quoted risk, numeric and boolean values are no longer silently accepted after trimming.
 - `filter:cxx_build` now preserves unrelated files alongside build kits. A child marker qualifies the parent for cleanup only when every immediate entry is a kit directory with its own marker.
+- `--init-config` and `--init-env` now create each temporary file exclusively, preserving existing files, symlinks, and their targets beside the destination.
 
 ## [1.11.0] - 2026-11-30
 

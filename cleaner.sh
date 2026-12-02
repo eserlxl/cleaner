@@ -1981,7 +1981,7 @@ init_user_config() {
 
   _prepare_user_file_dir "$xdg_parent" "$dest_dir" "config" || return 1
 
-  tmp="$dest.tmp.$$"
+  tmp=$(umask 077 && mktemp -- "$dest.tmp.XXXXXX") || return 1
   if [[ "$INIT_OVERLAY" == true ]]; then
     if ! printf '%s\n' \
       "# User overlay configuration for linux-cleaner" \
@@ -1994,7 +1994,7 @@ init_user_config() {
       "" \
       "# Example: add a custom cleanup target" \
       "# safe|My App Cache|\$HOME/.cache/my-app|Application cache files|7||" \
-      > "$tmp"; then
+      >> "$tmp"; then
       rm -f -- "$tmp" || true
       printf '%b%s%b\n' "$RED" "Error: Failed to write overlay config to '$tmp'." "$NC" >&2
       return 1
@@ -2194,7 +2194,7 @@ init_timer_env() {
 
   _prepare_user_file_dir "$dest_parent" "$dest_dir" "timer env" || return 1
 
-  tmp="$dest.tmp.$$"
+  tmp=$(umask 077 && mktemp -- "$dest.tmp.XXXXXX") || return 1
   if ! cp -- "$src" "$tmp"; then
     rm -f -- "$tmp" || true
     printf '%b%s%b\n' "$RED" "Error: Failed to copy '$src' to '$tmp'." "$NC" >&2
@@ -2218,7 +2218,7 @@ init_timer_env() {
   if [[ "${#settings[@]}" -gt 0 ]]; then
     local -A values=() assigned_lines=()
     local -a active_lines=() multiline_ranges=()
-    local tmp_set="$dest.tmp-set.$$" keep_days_pattern='^0*30$' newlines
+    local tmp_set keep_days_pattern='^0*30$' newlines
     # An explicit day count can replace an existing valid count.
     [[ "$TRASH_KEEP_DAYS_CLI" == true ]] && keep_days_pattern='^[0123456789]+$'
     for setting in "${settings[@]}"; do
@@ -2242,6 +2242,10 @@ init_timer_env() {
       fi
     done
 
+    tmp_set=$(umask 077 && mktemp -- "$dest.tmp-set.XXXXXX") || {
+      rm -f -- "$tmp" || true
+      return 1
+    }
     # Replace whole assignments. A continuation also stays part of its value
     # when it happens to look like a commented example of an absent key.
     if ! newlines=$(wc -l < "$tmp") || ! LC_ALL=C awk -v newlines="$newlines" \
@@ -2283,7 +2287,7 @@ init_timer_env() {
           }
         }
       }
-    ' "$tmp" > "$tmp_set" || ! mv -f -- "$tmp_set" "$tmp"; then
+    ' "$tmp" >> "$tmp_set" || ! mv -f -- "$tmp_set" "$tmp"; then
       rm -f -- "$tmp" "$tmp_set" || true
       printf '%b%s%b\n' "$RED" "Error: Failed to apply timer settings in '$tmp'." "$NC" >&2
       return 1

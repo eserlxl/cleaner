@@ -539,6 +539,36 @@ exec "$INIT_REAL_MV" "$@"
         assert snapshot() == before, (kind, "unrelated state changed")
         assert source.read_text() == "safe|Initializer Source|$HOME/cache|source fixture|0||\n"
         print("PASS: Init Config Publication " + kind, flush=True)
+
+    for label, name, args in (
+        ("copy", "cleaner.conf", ["--init-config", "-c", str(source)]),
+        ("overlay", "cleaner.conf", ["--init-config", "--overlay", "-c", str(source)]),
+        ("timer", "env", ["--init-env", "--trash"]),
+    ):
+        print("Test Case: Init Scratch Collisions " + label, flush=True)
+        home = root / label
+        dest = home / ".config/linux-cleaner" / name
+        dest.parent.mkdir(parents=True)
+        referent = home / "referent"
+        referent.write_bytes(b"keep referent\n")
+        referent.chmod(0o600)
+        # Occupy the old PID-based names before exec. The new files must also
+        # remain writable under a restrictive caller umask and Bash noclobber.
+        with subprocess.Popen(["bash", "-c", 'read -r || exit 1; exec "$@"', "bash", cleaner, *args],
+                              env=base_env | {"HOME": str(home), "SHELLOPTS": "noclobber"},
+                              umask=0o277, stdin=subprocess.PIPE, text=True) as proc:
+            old_tmp = dest.with_name(f"{name}.tmp.{proc.pid}")
+            old_set = dest.with_name(f"{name}.tmp-set.{proc.pid}")
+            old_tmp.symlink_to(referent)
+            old_set.write_bytes(b"keep scratch\n")
+            proc.communicate("\n", timeout=20)
+            assert proc.returncode == 0, label
+        assert dest.is_file() and not dest.is_symlink(), dest
+        assert set(dest.parent.iterdir()) == {dest, old_tmp, old_set}, list(dest.parent.iterdir())
+        assert old_tmp.readlink() == referent and referent.read_bytes() == b"keep referent\n"
+        assert stat.S_IMODE(referent.stat().st_mode) == 0o600
+        assert not old_set.is_symlink() and old_set.read_bytes() == b"keep scratch\n"
+        print("PASS: Init Scratch Collisions " + label, flush=True)
 INIT_PUBLICATION_PY
 
 echo -e "\n${BOLD}Test Case: Init Config Used By Next Run${NC}"
