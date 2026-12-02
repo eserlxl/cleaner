@@ -4246,7 +4246,6 @@ quarantine_session_problem_count() {
     trim_to type "$type"
     active=$((active + 1))
     trim_to rel_path "$rel_path"
-    trim_to original_path "$original_path"
     trim_to use_sudo "$use_sudo"
     trim_to uid "${uid:-}"
     trim_to gid "${gid:-}"
@@ -4285,9 +4284,9 @@ quarantine_session_problem_count() {
     elif [[ -e "$src" ]]; then
       continue
     fi
-    if [[ "$type" == full ]] && path_present false "$original_path"; then
-      clean_orig=$(strip_trailing_slashes "$original_path")
-      if [[ ! -L "$clean_orig" ]] && ! restore_ancestor_conflict false "$clean_orig"; then
+    if [[ "$type" == full ]]; then
+      strip_trailing_slashes_to clean_orig "$original_path"
+      if path_present false "$clean_orig" && [[ ! -L "$clean_orig" ]] && ! restore_ancestor_conflict false "$clean_orig"; then
         continue
       fi
     fi
@@ -4333,7 +4332,6 @@ print_session_contents() {
     IFS='|' read -r mtype _ morig _ <<< "$meta_line"
     trim_to mtype "$mtype"
     [[ "$mtype" == aged-restored ]] && mtype=aged
-    trim_to morig "${morig:-}"
     # printf, not echo -e: a recorded path may hold backslashes such as \c.
     printf '      %s  %s\n' "$mtype" "$morig"
   done < "$meta"
@@ -4362,7 +4360,6 @@ _emit_session_targets_json() {
     IFS='|' read -r mtype _ morig _ <<< "$meta_line"
     trim_to mtype "$mtype"
     [[ "$mtype" == aged-restored ]] && mtype=aged
-    trim_to morig "${morig:-}"
     json_escape "$mtype" jmtype
     json_escape "$morig" jmorig
     if [[ "$tgt_first" == true ]]; then
@@ -5518,7 +5515,7 @@ quarantine_move_full() {
   fi
 
   if [[ "$moved" = true ]]; then
-    echo "full|$rel|$src|$use_sudo|$owner_info" >> "$QUARANTINE_DIR/quarantine.meta" || ok=false
+    printf '%s\n' "full|$rel|$src|$use_sudo|$owner_info" >> "$QUARANTINE_DIR/quarantine.meta" || ok=false
   fi
   [[ "$ok" = true ]]
 }
@@ -5678,7 +5675,7 @@ set_session_hold() {
   echo "${GREEN}Released session $name; normal purge and retention apply again.${NC}"
 }
 
-# Structural check on a trimmed quarantine.meta record before path probes or sudo.
+# Structural check on a quarantine.meta record before path probes or sudo.
 # Sets RESTORE_RECORD_ERROR to the failed rule description when returning non-zero.
 validate_restore_record() {
   local rel_path="$1" original_path="$2" use_sudo="$3" uid="$4" gid="$5"
@@ -5897,8 +5894,7 @@ restore_quarantine() {
     IFS='|' read -r type rel_path original_path use_sudo uid gid _ <<< "$meta_line"
     trim_to type "$type"
 
-    trim_to original_path "$original_path"
-    # Leave every non-matching target quarantined, untouched.
+    # Whitespace in the recorded original path is part of the filename.
     if [[ -n "${RESTORE_ONLY:-}" ]]; then
       if [[ "$RESTORE_ONLY_MODE" == --only-exact ]]; then
         [[ "$original_path" == "$RESTORE_ONLY" ]] || continue
@@ -5945,10 +5941,6 @@ restore_quarantine() {
       fi
     fi
     
-    # Probe and move one spelling: "file/" fails every existence test with ENOTDIR,
-    # so a trailing slash let a full record skip its conflict check and the
-    # failed-move cleanup then removed the existing file at the stripped path.
-    strip_trailing_slashes_to original_path "$original_path"
     local src_path="$restore_dir/$rel_path"
     # Strip trailing / and /. so a symlinked payload cannot hide behind a
     # trailing slash in lstat probes or find.
@@ -5960,7 +5952,7 @@ restore_quarantine() {
       # Preview probes never elevate privileges or enter the mutating restore path.
       local preview_status="would restore" preview_file preview_dest preview_parent
       local clean_prev_orig
-      clean_prev_orig=$(strip_trailing_slashes "$original_path")
+      strip_trailing_slashes_to clean_prev_orig "$original_path"
       if [[ "$type" == aged-restored ]]; then
         # The real restore fails a checkpoint whose staging it cannot retire.
         preview_status="already restored"
@@ -5973,7 +5965,7 @@ restore_quarantine() {
       elif [[ "$type" == aged ]] && restore_source_conflict false "$restore_dir" "$src_path" true; then
         preview_status="conflict"
       elif [[ ! -e "$src_path" ]] || aged_payload_unusable "$type" "$src_path"; then
-        if [[ "$type" == full ]] && path_present false "$original_path"; then
+        if [[ "$type" == full ]] && path_present false "$clean_prev_orig"; then
           # A symlinked destination or ancestor points elsewhere: not this record's restore.
           if [[ -L "$clean_prev_orig" ]] || restore_ancestor_conflict false "$clean_prev_orig"; then
             preview_status="conflict"
@@ -5991,10 +5983,10 @@ restore_quarantine() {
         preview_status="requires root"
       elif [[ "$type" == full && "$use_sudo" == true ]] && ! check_payload_hard_links false "$src_path" 2>/dev/null; then
         preview_status="conflict"
-      elif restore_ancestor_conflict false "$original_path"; then
+      elif restore_ancestor_conflict false "$clean_prev_orig"; then
         preview_status="conflict"
       elif [[ "$type" == full ]]; then
-        if path_present false "$original_path"; then
+        if path_present false "$clean_prev_orig"; then
           if [[ "$BACKUP_CONFLICTS" == true && ! -L "$clean_prev_orig" && -n "$clean_prev_orig" && "$clean_prev_orig" != "/" ]]; then
             preview_status="would backup and restore"
           else
@@ -6126,7 +6118,8 @@ restore_quarantine() {
       # survives quarantine, so its presence proves nothing there.
       if [[ "$type" == "full" ]]; then
         local already_restored=false probe_sudo=false clean_missing_orig=""
-        if path_present false "$original_path"; then
+        strip_trailing_slashes_to clean_missing_orig "$original_path"
+        if path_present false "$clean_missing_orig"; then
           already_restored=true
         elif [[ "$use_sudo" = true ]]; then
           if ! ensure_sudo; then
@@ -6135,14 +6128,13 @@ restore_quarantine() {
             log_restore_outcome "$restore_dir" "$original_path" failed
             continue
           fi
-          if path_present true "$original_path"; then
+          if path_present true "$clean_missing_orig"; then
             already_restored=true
             probe_sudo=true
           fi
         fi
         if [[ "$already_restored" == true ]]; then
           # A symlinked destination or ancestor points elsewhere: keep the record.
-          clean_missing_orig=$(strip_trailing_slashes "$original_path")
           if with_sudo "$probe_sudo" test -L "$clean_missing_orig" \
              || restore_ancestor_conflict "$probe_sudo" "$clean_missing_orig"; then
             echo "${RED}Error: Restore destination '$original_path' is a symlink or lies below a symlinked or non-directory ancestor, so it was not restored from this session. Conflict detected, skipping.${NC}" >&2
@@ -6190,14 +6182,15 @@ restore_quarantine() {
         log_restore_outcome "$restore_dir" "$original_path" conflict
         continue
       fi
-      clean_full_orig=$(strip_trailing_slashes "$original_path")
+      # "file/" hides an existing file from test -e. Probe and move the same spelling.
+      strip_trailing_slashes_to clean_full_orig "$original_path"
       if restore_ancestor_conflict "$use_sudo" "$clean_full_orig"; then
         echo "${RED}Error: Restore destination ancestor '$RESTORE_ANCESTOR_CONFLICT' for '$original_path' is a symlink or not a directory. Conflict detected, skipping.${NC}" >&2
         overall_success=false
         log_restore_outcome "$restore_dir" "$original_path" conflict
         continue
       fi
-      if path_present "$use_sudo" "$original_path"; then
+      if path_present "$use_sudo" "$clean_full_orig"; then
         if [[ "$BACKUP_CONFLICTS" != true ]]; then
           echo "${RED}Error: Restore destination '$original_path' already exists. Conflict detected, skipping.${NC}" >&2
           overall_success=false
@@ -6256,12 +6249,12 @@ restore_quarantine() {
           echo "${RED}Error: Restore destination path '$original_path' or an ancestor ('${RESTORE_ANCESTOR_CONFLICT:-$original_path}') is a symlink or not a directory. Conflict detected, skipping.${NC}" >&2
           success=false
           had_conflict=true
-        elif _restore_move_noreplace "$use_sudo" "$src_path" "$original_path" payload; then
+        elif _restore_move_noreplace "$use_sudo" "$src_path" "$clean_full_orig" payload; then
           # Re-check ancestors after the move so a user-owned parent swapped for
           # a symlink mid-restore cannot redirect chown outside the destination.
           if ! restore_ancestor_conflict "$use_sudo" "$clean_full_orig" \
              && ! with_sudo "$use_sudo" test -L "$clean_full_orig"; then
-            chown_unshared_tree "$use_sudo" "$uid:$gid" "$original_path" 2>/dev/null || true
+            chown_unshared_tree "$use_sudo" "$uid:$gid" "$clean_full_orig" 2>/dev/null || true
           fi
         else
           move_rc=$?
@@ -6297,7 +6290,7 @@ restore_quarantine() {
       fi
     elif [[ "$type" == "aged" ]]; then
       local clean_aged_orig="" aged_root_backup="" RESTORE_BACKUP_PATH=""
-      clean_aged_orig=$(strip_trailing_slashes "$original_path")
+      strip_trailing_slashes_to clean_aged_orig "$original_path"
       if restore_ancestor_conflict "$use_sudo" "$clean_aged_orig"; then
         echo "${RED}Error: Restore destination ancestor '$RESTORE_ANCESTOR_CONFLICT' for '$original_path' is a symlink or not a directory. Conflict detected, skipping.${NC}" >&2
         overall_success=false
@@ -11074,7 +11067,7 @@ for i in "${!parsed_names[@]}"; do
                 if [[ "$aged_moved" = false ]]; then
                   aged_moved=true
                   # A missed record would leave every later file unrestorable.
-                  echo "aged|${i}_${safe_name}|$path|$use_sudo|$owner_info" >> "$QUARANTINE_DIR/quarantine.meta" || { success=false; break; }
+                  printf '%s\n' "aged|${i}_${safe_name}|$path|$use_sudo|$owner_info" >> "$QUARANTINE_DIR/quarantine.meta" || { success=false; break; }
                 fi
               else
                 success=false

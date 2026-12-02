@@ -568,6 +568,55 @@ else
   exit 1
 fi
 
+# A slash after the space keeps it inside the config path expression.
+echo -e "\n${BOLD}Test Case: Exact Restore Destination With Trailing Space${NC}"
+setup_mock_env
+python3 - "$CLEANER_SH" "$MOCK_HOME" "$TEST_ENV_DIR" <<'SPACED_RESTORE_PY'
+import json, os, pathlib, subprocess, sys
+
+cleaner, home, root = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+config = root / "spaced.conf"
+env = dict(os.environ, HOME=str(home), PATH=str(root / "bin") + ":" + os.environ["PATH"])
+
+def run(*args, expected=0):
+    result = subprocess.run([cleaner, "--config", str(config), *args], env=env,
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+    assert result.returncode == expected, (args, result)
+    return result.stdout
+
+for kind, age in (("full", 0), ("aged", 1)):
+    sibling, original = home / kind, home / (kind + " ")
+    sibling.mkdir()
+    (sibling / "data").write_text("keep sibling")
+    original.mkdir()
+    payload = original / "data"
+    payload.write_text("restore me")
+    os.utime(payload, (946684800, 946684800))
+    config.write_text(f"safe|Spaced|$HOME/{kind} /|trailing space|{age}||\n")
+    run("--trash", "--force")
+    meta, = (home / ".cache/linux-cleaner/quarantine").glob("*/quarantine.meta")
+    record_type, rel, path, *_ = meta.read_bytes().split(b"|")
+    assert (record_type, path) == (kind.encode(), os.fsencode(original))
+    staged = meta.parent / os.fsdecode(rel)
+    assert not payload.exists() and (staged / "data").read_text() == "restore me"
+    assert f"      {kind}  {original}\n" in run("--list-sessions")
+    if kind == "full":
+        # A missing payload cannot be marked already restored just because the sibling exists.
+        staged.rename(root / "held-payload")
+    session, = json.loads(run("--list-sessions", "--json"))["sessions"]
+    assert session["targets"] == [{"type": kind, "path": str(original)}], session
+    assert session["problem_record_count"] == (1 if kind == "full" else 0), session
+    if kind == "full":
+        (root / "held-payload").rename(staged)
+    run("--restore", "latest", "--dry-run", "--only-exact", str(sibling), expected=1)
+    assert f"would restore  {original}\n" in run("--restore", "latest", "--dry-run", "--only", kind + " ")
+    run("--restore", "latest", "--only-exact", str(original), "--backup-conflicts", "--log", str(home / "restore.log"))
+    assert f"path='{original}' outcome=success" in (home / "restore.log").read_text()
+    assert payload.read_text() == "restore me" and (sibling / "data").read_text() == "keep sibling"
+    assert not meta.parent.exists() and not list(home.glob(kind + ".pre-restore-*"))
+SPACED_RESTORE_PY
+echo -e "${GREEN}PASS: full and aged records preserve the trailing space and restore beside the untouched sibling.${NC}"
+
 # 11b. Test Case: Purge quarantine sessions to reclaim space
 setup_mock_env
 

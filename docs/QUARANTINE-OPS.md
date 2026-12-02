@@ -133,8 +133,9 @@ path from `--list-sessions` or JSON `sessions[].targets[].path`:
 cleaner --restore latest --only-exact "/absolute/path/cache"
 ```
 
-`--only-exact` compares its nonempty argument byte-for-byte with the trimmed stored
-path shown by inventory, selecting every record with that exact path. It does not trim, expand, normalize, require an absolute
+`--only-exact` compares its nonempty argument byte-for-byte with the recorded
+path shown by inventory, including any trailing whitespace in the filename.
+It selects every record with that exact path. It does not trim, expand, normalize, require an absolute
 or existing path, or interpret wildcards, descendants or comma lists. Unselected
 payload and metadata stay available for a later full restore; no match exits `1`
 without changing payload or metadata. Both selectors require `--restore`, cannot

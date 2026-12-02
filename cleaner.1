@@ -1405,7 +1405,8 @@ Used with
 .BR \-\-restore :
 select records whose original path equals the nonempty literal
 .IR PATH .
-Copy the path shown by session inventory (or its JSON targets[].path).
+Copy the path shown by session inventory (or its JSON targets[].path),
+including any trailing whitespace in the filename.
 The argument is not trimmed, expanded or normalized and need not be absolute
 or exist. Wildcards, descendants and comma lists have no special meaning.
 Unselected targets stay quarantined for a later restore. Exits 1 on no match
