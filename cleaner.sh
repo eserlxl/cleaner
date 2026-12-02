@@ -5211,6 +5211,8 @@ purge_quarantine_sessions() {
 apply_trash_retention() {
   if [[ -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" || -n "$TRASH_KEEP_LATEST" ]]; then
     local failed=false
+    # Keep the target counts or skip reason if purge is killed before it returns.
+    write_last_report_file $'Result: incomplete (retention pending)\nTarget result: '"${RESULT_REPORT_TEXT#Result: }"
     if [[ -n "$TRASH_KEEP_DAYS" ]]; then
       if ! purge_quarantine_sessions "older-than:$TRASH_KEEP_DAYS"; then
         failed=true
@@ -5234,7 +5236,6 @@ apply_trash_retention() {
     fi
     RESULT_REPORT_TEXT+=$'\n'"Retention failed: $failed"
     printf 'Retention failed: %s\n' "$failed"
-    save_last_cleanup_report
   fi
 }
 
@@ -7942,7 +7943,7 @@ show_last_report() {
 # stdin pins one run even if another cleanup replaces last-report.txt.
 _show_open_report() {
   if [[ "$JSON_OUTPUT" == true || -n "$CHECK_HEALTH" ]]; then
-    local line saved="" result="" cleaned="null" skipped="null" failed="null" elapsed_seconds="null"
+    local line saved="" result="" target_result="" cleaned="null" skipped="null" failed="null" elapsed_seconds="null"
     local failed_raw="" rest item first=true quarantine_session="" interrupted="" budget_stopped=null fail_fast_stopped=null retention_failed=null
     local quarantined_bytes=null permanent_bytes=null
     local -a failed_targets=() exact_failed_targets=() incomplete_discovery=()
@@ -7953,6 +7954,11 @@ _show_open_report() {
           ;;
         "Result: "*)
           _parse_report_result_line "$line" result cleaned skipped failed elapsed_seconds
+          ;;
+        "Target result: "*)
+          if [[ "$result" == incomplete ]]; then
+            _parse_report_result_line "Result: ${line#Target result: }" target_result cleaned skipped failed elapsed_seconds
+          fi
           ;;
         "Wildcard discovery incomplete: "*)
           incomplete_discovery+=("${line#Wildcard discovery incomplete: }")
@@ -8044,6 +8050,9 @@ _show_open_report() {
       fi
       printf ',"budget_stopped":%s,"fail_fast_stopped":%s,"retention_failed":%s,"quarantined_bytes":%s,"permanent_bytes":%s' \
         "$budget_stopped" "$fail_fast_stopped" "$retention_failed" "$quarantined_bytes" "$permanent_bytes"
+      if [[ -n "$target_result" ]]; then
+        printf ',"target_result":"%s"' "$target_result"
+      fi
       emit_incomplete_discovery_json
       printf '}\n'
     else
@@ -8438,6 +8447,7 @@ write_preview_metrics() {
 # untrusted, so a symlink is never followed and readers never see a partial file.
 write_last_report_file() {
   local state_dir report_file tmp body failed_name
+  local result_text="${1:-${RESULT_REPORT_TEXT:-}}"
   if ! state_dir=$(_xdg_dir XDG_STATE_HOME "$HOME/.local/state" && printf '.'); then
     echo "Warning: could not resolve the cleanup report directory." >&2
     return 0
@@ -8467,7 +8477,7 @@ write_last_report_file() {
     echo "Warning: could not create a temporary cleanup report." >&2
     return 0
   }
-  body=$(printf 'Saved: %s\n%s\n\n%s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$PLAN_REPORT_TEXT" "$RESULT_REPORT_TEXT" | sed $'s/\033\\[[0-9;]*m//g') || {
+  body=$(printf 'Saved: %s\n%s\n\n%s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$PLAN_REPORT_TEXT" "$result_text" | sed $'s/\033\\[[0-9;]*m//g') || {
     rm -f -- "$tmp" || true
     echo "Warning: could not format the cleanup report." >&2
     return 0
@@ -8487,7 +8497,7 @@ write_last_report_file() {
     return 0
   fi
   # Only a saved final result may be printed by --json; never an older run's report.
-  [[ -n "${RESULT_REPORT_TEXT:-}" && "${RESULT_REPORT_TEXT:-}" != "Result: incomplete"* ]] && LAST_REPORT_WRITTEN=true
+  [[ -n "$result_text" && "$result_text" != "Result: incomplete"* ]] && LAST_REPORT_WRITTEN=true
   return 0
 }
 
@@ -10942,19 +10952,19 @@ handle_cleanup_signal() {
   exit "$code"
 }
 
-run_retention_trapped() {
+finish_cleanup_with_retention() {
   trap 'handle_cleanup_signal SIGINT 130 "during quarantine retention"' INT
   trap 'handle_cleanup_signal SIGTERM 143 "during quarantine retention"' TERM
   apply_trash_retention
   trap - INT TERM
+  save_last_cleanup_report
 }
 
 if [[ -n "$MIN_RECLAIM" && "$total_reclaimable_bytes" -lt "$MIN_RECLAIM_BYTES" ]]; then
   echo "Planned reclaim $(format_bytes "$total_reclaimable_bytes") is below --min-reclaim ${MIN_RECLAIM}; nothing was cleaned."
   RESULT_REPORT_TEXT="Result: skipped below --min-reclaim ${MIN_RECLAIM}"
   RESULT_REPORT_TEXT+=$'\nAccounted bytes: quarantined=0 permanent=0'
-  save_last_cleanup_report
-  run_retention_trapped
+  finish_cleanup_with_retention
   notify_cleanup_result
   if [[ "$OPERATION_FAILED" = true ]]; then
     journal_error_line "Retention purge failed after the cleanup was skipped."
@@ -10967,8 +10977,7 @@ if [[ -n "$MAX_RECLAIM" && "$total_reclaimable_bytes" -gt "$MAX_RECLAIM_BYTES" ]
   echo "Planned reclaim $(format_bytes "$total_reclaimable_bytes") exceeds --max-reclaim ${MAX_RECLAIM}; nothing was cleaned."
   RESULT_REPORT_TEXT="Result: skipped above --max-reclaim ${MAX_RECLAIM}"
   RESULT_REPORT_TEXT+=$'\nAccounted bytes: quarantined=0 permanent=0'
-  save_last_cleanup_report
-  run_retention_trapped
+  finish_cleanup_with_retention
   notify_cleanup_result
   if [[ "$OPERATION_FAILED" = true ]]; then
     journal_error_line "Retention purge failed after the cleanup was skipped."
@@ -10981,8 +10990,7 @@ if [[ "$MIN_FREE_BYTES" -gt 0 && "$home_free_bytes" -ge "$MIN_FREE_BYTES" ]]; th
   echo "Free space $(format_bytes "$home_free_bytes") is at or above --min-free ${MIN_FREE}; nothing was cleaned."
   RESULT_REPORT_TEXT="Result: skipped at or above --min-free ${MIN_FREE}"
   RESULT_REPORT_TEXT+=$'\nAccounted bytes: quarantined=0 permanent=0'
-  save_last_cleanup_report
-  run_retention_trapped
+  finish_cleanup_with_retention
   notify_cleanup_result
   if [[ "$OPERATION_FAILED" = true ]]; then
     journal_error_line "Retention purge failed after the cleanup was skipped."
@@ -11002,8 +11010,7 @@ if [[ "$total_reclaimable_bytes" -eq 0 && "$has_cleanable_target" != true ]]; th
     RESULT_REPORT_TEXT="Result: nothing to clean"
   fi
   RESULT_REPORT_TEXT+=$'\nAccounted bytes: quarantined=0 permanent=0'
-  save_last_cleanup_report
-  run_retention_trapped
+  finish_cleanup_with_retention
   notify_cleanup_result
   if [[ "$OPERATION_FAILED" = true ]]; then
     journal_error_line "Retention purge failed after the cleanup was skipped."
@@ -11681,9 +11688,10 @@ elif [[ "$budget_stopped" == true ]]; then
   RESULT_REPORT_TEXT+=$'\n'"Budget stopped: true"
 fi
 printf '%s\n' "$RESULT_REPORT_TEXT"
-save_last_cleanup_report
 if [[ -z "$fail_fast_stopped" ]]; then
-  run_retention_trapped
+  finish_cleanup_with_retention
+else
+  save_last_cleanup_report
 fi
 if [[ "$OPERATION_FAILED" == true ]] || (( result_failed > 0 )); then
   journal_error_line "Cleanup failed: failed=${result_failed}; targets: ${result_failed_names:-none}; operation_failed=${OPERATION_FAILED}; retention_failed=${RETENTION_FAILED:-false}."

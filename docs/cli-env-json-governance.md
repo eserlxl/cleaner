@@ -29,7 +29,7 @@
 - `--log-format` overrides `LINUX_CLEANER_LOG_FORMAT` with last-occurrence precedence (literal case-sensitive `text` or `json`; default `text`), requires `--log` or `LINUX_CLEANER_LOG`, and is refused on the CLI with `--init-env` (inherited `LINUX_CLEANER_LOG_FORMAT` is ignored by `--init-env`). Under `json`, each operation log call writes one `json_escape`-d NDJSON object (`timestamp`, `ts`, `mode`, `action`, `outcome`, `target`, `id`, `path`, `bytes`, plus `risk`, `reason`, `session`, and `signal` when applicable) through the same `$HOME` confinement and `--log-max-size` rotation path; default `text` lines stay byte-identical.
 - `--no-sudo` and truthy `LINUX_CLEANER_NO_SUDO` (`1`, `true`, `TRUE`, `yes`, `YES`) suppress all `sudo` probes and prompts across cleanup, dry-run previews, and `--restore` (and replay `--no-sudo` in `Next:`). CLI `--no-sudo` enforces mode exclusions, while unrelated modes ignore inherited `LINUX_CLEANER_NO_SUDO`.
 - JSON target `status` no longer emits `rejected`. Older clients that accept that value keep working; current runs use the other statuses (`found`, `skipped`, and the rest).
-- `--check-health SECONDS` is CLI-only and requires `--report`; no environment mirror. Decimal `0..9223372036854775807` seconds, normalized leading zeros, last occurrence wins. It adds exit-status semantics without changing text output or the report JSON schema: `0` only for a recent successful saved result (skips succeed), otherwise `1` with one reason line on stderr. Age uses file mtime, independently of timers; symlinks, unreadable/missing reports, unknown results, failed targets, interruptions, provisional `Result: incomplete` reports (`"result":"incomplete"`, written before the mutating cleanup pass so a SIGKILLed or power-lost run is not hidden by a previous success), retention failures, and unavailable age information fail.
+- `--check-health SECONDS` is CLI-only and requires `--report`; no environment mirror. Decimal `0..9223372036854775807` seconds, normalized leading zeros, last occurrence wins. It adds exit-status semantics without changing text output or the report JSON schema: `0` only for a recent successful saved result (skips succeed), otherwise `1` with one reason line on stderr. Age uses file mtime, independently of timers; symlinks, unreadable/missing reports, unknown results, failed targets, interruptions, provisional `Result: incomplete` reports (`"result":"incomplete"`, written before the mutating pass and again before inline retention), retention failures, and unavailable age information fail.
 - `--env-file FILE` is CLI-only (no environment mirror) and non-repeatable (a second `--env-file` exits `1`). It is pre-scanned from `argv` before `LINUX_CLEANER_*` env mirrors are read, requires a readable regular file (relative paths resolve against the current working directory; exits `1` otherwise), and parses systemd-style `KEY=value` lines with `read_systemd_env_file` / `unquote_env_value` without shell sourcing. Only keys in `CLEANER_KNOWN_ENV_KEYS` are assigned (overriding any ambient value of the same key while CLI flags still override both); unknown `LINUX_CLEANER_*` keys emit one stderr warning each and are ignored, and comments or non-`LINUX_CLEANER_` lines are ignored. Refused with `--init-env`; applies to every other mode. No additional JSON fields.
 
 ## 3. JSON additive vs breaking changes
@@ -87,6 +87,10 @@ stopped cleanup after a failed target (`Stopped early: --fail-fast ...`); each i
 `last_cleanup.budget_stopped` and `last_cleanup.fail_fast_stopped` (`true` when
 the corresponding line is present in `last-report.txt`, otherwise `false`),
 matching `last_cleanup.interrupted` and `last_cleanup.retention_failed`.
+
+While inline retention is pending, report JSON uses `"result":"incomplete"` and
+includes the optional string `target_result` with the completed target outcome
+or skip reason. Target counts and accounted bytes remain available.
 
 ## 4. Mutex flags
 

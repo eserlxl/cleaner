@@ -719,8 +719,11 @@ for arg; do
       [[ "$arg" == "$MOCK_RETENTION_OLD" || "$arg" == "$MOCK_RETENTION_OLD"/* ]] && exit 1 ;;
     target-failed)
       [[ "$arg" == "$MOCK_RETENTION_TARGET" ]] && exit 1 ;;
-    interrupted)
-      if [[ "$arg" == "$MOCK_RETENTION_OLD" || "$arg" == "$MOCK_RETENTION_OLD"/* ]]; then kill -TERM "$PPID"; exit 1; fi ;;
+    TERM|KILL)
+      if [[ "$arg" == "$MOCK_RETENTION_OLD" || "$arg" == "$MOCK_RETENTION_OLD"/* ]]; then
+        kill -s "$MOCK_RETENTION_MODE" "$PPID"
+        exit 1
+      fi ;;
   esac
 done
 real_rm=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v rm)
@@ -787,7 +790,7 @@ RETENTION_JSON
   fi
 done
 
-setup_retention_report interrupted
+setup_retention_report TERM
 retention_credited_bytes=$(du -sb "$retention_target" | cut -f1)
 mkdir -p "$XDG_STATE_HOME/linux-cleaner"
 printf 'Saved: 2000-01-01T00:00:00\nResult: nothing to clean\n' > "$XDG_STATE_HOME/linux-cleaner/last-report.txt"
@@ -811,7 +814,7 @@ then
 fi
 grep -qx 'old payload' "$retention_old/payload" || exit 1
 
-setup_retention_report interrupted
+setup_retention_report TERM
 if ! run_test_case "Retention Interrupted Keeps Min-Reclaim Skip Report" 143 "retention_skip_interrupted.log" \
        --config "$TEST_ENV_DIR/retention_report.conf" --clean --force --min-reclaim 1G --trash-keep-days 7 \
    || ! grep -Fxq 'Result: skipped below --min-reclaim 1G' "$XDG_STATE_HOME/linux-cleaner/last-report.txt" \
@@ -823,7 +826,42 @@ if ! run_test_case "Retention Interrupted Keeps Min-Reclaim Skip Report" 143 "re
   echo -e "${RED}FAIL: interruption during retention lost the skip report or changed payloads.${NC}"
   exit 1
 fi
-setup_mock_env
+
+for retention_case in completed min-reclaim; do
+  setup_retention_report KILL
+  retention_args=()
+  retention_credited_bytes=$(du -sb "$retention_target" | cut -f1)
+  if [[ "$retention_case" == min-reclaim ]]; then
+    retention_args=(--min-reclaim 1G)
+    retention_credited_bytes=0
+  fi
+  if ! LINUX_CLEANER_METRICS_FILE="$TEST_ENV_DIR/retention.prom" run_test_case "SIGKILL During Retention ($retention_case)" 137 "retention_killed.log" \
+         --config "$TEST_ENV_DIR/retention_report.conf" --clean --force --trash-keep-days 7 "${retention_args[@]}" \
+     || ! run_test_case "SIGKILL Retention Report Health ($retention_case)" 1 "retention_health.log" --report --check-health 60 \
+     || ! grep -Fxq 'Result: incomplete (retention pending)' "$TEST_ENV_DIR/retention_health.log" \
+     || ! grep -Fxq 'Unhealthy: cleanup did not finish (killed or still running).' "$TEST_ENV_DIR/retention_health.log" \
+     || ! grep -qx 'old payload' "$retention_old/payload" \
+     || [[ -e "$TEST_ENV_DIR/retention.prom" ]] \
+     || ! run_test_case "SIGKILL Retention Report JSON ($retention_case)" 0 "retention_killed.json" --report --json \
+     || ! python3 - "$TEST_ENV_DIR/retention_killed.json" "$retention_case" "$retention_credited_bytes" <<'RETENTION_KILLED'
+import json, sys
+report = json.load(open(sys.argv[1]))
+assert report["result"] == "incomplete" and report["retention_failed"] is None and report["interrupted"] is None, report
+assert (report["quarantined_bytes"], report["permanent_bytes"]) == (0, int(sys.argv[3])), report
+if sys.argv[2] == "completed":
+    assert report["target_result"] == "completed" and (report["cleaned"], report["skipped"], report["failed"]) == (1, 0, 0), report
+else:
+    assert report["target_result"] == "skipped_below_min_reclaim" and report["cleaned"] is None, report
+RETENTION_KILLED
+  then
+    echo -e "${RED}FAIL: SIGKILL during retention lost the target outcome or published success ($retention_case).${NC}"
+    exit 1
+  fi
+  if [[ "$retention_case" == min-reclaim ]]; then
+    grep -Fxq 'Target result: skipped below --min-reclaim 1G' "$TEST_ENV_DIR/retention_health.log" || exit 1
+    grep -Fxq 'target payload' "$retention_target/file" || exit 1
+  fi
+done
 
 setup_retention_report standalone
 if ! run_test_case "Retention Standalone Purge Failure" 1 "retention_standalone.log" --purge-sessions older-than:7 --force \

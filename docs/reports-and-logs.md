@@ -33,7 +33,9 @@ With `--max-duration SECONDS` or `LINUX_CLEANER_MAX_DURATION=SECONDS` (positive 
 
 Saved reports append one `Failed target: NAME` record per failed target, preserving each configured NAME, including commas, quotes, backslashes, and control bytes. JSON uses these exact records for `failed_targets`; the on-screen comma-separated summary is unchanged. Historical reports without exact records retain legacy comma-summary parsing. Pass [`--retry-failed`](cli-reference.md) (or `LINUX_CLEANER_RETRY_FAILED=1`) on a follow-up `--dry-run`, `--clean`/`--force`, or `--list-targets` run to select only those recorded failed target `NAME`s from `last-report.txt`.
 
-When `--trash-keep-days`, `--trash-max-size`, or `--trash-keep-latest` is requested and retention is not skipped by `--fail-fast`, the saved cleanup report includes `Retention failed: true|false` after retention runs, including nothing-to-clean, minimum-reclaim, maximum-reclaim and minimum-free exits. `--report --json` exposes this as the additive nullable `retention_failed` boolean. `false` means no retention failure, including cancellation; historical reports, runs without retention, and reports saved before retention finishes return `null`. The current cleanup report is saved before retention starts so an interruption during retention does not lose it, then updated once retention finishes. The `cleaned`, `skipped`, `failed`, and `failed_targets` fields continue to describe cleanup targets only.
+Before purging sessions for `--trash-keep-days`, `--trash-max-size`, or `--trash-keep-latest`, the cleaner saves `Result: incomplete (retention pending)` with the target counts or skip reason on a `Target result:` line. This includes nothing-to-clean, minimum-reclaim, maximum-reclaim and minimum-free exits. While retention is pending, `--report --json` shows `"result":"incomplete"` and includes the cleanup outcome in `target_result`. A `SIGKILL` during purge leaves this report in place. A handled `SIGINT` or `SIGTERM` saves the target outcome with the interruption.
+
+After the requested retention finishes, the cleaner saves the final result with `Retention failed: true|false` and exports any configured cleanup metrics. In JSON, `retention_failed` is `true` if a purge failed and `false` if retention succeeded or the user declined the purge. It is `null` whenever no retention outcome was recorded, including in historical reports. The `cleaned`, `skipped`, `failed`, and `failed_targets` fields describe cleanup targets only.
 
 New reports retain an `Accounted bytes: quarantined=N permanent=N` record. The additive JSON integers `quarantined_bytes` and `permanent_bytes` preserve these values without human-readable rounding; historical or malformed records yield `null`. Nothing-to-clean, minimum-reclaim, maximum-reclaim and minimum-free skips explicitly record zero. These are the existing cleanup estimates credited after successful work: ordinary targets use planned sizes, system package actions use the planned cache size minus a re-measure after the action (clamped at zero, since `paccache -rk1` keeps the newest packages), and user-level prune actions use the free-space delta clamped at zero. They do not guarantee physically freed blocks. Interrupted runs include only already-credited work, excluding any unfinished target; retention purge volume is excluded. A cancelled cleanup before work begins preserves the previous report.
 
@@ -47,7 +49,7 @@ Skipped targets, nothing-to-clean, minimum-reclaim, maximum-reclaim and minimum-
 The probe does not require a config file or an enabled timer.
 
 A missing, unreadable, symlinked, stale, future-dated, failed (`failed>0`), interrupted,
-provisional incomplete (`Result: incomplete`, written before the mutating cleanup pass,
+provisional incomplete (`Result: incomplete`, written before the mutating cleanup pass or inline retention,
 which fails with `Unhealthy: cleanup did not finish (killed or still running).`), or
 retention-failed (`Retention failed: true`) report exits `1` with a one-line reason
 on stderr. Unrecognized results and unavailable age information also fail.
@@ -85,6 +87,8 @@ When `LINUX_CLEANER_METRICS_FILE` is set to a literal absolute file path without
 #   node_exporter --collector.textfile.directory=/var/lib/node_exporter/textfile_collector
 LINUX_CLEANER_METRICS_FILE=/var/lib/node_exporter/textfile_collector/linux_cleaner.prom cleaner --clean --force
 ```
+
+A provisional report leaves the metrics from the previous run in place. If the cleaner receives `SIGKILL` during retention, it never exports metrics for that run.
 
 The file emits `# HELP` and `# TYPE` lines for nine gauge families. The run counts and reclaimed bytes come from the same `Result:` and `Accounted bytes:` values saved in `last-report.txt` (`0` on nothing-to-clean, `--min-reclaim`, `--max-reclaim`, and `--min-free` skips):
 
