@@ -924,6 +924,60 @@ for path_inst in "${path_installers[@]}"; do
 done
 echo -e "${GREEN}PASS: Makefile and install.sh reject empty, relative, and parent-traversing staged paths before touching the filesystem.${NC}"
 
+echo -e "\n${BOLD}Test Case: Literal Installer Names And Directories${NC}"
+setup_mock_env
+literal_installers=(install.sh)
+command -v make >/dev/null 2>&1 && literal_installers+=(make-env make-cli)
+run_literal_installer() {
+  local entry=$1 action=$2
+  shift 2
+  case "$entry" in
+    install.sh) env "$@" sh "$SCRIPT_DIR/install.sh" "$action" ;;
+    make-env) env "$@" make -s -k -j2 -C "$SCRIPT_DIR" "$action" ;;
+    make-cli) make -s -k -j2 -C "$SCRIPT_DIR" "$action" "$@" ;;
+  esac
+}
+
+# Both the staging root and install directories contain literal shell and Make syntax.
+literal_ref="\$(true)"
+literal_dir="/space 'single' \"double\" \$x $literal_ref \\path"
+for literal_inst in "${literal_installers[@]}"; do
+  literal_root="$TEST_ENV_DIR/$literal_inst"
+  literal_log="$TEST_ENV_DIR/literal_install.log"
+  literal_keep="$literal_root/uninstall/usr/bin/cleaner"
+  mkdir -p "${literal_keep%/*}"
+  printf 'keep\n' > "$literal_keep"
+  for literal_var in BINNAME PKGNAME; do
+    for literal_bad in 'cl"ea"ner' "cl${literal_ref}eaner" 'cl\ceaner'; do
+      for literal_action in install uninstall; do
+        if run_literal_installer "$literal_inst" "$literal_action" "DESTDIR=$literal_root/$literal_action" \
+             PREFIX=/usr "$literal_var=$literal_bad" > "$literal_log" 2>&1 \
+           || [[ -e "$literal_root/install" || ! -f "$literal_keep" ]] \
+           || ! grep -qF "Error: $literal_var '$literal_bad'" "$literal_log"; then
+          echo -e "${RED}FAIL: $literal_inst $literal_action did not reject the literal $literal_var before changing files.${NC}"
+          cat "$literal_log"
+          exit 1
+        fi
+      done
+    done
+  done
+
+  literal_stage="$literal_root$literal_dir"
+  literal_args=("DESTDIR=$literal_stage" "PREFIX=/usr$literal_dir" "SYSCONFDIR=/etc$literal_dir")
+  literal_bin="$literal_stage/usr$literal_dir/bin/cleaner"
+  literal_man="$literal_stage/usr$literal_dir/share/man/man1/cleaner.1"
+  literal_config="$literal_stage/etc$literal_dir/linux-cleaner/cleaner.conf"
+  if ! run_literal_installer "$literal_inst" install "${literal_args[@]}" > "$literal_log" 2>&1 \
+     || [[ ! -x "$literal_bin" || ! -f "$literal_man" || ! -f "$literal_config" ]] \
+     || ! run_literal_installer "$literal_inst" uninstall "${literal_args[@]}" >> "$literal_log" 2>&1 \
+     || [[ -e "$literal_bin" || -e "$literal_man" || ! -f "$literal_config" ]]; then
+    echo -e "${RED}FAIL: $literal_inst did not use the literal install directories.${NC}"
+    cat "$literal_log"
+    exit 1
+  fi
+done
+echo -e "${GREEN}PASS: both installers validate literal basenames before writing and preserve literal directories.${NC}"
+
 # release-notes.sh roll: rolls docs/test-coverage-matrix.md (via COVERAGE_MATRIX copy) alongside CHANGELOG.md.
 echo -e "\n${BOLD}Test Case: Release Notes Roll Coverage Matrix${NC}"
 setup_mock_env

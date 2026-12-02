@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # POSIX-sh installer for the Linux Cache and Temp File Cleaner.
-# Mirrors the Makefile install/uninstall; honors PREFIX and DESTDIR.
+# Used directly and by the Makefile. Honors PREFIX and DESTDIR.
 set -eu
 
 PREFIX="${PREFIX-/usr/local}"
@@ -16,12 +16,16 @@ PKGNAME="${PKGNAME-linux-cleaner}"
 UNITS="linux-cleaner-clean.service linux-cleaner-clean.timer linux-cleaner-retention.service linux-cleaner-retention.timer linux-cleaner-monitor.service linux-cleaner-monitor.timer"
 
 usage() {
-  echo "Usage: $0 [install|uninstall]"
-  echo "Vars: PREFIX (=$PREFIX) DESTDIR BINDIR SYSCONFDIR MANDIR DATADIR SYSTEMDUSERUNITDIR BINNAME (=$BINNAME) PKGNAME (=$PKGNAME)"
+  printf 'Usage: %s [install|uninstall|install-man|check-binname|check-pkgname|check-paths]\n' "$0"
+  printf '%s\n' "Vars: PREFIX (=$PREFIX) DESTDIR BINDIR SYSCONFDIR (=$SYSCONFDIR) MANDIR DATADIR SYSTEMDUSERUNITDIR (=$SYSTEMDUSERUNITDIR) BINNAME (=$BINNAME) PKGNAME (=$PKGNAME)"
+}
+
+do_install_man() {
+  install -d "$DESTDIR$MANDIR/man1"
+  install -m 0644 "$SRC_DIR/cleaner.1" "$DESTDIR$MANDIR/man1/$BINNAME.1"
 }
 
 do_install() {
-  SRC_DIR="$(CDPATH='' cd -- "$(dirname "$0")" && pwd)"
   install -d "$DESTDIR$BINDIR"
   install -m 0755 "$SRC_DIR/cleaner.sh" "$DESTDIR$BINDIR/$BINNAME"
   install -d "$DESTDIR$SYSCONFDIR/$PKGNAME"
@@ -31,8 +35,7 @@ do_install() {
   else
     install -m 0644 "$SRC_DIR/cleaner.conf" "$DESTDIR$SYSCONFDIR/$PKGNAME/cleaner.conf"
   fi
-  install -d "$DESTDIR$MANDIR/man1"
-  install -m 0644 "$SRC_DIR/cleaner.1" "$DESTDIR$MANDIR/man1/$BINNAME.1"
+  do_install_man
   install -d "$DESTDIR$DATADIR/licenses/$PKGNAME"
   install -m 0644 "$SRC_DIR/LICENSE" "$DESTDIR$DATADIR/licenses/$PKGNAME/LICENSE"
   install -d "$DESTDIR$DATADIR/$PKGNAME"
@@ -58,7 +61,7 @@ do_install() {
       sed -i "s|^ExecStart=/usr/bin/env cleaner |ExecStart=/usr/bin/env $BINNAME |" "$DESTDIR$SYSTEMDUSERUNITDIR/$unit"
     done
   fi
-  echo "Installed $BINNAME to $DESTDIR$BINDIR"
+  printf 'Installed %s to %s\n' "$BINNAME" "$DESTDIR$BINDIR"
 }
 
 do_uninstall() {
@@ -90,7 +93,7 @@ do_uninstall() {
 check_binname() {
   case "$BINNAME" in
     ''|.|..|-*|*[!0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ._-]*)
-      echo "Error: BINNAME '$BINNAME' must be a plain name of ASCII letters, digits, '.', '_' or '-'." >&2
+      printf '%s\n' "Error: BINNAME '$BINNAME' must be a plain name of ASCII letters, digits, '.', '_' or '-'." >&2
       exit 1
       ;;
   esac
@@ -101,7 +104,7 @@ check_binname() {
 check_pkgname() {
   case "$PKGNAME" in
     ''|.|..|-*|*[!0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ._-]*)
-      echo "Error: PKGNAME '$PKGNAME' must be a plain name of ASCII letters, digits, '.', '_' or '-'." >&2
+      printf '%s\n' "Error: PKGNAME '$PKGNAME' must be a plain name of ASCII letters, digits, '.', '_' or '-'." >&2
       exit 1
       ;;
   esac
@@ -137,14 +140,32 @@ check_paths() {
   done
 }
 
+check_install_vars() {
+  check_binname
+  check_pkgname
+  check_paths
+}
+
 if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ -z "$1" ]; }; then
   usage
   exit 1
 fi
 
-case "${1:-install}" in
-  install) check_binname; check_pkgname; check_paths; do_install ;;
-  uninstall) check_binname; check_pkgname; check_paths; do_uninstall ;;
+action="${1:-install}"
+case "$action" in
+  install|install-man)
+    check_install_vars
+    SRC_DIR="$(CDPATH='' cd -- "$(dirname "$0")" && pwd)"
+    if [ "$action" = install ]; then
+      do_install
+    else
+      do_install_man
+    fi
+    ;;
+  uninstall) check_install_vars; do_uninstall ;;
+  check-binname) check_binname ;;
+  check-pkgname) check_pkgname ;;
+  check-paths) check_paths ;;
   -h|--help|help) usage ;;
   *) usage; exit 1 ;;
 esac
