@@ -985,7 +985,7 @@ write_doc_tp_systemctl
 # 1. Warn without retention bound (text WARN, --strict exit 1, JSON quarantine_retention.warn true).
 printf 'LINUX_CLEANER_CONFIG=%s\n' "$doc_tp_q_conf" > "$doc_tp_env_dir/env"
 doc_tp_ec=0
-PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+XDG_STATE_HOME='' PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
   "$CLEANER_SH" --config "$doc_tp_q_conf" --doctor \
   < /dev/null > "$TEST_ENV_DIR/doc_tp_warn.log" 2>&1 || doc_tp_ec=$?
 if [[ "$doc_tp_ec" -ne 0 ]] || ! grep -q "config quarantines rows" "$TEST_ENV_DIR/doc_tp_warn.log"; then
@@ -995,7 +995,7 @@ if [[ "$doc_tp_ec" -ne 0 ]] || ! grep -q "config quarantines rows" "$TEST_ENV_DI
 fi
 
 doc_tp_strict_ec=0
-PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+XDG_STATE_HOME='' PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
   "$CLEANER_SH" --config "$doc_tp_q_conf" --doctor --strict \
   < /dev/null > "$TEST_ENV_DIR/doc_tp_strict.log" 2>&1 || doc_tp_strict_ec=$?
 if [[ "$doc_tp_strict_ec" -ne 1 ]]; then
@@ -1005,7 +1005,7 @@ if [[ "$doc_tp_strict_ec" -ne 1 ]]; then
 fi
 
 doc_tp_json_ec=0
-PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+XDG_STATE_HOME='' PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
   "$CLEANER_SH" --config "$doc_tp_q_conf" --doctor --json \
   < /dev/null > "$TEST_ENV_DIR/doc_tp_warn.json" 2>&1 || doc_tp_json_ec=$?
 if [[ "$doc_tp_json_ec" -ne 0 ]] || ! python3 - "$TEST_ENV_DIR/doc_tp_warn.json" <<'PY'; then
@@ -1023,7 +1023,7 @@ fi
 # 2. Cleared by LINUX_CLEANER_TRASH_KEEP_LATEST=3 (and by retention timer).
 printf 'LINUX_CLEANER_CONFIG=%s\nLINUX_CLEANER_TRASH_KEEP_LATEST=3\n' "$doc_tp_q_conf" > "$doc_tp_env_dir/env"
 doc_tp_bound_ec=0
-PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+XDG_STATE_HOME='' PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
   "$CLEANER_SH" --config "$doc_tp_q_conf" --doctor --strict \
   < /dev/null > "$TEST_ENV_DIR/doc_tp_bound.log" 2>&1 || doc_tp_bound_ec=$?
 if [[ "$doc_tp_bound_ec" -ne 0 ]] || grep -q "quarantine retention" "$TEST_ENV_DIR/doc_tp_bound.log"; then
@@ -1036,7 +1036,7 @@ printf 'LINUX_CLEANER_CONFIG=%s\n' "$doc_tp_q_conf" > "$doc_tp_env_dir/env"
 doc_tp_ret_state=enabled
 write_doc_tp_systemctl
 doc_tp_timer_ec=0
-PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+XDG_STATE_HOME='' PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
   "$CLEANER_SH" --config "$doc_tp_q_conf" --doctor --strict \
   < /dev/null > "$TEST_ENV_DIR/doc_tp_timer.log" 2>&1 || doc_tp_timer_ec=$?
 if [[ "$doc_tp_timer_ec" -ne 0 ]] || grep -q "quarantine retention" "$TEST_ENV_DIR/doc_tp_timer.log"; then
@@ -1050,7 +1050,7 @@ write_doc_tp_systemctl
 # 3. No warning for a config without field-8 quarantine rows.
 printf 'LINUX_CLEANER_CONFIG=%s\n' "$doc_tp_plain_conf" > "$doc_tp_env_dir/env"
 doc_tp_plain_ec=0
-PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+XDG_STATE_HOME='' PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
   "$CLEANER_SH" --config "$doc_tp_plain_conf" --doctor --strict \
   < /dev/null > "$TEST_ENV_DIR/doc_tp_plain.log" 2>&1 || doc_tp_plain_ec=$?
 if [[ "$doc_tp_plain_ec" -ne 0 ]] || grep -q "quarantine retention" "$TEST_ENV_DIR/doc_tp_plain.log"; then
@@ -1750,7 +1750,7 @@ try:
     base_env.update({
         "HOME": str(home),
         "XDG_CONFIG_HOME": str(tmp / "xdg_cfg"),
-        "XDG_STATE_HOME": str(tmp / "xdg_state"),
+        "XDG_STATE_HOME": str(home / "xdg_state"),
         "XDG_CACHE_HOME": str(tmp / "xdg_cache"),
         "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
         "NO_COLOR": "1",

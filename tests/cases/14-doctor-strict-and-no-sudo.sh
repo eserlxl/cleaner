@@ -1609,7 +1609,7 @@ try:
     base_env = {
         "HOME": str(home),
         "XDG_CONFIG_HOME": str(home / ".config"),
-        "XDG_STATE_HOME": str(root / "state"),
+        "XDG_STATE_HOME": str(home / "state"),
         "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
         "NO_COLOR": "1",
     }

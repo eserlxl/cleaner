@@ -4615,12 +4615,42 @@ emit_list_sessions_json() {
   printf '],"corrupted_count":%d}\n' "$corrupted_count"
 }
 
+# --relative-base prints an absolute path only outside the resolved HOME.
+# -m also checks where a directory will be created on the first run.
+private_state_location_warning() {
+  local dir resolved detail details=""
+  for dir in "$@"; do
+    if ! resolved=$(realpath -m --relative-base="$HOME" -- "$dir" 2>/dev/null && printf '.'); then
+      printf -v detail 'cannot resolve %q relative to HOME' "$dir"
+    elif [[ "$resolved" == /* ]]; then
+      printf -v detail '%q resolves outside HOME to %q' "$dir" "${resolved%$'\n.'}"
+    else
+      continue
+    fi
+    details+="${details:+, }$detail"
+  done
+  [[ -z "$details" ]] || printf 'private state: %s' "$details"
+}
+
+PRIVATE_STATE_LOCATION_WARNED=false
+warn_private_state_location() {
+  # A final symlink gets the operation's existing refusal.
+  [[ "$PRIVATE_STATE_LOCATION_WARNED" == false && ! -L "$1" ]] || return 0
+  local warning
+  warning=$(private_state_location_warning "$1")
+  if [[ -n "$warning" ]]; then
+    printf 'Warning: %s\n' "$warning" >&2
+    PRIVATE_STATE_LOCATION_WARNED=true
+  fi
+}
+
 # find does not descend a symlinked start point, so a link at the quarantine
 # base hides every session written through it, and an existing non-directory
 # blocks quarantine. Refuse before any move or any "no sessions" report. A
 # missing base is neither and stays a normal empty result.
 refuse_symlinked_quarantine() {
   local quarantine_base="$1"
+  warn_private_state_location "$quarantine_base"
   if [[ -L "$quarantine_base" ]]; then
     printf '%b%s%b\n' "$RED" "Error: Refusing symlinked quarantine directory '$quarantine_base'." "$NC" >&2
     return 1
@@ -9618,6 +9648,15 @@ run_doctor() {
   fi
 
   local quarantine_base="$HOME/.cache/linux-cleaner/quarantine" q_status="ok" q_has_count=true
+  local location_warning
+  local -a private_dirs=("${quarantine_base%/*}" "$state_dir")
+  # A symlink at the quarantine base already has its own warning below.
+  [[ -L "$quarantine_base" ]] || private_dirs+=("$quarantine_base")
+  location_warning=$(private_state_location_warning "${private_dirs[@]}")
+  if [[ -n "$location_warning" ]]; then
+    doc_warnings+=("$location_warning")
+    [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: %s\n' "$location_warning"
+  fi
   local -a q_sessions=()
   local q_session_count=0 q_held_count=0 q_corrupted_count=0 q_problems=0 q_sess=""
   if [[ -L "$quarantine_base" ]]; then
@@ -9883,6 +9922,7 @@ if [[ ( ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" ) && "$DRY_RUN_EXPL
       echo "Error: Failed to lock '$lock_file' (flock exited with status ${flock_rc})." >&2
       exit 1
     fi
+    warn_private_state_location "$lock_dir"
   elif [[ "$LOCK_WAIT" != 0 ]]; then
     echo "Error: --lock-wait requires flock for mutating runs." >&2
     exit 1
@@ -9911,6 +9951,11 @@ if [[ -n "${PURGE_TARGET:-}" ]]; then
     exit 1
   fi
   exit 0
+fi
+
+# A cleanup can use the report for retry or cooldown before it saves a result.
+if [[ "$DRY_RUN" != true ]]; then
+  warn_private_state_location "$(_xdg_dir XDG_STATE_HOME "$HOME/.local/state" && printf '/linux-cleaner')"
 fi
 
 if [[ "$RETRY_FAILED" == true && "$DRY_RUN" != true ]]; then

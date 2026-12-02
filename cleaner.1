@@ -1335,6 +1335,10 @@ which fails
 JSON
 .B quarantine.corrupted_count
 holds K (0 when none, null when symlinked or unreadable).
+If the lock, quarantine, or saved-report directory resolves outside the physical
+home directory, the checklist reports the affected paths as a warning.
+Cleanup and quarantine commands warn once on stderr and continue.
+A symlink at the lock directory, lock file, or quarantine base is still refused.
 Exit 0 when cleanup can run (and, with
 .BR \-\-strict ,
 no diagnostic warnings are present) or 1 when the configuration file is missing,

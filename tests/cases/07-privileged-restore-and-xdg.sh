@@ -1491,6 +1491,85 @@ else
   exit 1
 fi
 
+echo -e "\n${BOLD}Test Case: Private State Directory Locations${NC}"
+setup_mock_env
+python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'PY'
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+cleaner, root = sys.argv[1], Path(sys.argv[2])
+physical = root / "physical-home"
+home = root / "linked-home"
+inside = physical / "cache-volume"
+outside = root / "physical-home-other"
+inside.mkdir(parents=True)
+outside.mkdir()
+home.symlink_to(physical)
+cache = home / ".cache"
+target = home / "target"
+config = root / "locations.conf"
+config.write_text("safe|Fixture|$HOME/target|location test|0||\n")
+env = {"PATH": os.environ["PATH"], "HOME": str(home), "NO_COLOR": "1"}
+
+def run(*args, status=0):
+    result = subprocess.run([cleaner, "--config", config, *args], env=env, stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == status, result
+    return result
+
+def check_stderr(result, destination):
+    if destination is None:
+        assert result.stderr == "", result
+    else:
+        lines = result.stderr.splitlines()
+        assert len(lines) == 1 and lines[0].startswith("Warning:") and "outside HOME" in lines[0], result
+        assert str(destination.relative_to(root)) in lines[0], result
+
+target.mkdir()
+(target / "item").write_text("keep me")
+for volume in (inside, outside):
+    cache.symlink_to(volume)
+    private = volume / "linux-cleaner"
+    redirected = volume == outside
+    doctor = run("--doctor", "--strict", "--json", status=int(redirected))
+    info = json.loads(doctor.stdout)
+    assert info["ready"] == (not redirected) and info["exit_code"] == int(redirected), info
+    if redirected:
+        warning, = info["warnings"]
+        assert "outside HOME" in warning and str(private.relative_to(root)) in warning, warning
+        assert "WARN: " + warning in run("--doctor").stdout
+    else:
+        assert info["warnings"] == [], info
+    assert not private.exists() and doctor.stderr == "", doctor
+
+    check_stderr(run("--clean", "--force", "--trash"), private if redirected else None)
+    assert not target.exists() and (private / "cleaner.lock").is_file()
+    assert len(list((private / "quarantine").glob("*/quarantine.meta"))) == 1
+    sessions = run("--list-sessions", "--json")
+    check_stderr(sessions, private / "quarantine" if redirected else None)
+    assert len(json.loads(sessions.stdout)["sessions"]) == 1
+    check_stderr(run("--restore", "latest", "--force"), private if redirected else None)
+    assert (target / "item").read_text() == "keep me"
+    cache.unlink()
+
+# The report location can also be redirected through a link or set explicitly.
+cache.symlink_to(inside)
+state = home / "state"
+state.symlink_to(outside / "reports")
+(outside / "reports").mkdir()
+env["XDG_STATE_HOME"] = str(state)
+report_dir = outside / "reports/linux-cleaner"
+doctor = run("--doctor", "--strict", "--json", status=1)
+warning, = json.loads(doctor.stdout)["warnings"]
+assert "outside HOME" in warning and str(report_dir.relative_to(root)) in warning and not report_dir.exists(), doctor
+env["XDG_STATE_HOME"] = str(report_dir.parent)
+check_stderr(run("--clean", "--force"), report_dir)
+assert not target.exists() and "Result: cleaned=1 " in (report_dir / "last-report.txt").read_text()
+PY
+
 # Built-in protection keeps the cleaner's undo data, log and live lock safe.
 setup_mock_env
 state_dir="$MOCK_HOME/.cache/linux-cleaner"

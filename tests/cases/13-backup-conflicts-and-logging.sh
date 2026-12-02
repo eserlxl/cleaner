@@ -1334,7 +1334,7 @@ try:
 
     # 4. Symlink refusal on both active log and .1 backup target (including directory at .1), non-fatal warning.
     h4 = tmp / "h4"
-    s4 = tmp / "s4"
+    s4 = h4 / "state"
     t4 = h4 / "sym_tgt"
     t4.mkdir(parents=True)
     (t4 / "f.bin").write_text("x", encoding="utf-8")

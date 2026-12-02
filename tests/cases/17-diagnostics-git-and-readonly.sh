@@ -1938,7 +1938,7 @@ root = pathlib.Path(tempfile.mkdtemp(prefix="test_doc_retry_failed_"))
 try:
     home = root / "home"
     cfg_dir = home / ".config/linux-cleaner"
-    state_dir = root / "state/linux-cleaner"
+    state_dir = home / "state/linux-cleaner"
     bin_dir = root / "bin"
     cfg_dir.mkdir(parents=True)
     state_dir.mkdir(parents=True)
@@ -1977,7 +1977,7 @@ try:
     base_env.update({
         "HOME": str(home),
         "XDG_CONFIG_HOME": str(home / ".config"),
-        "XDG_STATE_HOME": str(root / "state"),
+        "XDG_STATE_HOME": str(state_dir.parent),
         "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
         "NO_COLOR": "1",
     })
