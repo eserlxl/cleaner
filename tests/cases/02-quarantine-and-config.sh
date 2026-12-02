@@ -187,6 +187,34 @@ else
   exit 1
 fi
 
+# The row prefix would put both display names over a 255-byte component limit.
+setup_mock_env
+printf -v long_ascii_name 'a%.0s' {1..255}
+printf -v long_utf8_name 'é%.0s' {1..128}
+long_full="$MOCK_HOME/.cache/$long_ascii_name"
+long_aged="$MOCK_HOME/.cache/long-name-aged"
+mkdir -p "$long_aged"
+printf 'whole payload\n' > "$long_full"
+printf 'aged payload\n' > "$long_aged/old"
+touch -d '10 days ago' "$long_aged/old"
+cat > "$TEST_ENV_DIR/long_names.conf" <<EOF
+safe|$long_ascii_name|$long_full|Whole file|0||
+safe|$long_utf8_name|$long_aged|Aged directory|7||
+EOF
+if ! run_test_case "Quarantine Long Target Names" 0 "long_names_trash.log" \
+     --config "$TEST_ENV_DIR/long_names.conf" --trash --force \
+   || [[ -e "$long_full" || -e "$long_aged/old" ]] \
+   || ! run_test_case "List Quarantined Long Target Names" 0 "long_names_list.log" --list-sessions \
+   || ! grep -qF "full  $long_full" "$TEST_ENV_DIR/long_names_list.log" \
+   || ! grep -qF "aged  $long_aged" "$TEST_ENV_DIR/long_names_list.log" \
+   || grep -Eq 'Corrupted:|Unrecorded entries:' "$TEST_ENV_DIR/long_names_list.log" \
+   || ! run_test_case "Restore Long Target Names" 0 "long_names_restore.log" --restore latest \
+   || ! grep -qx 'whole payload' "$long_full" || ! grep -qx 'aged payload' "$long_aged/old"; then
+  echo -e "${RED}FAIL: quarantine, listing or restore failed for long target names.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: long ASCII and multibyte target names round-trip through quarantine.${NC}"
+
 # A symlinked quarantine base hides sessions from find, which does not descend
 # its start point. Trash must move nothing; readers must not claim the base is empty.
 setup_mock_env

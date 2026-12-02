@@ -19,6 +19,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 - An installed `cleaner --init-env` now uses the timer template under the configured `DATADIR` and `PKGNAME`, including after a staged package is deployed.
 - `--report --check-health` now rejects malformed `--min-reclaim`, `--max-reclaim`, and `--min-free` skip results, including missing or overflowing sizes and trailing text. `--doctor` flags these results as unrecognized.
+- Quarantine now stores targets under their row index alone when adding the display name would exceed the filesystem's filename limit. Long names can be quarantined, listed and restored.
 - Wildcard scans that fail partway now warn once per affected config row and identify it in the plan, JSON output, and saved cleanup report. Cleanup still checks and processes the matches it found. An empty plan after a failed scan reports `discovery_incomplete` and exits successfully.
 - JSON output and JSON operation logs now preserve valid UTF-8 text and display each invalid byte in filenames and config values as the Unicode replacement character (U+FFFD).
 - Size limits accept exact byte counts through `9223372036854775807` and reject larger values in every supported unit. Cross-filesystem moves and user-action free-space accounting preserve single-byte differences above `2^53` bytes.

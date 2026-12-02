@@ -11383,14 +11383,20 @@ for i in "${!parsed_names[@]}"; do
         printf '%b%s%b\n' "$RED" "Error: Failed to create quarantine session '$QUARANTINE_DIR'." "$NC" >&2
         exit 1
       done
+      quarantine_name_max=$(getconf NAME_MAX "$QUARANTINE_DIR" 2>/dev/null) || quarantine_name_max=0
+      [[ "$quarantine_name_max" =~ ^[1-9][0-9]*$ ]] || quarantine_name_max=0
       status_echo "Quarantine directory: ${YELLOW}$QUARANTINE_DIR${NC}"
     fi
 
     status_echo "  Moving ${YELLOW}$name${NC} to quarantine..."
-    
-    safe_name=$(printf '%s' "$name" | tr '/[:space:]' '__')
-    q_target="$QUARANTINE_DIR/${i}_${safe_name}"
-    
+
+    # The index is unique within the session. Add the readable suffix only if it fits in bytes.
+    q_rel="$i"
+    if (LC_ALL=C; (( ${#i} + 1 + ${#name} <= quarantine_name_max ))); then
+      q_rel+="_$(printf '%s' "$name" | tr '/[:space:]' '__')"
+    fi
+    q_target="$QUARANTINE_DIR/$q_rel"
+
     success=true
     # Failures below are recorded per target; under set -e a bare failing
     # command would otherwise end the whole run and skip every later target.
@@ -11508,7 +11514,7 @@ for i in "${!parsed_names[@]}"; do
                 if [[ "$aged_moved" = false ]]; then
                   aged_moved=true
                   # A missed record would leave every later file unrestorable.
-                  printf '%s\n' "aged|${i}_${safe_name}|$path|$use_sudo|$owner_info" >> "$QUARANTINE_DIR/quarantine.meta" || { success=false; break; }
+                  printf '%s\n' "aged|$q_rel|$path|$use_sudo|$owner_info" >> "$QUARANTINE_DIR/quarantine.meta" || { success=false; break; }
                 fi
               else
                 success=false
@@ -11557,13 +11563,13 @@ for i in "${!parsed_names[@]}"; do
           fi
         else
           # Single file or symlink
-          if ! quarantine_move_full "$path" "$q_target" "${i}_${safe_name}" "$use_sudo" "$owner_info" "$planned_identity"; then
+          if ! quarantine_move_full "$path" "$q_target" "$q_rel" "$use_sudo" "$owner_info" "$planned_identity"; then
             success=false
           fi
         fi
       else
         # Full folder/file quarantine (no age limit, no exclusions)
-        if ! quarantine_move_full "$path" "$q_target" "${i}_${safe_name}" "$use_sudo" "$owner_info" "$planned_identity"; then
+        if ! quarantine_move_full "$path" "$q_target" "$q_rel" "$use_sudo" "$owner_info" "$planned_identity"; then
           success=false
         fi
       fi

@@ -10,6 +10,7 @@
 | U-206 | `--init-env` refuses conflicting template assignments and staged profiles that override requested settings. Loading a generated profile applies the requested quarantine, retention and risk settings. | Init Env Verifies Staged Profile / Init Env Effective Settings / Preview Init Env Effective Settings |
 | U-207 | Manual previews and doctor read quoted and continued timer profile values. Timer initialization replaces complete assignments and preserves unrelated multiline text. | Preview Logical EnvironmentFile Assignments / Doctor Logical EnvironmentFile Assignments / Init Env Replaces Whole Logical Assignments |
 | U-208 | Repository rolls refuse a missing coverage matrix and restore the changelog after a failed matrix rename so the same version can be retried. | Release Notes Roll Recovery |
+| U-209 | Whole files and aged directory contents can be quarantined, listed and restored with long ASCII and multibyte target names. | Quarantine Long Target Names / List Quarantined Long Target Names / Restore Long Target Names |
 
 ## 1.10.0 shipped feature inventory
 
