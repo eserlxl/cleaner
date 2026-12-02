@@ -2490,7 +2490,8 @@ STAGED_ENV_AWK
   if [[ "$(wc -l < "$env_dir/env")" -ne 3 ]] \
      || ! grep -qxF 'Trash mode: ON (Quarantine)' "$TEST_ENV_DIR/init_env_preview.log" \
      || ! grep -qxF 'Max Risk Level: medium' "$TEST_ENV_DIR/init_env_preview.log" \
-     || ! grep -qF -- '--trash-keep-days 7' "$TEST_ENV_DIR/init_env_preview.log"; then
+     || ! grep -qxF 'LINUX_CLEANER_TRASH_KEEP_DAYS=7' "$env_dir/env" \
+     || ! grep -qF -- "--env-file $env_dir/env" "$TEST_ENV_DIR/init_env_preview.log"; then
     echo "FAIL: the timer profile did not apply each requested setting in place."
     cat "$env_dir/env" "$TEST_ENV_DIR/init_env_preview.log"
     return 1
