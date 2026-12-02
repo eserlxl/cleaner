@@ -10137,7 +10137,6 @@ parsed_names=()
 parsed_paths=()
 parsed_identities=()
 parsed_git_checks=()
-parsed_descs=()
 parsed_sizes=()
 # Blocked targets keep parsed_sizes at 0 so JSON bytes and --min-reclaim ignore
 # them. This parallel array holds the would-reclaim estimate instead.
@@ -10728,7 +10727,6 @@ while read_expanded_config_row; do
   parsed_paths+=("$path")
   parsed_identities+=("$planned_identity")
   parsed_git_checks+=("$CLEANUP_GIT_CHECK")
-  parsed_descs+=("$desc")
   parsed_sizes+=("$size_bytes")
   parsed_in_use_bytes+=("$in_use_bytes")
   total_in_use_bytes=$((total_in_use_bytes + in_use_bytes))
