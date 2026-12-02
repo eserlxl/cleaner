@@ -1926,3 +1926,75 @@ fi
 rm -f "$MOCK_HOME/.cache/linux-cleaner/quarantine"
 echo -e "${GREEN}PASS: early exit before a result line omits the duration sample.${NC}"
 
+echo -e "\n${BOLD}Test Case: Optional Outputs Preserve Reports, Quarantine And The Mutation Lock${NC}"
+setup_mock_env
+python3 - "$CLEANER_SH" "$MOCK_HOME" "$TEST_ENV_DIR" <<'OUTPUT_STATE_PY'
+import fcntl, json, os, pathlib, subprocess, sys
+
+cleaner, home, root = map(pathlib.Path, sys.argv[1:])
+state = root / "output-state"
+report = state / "linux-cleaner/last-report.txt"
+lock = home / ".cache/linux-cleaner/cleaner.lock"
+report.parent.mkdir(parents=True)
+lock.parent.mkdir(parents=True)
+(home / "state-alias").symlink_to(state)
+(home / "cache-alias").symlink_to(home / ".cache")
+report_alias = home / "state-alias/linux-cleaner/last-report.txt"
+lock_alias = home / "cache-alias/linux-cleaner/cleaner.lock"
+config = root / "outputs.conf"
+targets = [home / "first", home / "second"]
+config.write_text("".join(f"safe|{p.name}|{p}|output test|0||\n" for p in targets))
+env = dict(os.environ, HOME=str(home), XDG_STATE_HOME=str(state), PATH=str(root / "bin") + ":" + os.environ["PATH"])
+
+def run(*args, status=0, **settings):
+    result = subprocess.run([cleaner, "--config", config, *args], env=env | settings,
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+    assert result.returncode == status, result
+    return result
+
+# A preview must not claim a reserved filename even before the first mutation.
+for dest in (report_alias, lock_alias):
+    preview = run("--dry-run", LINUX_CLEANER_PREVIEW_METRICS_FILE=dest)
+    assert not dest.exists() and "refusing preview metrics" in preview.stderr, (dest, preview)
+
+for target in targets:
+    target.write_text("clean me\n")
+lock.touch()
+lock_stat = lock.stat()
+cleanup = run("--force", "--log", lock_alias, "--log-max-size", "1", LINUX_CLEANER_METRICS_FILE=report_alias)
+assert "refusing operation log" in cleanup.stderr and "refusing cleanup metrics" in cleanup.stderr, cleanup
+assert json.loads(run("--report", "--json").stdout)["cleaned"] == 2
+assert os.path.samestat(lock.stat(), lock_stat) and lock.stat().st_size == 0
+assert not lock.with_name("cleaner.lock.1").exists()
+
+# A preview takes no mutation lock of its own. The next cleaner must still contend.
+with lock.open("rb") as holder:
+    fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    preview = run("--dry-run", LINUX_CLEANER_PREVIEW_METRICS_FILE=lock_alias)
+    contender = run("--force", status=1)
+    assert "refusing preview metrics" in preview.stderr and "another linux-cleaner run is in progress" in contender.stderr
+    assert os.path.samestat(lock.stat(), os.fstat(holder.fileno()))
+
+meta = lock.parent / "quarantine/2026-01-01_00-00-00/quarantine.meta"
+meta.parent.mkdir(parents=True)
+meta.write_text("keep session metadata\n")
+report_link = home / "report.prom"
+os.link(report, report_link)
+for dest in (report_link, meta):
+    before, contents = dest.stat(), dest.read_bytes()
+    preview = run("--dry-run", LINUX_CLEANER_PREVIEW_METRICS_FILE=dest)
+    assert "refusing preview metrics" in preview.stderr and os.path.samestat(dest.stat(), before), (dest, preview)
+    assert dest.read_bytes() == contents, dest
+
+# Only the backup collides. A safe log with the same basename as the report still appends.
+log = home / "last-report.txt"
+backup = home / "last-report.txt.1"
+log.write_text("prior log\n")
+os.link(lock, backup)
+targets[0].write_text("clean again\n")
+cleanup = run("--force", "--log", log, "--log-max-size", "1")
+assert "refusing log rotation" in cleanup.stderr and backup.samefile(lock), cleanup
+history = log.read_text()
+assert history.startswith("prior log\n") and "mode=delete" in history, history
+OUTPUT_STATE_PY
+echo -e "${GREEN}PASS: optional outputs preserve the saved report, quarantine metadata and lock contention.${NC}"

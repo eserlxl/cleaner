@@ -3563,6 +3563,35 @@ set_target_exclusions() {
   build_exclude_find_args "$TARGET_EXCLUDE_PATTERNS"
 }
 
+# Compare the inode when present, or the parent directory and name for a new file.
+same_file_destination() {
+  local path="$1" other="$2"
+  [[ "$path" == "$other" || "$path" -ef "$other" ||
+     ( "${path##*/}" == "${other##*/}" && "${path%/*}/" -ef "${other%/*}/" ) ]]
+}
+
+# The caller supplies the physical output path. Reserve the state names even
+# before they exist, including directories a log would create on its way there.
+check_output_state_path() {
+  local output="$1" kind="$2" state_dir cache_dir reserved
+  if ! state_dir=$(_xdg_dir XDG_STATE_HOME "$HOME/.local/state" && printf '/linux-cleaner') ||
+     ! state_dir=$(realpath -m -- "$state_dir" 2>/dev/null && printf '.') ||
+     ! cache_dir=$(realpath -m -- "$HOME/.cache/linux-cleaner" 2>/dev/null && printf '.'); then
+    printf "Warning: cannot resolve cleaner state paths for %s at '%s'.\n" "$kind" "$output" >&2
+    return 1
+  fi
+  state_dir=${state_dir%$'\n.'}
+  cache_dir=${cache_dir%$'\n.'}
+  for reserved in "${state_dir%/}/last-report.txt" "${cache_dir%/}/cleaner.lock" "${cache_dir%/}/quarantine"; do
+    if same_file_destination "$output" "$reserved" ||
+       [[ "$output" == "$reserved"/* || "$reserved" == "$output"/* ]]; then
+      printf "Warning: refusing %s at '%s' because it overlaps cleaner state at '%s'.\n" "$kind" "$output" "$reserved" >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
 # Append one human-readable operation-log line (opt-in). The log is confined to
 # $HOME: an out-of-$HOME LINUX_CLEANER_LOG/--log path is refused and logging is
 # disabled. Records only path/metadata the tool already prints -- never file
@@ -3593,6 +3622,10 @@ log_operation() {
     LOG_ENABLED=false
     return 0
   fi
+  if ! check_output_state_path "$resolved_target" "operation log"; then
+    LOG_ENABLED=false
+    return 0
+  fi
   # Guard against standalone extracted unit tests (set -u without LOG_MAX_SIZE_BYTES).
   local max_bytes="${LOG_MAX_SIZE_BYTES:-0}"
   if [[ "$max_bytes" =~ ^[[:digit:]]+$ ]] && (( max_bytes > 0 )); then
@@ -3610,8 +3643,10 @@ log_operation() {
         elif ! resolved_rotated=$(canonicalize_physical "$rotated") || \
              [[ "$resolved_rotated" == "$resolved_home" || "$resolved_rotated" != "${resolved_home%/}"/* ]]; then
           printf '  [%bLOG%b] %s\n' "${YELLOW:-}" "${NC:-}" "Warning: refusing to rotate log outside \$HOME ('$rotated')." >&2
-        elif ! mv -f -- "$resolved_target" "$rotated" 2>/dev/null; then
-          printf '  [%bLOG%b] %s\n' "${YELLOW:-}" "${NC:-}" "Warning: could not rotate log '$target' to '$rotated'." >&2
+        elif check_output_state_path "$resolved_rotated" "log rotation"; then
+          if ! mv -fT -- "$resolved_target" "$rotated" 2>/dev/null; then
+            printf '  [%bLOG%b] %s\n' "${YELLOW:-}" "${NC:-}" "Warning: could not rotate log '$target' to '$rotated'." >&2
+          fi
         fi
       fi
     fi
@@ -7940,9 +7975,9 @@ suggest_daily_timer() {
 
 # Share path validation and atomic replacement between cleanup and preview metrics.
 write_metrics_textfile() {
-  local metrics_file="$1" env_name="$2" kind="$3" metrics_dir tmp
+  local metrics_file="$1" env_name="$2" kind="$3" metrics_dir physical_dir destination tmp
   shift 3
-  if [[ "$metrics_file" != /* || "$metrics_file" == *$'\n'* || "$metrics_file" == / ]]; then
+  if [[ "$metrics_file" != /* || "$metrics_file" == *$'\n'* || "$metrics_file" == */ ]]; then
     echo "Warning: $env_name must be a literal absolute file path without line feeds; skipping metrics export." >&2
     return 1
   fi
@@ -7958,7 +7993,16 @@ write_metrics_textfile() {
     echo "Warning: could not write $kind metrics; directory '$metrics_dir' does not exist or is a symlink." >&2
     return 1
   fi
-  tmp=$(mktemp "${metrics_dir}/.linux-cleaner-metrics.XXXXXX" 2>/dev/null) || {
+  # Use the checked directory for both ends of the rename. An ancestor symlink
+  # retargeted during the export must not redirect publication to a state file.
+  if ! physical_dir=$(realpath -e -- "$metrics_dir" 2>/dev/null && printf '.'); then
+    echo "Warning: could not resolve $kind metrics directory for '$metrics_file'." >&2
+    return 1
+  fi
+  physical_dir=${physical_dir%$'\n.'}
+  destination="${physical_dir%/}/${metrics_file##*/}"
+  check_output_state_path "$destination" "$kind metrics" || return 1
+  tmp=$(mktemp "${physical_dir}/.linux-cleaner-metrics.XXXXXX" 2>/dev/null) || {
     echo "Warning: could not create temporary $kind metrics file in '$metrics_dir'." >&2
     return 1
   }
@@ -7968,12 +8012,16 @@ write_metrics_textfile() {
     echo "Warning: could not write $kind metrics to '$metrics_file'." >&2
     return 1
   fi
-  if [[ -L "$metrics_dir" || -L "$metrics_file" || -d "$metrics_file" ]]; then
+  if [[ -L "$metrics_dir" || ! "$metrics_dir" -ef "$physical_dir" || -L "$destination" || -d "$destination" ]]; then
     rm -f -- "$tmp" || true
-    echo "Warning: refusing to write $kind metrics; '$metrics_file' is a symlink or directory." >&2
+    echo "Warning: refusing to write $kind metrics; destination '$metrics_file' changed during export." >&2
     return 1
   fi
-  if ! mv -fT -- "$tmp" "$metrics_file"; then
+  if ! check_output_state_path "$destination" "$kind metrics"; then
+    rm -f -- "$tmp" || true
+    return 1
+  fi
+  if ! mv -fT -- "$tmp" "$destination"; then
     rm -f -- "$tmp" || true
     echo "Warning: could not save $kind metrics to '$metrics_file'." >&2
     return 1
@@ -8103,12 +8151,7 @@ write_cleanup_metrics() {
 write_preview_metrics() {
   local metrics_file="${LINUX_CLEANER_PREVIEW_METRICS_FILE:-}" now would_skip=0
   [[ -n "$metrics_file" ]] || return 0
-  # -ef also catches a second spelling (//, ./) of an existing cleanup metrics file.
-  # A matching parent directory and name catches the same path before the file exists.
-  if [[ "$metrics_file" == "${LINUX_CLEANER_METRICS_FILE:-}" \
-        || ( -n "${LINUX_CLEANER_METRICS_FILE:-}" && "$metrics_file" -ef "$LINUX_CLEANER_METRICS_FILE" ) \
-        || ( -n "${LINUX_CLEANER_METRICS_FILE:-}" && "${metrics_file##*/}" == "${LINUX_CLEANER_METRICS_FILE##*/}" \
-             && "${metrics_file%/*}/" -ef "${LINUX_CLEANER_METRICS_FILE%/*}/" ) ]]; then
+  if [[ -n "${LINUX_CLEANER_METRICS_FILE:-}" ]] && same_file_destination "$metrics_file" "$LINUX_CLEANER_METRICS_FILE"; then
     echo "Warning: LINUX_CLEANER_PREVIEW_METRICS_FILE equals LINUX_CLEANER_METRICS_FILE; skipping preview metrics export." >&2
     return 0
   fi
@@ -9061,7 +9104,8 @@ _collect_scheduler_env_problems() {
       [[ "$_log_exp" == /* ]] || _log_exp="$_cfg_base/$_log_exp"
       if ! _log_resolved=$(canonicalize_physical "$_log_exp") \
          || ! _home_resolved=$(canonicalize_physical "$_cfg_base") \
-         || [[ "$_log_resolved" == "$_home_resolved" || "$_log_resolved" != "${_home_resolved%/}"/* || -d "$_log_resolved" ]]; then
+         || [[ "$_log_resolved" == "$_home_resolved" || "$_log_resolved" != "${_home_resolved%/}"/* || -d "$_log_resolved" ]] \
+         || ! check_output_state_path "$_log_resolved" "operation log" 2>/dev/null; then
         _out_problems+=("invalid log")
       fi
     fi

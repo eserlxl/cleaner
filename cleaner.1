@@ -312,6 +312,8 @@ Records cleanup outcomes and, for
 and
 .BR \-\-purge\-sessions ,
 one line per restored target or purged session.
+The cleaner warns on stderr and disables logging if the log path overlaps
+the saved report, mutation lock, or quarantine tree.
 .TP
 .BI \-\-log\-max\-size " SIZE"
 With
@@ -326,7 +328,9 @@ bytes (suffixes
 .BR K ", " M ", " G ", " T ", or " 0
 to disable rotation). Symlinked active or
 .I .1
-paths are never rotated. Mirrors
+paths are never rotated. If the backup overlaps the saved report, mutation lock,
+or quarantine tree, the cleaner warns and continues appending to the active log.
+Mirrors
 .BR LINUX_CLEANER_LOG_MAX_SIZE .
 .TP
 .BI \-\-log\-format " FORMAT"
@@ -1274,7 +1278,7 @@ when LINUX_CLEANER_LOCK_WAIT is a positive integer and flock(1) is not found on 
 (this and the timeout check apply to the clean timer env only: the monitor unit runs
 a dry run, which needs neither tool);
 .B "; invalid log"
-when LINUX_CLEANER_LOG fails safe placeholder expansion, cannot be physically canonicalized, resolves to or outside HOME, or resolves to an existing directory;
+when LINUX_CLEANER_LOG fails safe placeholder expansion, cannot be physically canonicalized, resolves to or outside HOME, resolves to an existing directory, or overlaps a reserved state path;
 .B "; log-max-size without log"
 when LINUX_CLEANER_LOG_MAX_SIZE is set without LINUX_CLEANER_LOG;
 .B "; invalid log-max-size"
@@ -2912,7 +2916,9 @@ plus total, held, and corrupted session directory counts after inline retention,
 directory is absent; a symlink, non-directory, measurement failure, or enumeration failure warns and omits the affected sample(s).
 Environment-only (no CLI flag). A relative path, line feed, symlinked target or
 parent directory, or write error prints a warning on stderr without failing the
-run. Dry-run and read-only modes never write the file.
+run. The saved report, mutation lock, and quarantine tree are reserved.
+A collision warns and skips export, including through aliases or before the
+reserved file exists. Dry-run and read-only modes never write the file.
 .TP
 .B LINUX_CLEANER_PREVIEW_METRICS_FILE
 Environment-only (no CLI flag). When set, a cleanup dry run (text or JSON)
@@ -2924,7 +2930,8 @@ atomically writes a Prometheus textfile with HELP and TYPE lines for three gauge
 .BR linux_cleaner_preview_would_skip
 (1 for a minimum-interval, minimum-reclaim, maximum-reclaim, or minimum-free skip or nothing to clean, otherwise 0).
 Requires a literal absolute file path without line feeds and an existing writable
-directory. Symlinked targets or parent directories are refused. Invalid paths,
+directory. The same reserved state paths as for cleanup metrics apply.
+Symlinked targets or parent directories are refused. Invalid paths,
 write errors, or a path equal to
 .B LINUX_CLEANER_METRICS_FILE
 warn on stderr without failing the run. Unset or empty writes nothing.
