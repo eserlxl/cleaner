@@ -203,6 +203,28 @@ stat() {
     assert preview.returncode == 0 and json.loads(preview.stdout)["would_skip"] is None, preview
     print("PASS: report health, doctor and cooldown use the opened report's contents and age.")
 
+    print("Test Case: Threshold Skip Report Health", flush=True)
+    health_args = ["--report", "--check-health", "60", "--json"]
+    for gate, size, kind in (
+        ("below --min-reclaim", "0008k", "skipped_below_min_reclaim"),
+        ("above --max-reclaim", "0", "skipped_above_max_reclaim"),
+        ("at or above --min-free", "1G", "skipped_at_or_above_min_free"),
+    ):
+        for accounting in ("", "Accounted bytes: quarantined=0 permanent=0\n"):
+            report_file.write_text(f"Result: skipped {gate} {size}\n{accounting}", encoding="utf-8")
+            checked = run_cli(health_args)
+            assert checked.returncode == 0 and json.loads(checked.stdout)["result"] == kind, (gate, checked)
+
+    for malformed in (
+        "below --min-reclaimBROKEN", "above --max-reclaim", "at or above --min-free ",
+        "below --min-reclaim  1G", "above --max-reclaim 1GiB", "at or above --min-free 8388608T",
+        "below --min-reclaim 1G extra", "above --max-reclaim extra 1G",
+    ):
+        report_file.write_text(f"Result: skipped {malformed}\n", encoding="utf-8")
+        checked = run_cli(health_args)
+        assert checked.returncode == 1 and "no successful result" in checked.stderr, (malformed, checked)
+        assert json.loads(checked.stdout)["result"] == "", (malformed, checked)
+
     # 6. Failed, interrupted, retention-failed, incomplete, and prior skip-gate reports do not suppress cleanup.
     non_suppressing_reports = [
         "Saved: 2026-01-01T00:00:00\nPlan: mode=clean\n\nResult: cleaned=0 skipped=0 failed=1 elapsed=0s\n",

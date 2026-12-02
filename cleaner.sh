@@ -7840,14 +7840,15 @@ _parse_report_result_line() {
     "Result: wildcard discovery incomplete")
       _res="discovery_incomplete"
       ;;
-    "Result: skipped below --min-reclaim"*)
-      _res="skipped_below_min_reclaim"
-      ;;
-    "Result: skipped above --max-reclaim"*)
-      _res="skipped_above_max_reclaim"
-      ;;
-    "Result: skipped at or above --min-free"*)
-      _res="skipped_at_or_above_min_free"
+    "Result: skipped "*)
+      # Split at the last space and require both the full gate phrase and a valid size.
+      if LC_ALL=C parse_size_bytes "${_line##* }" >/dev/null; then
+        case "${_line% *}" in
+          "Result: skipped below --min-reclaim") _res="skipped_below_min_reclaim" ;;
+          "Result: skipped above --max-reclaim") _res="skipped_above_max_reclaim" ;;
+          "Result: skipped at or above --min-free") _res="skipped_at_or_above_min_free" ;;
+        esac
+      fi
       ;;
     "Result: incomplete"*)
       _res="incomplete"
