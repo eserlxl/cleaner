@@ -847,10 +847,11 @@ GLOBROOT
 if run_test_case "Wildcard Root Refusal" 0 "glob_root.log" \
      --list-targets --config "$TEST_ENV_DIR/glob_root.conf"; then
   if [[ "$(grep -c "wildcard must follow a literal directory" "$TEST_ENV_DIR/glob_root.log")" -eq 3 ]] \
-     && grep -q '/\*/build' "$TEST_ENV_DIR/glob_root.log"; then
-    echo -e "${GREEN}PASS: a root-level wildcard warns and stays unexpanded instead of scanning the filesystem.${NC}"
+     && grep -q '/\*/build' "$TEST_ENV_DIR/glob_root.log" \
+     && ! grep -q '^Root ' "$TEST_ENV_DIR/glob_root.log"; then
+    echo -e "${GREEN}PASS: root-level wildcards warn and produce no targets.${NC}"
   else
-    echo -e "${RED}FAIL: root-level wildcard was not refused with the documented message.${NC}"
+    echo -e "${RED}FAIL: expected warnings for all three root-level wildcards and no listed targets.${NC}"
     cat "$TEST_ENV_DIR/glob_root.log"
     exit 1
   fi

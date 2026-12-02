@@ -3309,21 +3309,14 @@ expand_config_globs() {
       continue
     fi
 
-    # Refuse relative wildcards so find never scans relative to $PWD; pass the
-    # row through unexpanded so normal checks report missing without scanning.
+    # A refused pattern can be an existing literal filename. Never emit it as a target.
     if [[ "$norm_raw_path" != /* ]]; then
-      printf '%bWarning: %s:%s: wildcard PATH must be absolute; leaving '\''%s'\'' unexpanded%b\n' "$YELLOW" "$src_file" "$lineno" "$norm_raw_path" "$NC" >&2
-      printf '%s\0%s\0%s\0\0' "$src_file" "$lineno" "$line"
+      printf "%bWarning: %s:%s: skipping '%s' (wildcard PATH must be absolute)%b\n" "$YELLOW" "$src_file" "$lineno" "$norm_raw_path" "$NC" >&2
       continue
     fi
 
-    # Refuse to expand it and pass the line through untouched: the literal pattern
-    # then fails the ordinary existence and HOME-boundary checks, so nothing is
-    # scanned and nothing is deleted. This runs inside a process substitution, so
-    # it warns and degrades rather than trying to abort the run from a subshell.
     if [[ -z "$prefix" ]]; then
-      printf '%bWarning: %s:%s: wildcard must follow a literal directory, not the filesystem root; leaving '\''%s'\'' unexpanded%b\n' "$YELLOW" "$src_file" "$lineno" "$norm_raw_path" "$NC" >&2
-      printf '%s\0%s\0%s\0\0' "$src_file" "$lineno" "$line"
+      printf "%bWarning: %s:%s: skipping '%s' (wildcard must follow a literal directory below the filesystem root)%b\n" "$YELLOW" "$src_file" "$lineno" "$norm_raw_path" "$NC" >&2
       continue
     fi
 

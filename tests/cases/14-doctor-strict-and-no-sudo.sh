@@ -1853,11 +1853,12 @@ if [[ "$nlb_ec" -ne 0 ]] || [[ "$(cat "$nlb_orig/keep")" != unrelated ]] \
 fi
 echo -e "${GREEN}PASS: --backup-conflicts backs up a colliding name ending in a line feed and leaves the unrelated file alone.${NC}"
 
-# U-192: Relative wildcard PATH_EXPRESSION rows warn, stay unexpanded, and never traverse $PWD.
+# U-192: A relative wildcard row produces no targets, even if its literal spelling exists.
 echo -e "\n${BOLD}Test Case: Relative Wildcard Refusal${NC}"
 setup_mock_env
 rel_wd="$TEST_ENV_DIR/rel_glob_wd"
-mkdir -p "$rel_wd/foo/foo_sub" "$rel_wd/foo_sib/bar" "$rel_wd/rel/sub1" "$MOCK_HOME/foo_home"
+mkdir -p "$rel_wd/foo*" "$rel_wd/foo/foo_sub" "$rel_wd/foo_sib/bar" "$rel_wd/rel/sub1" "$MOCK_HOME/foo_home"
+printf 'keep_literal\n' > "$rel_wd/foo*/sentinel.txt"
 printf 'keep_sub\n' > "$rel_wd/foo/foo_sub/sentinel.txt"
 printf 'keep_sib\n' > "$rel_wd/foo_sib/sentinel.txt"
 printf 'keep_bar\n' > "$rel_wd/foo_sib/bar/sentinel.txt"
@@ -1892,6 +1893,15 @@ if ! (
   echo -e "${RED}FAIL: cleaner invocation failed during relative wildcard test.${NC}"
   exit 1
 fi
+if [[ ! -f "$rel_wd/foo*/sentinel.txt" ]] \
+   || [[ ! -f "$rel_wd/foo/foo_sub/sentinel.txt" ]] \
+   || [[ ! -f "$rel_wd/foo_sib/sentinel.txt" ]] \
+   || [[ ! -f "$rel_wd/foo_sib/bar/sentinel.txt" ]] \
+   || [[ ! -f "$rel_wd/rel/sub1/sentinel.txt" ]] \
+   || [[ -e "$MOCK_HOME/foo_home" ]]; then
+  echo -e "${RED}FAIL: relative wildcard paths modified \$PWD targets or failed to clean \$HOME wildcard.${NC}"
+  exit 1
+fi
 if ! python3 - "$TEST_ENV_DIR" "$rel_wd" "$MOCK_HOME" <<'PY'; then
 import json
 import pathlib
@@ -1905,36 +1915,31 @@ expected_rels = ["foo*", "foo*/bar", "*", "rel/sub*"]
 for err_name in ("rel_list.err", "rel_list_json.err", "rel_dry.err", "rel_dry_json.err", "rel_clean.err"):
     err_text = (env_dir / err_name).read_text(encoding="utf-8")
     for pat in expected_rels:
-        needle = f"wildcard PATH must be absolute; leaving '{pat}' unexpanded"
+        needle = f"skipping '{pat}' (wildcard PATH must be absolute)"
         assert needle in err_text, (err_name, needle, err_text)
     assert "foo_home" not in err_text, (err_name, err_text)
 
 list_out = (env_dir / "rel_list.out").read_text(encoding="utf-8")
 for pat in expected_rels:
-    assert f"\t{pat}\t" in list_out, (pat, list_out)
+    assert f"\t{pat}\t" not in list_out, (pat, list_out)
 assert f"\t{mock_home}/foo_home\t" in list_out, list_out
 assert "foo_sub" not in list_out and "foo_sib" not in list_out and "sub1" not in list_out, list_out
 
 list_json = json.loads((env_dir / "rel_list_json.out").read_text(encoding="utf-8"))
 by_name_list = {t["name"]: t for t in list_json["targets"]}
-assert by_name_list["Rel Star Suffix"]["path"] == "foo*", by_name_list
-assert by_name_list["Rel Star Mid"]["path"] == "foo*/bar", by_name_list
-assert by_name_list["Rel Bare Star"]["path"] == "*", by_name_list
-assert by_name_list["Rel Sub Star"]["path"] == "rel/sub*", by_name_list
+assert set(by_name_list) == {"Home Wildcard"}, by_name_list
 assert by_name_list["Home Wildcard"]["path"] == f"{mock_home}/foo_home", by_name_list
 
 dry_out = (env_dir / "rel_dry.out").read_text(encoding="utf-8")
 for pat in expected_rels:
-    assert f"Path '{rel_wd}/{pat}' does not exist." in dry_out, (pat, dry_out)
-assert "Targets: found=1 clean/missing=4 " in dry_out, dry_out
+    assert f"'{rel_wd}/{pat}'" not in dry_out, (pat, dry_out)
+assert "Targets: found=1 clean/missing=0 " in dry_out, dry_out
 assert "Total potential space savings: 11 B" in dry_out, dry_out
 
 dry_json = json.loads((env_dir / "rel_dry_json.out").read_text(encoding="utf-8"))
 assert dry_json["total_reclaimable_bytes"] == 11, dry_json
 by_name_dry = {t["name"]: t for t in dry_json["targets"]}
-for name in ("Rel Star Suffix", "Rel Star Mid", "Rel Bare Star", "Rel Sub Star"):
-    assert by_name_dry[name]["status"] == "missing", by_name_dry[name]
-    assert by_name_dry[name]["bytes"] == 0, by_name_dry[name]
+assert set(by_name_dry) == {"Home Wildcard"}, by_name_dry
 assert by_name_dry["Home Wildcard"]["path"] == f"{mock_home}/foo_home", by_name_dry["Home Wildcard"]
 assert by_name_dry["Home Wildcard"]["status"] == "found", by_name_dry["Home Wildcard"]
 assert by_name_dry["Home Wildcard"]["bytes"] == 11, by_name_dry["Home Wildcard"]
@@ -1942,15 +1947,7 @@ PY
   echo -e "${RED}FAIL: relative wildcard output assertions failed.${NC}"
   exit 1
 fi
-if [[ ! -f "$rel_wd/foo/foo_sub/sentinel.txt" ]] \
-   || [[ ! -f "$rel_wd/foo_sib/sentinel.txt" ]] \
-   || [[ ! -f "$rel_wd/foo_sib/bar/sentinel.txt" ]] \
-   || [[ ! -f "$rel_wd/rel/sub1/sentinel.txt" ]] \
-   || [[ -e "$MOCK_HOME/foo_home" ]]; then
-  echo -e "${RED}FAIL: relative wildcard paths modified \$PWD targets or failed to clean \$HOME wildcard.${NC}"
-  exit 1
-fi
-echo -e "${GREEN}PASS: relative wildcard paths warn, remain unexpanded, and leave \$PWD untouched while \$HOME wildcards expand.${NC}"
+echo -e "${GREEN}PASS: relative wildcard rows warn and leave all \$PWD sentinels intact while the \$HOME wildcard is cleaned.${NC}"
 
 # U-193: install.sh and Makefile reject unsafe PKGNAME values and non-ASCII BINNAME/PKGNAME under LC_ALL=tr_TR.UTF-8.
 echo -e "\n${BOLD}Test Case: Installer ASCII BINNAME And PKGNAME Validation${NC}"
