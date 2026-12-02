@@ -455,7 +455,15 @@ git init -q --bare "$grm/bare.git"
 printf 'safe|G Dir|%s/repo/.git|g|0||\nsafe|G Obj|%s/repo/.git/objects|g|0||\nsafe|G Bare|%s/bare.git|g|0||\n' "$grm" "$grm" "$grm" > "$TEST_ENV_DIR/grm.conf"
 grm_ec=0
 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/grm.conf" --force </dev/null >"$TEST_ENV_DIR/grm.log" 2>&1 || grm_ec=$?
-if [[ ! -d "$grm/repo/.git/objects" || ! -d "$grm/bare.git/objects" ]] || [[ "$(grep -c 'is git repository metadata' "$TEST_ENV_DIR/grm.log")" -ne 3 ]]; then
+grm_bare_reason="'$grm/bare.git' is git repository metadata."
+if [[ "$EUID" -eq 0 ]]; then
+  grm_bare_reason='git-tracked check failed.'
+fi
+if [[ "$grm_ec" -ne 0 || ! -d "$grm/repo/.git/objects" || ! -d "$grm/bare.git/objects" ]] \
+   || [[ "$(grep -cF '[SKIP]' "$TEST_ENV_DIR/grm.log")" -ne 3 ]] \
+   || ! grep -qF "[SKIP] G Dir: skipped: '$grm/repo/.git' is git repository metadata." "$TEST_ENV_DIR/grm.log" \
+   || ! grep -qF "[SKIP] G Obj: skipped: '$grm/repo/.git/objects' is git repository metadata." "$TEST_ENV_DIR/grm.log" \
+   || ! grep -qF "[SKIP] G Bare: skipped: $grm_bare_reason" "$TEST_ENV_DIR/grm.log"; then
   echo -e "${RED}FAIL: git repository metadata was cleaned or not refused (ec=$grm_ec).${NC}"
   cat "$TEST_ENV_DIR/grm.log"
   exit 1

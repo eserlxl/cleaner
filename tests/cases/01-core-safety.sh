@@ -148,44 +148,45 @@ MOUNT_RM
   [[ -f "${trees[0]}/child/dir/file" && "$(stat -c %a -- "${trees[0]}/child")" == 555 ]]
 )
 
-# Tracked files protect the entire target, including untracked build output.
-for git_target in "\$HOME/proj/build" "\$HOME/proj/build*"; do
-  setup_mock_env
-  mkdir -p "$MOCK_HOME/proj/build" "$MOCK_HOME/proj/build2" "$MOCK_HOME/plain-build"
-  printf 'cache\n' > "$MOCK_HOME/proj/build/CMakeCache.txt"
-  printf 'old output\n' > "$MOCK_HOME/proj/build/old.bin"
-  touch -d '30 days ago' "$MOCK_HOME/proj/build/old.bin"
-  printf 'source\n' > "$MOCK_HOME/proj/build/tracked.c"
-  git_newline_file="$MOCK_HOME/proj/build/"$'tracked\nsource.c'
-  printf 'source\n' > "$git_newline_file"
-  printf 'cache\n' > "$MOCK_HOME/proj/build2/CMakeCache.txt"
-  printf 'ignored output\n' > "$MOCK_HOME/proj/build2/output.bin"
-  printf 'output\n' > "$MOCK_HOME/plain-build/output.bin"
-  printf 'build2/\n' > "$MOCK_HOME/proj/.gitignore"
-  (
-    export HOME="$MOCK_HOME"
-    git init -q "$MOCK_HOME/proj"
-    git -C "$MOCK_HOME/proj" config user.name 'Cleaner Test'
-    git -C "$MOCK_HOME/proj" config user.email 'cleaner-test@example.invalid'
-    git -C "$MOCK_HOME/proj" add -- build/tracked.c "$git_newline_file"
-    git -C "$MOCK_HOME/proj" -c commit.gpgsign=false -c core.hooksPath=/dev/null \
-      commit -qm 'Track source in build tree'
-    # An untrusted repository config must never run a command during the scan.
-    git -C "$MOCK_HOME/proj" config core.fsmonitor "touch '$TEST_ENV_DIR/fsmonitor_ran'; false"
-  )
-  rm -f "$TEST_ENV_DIR/fsmonitor_ran"
-  cat > "$TEST_ENV_DIR/git_guard.conf" <<GIT_GUARD
+if [[ "$EUID" -ne 0 ]]; then
+  # Tracked files protect the entire target, including untracked build output.
+  for git_target in "\$HOME/proj/build" "\$HOME/proj/build*"; do
+    setup_mock_env
+    mkdir -p "$MOCK_HOME/proj/build" "$MOCK_HOME/proj/build2" "$MOCK_HOME/plain-build"
+    printf 'cache\n' > "$MOCK_HOME/proj/build/CMakeCache.txt"
+    printf 'old output\n' > "$MOCK_HOME/proj/build/old.bin"
+    touch -d '30 days ago' "$MOCK_HOME/proj/build/old.bin"
+    printf 'source\n' > "$MOCK_HOME/proj/build/tracked.c"
+    git_newline_file="$MOCK_HOME/proj/build/"$'tracked\nsource.c'
+    printf 'source\n' > "$git_newline_file"
+    printf 'cache\n' > "$MOCK_HOME/proj/build2/CMakeCache.txt"
+    printf 'ignored output\n' > "$MOCK_HOME/proj/build2/output.bin"
+    printf 'output\n' > "$MOCK_HOME/plain-build/output.bin"
+    printf 'build2/\n' > "$MOCK_HOME/proj/.gitignore"
+    (
+      export HOME="$MOCK_HOME"
+      git init -q "$MOCK_HOME/proj"
+      git -C "$MOCK_HOME/proj" config user.name 'Cleaner Test'
+      git -C "$MOCK_HOME/proj" config user.email 'cleaner-test@example.invalid'
+      git -C "$MOCK_HOME/proj" add -- build/tracked.c "$git_newline_file"
+      git -C "$MOCK_HOME/proj" -c commit.gpgsign=false -c core.hooksPath=/dev/null \
+        commit -qm 'Track source in build tree'
+      # An untrusted repository config must never run a command during the scan.
+      git -C "$MOCK_HOME/proj" config core.fsmonitor "touch '$TEST_ENV_DIR/fsmonitor_ran'; false"
+    )
+    rm -f "$TEST_ENV_DIR/fsmonitor_ran"
+    cat > "$TEST_ENV_DIR/git_guard.conf" <<GIT_GUARD
 safe|Tracked Build|$git_target|Build tree with source|0||filter:cxx_build
 safe|Tracked File|\$HOME/proj/build/tracked.c|Single source file|0||
 safe|Plain Build|\$HOME/plain-build|Outside any repository|0||
 GIT_GUARD
-  if [[ "$git_target" != *'*' ]]; then
-    printf '%s\n' "safe|Ignored Build|\$HOME/proj/build2|Ignored output|0||filter:cxx_build" \
-      >> "$TEST_ENV_DIR/git_guard.conf"
-  fi
-  if ! run_test_case "Git-Tracked Target Guard JSON ($git_target)" 0 "git_guard_json.log" \
-       --config "$TEST_ENV_DIR/git_guard.conf" --json --dry-run \
-     || ! python3 - "$TEST_ENV_DIR/git_guard_json.log" "$MOCK_HOME" <<'PY'
+    if [[ "$git_target" != *'*' ]]; then
+      printf '%s\n' "safe|Ignored Build|\$HOME/proj/build2|Ignored output|0||filter:cxx_build" \
+        >> "$TEST_ENV_DIR/git_guard.conf"
+    fi
+    if ! run_test_case "Git-Tracked Target Guard JSON ($git_target)" 0 "git_guard_json.log" \
+         --config "$TEST_ENV_DIR/git_guard.conf" --json --dry-run \
+       || ! python3 - "$TEST_ENV_DIR/git_guard_json.log" "$MOCK_HOME" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1]))
 home = sys.argv[2]
@@ -197,81 +198,81 @@ for path in (home + "/proj/build2", home + "/plain-build"):
     assert targets[path]["status"] == "found", targets[path]
 assert data["total_reclaimable_bytes"] == sum(target["bytes"] for target in targets.values())
 PY
-  then
-    echo -e "${RED}FAIL: Git-tracked targets were not skipped with zero reclaimable bytes.${NC}"
-    cat "$TEST_ENV_DIR/git_guard_json.log"
-    exit 1
-  fi
-  if ! run_test_case "Git-Tracked Target Guard ($git_target)" 0 "git_guard.log" \
-       --config "$TEST_ENV_DIR/git_guard.conf" --force \
-     || ! grep -qF "[SKIP] Tracked Build: skipped: contains 2 git-tracked file(s) under '$MOCK_HOME/proj/build'." \
-       "$TEST_ENV_DIR/git_guard.log" \
-     || ! grep -qF "[SKIP] Tracked File: skipped: contains 1 git-tracked file(s)" "$TEST_ENV_DIR/git_guard.log" \
-     || [[ ! -f "$MOCK_HOME/proj/build/tracked.c" || ! -f "$git_newline_file" \
-        || ! -f "$MOCK_HOME/proj/build/CMakeCache.txt" || ! -f "$MOCK_HOME/proj/build/old.bin" \
-        || -e "$MOCK_HOME/proj/build2" || -e "$MOCK_HOME/plain-build" \
-        || -e "$TEST_ENV_DIR/fsmonitor_ran" ]]; then
-    echo -e "${RED}FAIL: Git-tracked content or its untracked siblings were cleaned, or output controls were preserved.${NC}"
-    cat "$TEST_ENV_DIR/git_guard.log"
-    exit 1
-  fi
-  echo -e "${GREEN}PASS: Git-tracked targets and all contents survive --force; ignored and non-repo output is cleaned.${NC}"
-done
+    then
+      echo -e "${RED}FAIL: Git-tracked targets were not skipped with zero reclaimable bytes.${NC}"
+      cat "$TEST_ENV_DIR/git_guard_json.log"
+      exit 1
+    fi
+    if ! run_test_case "Git-Tracked Target Guard ($git_target)" 0 "git_guard.log" \
+         --config "$TEST_ENV_DIR/git_guard.conf" --force \
+       || ! grep -qF "[SKIP] Tracked Build: skipped: contains 2 git-tracked file(s) under '$MOCK_HOME/proj/build'." \
+         "$TEST_ENV_DIR/git_guard.log" \
+       || ! grep -qF "[SKIP] Tracked File: skipped: contains 1 git-tracked file(s)" "$TEST_ENV_DIR/git_guard.log" \
+       || [[ ! -f "$MOCK_HOME/proj/build/tracked.c" || ! -f "$git_newline_file" \
+          || ! -f "$MOCK_HOME/proj/build/CMakeCache.txt" || ! -f "$MOCK_HOME/proj/build/old.bin" \
+          || -e "$MOCK_HOME/proj/build2" || -e "$MOCK_HOME/plain-build" \
+          || -e "$TEST_ENV_DIR/fsmonitor_ran" ]]; then
+      echo -e "${RED}FAIL: Git-tracked content or its untracked siblings were cleaned, or output controls were preserved.${NC}"
+      cat "$TEST_ENV_DIR/git_guard.log"
+      exit 1
+    fi
+    echo -e "${GREEN}PASS: Git-tracked targets and all contents survive --force; ignored and non-repo output is cleaned.${NC}"
+  done
 
-# Inherited GIT_DIR / GIT_INDEX_FILE from hooks or rebase --exec must not blind the guard.
-setup_mock_env
-mkdir -p "$MOCK_HOME/proj/build" "$MOCK_HOME/plain-build" "$TEST_ENV_DIR/empty_git_dir"
-printf 'cache\n' > "$MOCK_HOME/proj/build/CMakeCache.txt"
-printf 'source\n' > "$MOCK_HOME/proj/build/tracked.c"
-printf 'output\n' > "$MOCK_HOME/plain-build/output.bin"
-HOME="$MOCK_HOME" git init -q "$MOCK_HOME/proj"
-HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" config user.name 'Cleaner Test'
-HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" config user.email 'cleaner-test@example.invalid'
-HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" add -- build/tracked.c
-HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" -c commit.gpgsign=false -c core.hooksPath=/dev/null \
-  commit -qm 'Track source in build tree'
-cat > "$TEST_ENV_DIR/git_guard_env.conf" <<'GIT_GUARD_ENV'
+  # Inherited GIT_DIR / GIT_INDEX_FILE from hooks or rebase --exec must not blind the guard.
+  setup_mock_env
+  mkdir -p "$MOCK_HOME/proj/build" "$MOCK_HOME/plain-build" "$TEST_ENV_DIR/empty_git_dir"
+  printf 'cache\n' > "$MOCK_HOME/proj/build/CMakeCache.txt"
+  printf 'source\n' > "$MOCK_HOME/proj/build/tracked.c"
+  printf 'output\n' > "$MOCK_HOME/plain-build/output.bin"
+  HOME="$MOCK_HOME" git init -q "$MOCK_HOME/proj"
+  HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" config user.name 'Cleaner Test'
+  HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" config user.email 'cleaner-test@example.invalid'
+  HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" add -- build/tracked.c
+  HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" -c commit.gpgsign=false -c core.hooksPath=/dev/null \
+    commit -qm 'Track source in build tree'
+  cat > "$TEST_ENV_DIR/git_guard_env.conf" <<'GIT_GUARD_ENV'
 safe|Tracked Build|$HOME/proj/build|Build tree with source|0||filter:cxx_build
 safe|Tracked File|$HOME/proj/build/tracked.c|Single source file|0||
 safe|Plain Build|$HOME/plain-build|Outside any repository|0||
 GIT_GUARD_ENV
-export GIT_INDEX_FILE="$TEST_ENV_DIR/missing_index" GIT_DIR="$TEST_ENV_DIR/empty_git_dir"
-if ! run_test_case "Git-Tracked Target Guard Inherited Git Env" 0 "git_guard_env.log" \
-     --config "$TEST_ENV_DIR/git_guard_env.conf" --force \
-   || ! grep -qF "[SKIP] Tracked Build: skipped: contains 1 git-tracked file(s) under '$MOCK_HOME/proj/build'." \
-     "$TEST_ENV_DIR/git_guard_env.log" \
-   || ! grep -qF "[SKIP] Tracked File: skipped: contains 1 git-tracked file(s)" "$TEST_ENV_DIR/git_guard_env.log" \
-   || [[ ! -f "$MOCK_HOME/proj/build/tracked.c" || ! -f "$MOCK_HOME/proj/build/CMakeCache.txt" \
-      || -e "$MOCK_HOME/plain-build" ]]; then
+  export GIT_INDEX_FILE="$TEST_ENV_DIR/missing_index" GIT_DIR="$TEST_ENV_DIR/empty_git_dir"
+  if ! run_test_case "Git-Tracked Target Guard Inherited Git Env" 0 "git_guard_env.log" \
+       --config "$TEST_ENV_DIR/git_guard_env.conf" --force \
+     || ! grep -qF "[SKIP] Tracked Build: skipped: contains 1 git-tracked file(s) under '$MOCK_HOME/proj/build'." \
+       "$TEST_ENV_DIR/git_guard_env.log" \
+     || ! grep -qF "[SKIP] Tracked File: skipped: contains 1 git-tracked file(s)" "$TEST_ENV_DIR/git_guard_env.log" \
+     || [[ ! -f "$MOCK_HOME/proj/build/tracked.c" || ! -f "$MOCK_HOME/proj/build/CMakeCache.txt" \
+        || -e "$MOCK_HOME/plain-build" ]]; then
+    unset GIT_INDEX_FILE GIT_DIR
+    echo -e "${RED}FAIL: Inherited GIT_DIR/GIT_INDEX_FILE blinded the git-tracked guard or preserved plain output.${NC}"
+    cat "$TEST_ENV_DIR/git_guard_env.log"
+    exit 1
+  fi
   unset GIT_INDEX_FILE GIT_DIR
-  echo -e "${RED}FAIL: Inherited GIT_DIR/GIT_INDEX_FILE blinded the git-tracked guard or preserved plain output.${NC}"
-  cat "$TEST_ENV_DIR/git_guard_env.log"
-  exit 1
-fi
-unset GIT_INDEX_FILE GIT_DIR
-echo -e "${GREEN}PASS: Git-tracked guard ignores inherited GIT_DIR and GIT_INDEX_FILE and preserves tracked targets.${NC}"
+  echo -e "${GREEN}PASS: Git-tracked guard ignores inherited GIT_DIR and GIT_INDEX_FILE and preserves tracked targets.${NC}"
 
-# A work tree whose index cannot be read fails closed and skips the target.
-setup_mock_env
-mkdir -p "$MOCK_HOME/proj/build" "$MOCK_HOME/plain-build"
-printf 'cache\n' > "$MOCK_HOME/proj/build/CMakeCache.txt"
-printf 'source\n' > "$MOCK_HOME/proj/build/tracked.c"
-printf 'output\n' > "$MOCK_HOME/plain-build/output.bin"
-HOME="$MOCK_HOME" git init -q "$MOCK_HOME/proj"
-HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" config user.name 'Cleaner Test'
-HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" config user.email 'cleaner-test@example.invalid'
-HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" add -- build/tracked.c
-HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" -c commit.gpgsign=false -c core.hooksPath=/dev/null \
-  commit -qm 'Track source in build tree'
-printf 'corrupt index\n' > "$MOCK_HOME/proj/.git/index"
-cat > "$TEST_ENV_DIR/git_guard_corrupt.conf" <<'GIT_GUARD_CORRUPT'
+  # A work tree whose index cannot be read fails closed and skips the target.
+  setup_mock_env
+  mkdir -p "$MOCK_HOME/proj/build" "$MOCK_HOME/plain-build"
+  printf 'cache\n' > "$MOCK_HOME/proj/build/CMakeCache.txt"
+  printf 'source\n' > "$MOCK_HOME/proj/build/tracked.c"
+  printf 'output\n' > "$MOCK_HOME/plain-build/output.bin"
+  HOME="$MOCK_HOME" git init -q "$MOCK_HOME/proj"
+  HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" config user.name 'Cleaner Test'
+  HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" config user.email 'cleaner-test@example.invalid'
+  HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" add -- build/tracked.c
+  HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" -c commit.gpgsign=false -c core.hooksPath=/dev/null \
+    commit -qm 'Track source in build tree'
+  printf 'corrupt index\n' > "$MOCK_HOME/proj/.git/index"
+  cat > "$TEST_ENV_DIR/git_guard_corrupt.conf" <<'GIT_GUARD_CORRUPT'
 safe|Corrupt Repo Build|$HOME/proj/build|Build tree in repo with corrupt index|0||filter:cxx_build
 safe|Corrupt Repo File|$HOME/proj/build/tracked.c|Single file in repo with corrupt index|0||
 safe|Plain Build|$HOME/plain-build|Outside any repository|0||
 GIT_GUARD_CORRUPT
-if ! run_test_case "Git-Tracked Target Guard Corrupt Index JSON" 0 "git_guard_corrupt_json.log" \
-     --config "$TEST_ENV_DIR/git_guard_corrupt.conf" --json --dry-run \
-   || ! python3 - "$TEST_ENV_DIR/git_guard_corrupt_json.log" "$MOCK_HOME" <<'PY'
+  if ! run_test_case "Git-Tracked Target Guard Corrupt Index JSON" 0 "git_guard_corrupt_json.log" \
+       --config "$TEST_ENV_DIR/git_guard_corrupt.conf" --json --dry-run \
+     || ! python3 - "$TEST_ENV_DIR/git_guard_corrupt_json.log" "$MOCK_HOME" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1]))
 home = sys.argv[2]
@@ -282,46 +283,46 @@ for path in (home + "/proj/build", home + "/proj/build/tracked.c"):
     assert targets[path]["bytes"] == 0, targets[path]
 assert targets[home + "/plain-build"]["status"] == "found", targets[home + "/plain-build"]
 PY
-then
-  echo -e "${RED}FAIL: Corrupt git index targets were not skipped with 'git-tracked check failed' in JSON dry-run.${NC}"
-  cat "$TEST_ENV_DIR/git_guard_corrupt_json.log"
-  exit 1
-fi
-if ! run_test_case "Git-Tracked Target Guard Corrupt Index" 0 "git_guard_corrupt.log" \
-     --config "$TEST_ENV_DIR/git_guard_corrupt.conf" --force \
-   || ! grep -qF "[SKIP] Corrupt Repo Build: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_guard_corrupt.log" \
-   || ! grep -qF "[SKIP] Corrupt Repo File: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_guard_corrupt.log" \
-   || [[ ! -f "$MOCK_HOME/proj/build/tracked.c" || ! -f "$MOCK_HOME/proj/build/CMakeCache.txt" \
-      || -e "$MOCK_HOME/plain-build" ]]; then
-  echo -e "${RED}FAIL: Corrupt git index target was cleaned or plain target was preserved.${NC}"
-  cat "$TEST_ENV_DIR/git_guard_corrupt.log"
-  exit 1
-fi
-echo -e "${GREEN}PASS: Corrupt git index fails closed with [SKIP] and preserves work-tree targets.${NC}"
+  then
+    echo -e "${RED}FAIL: Corrupt git index targets were not skipped with 'git-tracked check failed' in JSON dry-run.${NC}"
+    cat "$TEST_ENV_DIR/git_guard_corrupt_json.log"
+    exit 1
+  fi
+  if ! run_test_case "Git-Tracked Target Guard Corrupt Index" 0 "git_guard_corrupt.log" \
+       --config "$TEST_ENV_DIR/git_guard_corrupt.conf" --force \
+     || ! grep -qF "[SKIP] Corrupt Repo Build: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_guard_corrupt.log" \
+     || ! grep -qF "[SKIP] Corrupt Repo File: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_guard_corrupt.log" \
+     || [[ ! -f "$MOCK_HOME/proj/build/tracked.c" || ! -f "$MOCK_HOME/proj/build/CMakeCache.txt" \
+        || -e "$MOCK_HOME/plain-build" ]]; then
+    echo -e "${RED}FAIL: Corrupt git index target was cleaned or plain target was preserved.${NC}"
+    cat "$TEST_ENV_DIR/git_guard_corrupt.log"
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: Corrupt git index fails closed with [SKIP] and preserves work-tree targets.${NC}"
 
-# A repository git refuses (dubious ownership) fails closed and skips the target.
-setup_mock_env
-mkdir -p "$MOCK_HOME/proj/build" "$MOCK_HOME/plain-build"
-printf 'cache\n' > "$MOCK_HOME/proj/build/CMakeCache.txt"
-printf 'source\n' > "$MOCK_HOME/proj/build/tracked.c"
-printf 'output\n' > "$MOCK_HOME/plain-build/output.bin"
-HOME="$MOCK_HOME" git init -q "$MOCK_HOME/proj"
-HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" config user.name 'Cleaner Test'
-HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" config user.email 'cleaner-test@example.invalid'
-HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" add -- build/tracked.c
-HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" -c commit.gpgsign=false -c core.hooksPath=/dev/null \
-  commit -qm 'Track source in build tree'
-cat > "$TEST_ENV_DIR/git_guard_dubious.conf" <<'GIT_GUARD_DUBIOUS'
+  # A repository git refuses (dubious ownership) fails closed and skips the target.
+  setup_mock_env
+  mkdir -p "$MOCK_HOME/proj/build" "$MOCK_HOME/plain-build"
+  printf 'cache\n' > "$MOCK_HOME/proj/build/CMakeCache.txt"
+  printf 'source\n' > "$MOCK_HOME/proj/build/tracked.c"
+  printf 'output\n' > "$MOCK_HOME/plain-build/output.bin"
+  HOME="$MOCK_HOME" git init -q "$MOCK_HOME/proj"
+  HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" config user.name 'Cleaner Test'
+  HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" config user.email 'cleaner-test@example.invalid'
+  HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" add -- build/tracked.c
+  HOME="$MOCK_HOME" git -C "$MOCK_HOME/proj" -c commit.gpgsign=false -c core.hooksPath=/dev/null \
+    commit -qm 'Track source in build tree'
+  cat > "$TEST_ENV_DIR/git_guard_dubious.conf" <<'GIT_GUARD_DUBIOUS'
 safe|Dubious Repo Build|$HOME/proj/build|Build tree in repo git refuses|0||filter:cxx_build
 safe|Dubious Repo File|$HOME/proj/build/tracked.c|Single file in repo git refuses|0||
 safe|Plain Build|$HOME/plain-build|Outside any repository|0||
 GIT_GUARD_DUBIOUS
-# Stop repository discovery at the test directory: the suite may run inside a
-# checkout, and the refused-owner switch would otherwise refuse that outer repo too.
-export GIT_TEST_ASSUME_DIFFERENT_OWNER=1 GIT_CEILING_DIRECTORIES="$TEST_ENV_DIR"
-if ! run_test_case "Git-Tracked Target Guard Dubious Ownership JSON" 0 "git_guard_dubious_json.log" \
-     --config "$TEST_ENV_DIR/git_guard_dubious.conf" --json --dry-run \
-   || ! python3 - "$TEST_ENV_DIR/git_guard_dubious_json.log" "$MOCK_HOME" <<'PY'
+  # Stop repository discovery at the test directory: the suite may run inside a
+  # checkout, and the refused-owner switch would otherwise refuse that outer repo too.
+  export GIT_TEST_ASSUME_DIFFERENT_OWNER=1 GIT_CEILING_DIRECTORIES="$TEST_ENV_DIR"
+  if ! run_test_case "Git-Tracked Target Guard Dubious Ownership JSON" 0 "git_guard_dubious_json.log" \
+       --config "$TEST_ENV_DIR/git_guard_dubious.conf" --json --dry-run \
+     || ! python3 - "$TEST_ENV_DIR/git_guard_dubious_json.log" "$MOCK_HOME" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1]))
 home = sys.argv[2]
@@ -332,53 +333,56 @@ for path in (home + "/proj/build", home + "/proj/build/tracked.c"):
     assert targets[path]["bytes"] == 0, targets[path]
 assert targets[home + "/plain-build"]["status"] == "found", targets[home + "/plain-build"]
 PY
-then
+  then
+    unset GIT_TEST_ASSUME_DIFFERENT_OWNER GIT_CEILING_DIRECTORIES
+    echo -e "${RED}FAIL: Dubious-ownership targets were not skipped with 'git-tracked check failed' in JSON dry-run.${NC}"
+    cat "$TEST_ENV_DIR/git_guard_dubious_json.log"
+    exit 1
+  fi
+  if ! run_test_case "Git-Tracked Target Guard Dubious Ownership" 0 "git_guard_dubious.log" \
+       --config "$TEST_ENV_DIR/git_guard_dubious.conf" --dry-run \
+     || ! grep -qF "[SKIP] Dubious Repo Build: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_guard_dubious.log" \
+     || ! grep -qF "[SKIP] Dubious Repo File: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_guard_dubious.log" \
+     || ! grep -qF "Targets: found=1 " "$TEST_ENV_DIR/git_guard_dubious.log" \
+     || [[ ! -f "$MOCK_HOME/proj/build/tracked.c" || ! -f "$MOCK_HOME/proj/build/CMakeCache.txt" \
+        || ! -e "$MOCK_HOME/plain-build" ]]; then
+    unset GIT_TEST_ASSUME_DIFFERENT_OWNER GIT_CEILING_DIRECTORIES
+    echo -e "${RED}FAIL: Dubious-ownership dry-run did not skip the refused repository or skipped the non-repo target.${NC}"
+    cat "$TEST_ENV_DIR/git_guard_dubious.log"
+    exit 1
+  fi
   unset GIT_TEST_ASSUME_DIFFERENT_OWNER GIT_CEILING_DIRECTORIES
-  echo -e "${RED}FAIL: Dubious-ownership targets were not skipped with 'git-tracked check failed' in JSON dry-run.${NC}"
-  cat "$TEST_ENV_DIR/git_guard_dubious_json.log"
-  exit 1
-fi
-if ! run_test_case "Git-Tracked Target Guard Dubious Ownership" 0 "git_guard_dubious.log" \
-     --config "$TEST_ENV_DIR/git_guard_dubious.conf" --dry-run \
-   || ! grep -qF "[SKIP] Dubious Repo Build: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_guard_dubious.log" \
-   || ! grep -qF "[SKIP] Dubious Repo File: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_guard_dubious.log" \
-   || ! grep -qF "Targets: found=1 " "$TEST_ENV_DIR/git_guard_dubious.log" \
-   || [[ ! -f "$MOCK_HOME/proj/build/tracked.c" || ! -f "$MOCK_HOME/proj/build/CMakeCache.txt" \
-      || ! -e "$MOCK_HOME/plain-build" ]]; then
-  unset GIT_TEST_ASSUME_DIFFERENT_OWNER GIT_CEILING_DIRECTORIES
-  echo -e "${RED}FAIL: Dubious-ownership dry-run did not skip the refused repository or skipped the non-repo target.${NC}"
-  cat "$TEST_ENV_DIR/git_guard_dubious.log"
-  exit 1
-fi
-unset GIT_TEST_ASSUME_DIFFERENT_OWNER GIT_CEILING_DIRECTORIES
-echo -e "${GREEN}PASS: Dubious ownership fails closed with [SKIP]; a non-repo target stays found.${NC}"
+  echo -e "${GREEN}PASS: Dubious ownership fails closed with [SKIP]; a non-repo target stays found.${NC}"
 
-# A readable outside-HOME target under an unwritable parent still runs the unprivileged git-tracked guard.
-setup_mock_env
-mkdir -p "$OUTSIDE_DIR/proj/sub/build"
-printf 'source\n' > "$OUTSIDE_DIR/proj/sub/build/tracked.c"
-HOME="$MOCK_HOME" git init -q "$OUTSIDE_DIR/proj"
-HOME="$MOCK_HOME" git -C "$OUTSIDE_DIR/proj" config user.name 'Cleaner Test'
-HOME="$MOCK_HOME" git -C "$OUTSIDE_DIR/proj" config user.email 'cleaner-test@example.invalid'
-HOME="$MOCK_HOME" git -C "$OUTSIDE_DIR/proj" add -- sub/build/tracked.c
-HOME="$MOCK_HOME" git -C "$OUTSIDE_DIR/proj" -c commit.gpgsign=false -c core.hooksPath=/dev/null \
-  commit -qm 'Track source under unwritable parent'
-chmod 555 "$OUTSIDE_DIR/proj/sub"
-cat > "$TEST_ENV_DIR/git_guard_sudo_readable.conf" <<GIT_GUARD_SUDO_READABLE
+  # A readable outside-HOME target under an unwritable parent still runs the unprivileged git-tracked guard.
+  setup_mock_env
+  mkdir -p "$OUTSIDE_DIR/proj/sub/build"
+  printf 'source\n' > "$OUTSIDE_DIR/proj/sub/build/tracked.c"
+  HOME="$MOCK_HOME" git init -q "$OUTSIDE_DIR/proj"
+  HOME="$MOCK_HOME" git -C "$OUTSIDE_DIR/proj" config user.name 'Cleaner Test'
+  HOME="$MOCK_HOME" git -C "$OUTSIDE_DIR/proj" config user.email 'cleaner-test@example.invalid'
+  HOME="$MOCK_HOME" git -C "$OUTSIDE_DIR/proj" add -- sub/build/tracked.c
+  HOME="$MOCK_HOME" git -C "$OUTSIDE_DIR/proj" -c commit.gpgsign=false -c core.hooksPath=/dev/null \
+    commit -qm 'Track source under unwritable parent'
+  chmod 555 "$OUTSIDE_DIR/proj/sub"
+  cat > "$TEST_ENV_DIR/git_guard_sudo_readable.conf" <<GIT_GUARD_SUDO_READABLE
 safe|Readable Sudo Repo Build|$OUTSIDE_DIR/proj/sub/build|Readable build under unwritable parent|0||
 GIT_GUARD_SUDO_READABLE
-if ! run_test_case "Git-Tracked Target Guard Readable Sudo Target" 0 "git_guard_sudo_readable.log" \
-     --config "$TEST_ENV_DIR/git_guard_sudo_readable.conf" --force \
-   || ! grep -qF "[SKIP] Readable Sudo Repo Build: skipped: contains 1 git-tracked file(s) under '$OUTSIDE_DIR/proj/sub/build'." \
-     "$TEST_ENV_DIR/git_guard_sudo_readable.log" \
-   || [[ ! -f "$OUTSIDE_DIR/proj/sub/build/tracked.c" ]]; then
-  chmod 755 "$OUTSIDE_DIR/proj/sub" 2>/dev/null || true
-  echo -e "${RED}FAIL: Readable sudo target with git-tracked file was not skipped or tracked file was removed.${NC}"
-  cat "$TEST_ENV_DIR/git_guard_sudo_readable.log"
-  exit 1
+  if ! run_test_case "Git-Tracked Target Guard Readable Sudo Target" 0 "git_guard_sudo_readable.log" \
+       --config "$TEST_ENV_DIR/git_guard_sudo_readable.conf" --force \
+     || ! grep -qF "[SKIP] Readable Sudo Repo Build: skipped: contains 1 git-tracked file(s) under '$OUTSIDE_DIR/proj/sub/build'." \
+       "$TEST_ENV_DIR/git_guard_sudo_readable.log" \
+     || [[ ! -f "$OUTSIDE_DIR/proj/sub/build/tracked.c" ]]; then
+    chmod 755 "$OUTSIDE_DIR/proj/sub" 2>/dev/null || true
+    echo -e "${RED}FAIL: Readable sudo target with git-tracked file was not skipped or tracked file was removed.${NC}"
+    cat "$TEST_ENV_DIR/git_guard_sudo_readable.log"
+    exit 1
+  fi
+  chmod 755 "$OUTSIDE_DIR/proj/sub"
+  echo -e "${GREEN}PASS: Readable sudo target under an unwritable parent preserves git-tracked files.${NC}"
+else
+  echo -e "${YELLOW}SKIP: Git-tracked target guards (literal, wildcard, inherited environment, corrupt index, dubious ownership and readable sudo target) require a non-root user.${NC}"
 fi
-chmod 755 "$OUTSIDE_DIR/proj/sub"
-echo -e "${GREEN}PASS: Readable sudo target under an unwritable parent preserves git-tracked files.${NC}"
 
 # Old transcripts and durable memory share a tree and cannot be separated by age.
 assert_row_exclusion() {

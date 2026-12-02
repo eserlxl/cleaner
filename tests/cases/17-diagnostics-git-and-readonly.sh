@@ -590,35 +590,36 @@ if val2_run "$TEST_ENV_DIR/val2_aur_env.log" \
 fi
 echo -e "${GREEN}PASS: runbook validator rejects lowercase env typos, non-ENVIRONMENT man mentions, and invalid flags/env keys in aur/aurgen.install.yaml.${NC}"
 
-# Git-tracked guard fails closed on malformed repo config, broken worktree gitdir,
-# malformed bare repo config, and corrupt HEAD, and isolates global/env git config.
-echo -e "\n${BOLD}Test Case: Git-Tracked Guard Fails Closed On Broken Config/Gitdir And Isolates Global Config${NC}"
-setup_mock_env
-mkdir -p "$MOCK_HOME/badcfg/build" "$MOCK_HOME/brokenwt/build" "$MOCK_HOME/corrupt_head/build" "$MOCK_HOME/plain-build"
-printf 'source\n' > "$MOCK_HOME/badcfg/build/tracked.c"
-printf 'source\n' > "$MOCK_HOME/brokenwt/build/tracked.c"
-printf 'source\n' > "$MOCK_HOME/corrupt_head/build/tracked.c"
-printf 'output\n' > "$MOCK_HOME/plain-build/output.bin"
-(
-  # shellcheck disable=SC2030,SC2031  # deliberately local: this ( ... ) subshell isolates HOME and git config
-  export HOME="$MOCK_HOME" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-  git init -q "$MOCK_HOME/badcfg"
-  git -C "$MOCK_HOME/badcfg" config user.name 'Cleaner Test'
-  git -C "$MOCK_HOME/badcfg" config user.email 'cleaner-test@example.invalid'
-  git -C "$MOCK_HOME/badcfg" add -- build/tracked.c
-  git -C "$MOCK_HOME/badcfg" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm 'Track file'
-  git init -q --bare "$MOCK_HOME/bare_bad.git"
-  git init -q "$MOCK_HOME/corrupt_head"
-  git -C "$MOCK_HOME/corrupt_head" config user.name 'Cleaner Test'
-  git -C "$MOCK_HOME/corrupt_head" config user.email 'cleaner-test@example.invalid'
-  git -C "$MOCK_HOME/corrupt_head" add -- build/tracked.c
-  git -C "$MOCK_HOME/corrupt_head" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm 'Track file'
-)
-printf '[broken\n' > "$MOCK_HOME/badcfg/.git/config"
-printf 'gitdir: /nonexistent/worktree\n' > "$MOCK_HOME/brokenwt/.git"
-printf '[broken\n' > "$MOCK_HOME/bare_bad.git/config"
-printf 'not-a-valid-head\n' > "$MOCK_HOME/corrupt_head/.git/HEAD"
-cat > "$TEST_ENV_DIR/git_failclosed.conf" <<'GIT_FAILCLOSED'
+if [[ "$EUID" -ne 0 ]]; then
+  # Git-tracked guard fails closed on malformed repo config, broken worktree gitdir,
+  # malformed bare repo config, and corrupt HEAD, and isolates global/env git config.
+  echo -e "\n${BOLD}Test Case: Git-Tracked Guard Fails Closed On Broken Config/Gitdir And Isolates Global Config${NC}"
+  setup_mock_env
+  mkdir -p "$MOCK_HOME/badcfg/build" "$MOCK_HOME/brokenwt/build" "$MOCK_HOME/corrupt_head/build" "$MOCK_HOME/plain-build"
+  printf 'source\n' > "$MOCK_HOME/badcfg/build/tracked.c"
+  printf 'source\n' > "$MOCK_HOME/brokenwt/build/tracked.c"
+  printf 'source\n' > "$MOCK_HOME/corrupt_head/build/tracked.c"
+  printf 'output\n' > "$MOCK_HOME/plain-build/output.bin"
+  (
+    # shellcheck disable=SC2030,SC2031  # deliberately local: this ( ... ) subshell isolates HOME and git config
+    export HOME="$MOCK_HOME" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+    git init -q "$MOCK_HOME/badcfg"
+    git -C "$MOCK_HOME/badcfg" config user.name 'Cleaner Test'
+    git -C "$MOCK_HOME/badcfg" config user.email 'cleaner-test@example.invalid'
+    git -C "$MOCK_HOME/badcfg" add -- build/tracked.c
+    git -C "$MOCK_HOME/badcfg" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm 'Track file'
+    git init -q --bare "$MOCK_HOME/bare_bad.git"
+    git init -q "$MOCK_HOME/corrupt_head"
+    git -C "$MOCK_HOME/corrupt_head" config user.name 'Cleaner Test'
+    git -C "$MOCK_HOME/corrupt_head" config user.email 'cleaner-test@example.invalid'
+    git -C "$MOCK_HOME/corrupt_head" add -- build/tracked.c
+    git -C "$MOCK_HOME/corrupt_head" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm 'Track file'
+  )
+  printf '[broken\n' > "$MOCK_HOME/badcfg/.git/config"
+  printf 'gitdir: /nonexistent/worktree\n' > "$MOCK_HOME/brokenwt/.git"
+  printf '[broken\n' > "$MOCK_HOME/bare_bad.git/config"
+  printf 'not-a-valid-head\n' > "$MOCK_HOME/corrupt_head/.git/HEAD"
+  cat > "$TEST_ENV_DIR/git_failclosed.conf" <<'GIT_FAILCLOSED'
 safe|Bad Repo Config Dir|$HOME/badcfg/build|Repo with malformed .git/config|0||
 safe|Bad Repo Config File|$HOME/badcfg/build/tracked.c|File in repo with malformed .git/config|0||
 safe|Broken Gitdir WT|$HOME/brokenwt/build|Worktree with broken gitdir file|0||
@@ -626,10 +627,10 @@ safe|Bad Bare Repo|$HOME/bare_bad.git|Bare repo with malformed config|0||
 safe|Corrupt Head Repo|$HOME/corrupt_head/build|Repo with corrupt HEAD|0||
 safe|Plain Non-Repo|$HOME/plain-build|Outside any repository|0||
 GIT_FAILCLOSED
-export GIT_CEILING_DIRECTORIES="$TEST_ENV_DIR"
-if ! run_test_case "Git-Tracked Guard Broken Config/Gitdir JSON" 0 "git_failclosed_json.log" \
-     --config "$TEST_ENV_DIR/git_failclosed.conf" --json --dry-run \
-   || ! python3 - "$TEST_ENV_DIR/git_failclosed_json.log" "$MOCK_HOME" <<'PY'
+  export GIT_CEILING_DIRECTORIES="$TEST_ENV_DIR"
+  if ! run_test_case "Git-Tracked Guard Broken Config/Gitdir JSON" 0 "git_failclosed_json.log" \
+       --config "$TEST_ENV_DIR/git_failclosed.conf" --json --dry-run \
+     || ! python3 - "$TEST_ENV_DIR/git_failclosed_json.log" "$MOCK_HOME" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1]))
 home = sys.argv[2]
@@ -641,62 +642,65 @@ for rel in ("/badcfg/build", "/badcfg/build/tracked.c", "/brokenwt/build", "/bar
     assert t["bytes"] == 0, t
 assert targets[home + "/plain-build"]["status"] == "found", targets[home + "/plain-build"]
 PY
-then
-  unset GIT_CEILING_DIRECTORIES
-  echo -e "${RED}FAIL: Broken repo config/gitdir/bare/HEAD targets did not fail closed in JSON dry-run.${NC}"
-  cat "$TEST_ENV_DIR/git_failclosed_json.log"
-  exit 1
-fi
-if ! run_test_case "Git-Tracked Guard Broken Config/Gitdir Force" 0 "git_failclosed_force.log" \
-     --config "$TEST_ENV_DIR/git_failclosed.conf" --force \
-   || ! grep -qF "[SKIP] Bad Repo Config Dir: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_failclosed_force.log" \
-   || ! grep -qF "[SKIP] Bad Repo Config File: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_failclosed_force.log" \
-   || ! grep -qF "[SKIP] Broken Gitdir WT: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_failclosed_force.log" \
-   || ! grep -qF "[SKIP] Bad Bare Repo: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_failclosed_force.log" \
-   || ! grep -qF "[SKIP] Corrupt Head Repo: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_failclosed_force.log" \
-   || [[ ! -f "$MOCK_HOME/badcfg/build/tracked.c" || ! -f "$MOCK_HOME/brokenwt/build/tracked.c" \
-      || ! -d "$MOCK_HOME/bare_bad.git/objects" || ! -f "$MOCK_HOME/corrupt_head/build/tracked.c" \
-      || -e "$MOCK_HOME/plain-build" ]]; then
-  unset GIT_CEILING_DIRECTORIES
-  echo -e "${RED}FAIL: Broken repo config/gitdir/bare/HEAD target was deleted or did not report skip.${NC}"
-  cat "$TEST_ENV_DIR/git_failclosed_force.log"
-  exit 1
-fi
+  then
+    unset GIT_CEILING_DIRECTORIES
+    echo -e "${RED}FAIL: Broken repo config/gitdir/bare/HEAD targets did not fail closed in JSON dry-run.${NC}"
+    cat "$TEST_ENV_DIR/git_failclosed_json.log"
+    exit 1
+  fi
+  if ! run_test_case "Git-Tracked Guard Broken Config/Gitdir Force" 0 "git_failclosed_force.log" \
+       --config "$TEST_ENV_DIR/git_failclosed.conf" --force \
+     || ! grep -qF "[SKIP] Bad Repo Config Dir: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_failclosed_force.log" \
+     || ! grep -qF "[SKIP] Bad Repo Config File: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_failclosed_force.log" \
+     || ! grep -qF "[SKIP] Broken Gitdir WT: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_failclosed_force.log" \
+     || ! grep -qF "[SKIP] Bad Bare Repo: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_failclosed_force.log" \
+     || ! grep -qF "[SKIP] Corrupt Head Repo: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_failclosed_force.log" \
+     || [[ ! -f "$MOCK_HOME/badcfg/build/tracked.c" || ! -f "$MOCK_HOME/brokenwt/build/tracked.c" \
+        || ! -d "$MOCK_HOME/bare_bad.git/objects" || ! -f "$MOCK_HOME/corrupt_head/build/tracked.c" \
+        || -e "$MOCK_HOME/plain-build" ]]; then
+    unset GIT_CEILING_DIRECTORIES
+    echo -e "${RED}FAIL: Broken repo config/gitdir/bare/HEAD target was deleted or did not report skip.${NC}"
+    cat "$TEST_ENV_DIR/git_failclosed_force.log"
+    exit 1
+  fi
 
-# Malformed $HOME/.gitconfig (and bogus GIT_CONFIG_COUNT/GIT_CONFIG_PARAMETERS) must not
-# blind the guard or block cleanup of unrelated non-repo targets.
-bad_home="$TEST_ENV_DIR/bad_gitconfig_home"
-mkdir -p "$bad_home/repo/build" "$bad_home/plain-build"
-printf 'source\n' > "$bad_home/repo/build/tracked.c"
-printf 'output\n' > "$bad_home/plain-build/output.bin"
-(
-  # shellcheck disable=SC2030,SC2031  # deliberately local: this ( ... ) subshell isolates HOME and git config
-  export HOME="$bad_home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-  git init -q "$bad_home/repo"
-  git -C "$bad_home/repo" config user.name 'Cleaner Test'
-  git -C "$bad_home/repo" config user.email 'cleaner-test@example.invalid'
-  git -C "$bad_home/repo" add -- build/tracked.c
-  git -C "$bad_home/repo" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm 'Track file'
-)
-printf '[broken\n' > "$bad_home/.gitconfig"
-cat > "$TEST_ENV_DIR/git_bad_home.conf" <<'GIT_BAD_HOME'
+  # Malformed $HOME/.gitconfig (and bogus GIT_CONFIG_COUNT/GIT_CONFIG_PARAMETERS) must not
+  # blind the guard or block cleanup of unrelated non-repo targets.
+  bad_home="$TEST_ENV_DIR/bad_gitconfig_home"
+  mkdir -p "$bad_home/repo/build" "$bad_home/plain-build"
+  printf 'source\n' > "$bad_home/repo/build/tracked.c"
+  printf 'output\n' > "$bad_home/plain-build/output.bin"
+  (
+    # shellcheck disable=SC2030,SC2031  # deliberately local: this ( ... ) subshell isolates HOME and git config
+    export HOME="$bad_home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+    git init -q "$bad_home/repo"
+    git -C "$bad_home/repo" config user.name 'Cleaner Test'
+    git -C "$bad_home/repo" config user.email 'cleaner-test@example.invalid'
+    git -C "$bad_home/repo" add -- build/tracked.c
+    git -C "$bad_home/repo" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm 'Track file'
+  )
+  printf '[broken\n' > "$bad_home/.gitconfig"
+  cat > "$TEST_ENV_DIR/git_bad_home.conf" <<'GIT_BAD_HOME'
 safe|Bad Home Repo|$HOME/repo/build|Valid repo under malformed HOME/.gitconfig|0||
 safe|Bad Home Plain|$HOME/plain-build|Non-repo under malformed HOME/.gitconfig|0||
 GIT_BAD_HOME
-bad_home_ec=0
-GIT_CONFIG_COUNT=bad GIT_CONFIG_PARAMETERS='broken' \
-  PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$bad_home" \
-  "$CLEANER_SH" --config "$TEST_ENV_DIR/git_bad_home.conf" --force \
-  < /dev/null > "$TEST_ENV_DIR/git_bad_home.log" 2>&1 || bad_home_ec=$?
-unset GIT_CEILING_DIRECTORIES
-if [[ "$bad_home_ec" -ne 0 ]] \
-   || ! grep -qF "[SKIP] Bad Home Repo: skipped: contains 1 git-tracked file(s) under '$bad_home/repo/build'." "$TEST_ENV_DIR/git_bad_home.log" \
-   || [[ ! -f "$bad_home/repo/build/tracked.c" || -e "$bad_home/plain-build" ]]; then
-  echo -e "${RED}FAIL: Malformed HOME/.gitconfig or env git config broke git-tracked guard or plain cleanup (ec=$bad_home_ec).${NC}"
-  cat "$TEST_ENV_DIR/git_bad_home.log"
-  exit 1
+  bad_home_ec=0
+  GIT_CONFIG_COUNT=bad GIT_CONFIG_PARAMETERS='broken' \
+    PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$bad_home" \
+    "$CLEANER_SH" --config "$TEST_ENV_DIR/git_bad_home.conf" --force \
+    < /dev/null > "$TEST_ENV_DIR/git_bad_home.log" 2>&1 || bad_home_ec=$?
+  unset GIT_CEILING_DIRECTORIES
+  if [[ "$bad_home_ec" -ne 0 ]] \
+     || ! grep -qF "[SKIP] Bad Home Repo: skipped: contains 1 git-tracked file(s) under '$bad_home/repo/build'." "$TEST_ENV_DIR/git_bad_home.log" \
+     || [[ ! -f "$bad_home/repo/build/tracked.c" || -e "$bad_home/plain-build" ]]; then
+    echo -e "${RED}FAIL: Malformed HOME/.gitconfig or env git config broke git-tracked guard or plain cleanup (ec=$bad_home_ec).${NC}"
+    cat "$TEST_ENV_DIR/git_bad_home.log"
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: Broken repo config, broken gitdir, bare config, corrupt HEAD fail closed, and malformed HOME/.gitconfig is isolated.${NC}"
+else
+  echo -e "${YELLOW}SKIP: Broken repository and Git config isolation checks require a non-root user.${NC}"
 fi
-echo -e "${GREEN}PASS: Broken repo config, broken gitdir, bare config, corrupt HEAD fail closed, and malformed HOME/.gitconfig is isolated.${NC}"
 
 # action:* rows ignore --exclude/--exclude-from so preview sizing and credited bytes agree,
 # while subsequent ordinary rows still apply file-level exclusions.
@@ -1194,155 +1198,156 @@ RNM_MV
 )
 echo -e "${GREEN}PASS: the same release can be retried after a missing matrix or failed second rename.${NC}"
 
-# Git-tracked guard isolates GIT_TRACE*/GIT_REDIRECT_STDERR, separates rev-parse stdout/stderr,
-# ignores stderr warning lines when classifying non-repos, and fails closed on non-boolean stdout.
-echo -e "\n${BOLD}Test Case: Git-Tracked Guard Isolates GIT_TRACE* And Separates Rev-Parse Stdout/Stderr${NC}"
-setup_mock_env
-mkdir -p "$MOCK_HOME/trace_repo/build" "$MOCK_HOME/trace_plain"
-printf 'source\n' > "$MOCK_HOME/trace_repo/build/tracked.c"
-printf 'cache\n' > "$MOCK_HOME/trace_plain/cache.tmp"
-(
-  # shellcheck disable=SC2030,SC2031  # deliberately local: this ( ... ) subshell isolates HOME and git config
-  export HOME="$MOCK_HOME" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-  git init -q "$MOCK_HOME/trace_repo"
-  git -C "$MOCK_HOME/trace_repo" config user.name 'Cleaner Test'
-  git -C "$MOCK_HOME/trace_repo" config user.email 'cleaner-test@example.invalid'
-  git -C "$MOCK_HOME/trace_repo" add -- build/tracked.c
-  git -C "$MOCK_HOME/trace_repo" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm 'Track file'
-  git init -q --bare "$MOCK_HOME/trace_bare.git"
-)
-cat > "$TEST_ENV_DIR/git_trace.conf" <<'GIT_TRACE_CONF'
+if [[ "$EUID" -ne 0 ]]; then
+  # Git-tracked guard isolates GIT_TRACE*/GIT_REDIRECT_STDERR, separates rev-parse stdout/stderr,
+  # ignores stderr warning lines when classifying non-repos, and fails closed on non-boolean stdout.
+  echo -e "\n${BOLD}Test Case: Git-Tracked Guard Isolates GIT_TRACE* And Separates Rev-Parse Stdout/Stderr${NC}"
+  setup_mock_env
+  mkdir -p "$MOCK_HOME/trace_repo/build" "$MOCK_HOME/trace_plain"
+  printf 'source\n' > "$MOCK_HOME/trace_repo/build/tracked.c"
+  printf 'cache\n' > "$MOCK_HOME/trace_plain/cache.tmp"
+  (
+    # shellcheck disable=SC2030,SC2031  # deliberately local: this ( ... ) subshell isolates HOME and git config
+    export HOME="$MOCK_HOME" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+    git init -q "$MOCK_HOME/trace_repo"
+    git -C "$MOCK_HOME/trace_repo" config user.name 'Cleaner Test'
+    git -C "$MOCK_HOME/trace_repo" config user.email 'cleaner-test@example.invalid'
+    git -C "$MOCK_HOME/trace_repo" add -- build/tracked.c
+    git -C "$MOCK_HOME/trace_repo" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm 'Track file'
+    git init -q --bare "$MOCK_HOME/trace_bare.git"
+  )
+  cat > "$TEST_ENV_DIR/git_trace.conf" <<'GIT_TRACE_CONF'
 safe|Trace Tracked|$HOME/trace_repo/build/tracked.c|Tracked worktree file|0||
 safe|Trace Bare|$HOME/trace_bare.git|Bare repository|0||
 safe|Trace Plain|$HOME/trace_plain|Plain non-repo cache|0||
 GIT_TRACE_CONF
-export GIT_CEILING_DIRECTORIES="$TEST_ENV_DIR"
+  export GIT_CEILING_DIRECTORIES="$TEST_ENV_DIR"
 
-# 1. GIT_TRACE=1 + GIT_TRACE_PERFORMANCE=1 + GIT_REDIRECT_STDERR=2>&1
-trace_rc=0
-GIT_TRACE=1 GIT_TRACE_PERFORMANCE=1 GIT_REDIRECT_STDERR='2>&1' \
-  PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
-  "$CLEANER_SH" --config "$TEST_ENV_DIR/git_trace.conf" --force \
-  < /dev/null > "$TEST_ENV_DIR/git_trace1.log" 2>&1 || trace_rc=$?
-if [[ "$trace_rc" -ne 0 ]] \
-   || ! grep -qF "[SKIP] Trace Tracked: skipped: contains 1 git-tracked file(s) under '$MOCK_HOME/trace_repo/build/tracked.c'." "$TEST_ENV_DIR/git_trace1.log" \
-   || ! grep -qF "[SKIP] Trace Bare: skipped: '$MOCK_HOME/trace_bare.git' is git repository metadata." "$TEST_ENV_DIR/git_trace1.log" \
-   || grep -qF "[SKIP] Trace Plain:" "$TEST_ENV_DIR/git_trace1.log" \
-   || [[ ! -f "$MOCK_HOME/trace_repo/build/tracked.c" || ! -d "$MOCK_HOME/trace_bare.git/objects" || -e "$MOCK_HOME/trace_plain" ]]; then
-  unset GIT_CEILING_DIRECTORIES
-  echo -e "${RED}FAIL: GIT_TRACE=1 broke git-tracked protection or refused plain non-repo cache (rc=$trace_rc).${NC}"
-  cat "$TEST_ENV_DIR/git_trace1.log"
-  exit 1
-fi
+  # 1. GIT_TRACE=1 + GIT_TRACE_PERFORMANCE=1 + GIT_REDIRECT_STDERR=2>&1
+  trace_rc=0
+  GIT_TRACE=1 GIT_TRACE_PERFORMANCE=1 GIT_REDIRECT_STDERR='2>&1' \
+    PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+    "$CLEANER_SH" --config "$TEST_ENV_DIR/git_trace.conf" --force \
+    < /dev/null > "$TEST_ENV_DIR/git_trace1.log" 2>&1 || trace_rc=$?
+  if [[ "$trace_rc" -ne 0 ]] \
+     || ! grep -qF "[SKIP] Trace Tracked: skipped: contains 1 git-tracked file(s) under '$MOCK_HOME/trace_repo/build/tracked.c'." "$TEST_ENV_DIR/git_trace1.log" \
+     || ! grep -qF "[SKIP] Trace Bare: skipped: '$MOCK_HOME/trace_bare.git' is git repository metadata." "$TEST_ENV_DIR/git_trace1.log" \
+     || grep -qF "[SKIP] Trace Plain:" "$TEST_ENV_DIR/git_trace1.log" \
+     || [[ ! -f "$MOCK_HOME/trace_repo/build/tracked.c" || ! -d "$MOCK_HOME/trace_bare.git/objects" || -e "$MOCK_HOME/trace_plain" ]]; then
+    unset GIT_CEILING_DIRECTORIES
+    echo -e "${RED}FAIL: GIT_TRACE=1 broke git-tracked protection or refused plain non-repo cache (rc=$trace_rc).${NC}"
+    cat "$TEST_ENV_DIR/git_trace1.log"
+    exit 1
+  fi
 
-# 2. GIT_TRACE2_EVENT (both stdout/stderr and file target must be unset in git_isolated)
-mkdir -p "$MOCK_HOME/trace_plain"
-printf 'cache\n' > "$MOCK_HOME/trace_plain/cache.tmp"
-trace2_rc=0
-GIT_TRACE2_EVENT=1 GIT_TRACE2=1 \
-  PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
-  "$CLEANER_SH" --config "$TEST_ENV_DIR/git_trace.conf" --force \
-  < /dev/null > "$TEST_ENV_DIR/git_trace2.log" 2>&1 || trace2_rc=$?
-if [[ "$trace2_rc" -ne 0 ]] \
-   || ! grep -qF "[SKIP] Trace Tracked: skipped: contains 1 git-tracked file(s) under '$MOCK_HOME/trace_repo/build/tracked.c'." "$TEST_ENV_DIR/git_trace2.log" \
-   || ! grep -qF "[SKIP] Trace Bare: skipped: '$MOCK_HOME/trace_bare.git' is git repository metadata." "$TEST_ENV_DIR/git_trace2.log" \
-   || grep -qF "[SKIP] Trace Plain:" "$TEST_ENV_DIR/git_trace2.log" \
-   || [[ ! -f "$MOCK_HOME/trace_repo/build/tracked.c" || ! -d "$MOCK_HOME/trace_bare.git/objects" || -e "$MOCK_HOME/trace_plain" ]]; then
-  unset GIT_CEILING_DIRECTORIES
-  echo -e "${RED}FAIL: GIT_TRACE2_EVENT=1 broke git-tracked protection or refused plain non-repo cache (rc=$trace2_rc).${NC}"
-  cat "$TEST_ENV_DIR/git_trace2.log"
-  exit 1
-fi
+  # 2. GIT_TRACE2_EVENT (both stdout/stderr and file target must be unset in git_isolated)
+  mkdir -p "$MOCK_HOME/trace_plain"
+  printf 'cache\n' > "$MOCK_HOME/trace_plain/cache.tmp"
+  trace2_rc=0
+  GIT_TRACE2_EVENT=1 GIT_TRACE2=1 \
+    PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+    "$CLEANER_SH" --config "$TEST_ENV_DIR/git_trace.conf" --force \
+    < /dev/null > "$TEST_ENV_DIR/git_trace2.log" 2>&1 || trace2_rc=$?
+  if [[ "$trace2_rc" -ne 0 ]] \
+     || ! grep -qF "[SKIP] Trace Tracked: skipped: contains 1 git-tracked file(s) under '$MOCK_HOME/trace_repo/build/tracked.c'." "$TEST_ENV_DIR/git_trace2.log" \
+     || ! grep -qF "[SKIP] Trace Bare: skipped: '$MOCK_HOME/trace_bare.git' is git repository metadata." "$TEST_ENV_DIR/git_trace2.log" \
+     || grep -qF "[SKIP] Trace Plain:" "$TEST_ENV_DIR/git_trace2.log" \
+     || [[ ! -f "$MOCK_HOME/trace_repo/build/tracked.c" || ! -d "$MOCK_HOME/trace_bare.git/objects" || -e "$MOCK_HOME/trace_plain" ]]; then
+    unset GIT_CEILING_DIRECTORIES
+    echo -e "${RED}FAIL: GIT_TRACE2_EVENT=1 broke git-tracked protection or refused plain non-repo cache (rc=$trace2_rc).${NC}"
+    cat "$TEST_ENV_DIR/git_trace2.log"
+    exit 1
+  fi
 
-mkdir -p "$MOCK_HOME/trace_plain"
-printf 'cache\n' > "$MOCK_HOME/trace_plain/cache.tmp"
-trace2_file="$TEST_ENV_DIR/trace2_should_not_exist.log"
-trace2f_rc=0
-GIT_TRACE2_EVENT="$trace2_file" \
-  PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
-  "$CLEANER_SH" --config "$TEST_ENV_DIR/git_trace.conf" --force \
-  < /dev/null > "$TEST_ENV_DIR/git_trace2f.log" 2>&1 || trace2f_rc=$?
-if [[ "$trace2f_rc" -ne 0 || -e "$trace2_file" || -e "$MOCK_HOME/trace_plain" \
-      || ! -f "$MOCK_HOME/trace_repo/build/tracked.c" || ! -d "$MOCK_HOME/trace_bare.git/objects" ]]; then
-  unset GIT_CEILING_DIRECTORIES
-  echo -e "${RED}FAIL: GIT_TRACE2_EVENT file variable was not unset by git_isolated (rc=$trace2f_rc).${NC}"
-  cat "$TEST_ENV_DIR/git_trace2f.log"
-  exit 1
-fi
+  mkdir -p "$MOCK_HOME/trace_plain"
+  printf 'cache\n' > "$MOCK_HOME/trace_plain/cache.tmp"
+  trace2_file="$TEST_ENV_DIR/trace2_should_not_exist.log"
+  trace2f_rc=0
+  GIT_TRACE2_EVENT="$trace2_file" \
+    PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+    "$CLEANER_SH" --config "$TEST_ENV_DIR/git_trace.conf" --force \
+    < /dev/null > "$TEST_ENV_DIR/git_trace2f.log" 2>&1 || trace2f_rc=$?
+  if [[ "$trace2f_rc" -ne 0 || -e "$trace2_file" || -e "$MOCK_HOME/trace_plain" \
+        || ! -f "$MOCK_HOME/trace_repo/build/tracked.c" || ! -d "$MOCK_HOME/trace_bare.git/objects" ]]; then
+    unset GIT_CEILING_DIRECTORIES
+    echo -e "${RED}FAIL: GIT_TRACE2_EVENT file variable was not unset by git_isolated (rc=$trace2f_rc).${NC}"
+    cat "$TEST_ENV_DIR/git_trace2f.log"
+    exit 1
+  fi
 
-# 3. Warning lines on git stderr must neither pollute stdout nor break non-repo classification.
-real_git_bin=$(command -v git)
-mkdir -p "$TEST_ENV_DIR/bin_git_warn" "$MOCK_HOME/trace_plain"
-printf 'cache\n' > "$MOCK_HOME/trace_plain/cache.tmp"
-cat > "$TEST_ENV_DIR/bin_git_warn/git" <<EOF
+  # 3. Warning lines on git stderr must neither pollute stdout nor break non-repo classification.
+  real_git_bin=$(command -v git)
+  mkdir -p "$TEST_ENV_DIR/bin_git_warn" "$MOCK_HOME/trace_plain"
+  printf 'cache\n' > "$MOCK_HOME/trace_plain/cache.tmp"
+  cat > "$TEST_ENV_DIR/bin_git_warn/git" <<EOF
 #!/usr/bin/env bash
 printf 'warning: mock ambient git warning\n' >&2
 exec "$real_git_bin" "\$@"
 EOF
-chmod +x "$TEST_ENV_DIR/bin_git_warn/git"
-warn_rc=0
-PATH="$TEST_ENV_DIR/bin_git_warn:$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
-  "$CLEANER_SH" --config "$TEST_ENV_DIR/git_trace.conf" --force \
-  < /dev/null > "$TEST_ENV_DIR/git_warn.log" 2>&1 || warn_rc=$?
-if [[ "$warn_rc" -ne 0 ]] \
-   || ! grep -qF "[SKIP] Trace Tracked: skipped: contains 1 git-tracked file(s) under '$MOCK_HOME/trace_repo/build/tracked.c'." "$TEST_ENV_DIR/git_warn.log" \
-   || ! grep -qF "[SKIP] Trace Bare: skipped: '$MOCK_HOME/trace_bare.git' is git repository metadata." "$TEST_ENV_DIR/git_warn.log" \
-   || grep -qF "[SKIP] Trace Plain:" "$TEST_ENV_DIR/git_warn.log" \
-   || [[ ! -f "$MOCK_HOME/trace_repo/build/tracked.c" || ! -d "$MOCK_HOME/trace_bare.git/objects" || -e "$MOCK_HOME/trace_plain" ]]; then
-  unset GIT_CEILING_DIRECTORIES
-  echo -e "${RED}FAIL: git stderr warning broke rev-parse stdout/stderr separation or non-repo classification (rc=$warn_rc).${NC}"
-  cat "$TEST_ENV_DIR/git_warn.log"
-  exit 1
-fi
+  chmod +x "$TEST_ENV_DIR/bin_git_warn/git"
+  warn_rc=0
+  PATH="$TEST_ENV_DIR/bin_git_warn:$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+    "$CLEANER_SH" --config "$TEST_ENV_DIR/git_trace.conf" --force \
+    < /dev/null > "$TEST_ENV_DIR/git_warn.log" 2>&1 || warn_rc=$?
+  if [[ "$warn_rc" -ne 0 ]] \
+     || ! grep -qF "[SKIP] Trace Tracked: skipped: contains 1 git-tracked file(s) under '$MOCK_HOME/trace_repo/build/tracked.c'." "$TEST_ENV_DIR/git_warn.log" \
+     || ! grep -qF "[SKIP] Trace Bare: skipped: '$MOCK_HOME/trace_bare.git' is git repository metadata." "$TEST_ENV_DIR/git_warn.log" \
+     || grep -qF "[SKIP] Trace Plain:" "$TEST_ENV_DIR/git_warn.log" \
+     || [[ ! -f "$MOCK_HOME/trace_repo/build/tracked.c" || ! -d "$MOCK_HOME/trace_bare.git/objects" || -e "$MOCK_HOME/trace_plain" ]]; then
+    unset GIT_CEILING_DIRECTORIES
+    echo -e "${RED}FAIL: git stderr warning broke rev-parse stdout/stderr separation or non-repo classification (rc=$warn_rc).${NC}"
+    cat "$TEST_ENV_DIR/git_warn.log"
+    exit 1
+  fi
 
-# 4. Unexpected non-boolean stdout on rev-parse exit 0 must fail closed.
-mkdir -p "$TEST_ENV_DIR/bin_git_bogus" "$MOCK_HOME/trace_plain"
-printf 'cache\n' > "$MOCK_HOME/trace_plain/cache.tmp"
-cat > "$TEST_ENV_DIR/bin_git_bogus/git" <<'EOF'
+  # 4. Unexpected non-boolean stdout on rev-parse exit 0 must fail closed.
+  mkdir -p "$TEST_ENV_DIR/bin_git_bogus" "$MOCK_HOME/trace_plain"
+  printf 'cache\n' > "$MOCK_HOME/trace_plain/cache.tmp"
+  cat > "$TEST_ENV_DIR/bin_git_bogus/git" <<'EOF'
 #!/usr/bin/env bash
 printf 'unexpected-rev-parse-output\n'
 exit 0
 EOF
-chmod +x "$TEST_ENV_DIR/bin_git_bogus/git"
-bogus_rc=0
-PATH="$TEST_ENV_DIR/bin_git_bogus:$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
-  "$CLEANER_SH" --config "$TEST_ENV_DIR/git_trace.conf" --force \
-  < /dev/null > "$TEST_ENV_DIR/git_bogus.log" 2>&1 || bogus_rc=$?
-unset GIT_CEILING_DIRECTORIES
-if [[ "$bogus_rc" -ne 0 ]] \
-   || ! grep -qF "[SKIP] Trace Tracked: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_bogus.log" \
-   || ! grep -qF "[SKIP] Trace Bare: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_bogus.log" \
-   || ! grep -qF "[SKIP] Trace Plain: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_bogus.log" \
-   || [[ ! -f "$MOCK_HOME/trace_repo/build/tracked.c" || ! -d "$MOCK_HOME/trace_bare.git/objects" || ! -f "$MOCK_HOME/trace_plain/cache.tmp" ]]; then
-  echo -e "${RED}FAIL: non-boolean rev-parse stdout did not fail closed (rc=$bogus_rc).${NC}"
-  cat "$TEST_ENV_DIR/git_bogus.log"
-  exit 1
-fi
-echo -e "${GREEN}PASS: git-tracked guard isolates GIT_TRACE*/GIT_REDIRECT_STDERR, separates stdout/stderr across warnings, and fails closed on non-boolean rev-parse stdout.${NC}"
+  chmod +x "$TEST_ENV_DIR/bin_git_bogus/git"
+  bogus_rc=0
+  PATH="$TEST_ENV_DIR/bin_git_bogus:$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+    "$CLEANER_SH" --config "$TEST_ENV_DIR/git_trace.conf" --force \
+    < /dev/null > "$TEST_ENV_DIR/git_bogus.log" 2>&1 || bogus_rc=$?
+  unset GIT_CEILING_DIRECTORIES
+  if [[ "$bogus_rc" -ne 0 ]] \
+     || ! grep -qF "[SKIP] Trace Tracked: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_bogus.log" \
+     || ! grep -qF "[SKIP] Trace Bare: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_bogus.log" \
+     || ! grep -qF "[SKIP] Trace Plain: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_bogus.log" \
+     || [[ ! -f "$MOCK_HOME/trace_repo/build/tracked.c" || ! -d "$MOCK_HOME/trace_bare.git/objects" || ! -f "$MOCK_HOME/trace_plain/cache.tmp" ]]; then
+    echo -e "${RED}FAIL: non-boolean rev-parse stdout did not fail closed (rc=$bogus_rc).${NC}"
+    cat "$TEST_ENV_DIR/git_bogus.log"
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: git-tracked guard isolates GIT_TRACE*/GIT_REDIRECT_STDERR, separates stdout/stderr across warnings, and fails closed on non-boolean rev-parse stdout.${NC}"
 
-# Bare repo with valid config and objects/ but corrupt HEAD exercises the HEAD+objects
-# branch of _has_ancestor_git_marker for both the repo root and a subdirectory inside it.
-echo -e "\n${BOLD}Test Case: Bare Repo With Corrupt HEAD Skips Root And Subdir Keeping objects/${NC}"
-setup_mock_env
-mkdir -p "$MOCK_HOME/bare_corrupt_plain"
-printf 'cache\n' > "$MOCK_HOME/bare_corrupt_plain/cache.tmp"
-(
-  # shellcheck disable=SC2030,SC2031  # deliberately local: this ( ... ) subshell isolates HOME and git config
-  export HOME="$MOCK_HOME" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-  git init -q --bare "$MOCK_HOME/bare_corrupt.git"
-)
-mkdir -p "$MOCK_HOME/bare_corrupt.git/sub"
-printf 'payload\n' > "$MOCK_HOME/bare_corrupt.git/sub/item.dat"
-printf 'not-a-valid-head\n' > "$MOCK_HOME/bare_corrupt.git/HEAD"
-cat > "$TEST_ENV_DIR/bare_corrupt_head.conf" <<'BARE_CORRUPT_CONF'
+  # Bare repo with valid config and objects/ but corrupt HEAD exercises the HEAD+objects
+  # branch of _has_ancestor_git_marker for both the repo root and a subdirectory inside it.
+  echo -e "\n${BOLD}Test Case: Bare Repo With Corrupt HEAD Skips Root And Subdir Keeping objects/${NC}"
+  setup_mock_env
+  mkdir -p "$MOCK_HOME/bare_corrupt_plain"
+  printf 'cache\n' > "$MOCK_HOME/bare_corrupt_plain/cache.tmp"
+  (
+    # shellcheck disable=SC2030,SC2031  # deliberately local: this ( ... ) subshell isolates HOME and git config
+    export HOME="$MOCK_HOME" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+    git init -q --bare "$MOCK_HOME/bare_corrupt.git"
+  )
+  mkdir -p "$MOCK_HOME/bare_corrupt.git/sub"
+  printf 'payload\n' > "$MOCK_HOME/bare_corrupt.git/sub/item.dat"
+  printf 'not-a-valid-head\n' > "$MOCK_HOME/bare_corrupt.git/HEAD"
+  cat > "$TEST_ENV_DIR/bare_corrupt_head.conf" <<'BARE_CORRUPT_CONF'
 safe|Bare Corrupt Root|$HOME/bare_corrupt.git|Bare repo root with corrupt HEAD|0||
 safe|Bare Corrupt Sub|$HOME/bare_corrupt.git/sub|Subdir inside bare repo with corrupt HEAD|0||
 safe|Bare Corrupt Plain|$HOME/bare_corrupt_plain|Plain sibling outside repo|0||
 BARE_CORRUPT_CONF
-export GIT_CEILING_DIRECTORIES="$TEST_ENV_DIR"
-if ! run_test_case "Bare Corrupt HEAD JSON" 0 "bare_corrupt_json.log" \
-     --config "$TEST_ENV_DIR/bare_corrupt_head.conf" --json --dry-run \
-   || ! python3 - "$TEST_ENV_DIR/bare_corrupt_json.log" "$MOCK_HOME" <<'PY'
+  export GIT_CEILING_DIRECTORIES="$TEST_ENV_DIR"
+  if ! run_test_case "Bare Corrupt HEAD JSON" 0 "bare_corrupt_json.log" \
+       --config "$TEST_ENV_DIR/bare_corrupt_head.conf" --json --dry-run \
+     || ! python3 - "$TEST_ENV_DIR/bare_corrupt_json.log" "$MOCK_HOME" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1]))
 home = sys.argv[2]
@@ -1354,24 +1359,27 @@ for rel in ("/bare_corrupt.git", "/bare_corrupt.git/sub"):
     assert t["bytes"] == 0, t
 assert targets[home + "/bare_corrupt_plain"]["status"] == "found", targets[home + "/bare_corrupt_plain"]
 PY
-then
+  then
+    unset GIT_CEILING_DIRECTORIES
+    echo -e "${RED}FAIL: Bare repo with corrupt HEAD root/subdir did not fail closed in JSON dry-run.${NC}"
+    cat "$TEST_ENV_DIR/bare_corrupt_json.log"
+    exit 1
+  fi
+  if ! run_test_case "Bare Corrupt HEAD Force" 0 "bare_corrupt_force.log" \
+       --config "$TEST_ENV_DIR/bare_corrupt_head.conf" --force \
+     || ! grep -qF "[SKIP] Bare Corrupt Root: skipped: git-tracked check failed." "$TEST_ENV_DIR/bare_corrupt_force.log" \
+     || ! grep -qF "[SKIP] Bare Corrupt Sub: skipped: git-tracked check failed." "$TEST_ENV_DIR/bare_corrupt_force.log" \
+     || [[ ! -d "$MOCK_HOME/bare_corrupt.git/objects" || ! -f "$MOCK_HOME/bare_corrupt.git/sub/item.dat" || -e "$MOCK_HOME/bare_corrupt_plain" ]]; then
+    unset GIT_CEILING_DIRECTORIES
+    echo -e "${RED}FAIL: Bare repo with corrupt HEAD root/subdir was deleted or did not skip.${NC}"
+    cat "$TEST_ENV_DIR/bare_corrupt_force.log"
+    exit 1
+  fi
   unset GIT_CEILING_DIRECTORIES
-  echo -e "${RED}FAIL: Bare repo with corrupt HEAD root/subdir did not fail closed in JSON dry-run.${NC}"
-  cat "$TEST_ENV_DIR/bare_corrupt_json.log"
-  exit 1
+  echo -e "${GREEN}PASS: Bare repo with valid config and objects/ but corrupt HEAD skips root and subdir while keeping objects/.${NC}"
+else
+  echo -e "${YELLOW}SKIP: Git trace, rev-parse output and corrupt bare repository checks require a non-root user.${NC}"
 fi
-if ! run_test_case "Bare Corrupt HEAD Force" 0 "bare_corrupt_force.log" \
-     --config "$TEST_ENV_DIR/bare_corrupt_head.conf" --force \
-   || ! grep -qF "[SKIP] Bare Corrupt Root: skipped: git-tracked check failed." "$TEST_ENV_DIR/bare_corrupt_force.log" \
-   || ! grep -qF "[SKIP] Bare Corrupt Sub: skipped: git-tracked check failed." "$TEST_ENV_DIR/bare_corrupt_force.log" \
-   || [[ ! -d "$MOCK_HOME/bare_corrupt.git/objects" || ! -f "$MOCK_HOME/bare_corrupt.git/sub/item.dat" || -e "$MOCK_HOME/bare_corrupt_plain" ]]; then
-  unset GIT_CEILING_DIRECTORIES
-  echo -e "${RED}FAIL: Bare repo with corrupt HEAD root/subdir was deleted or did not skip.${NC}"
-  cat "$TEST_ENV_DIR/bare_corrupt_force.log"
-  exit 1
-fi
-unset GIT_CEILING_DIRECTORIES
-echo -e "${GREEN}PASS: Bare repo with valid config and objects/ but corrupt HEAD skips root and subdir while keeping objects/.${NC}"
 
 # purge_quarantine_sessions makes user-owned 0555 directories writable without following
 # symlinks, removes payload before quarantine.meta, and keeps quarantine.meta on failure.
@@ -1909,23 +1917,24 @@ if [[ "$te_ro_ok" != true ]] \
 fi
 echo -e "${GREEN}PASS: action:trash_expire unlocks and removes expired 0555 payloads along with .trashinfo without following symlinks or touching non-expired entries.${NC}"
 
-# _has_ancestor_git_marker stops at stat -c %d device boundaries unless GIT_DISCOVERY_ACROSS_FILESYSTEM
-# is truthy, so targets on a separate mount under a dotfiles-repo HOME clean normally while a
-# same-device broken .git (or cross-device walk with GIT_DISCOVERY_ACROSS_FILESYSTEM=1) still fails closed.
-echo -e "\n${BOLD}Test Case: Git Ancestor Marker Honors Filesystem Boundaries And GIT_DISCOVERY_ACROSS_FILESYSTEM${NC}"
-setup_mock_env
-(
-  # shellcheck disable=SC2030,SC2031  # deliberately local: this ( ... ) subshell isolates HOME and git config
-  export HOME="$MOCK_HOME" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-  git init -q "$MOCK_HOME"
-)
-mkdir -p "$MOCK_HOME/mnt_cache/target"
-printf 'cache\n' > "$MOCK_HOME/mnt_cache/target/item.tmp"
-cat > "$TEST_ENV_DIR/git_fs_boundary.conf" <<'GIT_FS_CONF'
+if [[ "$EUID" -ne 0 ]]; then
+  # _has_ancestor_git_marker stops at stat -c %d device boundaries unless GIT_DISCOVERY_ACROSS_FILESYSTEM
+  # is truthy, so targets on a separate mount under a dotfiles-repo HOME clean normally while a
+  # same-device broken .git (or cross-device walk with GIT_DISCOVERY_ACROSS_FILESYSTEM=1) still fails closed.
+  echo -e "\n${BOLD}Test Case: Git Ancestor Marker Honors Filesystem Boundaries And GIT_DISCOVERY_ACROSS_FILESYSTEM${NC}"
+  setup_mock_env
+  (
+    # shellcheck disable=SC2030,SC2031  # deliberately local: this ( ... ) subshell isolates HOME and git config
+    export HOME="$MOCK_HOME" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+    git init -q "$MOCK_HOME"
+  )
+  mkdir -p "$MOCK_HOME/mnt_cache/target"
+  printf 'cache\n' > "$MOCK_HOME/mnt_cache/target/item.tmp"
+  cat > "$TEST_ENV_DIR/git_fs_boundary.conf" <<'GIT_FS_CONF'
 safe|Mount Cache|$HOME/mnt_cache/target|Separate mount under dotfiles HOME|0||
 GIT_FS_CONF
-real_git_fs_bin=$(command -v git)
-cat > "$TEST_ENV_DIR/bin/stat" <<'GIT_FS_STAT'
+  real_git_fs_bin=$(command -v git)
+  cat > "$TEST_ENV_DIR/bin/stat" <<'GIT_FS_STAT'
 #!/usr/bin/env bash
 real_stat=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v stat)
 if [[ "${1:-}" == "-c" && "${2:-}" == "%d" ]]; then
@@ -1936,8 +1945,8 @@ if [[ "${1:-}" == "-c" && "${2:-}" == "%d" ]]; then
 fi
 exec "$real_stat" "$@"
 GIT_FS_STAT
-chmod +x "$TEST_ENV_DIR/bin/stat"
-cat > "$TEST_ENV_DIR/bin/git" <<EOF
+  chmod +x "$TEST_ENV_DIR/bin/stat"
+  cat > "$TEST_ENV_DIR/bin/git" <<EOF
 #!/usr/bin/env bash
 across=true
 case "\${GIT_DISCOVERY_ACROSS_FILESYSTEM:-}" in
@@ -1958,83 +1967,86 @@ if [[ "\$across" == false ]]; then
 fi
 exec "$real_git_fs_bin" "\$@"
 EOF
-chmod +x "$TEST_ENV_DIR/bin/git"
-export GIT_CEILING_DIRECTORIES="$TEST_ENV_DIR"
+  chmod +x "$TEST_ENV_DIR/bin/git"
+  export GIT_CEILING_DIRECTORIES="$TEST_ENV_DIR"
 
-# 1. Separate device under a dotfiles-repo HOME cleans normally when GIT_DISCOVERY_ACROSS_FILESYSTEM is unset or falsy.
-fs_cross_rc=0
-env -u GIT_DISCOVERY_ACROSS_FILESYSTEM \
-  PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
-  "$CLEANER_SH" --config "$TEST_ENV_DIR/git_fs_boundary.conf" --force \
-  < /dev/null > "$TEST_ENV_DIR/git_fs_cross.log" 2>&1 || fs_cross_rc=$?
-if [[ "$fs_cross_rc" -ne 0 ]] \
-   || grep -qF "git-tracked check failed" "$TEST_ENV_DIR/git_fs_cross.log" \
-   || [[ -e "$MOCK_HOME/mnt_cache/target" ]]; then
-  rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/git"
-  unset GIT_CEILING_DIRECTORIES
-  echo -e "${RED}FAIL: separate-mount target under dotfiles HOME was falsely refused (rc=$fs_cross_rc).${NC}"
-  cat "$TEST_ENV_DIR/git_fs_cross.log"
-  exit 1
-fi
+  # 1. Separate device under a dotfiles-repo HOME cleans normally when GIT_DISCOVERY_ACROSS_FILESYSTEM is unset or falsy.
+  fs_cross_rc=0
+  env -u GIT_DISCOVERY_ACROSS_FILESYSTEM \
+    PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+    "$CLEANER_SH" --config "$TEST_ENV_DIR/git_fs_boundary.conf" --force \
+    < /dev/null > "$TEST_ENV_DIR/git_fs_cross.log" 2>&1 || fs_cross_rc=$?
+  if [[ "$fs_cross_rc" -ne 0 ]] \
+     || grep -qF "git-tracked check failed" "$TEST_ENV_DIR/git_fs_cross.log" \
+     || [[ -e "$MOCK_HOME/mnt_cache/target" ]]; then
+    rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/git"
+    unset GIT_CEILING_DIRECTORIES
+    echo -e "${RED}FAIL: separate-mount target under dotfiles HOME was falsely refused (rc=$fs_cross_rc).${NC}"
+    cat "$TEST_ENV_DIR/git_fs_cross.log"
+    exit 1
+  fi
 
-mkdir -p "$MOCK_HOME/mnt_cache/target"
-printf 'cache\n' > "$MOCK_HOME/mnt_cache/target/item.tmp"
-fs_false_rc=0
-GIT_DISCOVERY_ACROSS_FILESYSTEM=false \
-  PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
-  "$CLEANER_SH" --config "$TEST_ENV_DIR/git_fs_boundary.conf" --force \
-  < /dev/null > "$TEST_ENV_DIR/git_fs_false.log" 2>&1 || fs_false_rc=$?
-if [[ "$fs_false_rc" -ne 0 ]] \
-   || grep -qF "git-tracked check failed" "$TEST_ENV_DIR/git_fs_false.log" \
-   || [[ -e "$MOCK_HOME/mnt_cache/target" ]]; then
-  rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/git"
-  unset GIT_CEILING_DIRECTORIES
-  echo -e "${RED}FAIL: separate-mount target was refused when GIT_DISCOVERY_ACROSS_FILESYSTEM=false (rc=$fs_false_rc).${NC}"
-  cat "$TEST_ENV_DIR/git_fs_false.log"
-  exit 1
-fi
+  mkdir -p "$MOCK_HOME/mnt_cache/target"
+  printf 'cache\n' > "$MOCK_HOME/mnt_cache/target/item.tmp"
+  fs_false_rc=0
+  GIT_DISCOVERY_ACROSS_FILESYSTEM=false \
+    PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+    "$CLEANER_SH" --config "$TEST_ENV_DIR/git_fs_boundary.conf" --force \
+    < /dev/null > "$TEST_ENV_DIR/git_fs_false.log" 2>&1 || fs_false_rc=$?
+  if [[ "$fs_false_rc" -ne 0 ]] \
+     || grep -qF "git-tracked check failed" "$TEST_ENV_DIR/git_fs_false.log" \
+     || [[ -e "$MOCK_HOME/mnt_cache/target" ]]; then
+    rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/git"
+    unset GIT_CEILING_DIRECTORIES
+    echo -e "${RED}FAIL: separate-mount target was refused when GIT_DISCOVERY_ACROSS_FILESYSTEM=false (rc=$fs_false_rc).${NC}"
+    cat "$TEST_ENV_DIR/git_fs_false.log"
+    exit 1
+  fi
 
-# 2. Same layout with broken .git on the same device still fails closed.
-rm -rf "$MOCK_HOME/.git"
-mkdir -p "$MOCK_HOME/.git" "$MOCK_HOME/same_dev/target" "$MOCK_HOME/mnt_cache/target"
-# A broken repository still has HEAD; an empty .git is not a repository to git.
-printf 'ref: refs/heads/main\n' > "$MOCK_HOME/.git/HEAD"
-printf 'keep\n' > "$MOCK_HOME/same_dev/target/item.tmp"
-printf 'cross\n' > "$MOCK_HOME/mnt_cache/target/item.tmp"
-cat > "$TEST_ENV_DIR/git_fs_same.conf" <<'GIT_FS_SAME_CONF'
+  # 2. Same layout with broken .git on the same device still fails closed.
+  rm -rf "$MOCK_HOME/.git"
+  mkdir -p "$MOCK_HOME/.git" "$MOCK_HOME/same_dev/target" "$MOCK_HOME/mnt_cache/target"
+  # A broken repository still has HEAD; an empty .git is not a repository to git.
+  printf 'ref: refs/heads/main\n' > "$MOCK_HOME/.git/HEAD"
+  printf 'keep\n' > "$MOCK_HOME/same_dev/target/item.tmp"
+  printf 'cross\n' > "$MOCK_HOME/mnt_cache/target/item.tmp"
+  cat > "$TEST_ENV_DIR/git_fs_same.conf" <<'GIT_FS_SAME_CONF'
 safe|Same Dev Target|$HOME/same_dev/target|Same-device target under broken .git|0||
 GIT_FS_SAME_CONF
-fs_same_rc=0
-env -u GIT_DISCOVERY_ACROSS_FILESYSTEM \
-  PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
-  "$CLEANER_SH" --config "$TEST_ENV_DIR/git_fs_same.conf" --force \
-  < /dev/null > "$TEST_ENV_DIR/git_fs_same.log" 2>&1 || fs_same_rc=$?
-if [[ "$fs_same_rc" -ne 0 ]] \
-   || ! grep -qF "[SKIP] Same Dev Target: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_fs_same.log" \
-   || [[ ! -f "$MOCK_HOME/same_dev/target/item.tmp" ]]; then
+  fs_same_rc=0
+  env -u GIT_DISCOVERY_ACROSS_FILESYSTEM \
+    PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+    "$CLEANER_SH" --config "$TEST_ENV_DIR/git_fs_same.conf" --force \
+    < /dev/null > "$TEST_ENV_DIR/git_fs_same.log" 2>&1 || fs_same_rc=$?
+  if [[ "$fs_same_rc" -ne 0 ]] \
+     || ! grep -qF "[SKIP] Same Dev Target: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_fs_same.log" \
+     || [[ ! -f "$MOCK_HOME/same_dev/target/item.tmp" ]]; then
+    rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/git"
+    unset GIT_CEILING_DIRECTORIES
+    echo -e "${RED}FAIL: same-device target under broken .git did not fail closed (rc=$fs_same_rc).${NC}"
+    cat "$TEST_ENV_DIR/git_fs_same.log"
+    exit 1
+  fi
+
+  # 3. With GIT_DISCOVERY_ACROSS_FILESYSTEM=1, the ancestor walk crosses the device boundary like git and fails closed on broken .git.
+  fs_across_rc=0
+  GIT_DISCOVERY_ACROSS_FILESYSTEM=1 \
+    PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+    "$CLEANER_SH" --config "$TEST_ENV_DIR/git_fs_boundary.conf" --force \
+    < /dev/null > "$TEST_ENV_DIR/git_fs_across.log" 2>&1 || fs_across_rc=$?
   rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/git"
   unset GIT_CEILING_DIRECTORIES
-  echo -e "${RED}FAIL: same-device target under broken .git did not fail closed (rc=$fs_same_rc).${NC}"
-  cat "$TEST_ENV_DIR/git_fs_same.log"
-  exit 1
+  if [[ "$fs_across_rc" -ne 0 ]] \
+     || ! grep -qF "[SKIP] Mount Cache: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_fs_across.log" \
+     || [[ ! -f "$MOCK_HOME/mnt_cache/target/item.tmp" ]]; then
+    echo -e "${RED}FAIL: GIT_DISCOVERY_ACROSS_FILESYSTEM=1 did not cross device boundary to fail closed on broken .git (rc=$fs_across_rc).${NC}"
+    cat "$TEST_ENV_DIR/git_fs_across.log"
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: git ancestor marker walk stops at filesystem boundaries unless GIT_DISCOVERY_ACROSS_FILESYSTEM is truthy and still fails closed on same-device broken .git.${NC}"
+else
+  echo -e "${YELLOW}SKIP: Git ancestor filesystem boundary checks require a non-root user.${NC}"
 fi
-
-# 3. With GIT_DISCOVERY_ACROSS_FILESYSTEM=1, the ancestor walk crosses the device boundary like git and fails closed on broken .git.
-fs_across_rc=0
-GIT_DISCOVERY_ACROSS_FILESYSTEM=1 \
-  PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
-  "$CLEANER_SH" --config "$TEST_ENV_DIR/git_fs_boundary.conf" --force \
-  < /dev/null > "$TEST_ENV_DIR/git_fs_across.log" 2>&1 || fs_across_rc=$?
-rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/git"
-unset GIT_CEILING_DIRECTORIES
-if [[ "$fs_across_rc" -ne 0 ]] \
-   || ! grep -qF "[SKIP] Mount Cache: skipped: git-tracked check failed." "$TEST_ENV_DIR/git_fs_across.log" \
-   || [[ ! -f "$MOCK_HOME/mnt_cache/target/item.tmp" ]]; then
-  echo -e "${RED}FAIL: GIT_DISCOVERY_ACROSS_FILESYSTEM=1 did not cross device boundary to fail closed on broken .git (rc=$fs_across_rc).${NC}"
-  cat "$TEST_ENV_DIR/git_fs_across.log"
-  exit 1
-fi
-echo -e "${GREEN}PASS: git ancestor marker walk stops at filesystem boundaries unless GIT_DISCOVERY_ACROSS_FILESYSTEM is truthy and still fails closed on same-device broken .git.${NC}"
 
 # --doctor catches truthy LINUX_CLEANER_RETRY_FAILED in timer env and monitor.env when last-report.txt has no failed targets.
 echo -e "\n${BOLD}Test Case: Doctor Flags Truthy LINUX_CLEANER_RETRY_FAILED Without Failed Targets${NC}"
@@ -2169,25 +2181,26 @@ DOCTOR_RETRY_FAILED_PY
 fi
 echo -e "${GREEN}PASS: --doctor detects truthy LINUX_CLEANER_RETRY_FAILED without failed targets in env and monitor.env.${NC}"
 
-# An empty .git directory above a target is not a repository (git ignores it; another
-# process can create one under /tmp at any moment), so it must not refuse the target,
-# while a .git holding HEAD (a broken repository) still does.
-echo -e "\n${BOLD}Test Case: Empty Ancestor .git Is Not A Repository Marker${NC}"
-setup_mock_env
-eg_empty="$MOCK_HOME/eg_empty"
-eg_head="$MOCK_HOME/eg_head"
-mkdir -p "$eg_empty/.git" "$eg_empty/cache/sub" "$eg_head/.git" "$eg_head/cache/sub"
-printf 'payload\n' > "$eg_empty/cache/sub/f"
-printf 'payload\n' > "$eg_head/cache/sub/f"
-printf 'ref: refs/heads/main\n' > "$eg_head/.git/HEAD"
-cat > "$TEST_ENV_DIR/empty_git.conf" <<EOF
+if [[ "$EUID" -ne 0 ]]; then
+  # An empty .git directory above a target is not a repository (git ignores it; another
+  # process can create one under /tmp at any moment), so it must not refuse the target,
+  # while a .git holding HEAD (a broken repository) still does.
+  echo -e "\n${BOLD}Test Case: Empty Ancestor .git Is Not A Repository Marker${NC}"
+  setup_mock_env
+  eg_empty="$MOCK_HOME/eg_empty"
+  eg_head="$MOCK_HOME/eg_head"
+  mkdir -p "$eg_empty/.git" "$eg_empty/cache/sub" "$eg_head/.git" "$eg_head/cache/sub"
+  printf 'payload\n' > "$eg_empty/cache/sub/f"
+  printf 'payload\n' > "$eg_head/cache/sub/f"
+  printf 'ref: refs/heads/main\n' > "$eg_head/.git/HEAD"
+  cat > "$TEST_ENV_DIR/empty_git.conf" <<EOF
 safe|Empty Git Ancestor|$eg_empty/cache|empty .git above|0||
 safe|Head Git Ancestor|$eg_head/cache|.git with HEAD above|0||
 EOF
-eg_json="$TEST_ENV_DIR/empty_git.json"
-if ! GIT_CEILING_DIRECTORIES="$TEST_ENV_DIR" HOME="$MOCK_HOME" PATH="$TEST_ENV_DIR/bin:$PATH" \
-     "$CLEANER_SH" --config "$TEST_ENV_DIR/empty_git.conf" --dry-run --json > "$eg_json" 2>/dev/null \
-   || ! python3 - "$eg_json" <<'EMPTY_GIT_PY'
+  eg_json="$TEST_ENV_DIR/empty_git.json"
+  if ! GIT_CEILING_DIRECTORIES="$TEST_ENV_DIR" HOME="$MOCK_HOME" PATH="$TEST_ENV_DIR/bin:$PATH" \
+       "$CLEANER_SH" --config "$TEST_ENV_DIR/empty_git.conf" --dry-run --json > "$eg_json" 2>/dev/null \
+     || ! python3 - "$eg_json" <<'EMPTY_GIT_PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 by = {t["name"]: t for t in d["targets"]}
@@ -2195,19 +2208,31 @@ assert by["Empty Git Ancestor"]["status"] == "found", by["Empty Git Ancestor"]
 assert by["Head Git Ancestor"]["status"] == "skipped", by["Head Git Ancestor"]
 assert by["Head Git Ancestor"].get("reason") == "git-tracked check failed", by["Head Git Ancestor"]
 EMPTY_GIT_PY
-then
-  echo -e "${RED}FAIL: an empty ancestor .git refused a target, or a .git holding HEAD did not.${NC}"
-  cat "$eg_json" 2>/dev/null || true
-  exit 1
+  then
+    echo -e "${RED}FAIL: an empty ancestor .git refused a target, or a .git holding HEAD did not.${NC}"
+    cat "$eg_json" 2>/dev/null || true
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: an empty ancestor .git is ignored while a .git holding HEAD still fails closed.${NC}"
+else
+  echo -e "${YELLOW}SKIP: Empty and broken ancestor .git checks require a non-root user.${NC}"
 fi
-echo -e "${GREEN}PASS: an empty ancestor .git is ignored while a .git holding HEAD still fails closed.${NC}"
-
 
 echo -e "\n${BOLD}Test Case: Repository Target Is Refused As Root Without Git Checks${NC}"
 # As root (or without git) the tracked-file check cannot run, so a target that is
 # itself a repository is refused, while a build dir inside a repository still counts.
-if command -v fakeroot >/dev/null 2>&1; then
+if [[ "$EUID" -eq 0 ]] || command -v fakeroot >/dev/null 2>&1; then
+  root_git_runner=()
+  if [[ "$EUID" -ne 0 ]]; then
+    root_git_runner=(fakeroot --)
+  fi
   setup_mock_env
+  cat > "$TEST_ENV_DIR/bin/git" <<'ROOT_GIT_STUB'
+#!/usr/bin/env bash
+: > "$0.called"
+exit 1
+ROOT_GIT_STUB
+  chmod +x "$TEST_ENV_DIR/bin/git"
   rg_base="$MOCK_HOME/rootgit"
   mkdir -p "$rg_base/repo/.git" "$rg_base/linked" "$rg_base/bare/objects" "$rg_base/emptygit/.git" \
     "$rg_base/proj/.git" "$rg_base/proj/build"
@@ -2226,7 +2251,7 @@ safe|Build In Repo|$rg_base/proj/build|build output|0||
 EOF
   rg_json="$TEST_ENV_DIR/rootgit.json"
   if ! GIT_CEILING_DIRECTORIES="$TEST_ENV_DIR" HOME="$MOCK_HOME" PATH="$TEST_ENV_DIR/bin:$PATH" \
-       fakeroot -- "$CLEANER_SH" --config "$TEST_ENV_DIR/rootgit.conf" --dry-run --json > "$rg_json" 2>/dev/null \
+       "${root_git_runner[@]}" "$CLEANER_SH" --config "$TEST_ENV_DIR/rootgit.conf" --dry-run --json > "$rg_json" 2>/dev/null \
      || ! python3 - "$rg_json" <<'ROOT_GIT_PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -2242,7 +2267,11 @@ ROOT_GIT_PY
     cat "$rg_json" 2>/dev/null || true
     exit 1
   fi
+  if [[ -e "$TEST_ENV_DIR/bin/git.called" ]]; then
+    echo -e "${RED}FAIL: the root repository guard invoked git.${NC}"
+    exit 1
+  fi
   echo -e "${GREEN}PASS: as root a repository target is refused while a build dir inside a repository is still found.${NC}"
 else
-  echo -e "${YELLOW}SKIP: fakeroot is not installed; the root repository-target check did not run.${NC}"
+  echo -e "${YELLOW}SKIP: the root repository-target check requires root or fakeroot.${NC}"
 fi
