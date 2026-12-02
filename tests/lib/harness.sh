@@ -8,6 +8,10 @@
 set -euo pipefail
 umask 022
 
+# Drop caller output paths, mock hooks and Git routing once, before fixture
+# setup. Individual cases can then export the settings they exercise.
+unset -v "${!LINUX_CLEANER_@}" "${!MOCK_@}" "${!GIT_@}" "${!XDG_@}" NO_COLOR
+
 # Preserve UTF-8 character encoding while keeping harness [a-z]/[A-Z] ranges,
 # sort order, and bash/coreutils diagnostics deterministic on hosts whose locale
 # is e.g. tr_TR.UTF-8; explicit LC_ALL=tr_TR.UTF-8 test cases below still override
@@ -33,6 +37,8 @@ NC='\033[0m'
 # Setup test environment directories
 export TEST_ENV_DIR="${TEST_ENV_DIR:-$SCRIPT_DIR/test_env}"
 MOCK_HOME="$TEST_ENV_DIR/mock_home"
+# Direct fixture commands use the mock home and ignore system Git settings.
+export HOME="$MOCK_HOME" GIT_CONFIG_NOSYSTEM=1
 # Last-report state stays inside the disposable test env.
 export XDG_STATE_HOME="$TEST_ENV_DIR/xdg-state"
 OUTSIDE_DIR="$TEST_ENV_DIR/outside_dir"

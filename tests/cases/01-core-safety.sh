@@ -5,6 +5,34 @@
 
 # --- Executing Test Cases ---
 
+# Give a fresh harness caller-owned paths beside its disposable fixture.
+setup_mock_env
+cp -- "$OUTSIDE_DIR/outside.txt" "$OUTSIDE_DIR/preview.prom"
+cp -- "$OUTSIDE_DIR/outside.txt" "$OUTSIDE_DIR/run.prom"
+TEST_ENV_DIR="$TEST_ENV_DIR/nested" GIT_INDEX_FILE="$OUTSIDE_DIR/index" XDG_CACHE_HOME="$OUTSIDE_DIR" \
+  LINUX_CLEANER_PREVIEW_METRICS_FILE="$OUTSIDE_DIR/preview.prom" LINUX_CLEANER_METRICS_FILE="$OUTSIDE_DIR/run.prom" \
+  MOCK_PACCACHE_PRUNE="$OUTSIDE_DIR/outside.txt" bash -s -- "$SCRIPT_DIR/tests/lib/harness.sh" <<'HARNESS_CASE'
+source "$1"
+setup_mock_env
+git -C "$MOCK_HOME/tilde~test" init -q
+git -C "$MOCK_HOME/tilde~test" add -- backup.txt
+cat > "$TEST_ENV_DIR/packages.conf" <<'CONF'
+medium|Packages|$XDG_CACHE_HOME/aurman|Mock package cache|0||action:paccache_keep1
+CONF
+export LINUX_CLEANER_RISK=medium
+run_test_case "Caller Environment Isolation (preview)" 0 preview.log --config "$TEST_ENV_DIR/packages.conf" --dry-run
+run_test_case "Caller Environment Isolation (cleanup)" 0 run.log --config "$TEST_ENV_DIR/packages.conf" --force
+if [[ ! -s "$MOCK_HOME/tilde~test/.git/index" ]] || ! grep -qF 'Mock paccache called with: -rk1' "$TEST_ENV_DIR/run.log"; then
+  echo -e "${RED}FAIL: the fixture index or the case-local package action is missing.${NC}"
+  exit 1
+fi
+HARNESS_CASE
+if [[ -e "$OUTSIDE_DIR/index" ]] || ! cmp -s "$OUTSIDE_DIR/outside.txt" "$OUTSIDE_DIR/preview.prom" \
+   || ! cmp -s "$OUTSIDE_DIR/outside.txt" "$OUTSIDE_DIR/run.prom"; then
+  echo -e "${RED}FAIL: the harness changed the caller's index, metrics or package sentinel.${NC}"
+  exit 1
+fi
+
 # Exercise the kernel mount table check without requiring mount privileges.
 setup_mock_env
 (
