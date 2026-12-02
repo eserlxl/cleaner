@@ -8581,10 +8581,17 @@ run_action() {
   fi
   local rc=0 started elapsed_us elapsed_s
   started=$(now_us)
-  local -a timeout_mode=()
-  # On a terminal, stay in its process group so Ctrl-C still reaches the action.
-  [[ -t 0 ]] && timeout_mode=(--foreground)
-  timeout "${timeout_mode[@]}" --kill-after=10 "$ACTION_TIMEOUT" "$@" 9>&- 8>&- || rc=$?
+  local -a timeout_args=(--kill-after=10 "$ACTION_TIMEOUT")
+  if [[ "$1" == trash_expire_run ]]; then
+    shift
+    timed_trash_expire "$@" "${timeout_args[@]}" 9>&- 8>&- || rc=$?
+    # On a terminal Ctrl-C went to the expiry job's process group.
+    if [[ "$rc" -eq 130 && -t 0 ]]; then handle_cleanup_signal SIGINT 130; fi
+  else
+    # On a terminal, stay in its process group so Ctrl-C still reaches the action.
+    [[ -t 0 ]] && timeout_args=(--foreground "${timeout_args[@]}")
+    timeout "${timeout_args[@]}" "$@" 9>&- 8>&- || rc=$?
+  fi
   # 124/137 also come from an action's own status or an unrelated SIGKILL (OOM).
   # Microseconds: whole SECONDS ticks would call a 0.6 s exit a 1 s timeout.
   # Compare whole elapsed seconds as decimal text so large ACTION_TIMEOUT values
@@ -8898,6 +8905,31 @@ trash_expire_run() {
   fi
   _ter_bytes="$removed_bytes"
   return 0
+}
+
+# timeout(1) needs an executable. Give its Bash worker just the expiry functions
+# and pass the target as an argument. Only a successful worker publishes bytes.
+timed_trash_expire() {
+  local trash_dir="$1" age_days="$2"
+  local -n _tte_bytes="$3"
+  shift 3
+  _tte_bytes=$(
+    export -f trash_expire_run _trash_collect_expired _trash_validate_dir _trash_check_info \
+      _trash_valid_deletion_date _trash_info_unchanged _trash_measure_paths_to \
+      check_tree_mounts path_is_real_dir with_sudo prepare_tree_removal || exit 1
+    export RED NC
+    # Give the whole worker group both terminal interrupts and deadline signals.
+    [[ -t 0 ]] && set -m
+    # The worker expands its own positional parameters and byte count.
+    # shellcheck disable=SC2016
+    BASH_ENV='' timeout "$@" "$BASH" -uo pipefail -c '
+      set +m
+      trap "exit 130" INT
+      trap "exit 143" TERM
+      trash_expire_run "$1" "$2" bytes >&2 && printf "%s\n" "$bytes"
+    ' trash-expire "$trash_dir" "$age_days"
+  ) || return "$?"
+  [[ "$_tte_bytes" =~ ^(0|[123456789][0123456789]*)$ ]]
 }
 
 # Free space in bytes on the filesystem holding PATH.
@@ -11034,7 +11066,7 @@ for i in "${!parsed_names[@]}"; do
         fi
         ;;
       action:trash_expire)
-        if trash_expire_run "$path" "$age" trash_reclaimed_bytes; then
+        if run_action trash_expire_run "$path" "$age" trash_reclaimed_bytes; then
           action_success=true
         fi
         ;;

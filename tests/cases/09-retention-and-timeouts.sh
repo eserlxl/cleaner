@@ -1439,6 +1439,58 @@ echo -e "${GREEN}PASS: --action-timeout without timeout(1) refuses cleanup runs 
 rm -f "$TEST_ENV_DIR/bin/uv" "$TEST_ENV_DIR/bin/timeout"
 echo -e "${GREEN}PASS: --action-timeout rejects invalid values and read-only modes from the CLI and the environment.${NC}"
 
+# Stall only the mutating unlink, after expiry has inspected and sized the entry.
+at_reset
+at_trash="$MOCK_HOME/.local/share/Trash"
+at_payload="$at_trash/files/old file"
+at_info="$at_trash/info/old file.trashinfo"
+at_report="$XDG_STATE_HOME/linux-cleaner/last-report.txt"
+mkdir -p "$at_trash/files" "$at_trash/info"
+printf 'expired payload\n' > "$at_payload"
+printf '[Trash Info]\nPath=/old%%20file\nDeletionDate=2000-01-01T00:00:00\n' > "$at_info"
+at_bytes=$(( $(stat -c %s "$at_payload") + $(stat -c %s "$at_info") ))
+cat > "$TEST_ENV_DIR/trash_timeout.conf" <<'EOF'
+safe|Desktop Trash|$HOME/.local/share/Trash|Expired entries|1||action:trash_expire
+safe|Later Target|$HOME/.cache/action_timeout_later|Later ordinary target|0||
+EOF
+cat > "$TEST_ENV_DIR/bin/rm" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${!#}" == "${MOCK_STALLED_PAYLOAD:-}" ]]; then
+  trap 'echo stopped >> "$TEST_ENV_DIR/trash_rm.trace"; exit 143' TERM
+  echo started > "$TEST_ENV_DIR/trash_rm.trace"
+  [[ ! -e /proc/self/fd/9 ]] || echo 'inherited lock' >> "$TEST_ENV_DIR/trash_rm.trace"
+  sleep 5
+elif [[ -n "${MOCK_REFRESH_TRASHINFO:-}" && "${!#}" == */files/"old file" ]]; then
+  printf '[Trash Info]\nDeletionDate=2099-01-01T00:00:00\n' > "$MOCK_REFRESH_TRASHINFO"
+fi
+exec env PATH="${PATH#"$TEST_ENV_DIR/bin:"}" rm "$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin/rm"
+if ! MOCK_STALLED_PAYLOAD="$at_payload" run_test_case "Desktop Trash Expiry Timeout With Fail-Fast" 1 "trash_timeout.log" \
+       --config "$TEST_ENV_DIR/trash_timeout.conf" --clean --force --action-timeout 1 --fail-fast --trash-keep-days 7 \
+   || ! grep -qF "Action 'action:trash_expire' for 'Desktop Trash' timed out after 1 seconds." "$TEST_ENV_DIR/trash_timeout.log" \
+   || ! grep -qxF "Failed targets: Desktop Trash" "$at_report" \
+   || ! grep -qxF "Stopped early: --fail-fast after Desktop Trash; 1 targets not attempted" "$at_report" \
+   || ! grep -qxF "Accounted bytes: quarantined=0 permanent=0" "$at_report" \
+   || [[ "$(cat "$TEST_ENV_DIR/trash_rm.trace")" != $'started\nstopped' ]] \
+   || [[ ! -f "$at_payload" || ! -f "$at_info" || ! -f "$at_later/later.txt" || ! -d "$at_old_sess" ]]; then
+  echo -e "${RED}FAIL: timed-out Trash expiry did not stop the unlink, record the failure, and leave later work untouched.${NC}"
+  cat "$TEST_ENV_DIR/trash_timeout.log" "$TEST_ENV_DIR/trash_rm.trace" 2>/dev/null || true
+  exit 1
+fi
+# Refresh a queued entry on retry, so the actual byte count differs from the plan.
+at_reused="$at_trash/info/reused.trashinfo"
+cp -- "$at_info" "$at_reused"
+printf 'keep\n' > "$at_trash/files/reused"
+if ! MOCK_REFRESH_TRASHINFO="$at_reused" run_test_case "Timed Desktop Trash Expiry Reacquires Lock And Credits Removed Bytes" 0 "trash_timeout_retry.log" \
+       --config "$TEST_ENV_DIR/trash_timeout.conf" --clean --force --retry-failed --action-timeout 30 \
+   || ! grep -qxF "Accounted bytes: quarantined=0 permanent=$at_bytes" "$at_report" \
+   || [[ -e "$at_payload" || -e "$at_info" || ! -f "$at_reused" || ! -f "$at_trash/files/reused" || ! -f "$at_later/later.txt" ]]; then
+  echo -e "${RED}FAIL: the expiry retry did not acquire the mutation lock and credit the removed payload and metadata.${NC}"
+  cat "$TEST_ENV_DIR/trash_timeout_retry.log" 2>/dev/null || true
+  exit 1
+fi
+
 # --max-duration / LINUX_CLEANER_MAX_DURATION: cooperative wall-clock cleanup budget checked between targets.
 setup_mock_env
 md_second="$MOCK_HOME/.cache/md_second"

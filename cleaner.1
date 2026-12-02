@@ -2043,14 +2043,18 @@ command that is still running after
 .I SECONDS
 seconds (a non-negative decimal integer) with
 .BR "timeout \-\-kill\-after=10" ,
-print that the action timed out, count its target as failed, and continue with
-the remaining targets and retention, so the run exits 1.
+print that the action timed out and count its target as failed. The run exits 1.
+Cleanup continues with the remaining targets and retention unless
+.B \-\-fail\-fast
+is set.
 .B 0
 or unset keeps actions unbounded. A positive limit in a cleanup run requires
 .BR timeout (1).
-On a terminal the action runs in the foreground so Ctrl-C still reaches it; a
-timeout then signals only the action's own process (sudo passes it on), so a
-helper process the action started itself may outlive the limit.
+Desktop Trash expiry runs its removal helpers in the same process group so the
+deadline and terminal Ctrl-C reach them together.
+On a terminal an external action runs in the foreground so Ctrl-C still reaches
+it. A timeout then signals only the action's own process (sudo passes it on),
+so a helper process the external action started itself may outlive the limit.
 Exits 1 on a malformed
 .IR SECONDS .
 With
