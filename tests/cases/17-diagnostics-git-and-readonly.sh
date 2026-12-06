@@ -1610,6 +1610,99 @@ if [[ "$ro_r_retry_ok" != true ]] \
 fi
 echo -e "${GREEN}PASS: restore_quarantine unlocks and removes a 0555 partial copy so --backup-conflicts rollback and retry succeed.${NC}"
 
+# 2b. restore_quarantine: when redundancy of a 0555 partial restore copy cannot be
+# proved (e.g. a symlink target diverged, or an unreadable 0000 file when unprivileged),
+# keep both trees without unlocking 0555 modes, keep the backup, and keep the mapping.
+echo -e "\n${BOLD}Test Case: Failed Full Restore Preserves Unprovable 0555 Partial Copy${NC}"
+setup_mock_env
+ro_u_uid=$(id -u)
+ro_u_gid=$(id -g)
+ro_u_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-11_00-00-03"
+ro_u_orig="$MOCK_HOME/.cache/ro_unprovable_restore_full"
+ro_u_ext="$OUTSIDE_DIR/ro_u_ext_link_target"
+ro_u_other="$OUTSIDE_DIR/ro_u_other_link_target"
+mkdir -p "$ro_u_sess/0_FullRoDiverged/ro_sub/deep" "$ro_u_orig" "$ro_u_ext" "$ro_u_other"
+printf 'q-ro-item\n' > "$ro_u_sess/0_FullRoDiverged/ro_sub/deep/item.txt"
+printf 'live-original\n' > "$ro_u_orig/live.txt"
+ln -s "$ro_u_ext" "$ro_u_sess/0_FullRoDiverged/ext_link"
+chmod 0555 "$ro_u_sess/0_FullRoDiverged/ro_sub/deep" "$ro_u_sess/0_FullRoDiverged/ro_sub" "$ro_u_ext"
+printf 'full|0_FullRoDiverged|%s|false|%s|%s\n' "$ro_u_orig" "$ro_u_uid" "$ro_u_gid" > "$ro_u_sess/quarantine.meta"
+cat << RO_U_MV > "$TEST_ENV_DIR/bin/mv"
+#!/usr/bin/env bash
+if [[ \$# -eq 4 && "\$1" == -nT && "\$2" == -- && "\$3" == */0_FullRoDiverged ]]; then
+  cp -a -- "\$3" "\$4"
+  rm -f -- "\$3/ext_link"
+  ln -s "$ro_u_other" "\$3/ext_link"
+  exit 1
+fi
+exec /usr/bin/mv "\$@"
+RO_U_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+ro_u_ok=true
+run_test_case "Failed Full Restore Preserves Diverged 0555 Partial Copy" 1 "ro_unprovable_r_fail.log" \
+  --restore 2026-03-11_00-00-03 --backup-conflicts || ro_u_ok=false
+rm -f "$TEST_ENV_DIR/bin/mv"
+ro_u_copy_mode=$(stat -c '%a' "$ro_u_orig/ro_sub/deep" 2>/dev/null || true)
+ro_u_ext_mode=$(stat -c '%a' "$ro_u_ext")
+ro_u_dest_link=$(readlink -- "$ro_u_orig/ext_link" 2>/dev/null || true)
+ro_u_src_link=$(readlink -- "$ro_u_sess/0_FullRoDiverged/ext_link" 2>/dev/null || true)
+chmod -R u+rwx "$ro_u_orig" "$ro_u_sess" "$ro_u_ext" 2>/dev/null || true
+if [[ "$ro_u_ok" != true ]] \
+   || ! grep -qF "kept partial restore copy" "$TEST_ENV_DIR/ro_unprovable_r_fail.log" \
+   || grep -qF "Rolled back pre-restore backup" "$TEST_ENV_DIR/ro_unprovable_r_fail.log" \
+   || [[ "$ro_u_copy_mode" != "555" || "$ro_u_ext_mode" != "555" ]] \
+   || [[ "$ro_u_dest_link" != "$ro_u_ext" || "$ro_u_src_link" != "$ro_u_other" ]] \
+   || ! grep -qx 'q-ro-item' "$ro_u_orig/ro_sub/deep/item.txt" \
+   || ! grep -qx 'live-original' "${ro_u_orig}.pre-restore-2026-03-11_00-00-03/live.txt" \
+   || ! grep -q '^full|0_FullRoDiverged|' "$ro_u_sess/quarantine.meta"; then
+  echo -e "${RED}FAIL: failed full restore unlocked or removed a 0555 partial copy whose symlink target diverged (copy_mode=$ro_u_copy_mode ext_mode=$ro_u_ext_mode).${NC}"
+  cat "$TEST_ENV_DIR/ro_unprovable_r_fail.log" 2>/dev/null || true
+  exit 1
+fi
+if [[ "$EUID" -ne 0 ]]; then
+  setup_mock_env
+  ro_nr_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-11_00-00-04"
+  ro_nr_orig="$MOCK_HOME/.cache/ro_unreadable_restore_full"
+  mkdir -p "$ro_nr_sess/0_FullRoUnreadable/ro_sub" "$ro_nr_orig"
+  printf 'secret-item\n' > "$ro_nr_sess/0_FullRoUnreadable/ro_sub/unreadable.txt"
+  printf 'live-original\n' > "$ro_nr_orig/live.txt"
+  chmod 0000 "$ro_nr_sess/0_FullRoUnreadable/ro_sub/unreadable.txt"
+  chmod 0555 "$ro_nr_sess/0_FullRoUnreadable/ro_sub"
+  printf 'full|0_FullRoUnreadable|%s|false|%s|%s\n' "$ro_nr_orig" "$ro_u_uid" "$ro_u_gid" > "$ro_nr_sess/quarantine.meta"
+  cat << 'RO_NR_MV' > "$TEST_ENV_DIR/bin/mv"
+#!/usr/bin/env bash
+if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_FullRoUnreadable ]]; then
+  mkdir -p -- "$4/ro_sub"
+  printf 'secret-item\n' > "$4/ro_sub/unreadable.txt"
+  chmod 0000 "$4/ro_sub/unreadable.txt"
+  chmod 0555 "$4/ro_sub"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+RO_NR_MV
+  chmod +x "$TEST_ENV_DIR/bin/mv"
+  ro_nr_ok=true
+  run_test_case "Failed Full Restore Preserves Unreadable 0000 Partial Copy" 1 "ro_unreadable_r_fail.log" \
+    --restore 2026-03-11_00-00-04 --backup-conflicts || ro_nr_ok=false
+  rm -f "$TEST_ENV_DIR/bin/mv"
+  ro_nr_dir_mode=$(stat -c '%a' "$ro_nr_orig/ro_sub" 2>/dev/null || true)
+  ro_nr_file_mode=$(stat -c '%a' "$ro_nr_orig/ro_sub/unreadable.txt" 2>/dev/null || true)
+  chmod -R u+rwx "$ro_nr_orig" "$ro_nr_sess" 2>/dev/null || true
+  if [[ "$ro_nr_ok" != true ]] \
+     || ! grep -qF "kept partial restore copy" "$TEST_ENV_DIR/ro_unreadable_r_fail.log" \
+     || grep -qF "Rolled back pre-restore backup" "$TEST_ENV_DIR/ro_unreadable_r_fail.log" \
+     || [[ "$ro_nr_dir_mode" != "555" || "$ro_nr_file_mode" != "0" ]] \
+     || ! grep -qx 'secret-item' "$ro_nr_orig/ro_sub/unreadable.txt" \
+     || ! grep -qx 'secret-item' "$ro_nr_sess/0_FullRoUnreadable/ro_sub/unreadable.txt" \
+     || ! grep -qx 'live-original' "${ro_nr_orig}.pre-restore-2026-03-11_00-00-04/live.txt" \
+     || ! grep -q '^full|0_FullRoUnreadable|' "$ro_nr_sess/quarantine.meta"; then
+    echo -e "${RED}FAIL: failed full restore unlocked or removed a partial copy with an unreadable 0000 file (dir_mode=$ro_nr_dir_mode file_mode=$ro_nr_file_mode).${NC}"
+    cat "$TEST_ENV_DIR/ro_unreadable_r_fail.log" 2>/dev/null || true
+    exit 1
+  fi
+fi
+echo -e "${GREEN}PASS: restore_quarantine keeps unprovable 0555/0000 partial copies and backups untouched.${NC}"
+
 # 3. Pre-move cross-filesystem guard: an unprivileged whole-target cross-fs or cross-mount
 # (bind mount: same %d, different %m) move of a source holding a non-empty unwritable
 # directory, or an unreadable writable (0300) directory (find_rc != 0 fail-closed), must

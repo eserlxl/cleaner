@@ -5847,21 +5847,67 @@ _aged_restore_prepare_privileged() {
   return "$prep_rc"
 }
 
-# True when every entry under DEST (arg 2) still exists at the same relative path
-# under SRC (arg 3), so DEST is a redundant partial copy. Fails closed: an
-# unreadable listing or symlinked destination/ancestor counts as not redundant.
+# True when DEST (arg 2) and every entry beneath it match SRC (arg 3) in entry
+# type, symlink target, and exact regular-file bytes, so DEST is a provably
+# redundant partial copy. Fails closed on missing entries, differing bytes or
+# types, special files, unreadable entries, mount points, or symlinked paths.
 partial_copy_still_in_source() {
-  local use_sudo="$1" dest="$2" src="$3" entry="" stream_rc="" read_rc=0 rel
+  local use_sudo="$1" dest="$2" src="$3" script=""
+  while [[ "$dest" == */ || "$dest" == */. ]]; do
+    dest=${dest%/}
+    dest=${dest%/.}
+  done
+  while [[ "$src" == */ || "$src" == */. ]]; do
+    src=${src%/}
+    src=${src%/.}
+  done
+  [[ -n "$dest" && "$dest" == /* && "$dest" != "/" \
+     && "$dest" != */.. && "$dest" != */../* \
+     && -n "$src" && "$src" == /* && "$src" != "/" \
+     && "$src" != */.. && "$src" != */../* \
+     && "$dest" != "$src" ]] || return 1
   _restore_cleanup_path_safe "$use_sudo" "$dest" || return 1
-  while read_rc=0; IFS= read -r -d '' entry || read_rc=$?; (( read_rc == 0 )); do
-    if [[ -z "$entry" ]]; then
-      IFS= read -r -d '' stream_rc || { read_rc=$?; stream_rc=""; }
-      break
-    fi
-    rel="${entry#"$dest"/}"
-    path_present "$use_sudo" "$src/$rel" || return 1
-  done < <(print0_with_status with_sudo "$use_sudo" find "$dest" -mindepth 1 -print0 2>/dev/null)
-  [[ "$read_rc" -le 128 && "$stream_rc" == 0 ]]
+  _restore_cleanup_path_safe "$use_sudo" "$src" || return 1
+  check_tree_mounts "$use_sudo" "$dest" >/dev/null 2>&1 || return 1
+  check_tree_mounts "$use_sudo" "$src" >/dev/null 2>&1 || return 1
+  # shellcheck disable=SC2016
+  {
+    script='dest=$1; src=$2; printf -v nl "\n"; '
+    script+='for p in "$dest" "$src"; do [[ ! -L "$p" && -e "$p" ]] || exit 1; '
+    script+='cur=$p; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
+    script+='if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then exit 1; fi; done; done; '
+    script+='dest_real=$(realpath -e -- "$dest" 2>/dev/null && printf ".") || exit 1; '
+    script+='dest_real=${dest_real%.}; dest_real=${dest_real%"$nl"}; '
+    script+='src_real=$(realpath -e -- "$src" 2>/dev/null && printf ".") || exit 1; '
+    script+='src_real=${src_real%.}; src_real=${src_real%"$nl"}; '
+    script+='[[ "$dest_real" == /* && "$dest_real" != "/" && "$src_real" == /* && "$src_real" != "/" ]] || exit 1; '
+    script+='[[ "$dest_real" != "$src_real" && "$dest_real" != "$src_real/"* && "$src_real" != "$dest_real/"* ]] || exit 1; '
+    script+='dest_id=$(LC_ALL=C stat -c "%d:%i" -- "$dest" 2>/dev/null) || exit 1; '
+    script+='src_id=$(LC_ALL=C stat -c "%d:%i" -- "$src" 2>/dev/null) || exit 1; '
+    script+='[[ -n "$dest_id" && "$dest_id" != "$src_id" ]] || exit 1; '
+    script+='if [[ ! -L "$dest" && -f "$dest" ]]; then '
+    script+='[[ ! -L "$src" && -f "$src" ]] && cmp -s -- "$dest" "$src" 2>/dev/null; exit $?; fi; '
+    script+='[[ ! -L "$dest" && -d "$dest" && ! -L "$src" && -d "$src" ]] || exit 1; '
+    script+='stream_rc=""; read_rc=0; '
+    script+='while read_rc=0; IFS= read -r -d "" entry || read_rc=$?; (( read_rc == 0 )); do '
+    script+='if [[ -z "$entry" ]]; then IFS= read -r -d "" stream_rc || { read_rc=$?; stream_rc=""; }; break; fi; '
+    script+='[[ "$entry" == "$dest/"?* ]] || exit 1; rel=${entry#"$dest"/}; src_entry="$src/$rel"; '
+    script+='cur=$dest; rest=$rel; while [[ "$rest" == */* ]]; do comp=${rest%%/*}; rest=${rest#*/}; '
+    script+='cur="$cur/$comp"; [[ ! -L "$cur" && -d "$cur" ]] || exit 1; done; '
+    script+='cur=$src; rest=$rel; while [[ "$rest" == */* ]]; do comp=${rest%%/*}; rest=${rest#*/}; '
+    script+='cur="$cur/$comp"; [[ ! -L "$cur" && -d "$cur" ]] || exit 1; done; '
+    script+='if [[ -L "$entry" ]]; then [[ -L "$src_entry" ]] || exit 1; '
+    script+='dl=$(readlink -- "$entry" 2>/dev/null && printf ".") || exit 1; '
+    script+='sl=$(readlink -- "$src_entry" 2>/dev/null && printf ".") || exit 1; '
+    script+='[[ "$dl" == "$sl" ]] || exit 1; '
+    script+='elif [[ ! -L "$entry" && -d "$entry" ]]; then [[ ! -L "$src_entry" && -d "$src_entry" ]] || exit 1; '
+    script+='elif [[ ! -L "$entry" && -f "$entry" ]]; then [[ ! -L "$src_entry" && -f "$src_entry" ]] || exit 1; '
+    script+='cmp -s -- "$entry" "$src_entry" 2>/dev/null || exit 1; '
+    script+='else exit 1; fi; '
+    script+='done < <(rc=0; find -P "$dest" -xdev -mindepth 1 -print0 2>/dev/null || rc=$?; printf "\0%s\0" "$rc"); '
+    script+='[[ "$read_rc" -le 128 && "$stream_rc" == 0 ]]'
+  }
+  with_sudo "$use_sudo" bash -c "$script" _ "$dest" "$src"
 }
 
 # True when DIR is an existing real directory with no symlinked or
@@ -7048,15 +7094,16 @@ restore_quarantine() {
           success=false
           # A cross-filesystem mv that fails mid-copy leaves a partial tree at
           # the destination while the quarantined source is still intact; drop
-          # it only when every copied entry still exists in the source so the
-          # pre-restore backup can roll back and a retry will not hit a conflict.
+          # it only when every copied entry is proved redundant (matching type,
+          # symlink target, and exact bytes in the source) so the pre-restore
+          # backup can roll back and a retry will not hit a conflict.
           if [[ "$move_rc" -eq 3 && -n "$clean_full_orig" && "$clean_full_orig" != "/" ]] \
              && path_present "$use_sudo" "$src_path" \
              && path_present "$use_sudo" "$clean_full_orig"; then
             if ! _restore_cleanup_path_safe "$use_sudo" "$clean_full_orig"; then
               echo "${YELLOW}Warning: skipping cleanup of partial restore copy '$clean_full_orig': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
             elif ! partial_copy_still_in_source "$use_sudo" "$clean_full_orig" "$src_path"; then
-              echo "${YELLOW}Warning: kept partial restore copy '$clean_full_orig': it holds files no longer present in '$src_path'.${NC}" >&2
+              echo "${YELLOW}Warning: kept partial restore copy '$clean_full_orig': could not verify every entry matches '$src_path'.${NC}" >&2
             elif prepare_tree_removal "$use_sudo" "$clean_full_orig"; then
               if [[ "$use_sudo" == true ]] && ! _restore_cleanup_path_safe true "$clean_full_orig"; then
                 echo "${YELLOW}Warning: skipping cleanup of partial restore copy '$clean_full_orig': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2

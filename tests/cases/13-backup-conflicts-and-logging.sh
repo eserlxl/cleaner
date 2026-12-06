@@ -829,7 +829,8 @@ echo -e "${GREEN}PASS: privileged full and aged --backup-conflicts back up, refu
 # The partial copy must be removed so the pre-restore backup rolls back, the
 # session keeps its record, and a retry restores cleanly.
 echo -e "\n${BOLD}Test Case: Backup Conflicts Restore Rolls Back After Partial Copy${NC}"
-# 1. Full directory target: truncated partial copy is removed, backup rolls back, retry restores cleanly.
+# 1. Full directory target: provably redundant partial subset (matching type and exact bytes)
+# is removed, backup rolls back, and retry restores cleanly.
 setup_mock_env
 pc_uid=$(id -u)
 pc_gid=$(id -g)
@@ -845,7 +846,7 @@ cat > "$TEST_ENV_DIR/bin/mv" <<'PC_FULL_MV'
 # The full restore moves with "mv -nT -- SRC DEST".
 if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_FullPartial ]]; then
   mkdir -p -- "$4"
-  printf 'quar' > "$4/payload.txt"
+  cp -a -- "$3/payload.txt" "$4/payload.txt"
   exit 1
 fi
 exec /usr/bin/mv "$@"
@@ -878,6 +879,43 @@ if [[ "$pc_ok" != true ]] \
    || [[ -d "$pc_sess" ]]; then
   echo -e "${RED}FAIL: full --backup-conflicts retry did not restore cleanly after partial-copy rollback.${NC}"
   cat "$TEST_ENV_DIR/bc_partial_full_retry.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 1b. Full directory target with truncated (non-identical) destination file:
+# exact-byte redundancy cannot be proved, so both trees, the backup, and the mapping stay.
+setup_mock_env
+pc_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-11_00-00-09"
+pc_trunc="$MOCK_HOME/.cache/bc_partial_trunc"
+mkdir -p "$pc_sess/0_FullTrunc" "$pc_trunc"
+printf 'quarantined-full-content\n' > "$pc_sess/0_FullTrunc/payload.txt"
+printf 'quarantined-other\n' > "$pc_sess/0_FullTrunc/other.txt"
+printf 'original-full-content\n' > "$pc_trunc/live.txt"
+printf 'full|0_FullTrunc|%s|false|%s|%s\n' "$pc_trunc" "$pc_uid" "$pc_gid" > "$pc_sess/quarantine.meta"
+cat > "$TEST_ENV_DIR/bin/mv" <<'PC_TRUNC_MV'
+#!/usr/bin/env bash
+if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_FullTrunc ]]; then
+  mkdir -p -- "$4"
+  printf 'quar' > "$4/payload.txt"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+PC_TRUNC_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+pc_ok=true
+run_test_case "Backup Conflicts Restore Preserves Truncated Partial Full Copy" 1 "bc_partial_trunc_fail.log" \
+  --restore 2026-03-11_00-00-09 --backup-conflicts || pc_ok=false
+rm -f "$TEST_ENV_DIR/bin/mv"
+if [[ "$pc_ok" != true ]] \
+   || ! grep -qF "kept partial restore copy" "$TEST_ENV_DIR/bc_partial_trunc_fail.log" \
+   || grep -qF "Rolled back pre-restore backup" "$TEST_ENV_DIR/bc_partial_trunc_fail.log" \
+   || [[ "$(cat "$pc_trunc/payload.txt" 2>/dev/null || true)" != "quar" ]] \
+   || ! grep -qx 'quarantined-full-content' "$pc_sess/0_FullTrunc/payload.txt" \
+   || ! grep -qx 'quarantined-other' "$pc_sess/0_FullTrunc/other.txt" \
+   || ! grep -qx 'original-full-content' "${pc_trunc}.pre-restore-2026-03-11_00-00-09/live.txt" \
+   || ! grep -q '^full|0_FullTrunc|' "$pc_sess/quarantine.meta"; then
+  echo -e "${RED}FAIL: full --backup-conflicts restore deleted a truncated partial copy whose bytes differed from quarantine.${NC}"
+  cat "$TEST_ENV_DIR/bc_partial_trunc_fail.log" 2>/dev/null || true
   exit 1
 fi
 
@@ -1007,6 +1045,216 @@ if [[ "$pc_ok" != true ]] \
   exit 1
 fi
 echo -e "${GREEN}PASS: --backup-conflicts restore removes redundant partial copies, rolls back pre-restore backups, and retries cleanly.${NC}"
+
+# A failed completed full restore that partially unlinks a source entry and
+# recreates the same name with different bytes, symlink target, or entry type
+# cannot prove redundancy: both trees and the recovery mapping must survive,
+# and an ordinary retry must report a conflict and keep the mapping.
+echo -e "\n${BOLD}Test Case: Failed Move Preserves Recreated Source Name${NC}"
+# (a) Recreated regular file with different bytes of the same length, plus ordinary retry.
+setup_mock_env
+rec_uid=$(id -u)
+rec_gid=$(id -g)
+rec_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-11_00-00-04"
+rec_orig="$MOCK_HOME/.cache/recreated_full_orig"
+rec_ops_log="$MOCK_HOME/recreated_ops.log"
+mkdir -p "$rec_sess/0_FullRecreated"
+printf 'old-bytes\n' > "$rec_sess/0_FullRecreated/a"
+printf 'keep-b\n' > "$rec_sess/0_FullRecreated/b"
+rec_record="full|0_FullRecreated|$rec_orig|false|$rec_uid|$rec_gid"
+printf '%s\n' "$rec_record" > "$rec_sess/quarantine.meta"
+cat > "$TEST_ENV_DIR/bin/mv" <<'REC_FULL_MV'
+#!/usr/bin/env bash
+if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_FullRecreated ]]; then
+  cp -a -- "$3" "$4"
+  rm -f -- "$3/a"
+  printf 'new-bytes\n' > "$3/a"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+REC_FULL_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+rec_ok=true
+run_test_case "Failed Move Preserves Recreated Source Name (failed full restore)" 1 "rec_full_fail.log" \
+  --restore 2026-03-11_00-00-04 --log "$rec_ops_log" || rec_ok=false
+rm -f "$TEST_ENV_DIR/bin/mv"
+if [[ "$rec_ok" != true ]] \
+   || ! grep -qF "kept partial restore copy" "$TEST_ENV_DIR/rec_full_fail.log" \
+   || ! grep -qx 'old-bytes' "$rec_orig/a" \
+   || ! grep -qx 'new-bytes' "$rec_sess/0_FullRecreated/a" \
+   || ! grep -qx 'keep-b' "$rec_orig/b" \
+   || ! grep -qx 'keep-b' "$rec_sess/0_FullRecreated/b" \
+   || ! grep -Fxq "$rec_record" "$rec_sess/quarantine.meta"; then
+  echo -e "${RED}FAIL: failed full restore deleted old bytes when quarantine recreated a with different bytes.${NC}"
+  cat "$TEST_ENV_DIR/rec_full_fail.log" 2>/dev/null || true
+  exit 1
+fi
+rec_retry_ok=true
+run_test_case "Failed Move Preserves Recreated Source Name (ordinary retry reports conflict)" 1 "rec_full_retry.log" \
+  --restore 2026-03-11_00-00-04 --log "$rec_ops_log" || rec_retry_ok=false
+if [[ "$rec_retry_ok" != true ]] \
+   || ! grep -qF "already exists. Conflict detected, skipping." "$TEST_ENV_DIR/rec_full_retry.log" \
+   || ! grep -qF "mode=restore session='2026-03-11_00-00-04' path='$rec_orig' outcome=conflict" "$rec_ops_log" \
+   || ! grep -qx 'old-bytes' "$rec_orig/a" \
+   || ! grep -qx 'new-bytes' "$rec_sess/0_FullRecreated/a" \
+   || ! grep -qx 'keep-b' "$rec_orig/b" \
+   || ! grep -qx 'keep-b' "$rec_sess/0_FullRecreated/b" \
+   || ! grep -Fxq "$rec_record" "$rec_sess/quarantine.meta"; then
+  echo -e "${RED}FAIL: ordinary retry after recreated source name did not report a conflict and preserve both trees and mapping.${NC}"
+  cat "$TEST_ENV_DIR/rec_full_retry.log" "$rec_ops_log" 2>/dev/null || true
+  exit 1
+fi
+
+# (b) Recreated symlink with different target (including trailing newline distinction).
+setup_mock_env
+rec_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-11_00-00-05"
+rec_orig="$MOCK_HOME/.cache/recreated_sym_orig"
+mkdir -p "$rec_sess/0_SymRecreated"
+ln -s 'target-old' "$rec_sess/0_SymRecreated/a"
+printf 'keep-b\n' > "$rec_sess/0_SymRecreated/b"
+rec_record="full|0_SymRecreated|$rec_orig|false|$rec_uid|$rec_gid"
+printf '%s\n' "$rec_record" > "$rec_sess/quarantine.meta"
+cat > "$TEST_ENV_DIR/bin/mv" <<'REC_SYM_MV'
+#!/usr/bin/env bash
+if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_SymRecreated ]]; then
+  cp -a -- "$3" "$4"
+  rm -f -- "$3/a"
+  ln -s $'target-old\n' "$3/a"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+REC_SYM_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+rec_ok=true
+run_test_case "Failed Move Preserves Recreated Source Name (symlink target mismatch)" 1 "rec_sym_fail.log" \
+  --restore 2026-03-11_00-00-05 || rec_ok=false
+rm -f "$TEST_ENV_DIR/bin/mv"
+rec_dest_link=$(readlink -- "$rec_orig/a" 2>/dev/null && printf '.' || true)
+rec_src_link=$(readlink -- "$rec_sess/0_SymRecreated/a" 2>/dev/null && printf '.' || true)
+if [[ "$rec_ok" != true ]] \
+   || ! grep -qF "kept partial restore copy" "$TEST_ENV_DIR/rec_sym_fail.log" \
+   || [[ "$rec_dest_link" != $'target-old\n.' || "$rec_src_link" != $'target-old\n\n.' ]] \
+   || ! grep -qx 'keep-b' "$rec_orig/b" \
+   || ! grep -qx 'keep-b' "$rec_sess/0_SymRecreated/b" \
+   || ! grep -Fxq "$rec_record" "$rec_sess/quarantine.meta"; then
+  echo -e "${RED}FAIL: failed full restore did not preserve symlink target mismatch.${NC}"
+  cat "$TEST_ENV_DIR/rec_sym_fail.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (c) Recreated entry with different type (regular file replaced by symlink to identical bytes).
+setup_mock_env
+rec_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-11_00-00-06"
+rec_orig="$MOCK_HOME/.cache/recreated_type_orig"
+rec_ext="$OUTSIDE_DIR/rec_same_bytes.txt"
+mkdir -p "$rec_sess/0_TypeRecreated"
+printf 'same-bytes\n' > "$rec_sess/0_TypeRecreated/a"
+printf 'same-bytes\n' > "$rec_ext"
+printf 'keep-b\n' > "$rec_sess/0_TypeRecreated/b"
+rec_record="full|0_TypeRecreated|$rec_orig|false|$rec_uid|$rec_gid"
+printf '%s\n' "$rec_record" > "$rec_sess/quarantine.meta"
+cat > "$TEST_ENV_DIR/bin/mv" <<REC_TYPE_MV
+#!/usr/bin/env bash
+if [[ \$# -eq 4 && "\$1" == -nT && "\$2" == -- && "\$3" == */0_TypeRecreated ]]; then
+  cp -a -- "\$3" "\$4"
+  rm -f -- "\$3/a"
+  ln -s "$rec_ext" "\$3/a"
+  exit 1
+fi
+exec /usr/bin/mv "\$@"
+REC_TYPE_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+rec_ok=true
+run_test_case "Failed Move Preserves Recreated Source Name (entry type mismatch)" 1 "rec_type_fail.log" \
+  --restore 2026-03-11_00-00-06 || rec_ok=false
+rm -f "$TEST_ENV_DIR/bin/mv"
+if [[ "$rec_ok" != true ]] \
+   || ! grep -qF "kept partial restore copy" "$TEST_ENV_DIR/rec_type_fail.log" \
+   || [[ ! -f "$rec_orig/a" || -L "$rec_orig/a" ]] \
+   || ! grep -qx 'same-bytes' "$rec_orig/a" \
+   || [[ ! -L "$rec_sess/0_TypeRecreated/a" ]] \
+   || ! grep -qx 'keep-b' "$rec_orig/b" \
+   || ! grep -qx 'keep-b' "$rec_sess/0_TypeRecreated/b" \
+   || ! grep -Fxq "$rec_record" "$rec_sess/quarantine.meta"; then
+  echo -e "${RED}FAIL: failed full restore followed a symlink or failed to preserve entry type mismatch.${NC}"
+  cat "$TEST_ENV_DIR/rec_type_fail.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (d) Single regular-file full target recreated with different bytes.
+setup_mock_env
+rec_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-11_00-00-07"
+rec_orig="$MOCK_HOME/.cache/recreated_single_file"
+mkdir -p "$rec_sess"
+printf 'old-single\n' > "$rec_sess/0_SingleRecreated"
+rec_record="full|0_SingleRecreated|$rec_orig|false|$rec_uid|$rec_gid"
+printf '%s\n' "$rec_record" > "$rec_sess/quarantine.meta"
+cat > "$TEST_ENV_DIR/bin/mv" <<'REC_SINGLE_MV'
+#!/usr/bin/env bash
+if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_SingleRecreated ]]; then
+  cp -a -- "$3" "$4"
+  rm -f -- "$3"
+  printf 'new-single\n' > "$3"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+REC_SINGLE_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+rec_ok=true
+run_test_case "Failed Move Preserves Recreated Source Name (single-file full target)" 1 "rec_single_fail.log" \
+  --restore 2026-03-11_00-00-07 || rec_ok=false
+rm -f "$TEST_ENV_DIR/bin/mv"
+if [[ "$rec_ok" != true ]] \
+   || ! grep -qF "kept partial restore copy" "$TEST_ENV_DIR/rec_single_fail.log" \
+   || ! grep -qx 'old-single' "$rec_orig" \
+   || ! grep -qx 'new-single' "$rec_sess/0_SingleRecreated" \
+   || ! grep -Fxq "$rec_record" "$rec_sess/quarantine.meta"; then
+  echo -e "${RED}FAIL: failed full restore deleted single-file destination when source bytes changed.${NC}"
+  cat "$TEST_ENV_DIR/rec_single_fail.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (e) Privileged full restore with recreated source name keeps both trees without rm -rf.
+setup_mock_env
+rec_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-11_00-00-08"
+rec_orig="$OUTSIDE_DIR/recreated_priv_orig"
+mkdir -p "$rec_sess/0_PrivRecreated"
+printf 'old-priv\n' > "$rec_sess/0_PrivRecreated/a"
+printf 'keep-priv-b\n' > "$rec_sess/0_PrivRecreated/b"
+rec_record="full|0_PrivRecreated|$rec_orig|true|$rec_uid|$rec_gid"
+printf '%s\n' "$rec_record" > "$rec_sess/quarantine.meta"
+cat > "$TEST_ENV_DIR/bin/mv" <<'REC_PRIV_MV'
+#!/usr/bin/env bash
+if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_PrivRecreated ]]; then
+  cp -a -- "$3" "$4"
+  rm -f -- "$3/a"
+  printf 'new-priv\n' > "$3/a"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+REC_PRIV_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+rec_sudo_log="$TEST_ENV_DIR/rec_priv.sudo"
+: > "$rec_sudo_log"
+export MOCK_SUDO_LOG="$rec_sudo_log"
+rec_ok=true
+run_test_case "Failed Move Preserves Recreated Source Name (privileged)" 1 "rec_priv_fail.log" \
+  --restore 2026-03-11_00-00-08 || rec_ok=false
+unset MOCK_SUDO_LOG
+rm -f "$TEST_ENV_DIR/bin/mv"
+if [[ "$rec_ok" != true ]] \
+   || ! grep -qF "kept partial restore copy" "$TEST_ENV_DIR/rec_priv_fail.log" \
+   || grep -q '^rm -rf ' "$rec_sudo_log" \
+   || ! grep -qx 'old-priv' "$rec_orig/a" \
+   || ! grep -qx 'new-priv' "$rec_sess/0_PrivRecreated/a" \
+   || ! grep -qx 'keep-priv-b' "$rec_orig/b" \
+   || ! grep -qx 'keep-priv-b' "$rec_sess/0_PrivRecreated/b" \
+   || ! grep -Fxq "$rec_record" "$rec_sess/quarantine.meta"; then
+  echo -e "${RED}FAIL: privileged failed full restore deleted destination when quarantine recreated a with different bytes.${NC}"
+  cat "$TEST_ENV_DIR/rec_priv_fail.log" "$rec_sudo_log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: failed full restore preserves both trees and recovery mapping whenever redundancy cannot be proved.${NC}"
 
 # --- U-177: --trash-max-size and LINUX_CLEANER_TRASH_MAX_SIZE inline quarantine size-budget retention ---
 echo -e "\n${BOLD}Test Case: TrashMaxSizeRetention${NC}"
