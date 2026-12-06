@@ -156,7 +156,7 @@ Cleanup appends and syncs one `pending-full` or `pending-aged` mapping before mo
 
 Restore checks the staged object's identity, its unique staging name, and the absence of the recorded original path. The staging tree must be accessible and free of mount points. The destination mount must permit writes even for privileged moves. An unprivileged restore also needs write and search access to the staging parent and the nearest existing destination directory. For an aged target, restore verifies the names and identities of the selected leaves and requires the original directory to be absent.
 
-A collision, an interrupted cross-filesystem copy whose identity has changed, or a pending row without identity information requires manual inspection. Restore keeps the row and all copies and exits `1`, including with `--backup-conflicts`. Metadata containing a NUL byte also requires manual inspection.
+A staging collision (two or more active records of any type claiming the same staging root, including ancestor/descendant staging paths), an interrupted cross-filesystem copy whose identity has changed, or a pending row without identity information requires manual inspection. Preview reports `conflict` for each colliding row, and restore keeps the rows and all copies and exits `1`, including with `--backup-conflicts`, `--only`, or `--only-exact`. Metadata containing a NUL byte also requires manual inspection.
 
 If restore reports `Unrecorded quarantine payload`, the session contains data not accounted for by its metadata. Inspect the preserved session directly and recover that data manually before purging it; inventory (`--list-sessions`), purge previews, and restore previews (`--restore SESSION --dry-run [--json]`) report `unrecorded_entry_count` (a positive count also produces a human warning).
 
@@ -184,7 +184,7 @@ one problem:
   holds payload (any entry other than `quarantine.meta` and `.hold`);
 - a record fails the structural record check (field count / surplus `|` separators, relative path, original path,
   `use_sudo`, uid/gid) or has an unknown type;
-- a pending mapping requires manual inspection, or another record shares its staging name;
+- a pending mapping requires manual inspection, or two or more active records share a staging root (including ancestor/descendant staging paths);
 - a record's source path escapes the session, traverses a symlink or non-directory,
   or is itself a symlink;
 - a `full` or `aged` record whose payload is missing from the session;

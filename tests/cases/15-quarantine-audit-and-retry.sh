@@ -3031,3 +3031,304 @@ CORRUPTED_METRICS_PY
 fi
 echo -e "${GREEN}PASS: LINUX_CLEANER_METRICS_FILE exports linux_cleaner_quarantine_corrupted_sessions accurately.${NC}"
 
+echo -e "\n${BOLD}Test Case: Restore Rejects Duplicate Completed Staging Claims${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$MOCK_HOME" "$TEST_ENV_DIR" <<'DUP_STAGING_PY'; then
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+cleaner, home, work = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+base = home / ".cache" / "linux-cleaner" / "quarantine"
+cfg = work / "dup_staging.conf"
+dummy = home / "dup_dummy"
+dummy.mkdir(parents=True, exist_ok=True)
+cfg.write_text(f"safe|DupDummy|{dummy}|dummy target|0||\n", encoding="utf-8")
+owner = f"false|{os.getuid()}|{os.getgid()}"
+env = {
+    "HOME": str(home),
+    "XDG_STATE_HOME": str(work / "state"),
+    "PATH": f"{work}/bin:{os.environ['PATH']}",
+    "NO_COLOR": "1",
+    "TEST_ENV_DIR": str(work),
+}
+
+def run(*args, rc=0, extra_env=None):
+    run_env = dict(env)
+    if extra_env:
+        run_env.update(extra_env)
+    p = subprocess.run([cleaner, *args], env=run_env, stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True, timeout=30, check=False)
+    assert p.returncode == rc, (args, p.returncode, p.stdout, p.stderr)
+    return p
+
+def snapshot(d):
+    return {
+        str(p.relative_to(d)): (None if p.is_dir() else p.read_bytes())
+        for p in sorted(d.rglob("*"))
+    }
+
+def stub(name, script):
+    path = work / "bin" / name
+    path.write_text("#!/usr/bin/env bash\nset -eu\n" + script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+# 1. Exact duplicate staging claim (and trailing-slash alias) across completed full rows.
+s_dup = base / "2026-03-01_00-00-00"
+(s_dup / "0_Shared").mkdir(parents=True)
+(s_dup / "0_Shared" / "data").write_text("sole payload\n", encoding="utf-8")
+orig_a = home / "dup_a"
+orig_b = home / "dup_b"
+orig_a_existing = home / "dup_a_existing"
+orig_a_existing.write_text("live destination\n", encoding="utf-8")
+meta_dup_text = (
+    f"full|0_Shared|{orig_a}|{owner}\n"
+    f"full|0_Shared/|{orig_b}|{owner}\n"
+)
+(s_dup / "quarantine.meta").write_text(meta_dup_text, encoding="utf-8")
+
+# 2. Ancestor / descendant completed staging claims (full + aged).
+s_nest = base / "2026-03-02_00-00-00"
+(s_nest / "0_Tree" / "sub").mkdir(parents=True)
+(s_nest / "0_Tree" / "sub" / "leaf").write_text("nested leaf\n", encoding="utf-8")
+nest_a = home / "nest_a"
+nest_b = home / "nest_b"
+meta_nest_text = (
+    f"full|0_Tree|{nest_a}|{owner}\n"
+    f"aged|0_Tree/sub|{nest_b}|{owner}\n"
+)
+(s_nest / "quarantine.meta").write_text(meta_nest_text, encoding="utf-8")
+
+# 3. aged-restored colliding with aged on the same staging root.
+s_ar = base / "2026-03-03_00-00-00"
+(s_ar / "0_Ar").mkdir(parents=True)
+ar_a = home / "ar_a"
+ar_b = home / "ar_b"
+meta_ar_text = (
+    f"aged-restored|0_Ar|{ar_a}|{owner}\n"
+    f"aged|0_Ar|{ar_b}|{owner}\n"
+)
+(s_ar / "quarantine.meta").write_text(meta_ar_text, encoding="utf-8")
+
+# 4. Two full rows where one looks already-restored (payload absent, orig exists)
+#    and another claims the same staging root.
+s_alr = base / "2026-03-04_00-00-00"
+s_alr.mkdir(parents=True)
+alr_b = home / "alr_b"
+meta_alr_text = (
+    f"full|0_Gone|{orig_a_existing}|{owner}\n"
+    f"full|0_Gone|{alr_b}|{owner}\n"
+)
+(s_alr / "quarantine.meta").write_text(meta_alr_text, encoding="utf-8")
+
+# 5. Comment line with same staging root does NOT create a false collision.
+s_ok = base / "2026-03-05_00-00-00"
+(s_ok / "0_Clean").mkdir(parents=True)
+(s_ok / "0_Clean" / "f").write_text("clean\n", encoding="utf-8")
+clean_orig = home / "clean_orig"
+(s_ok / "quarantine.meta").write_text(
+    f"# full|0_Clean|{home}/commented|{owner}\n"
+    f"full|0_Clean|{clean_orig}|{owner}\n",
+    encoding="utf-8",
+)
+
+# Audit surfaces: --list-sessions (text & JSON), --purge-sessions --dry-run --json, --doctor --strict --json.
+lj = json.loads(run("--list-sessions", "--json").stdout)
+assert lj["corrupted_count"] == 4, lj
+by_ts = {s["timestamp"]: s for s in lj["sessions"]}
+for ts in (s_dup.name, s_nest.name, s_ar.name, s_alr.name):
+    assert by_ts[ts]["healthy"] is False and by_ts[ts]["problem_record_count"] == 2, (ts, by_ts[ts])
+assert by_ts[s_ok.name]["healthy"] is True and by_ts[s_ok.name]["problem_record_count"] == 0, by_ts[s_ok.name]
+
+ls_txt = run("--list-sessions").stdout
+assert ls_txt.count("Corrupted: 2 problem record(s)") == 4, ls_txt
+
+pj = json.loads(run("--purge-sessions", "all", "--dry-run", "--json").stdout)
+assert pj["corrupted_count"] == 4, pj
+p_by_ts = {s["timestamp"]: s for s in pj["sessions"]}
+for ts in (s_dup.name, s_nest.name, s_ar.name, s_alr.name):
+    assert p_by_ts[ts]["healthy"] is False and p_by_ts[ts]["problem_record_count"] == 2, (ts, p_by_ts[ts])
+
+dj = json.loads(run("--config", str(cfg), "--doctor", "--strict", "--json", rc=1).stdout)
+assert dj["quarantine"]["corrupted_count"] == 4 and dj["ready"] is False, dj
+
+# Preview & real restore for colliding sessions: with and without --only/--only-exact/--backup-conflicts.
+for sess, first_orig, second_orig in (
+    (s_dup, orig_a, orig_b),
+    (s_nest, nest_a, nest_b),
+    (s_ar, ar_a, ar_b),
+    (s_alr, orig_a_existing, alr_b),
+):
+    before = snapshot(sess)
+    # Full preview JSON
+    p_all = run("--restore", sess.name, "--dry-run", "--json")
+    assert p_all.stderr == "", p_all
+    d_all = json.loads(p_all.stdout)
+    assert d_all["healthy"] is False and d_all["problem_record_count"] == 2, (sess.name, d_all)
+    assert [r["status"] for r in d_all["records"]] == ["conflict", "conflict"], (sess.name, d_all)
+    assert d_all["counts"]["conflict"] == 2, (sess.name, d_all)
+
+    # Human preview
+    p_txt = run("--restore", sess.name, "--dry-run")
+    assert f"conflict  {first_orig}" in p_txt.stdout and f"conflict  {second_orig}" in p_txt.stdout, p_txt
+    assert "manual inspection" in p_txt.stderr, p_txt
+
+    # Selective preview (--only-exact) on each colliding row
+    for sel in (first_orig, second_orig):
+        p_sel = json.loads(run("--restore", sess.name, "--dry-run", "--json", "--only-exact", str(sel)).stdout)
+        assert [r["status"] for r in p_sel["records"]] == ["conflict"], (sess.name, sel, p_sel)
+
+    # Backup-conflicts preview still reports conflict
+    p_bak = json.loads(run("--restore", sess.name, "--dry-run", "--json", "--backup-conflicts").stdout)
+    assert [r["status"] for r in p_bak["records"]] == ["conflict", "conflict"], (sess.name, p_bak)
+
+    # Real restore: full, --only, --only-exact (first & second), --backup-conflicts
+    for extra in (
+        [],
+        ["--only", second_orig.name],
+        ["--only-exact", str(first_orig)],
+        ["--only-exact", str(second_orig)],
+        ["--only-exact", str(first_orig), "--backup-conflicts"],
+        ["--backup-conflicts"],
+    ):
+        r = run("--restore", sess.name, *extra, rc=1)
+        assert "manual inspection" in r.stderr, (sess.name, extra, r)
+        assert snapshot(sess) == before, (sess.name, extra)
+
+assert not orig_a.exists() and not orig_b.exists()
+assert not nest_a.exists() and not nest_b.exists()
+assert not ar_a.exists() and not ar_b.exists()
+assert not alr_b.exists() and orig_a_existing.read_text(encoding="utf-8") == "live destination\n"
+assert not list(home.glob("*.pre-restore-*"))
+
+# Comment-only sibling restores cleanly.
+run("--restore", s_ok.name)
+assert (clean_orig / "f").read_text(encoding="utf-8") == "clean\n" and not s_ok.exists()
+
+# 6. Non-colliding sibling alongside colliding rows (including same-prefix staging root):
+#    only the colliding rows count as problems; restoring the healthy sibling retires only it.
+s_mix = base / "2026-03-06_00-00-00"
+(s_mix / "0_Pay").mkdir(parents=True)
+(s_mix / "0_Pay" / "v").write_text("keep colliding\n", encoding="utf-8")
+(s_mix / "0_Pay_ok").mkdir(parents=True)
+(s_mix / "0_Pay_ok" / "v").write_text("restore healthy\n", encoding="utf-8")
+mix_a = home / "mix_a"
+mix_b = home / "mix_b"
+mix_ok = home / "mix_ok"
+row_mix_a = f"full|0_Pay|{mix_a}|{owner}\n"
+row_mix_b = f"full|0_Pay/sub|{mix_b}|{owner}\n"
+row_mix_ok = f"full|0_Pay_ok|{mix_ok}|{owner}\n"
+(s_mix / "quarantine.meta").write_text(row_mix_a + row_mix_b + row_mix_ok, encoding="utf-8")
+
+pm = json.loads(run("--restore", s_mix.name, "--dry-run", "--json").stdout)
+assert pm["problem_record_count"] == 2 and pm["healthy"] is False, pm
+assert [r["status"] for r in pm["records"]] == ["conflict", "conflict", "would_restore"], pm
+
+# Full restore restores mix_ok, refuses mix_a & mix_b, and reconciles only mix_ok out.
+r_mix = run("--restore", s_mix.name, rc=1)
+assert "manual inspection" in r_mix.stderr, r_mix
+assert (mix_ok / "v").read_text(encoding="utf-8") == "restore healthy\n"
+assert not mix_a.exists() and not mix_b.exists()
+assert (s_mix / "0_Pay" / "v").read_text(encoding="utf-8") == "keep colliding\n"
+assert not (s_mix / "0_Pay_ok").exists()
+assert (s_mix / "quarantine.meta").read_text(encoding="utf-8") == row_mix_a + row_mix_b
+
+# Selective restore of healthy sibling also retains both colliding rows untouched.
+shutil.rmtree(mix_ok)
+(s_mix / "0_Pay_ok").mkdir()
+(s_mix / "0_Pay_ok" / "v").write_text("restore healthy 2\n", encoding="utf-8")
+(s_mix / "quarantine.meta").write_text(row_mix_a + row_mix_b + row_mix_ok, encoding="utf-8")
+run("--restore", s_mix.name, "--only-exact", str(mix_ok))
+assert (mix_ok / "v").read_text(encoding="utf-8") == "restore healthy 2\n"
+assert (s_mix / "quarantine.meta").read_text(encoding="utf-8") == row_mix_a + row_mix_b
+assert (s_mix / "0_Pay" / "v").read_text(encoding="utf-8") == "keep colliding\n"
+
+# 7. Per-record aged checkpoint and completed reconciliation: a completed row
+#    claiming the same staging name appended mid-restore must neither be rewritten
+#    to aged-restored nor retired by reconciliation.
+s_rec = base / "2026-03-07_00-00-00"
+(s_rec / "payload").mkdir(parents=True)
+(s_rec / "payload" / "leaf").write_text("aged data\n", encoding="utf-8")
+rec_a = home / "rec_aged_a"
+rec_b = home / "rec_aged_b"
+rec_c = home / "rec_full_c"
+row_rec_a = f"aged|payload|{rec_a}|{owner}\n"
+row_rec_b = f"aged|payload|{rec_b}|{owner}\n"
+row_rec_c = f"full|payload|{rec_c}|{owner}\n"
+(s_rec / "quarantine.meta").write_text(row_rec_a, encoding="utf-8")
+mv_stub = stub("mv", f"""
+/usr/bin/mv "$@"
+meta="{s_rec}/quarantine.meta"
+if [[ "${{@: -2:1}}" == "{s_rec}/payload/leaf" ]]; then
+  printf '%s\\n%s\\n' "$ROW_B" "$ROW_C" >> "$meta"
+elif [[ "${{!#}}" == "$meta" ]] && grep -q '^aged-restored|' "$meta"; then
+  cp -- "$meta" "$TEST_ENV_DIR/rec_checkpoint"
+fi
+""")
+try:
+    run("--restore", s_rec.name, "--only-exact", str(rec_a),
+        extra_env={"ROW_B": row_rec_b.rstrip("\n"), "ROW_C": row_rec_c.rstrip("\n")})
+finally:
+    mv_stub.unlink()
+assert (rec_a / "leaf").read_text(encoding="utf-8") == "aged data\n"
+assert (work / "rec_checkpoint").read_text(encoding="utf-8") == (
+    f"aged-restored|payload|{rec_a}|{owner}\n" + row_rec_b + row_rec_c
+)
+assert (s_rec / "quarantine.meta").read_text(encoding="utf-8") == row_rec_b + row_rec_c
+
+# 8. Per-record completed full reconciliation: an appended completed full row
+#    with the same staging name (or even an exact duplicate line) is retained.
+s_frec = base / "2026-03-08_00-00-00"
+s_frec.mkdir(parents=True)
+(s_frec / "payload").write_text("full data\n", encoding="utf-8")
+frec_a = home / "frec_a"
+frec_b = home / "frec_b"
+row_frec_a = f"full|payload|{frec_a}|{owner}\n"
+row_frec_b = f"full|payload|{frec_b}|{owner}\n"
+(s_frec / "quarantine.meta").write_text(row_frec_a, encoding="utf-8")
+mv_stub = stub("mv", f"""
+/usr/bin/mv "$@"
+meta="{s_frec}/quarantine.meta"
+if [[ "${{@: -2:1}}" == "{s_frec}/payload" ]]; then
+  printf '%s\\n%s\\n' "$ROW_B" "$ROW_A" >> "$meta"
+fi
+""")
+try:
+    run("--restore", s_frec.name, "--only-exact", str(frec_a),
+        extra_env={"ROW_A": row_frec_a.rstrip("\n"), "ROW_B": row_frec_b.rstrip("\n")})
+finally:
+    mv_stub.unlink()
+assert frec_a.read_text(encoding="utf-8") == "full data\n"
+assert (s_frec / "quarantine.meta").read_text(encoding="utf-8") == row_frec_b + row_frec_a
+
+# 9. Privileged colliding completed rows report conflict (not requires_root) under --no-sudo
+#    and fail real --restore without invoking sudo.
+s_priv = base / "2026-03-09_00-00-00"
+(s_priv / "0_Root").mkdir(parents=True)
+(s_priv / "0_Root" / "f").write_text("root payload\n", encoding="utf-8")
+priv_a = home / "priv_a"
+priv_b = home / "priv_b"
+(s_priv / "quarantine.meta").write_text(
+    f"full|0_Root|{priv_a}|true|0|0\n"
+    f"full|0_Root/sub|{priv_b}|true|0|0\n",
+    encoding="utf-8",
+)
+before_priv = snapshot(s_priv)
+sudo_log = work / "dup_sudo.log"
+p_priv = json.loads(run("--restore", s_priv.name, "--dry-run", "--no-sudo", "--json").stdout)
+assert p_priv["healthy"] is False and p_priv["problem_record_count"] == 2, p_priv
+assert [r["status"] for r in p_priv["records"]] == ["conflict", "conflict"], p_priv
+assert p_priv["counts"]["requires_root"] == 0 and p_priv["counts"]["conflict"] == 2, p_priv
+r_priv = run("--restore", s_priv.name, rc=1, extra_env={"MOCK_SUDO_LOG": str(sudo_log)})
+assert "manual inspection" in r_priv.stderr and not sudo_log.exists(), (r_priv, sudo_log.exists())
+assert snapshot(s_priv) == before_priv and not priv_a.exists() and not priv_b.exists()
+DUP_STAGING_PY
+  echo -e "${RED}FAIL: Restore Rejects Duplicate Completed Staging Claims failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: audit, preview, and restore reject duplicate completed staging claims and reconcile completed rows per record.${NC}"
+

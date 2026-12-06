@@ -4667,26 +4667,22 @@ session_has_pending() {
   metadata_has_pending records
 }
 
-# Pending mappings own a whole staging name. A second record claiming the
-# same entry (including a descendant) must not move or reconcile either row.
+# Every active mapping owns a whole staging root. When two or more active
+# records claim the same staging root (including an ancestor/descendant path),
+# none of them may move payload or retire mappings.
 index_pending_collisions() {
   local -n _pc_rows="$1"
-  local line type rel root
-  local -A seen=() repeated=() pending=()
-  metadata_has_pending "$1" || return 0
+  local line trimmed_line="" rel root
+  local -A seen=()
   for line in "${_pc_rows[@]}"; do
-    IFS='|' read -r type rel _ <<< "$line" || return 1
-    trim_to type "$type"
-    [[ "$type" == \#* ]] && continue
-    trim_to rel "$rel"
+    trim_to trimmed_line "$line"
+    [[ -z "$trimmed_line" || "$trimmed_line" == \#* ]] && continue
+    IFS='|' read -r _ rel _ <<< "$line" || return 1
+    trim_to rel "${rel:-}"
     root=${rel%%/*}
     [[ -n "$root" ]] || continue
-    [[ -z "${seen[$root]+set}" ]] || repeated["$root"]=1
+    [[ -z "${seen[$root]+set}" ]] || pending_collisions["$root"]=1
     seen["$root"]=1
-    case "$type" in pending-full|pending-aged) pending["$root"]=1 ;; esac
-  done
-  for root in "${!pending[@]}"; do
-    [[ -z "${repeated[$root]+set}" ]] || pending_collisions["$root"]=1
   done
 }
 
@@ -4780,7 +4776,8 @@ pending_restore_state() {
 # non-regular, or unreadable metadata,
 # missing or record-less metadata while the session still holds payload (unless
 # another process holds cleaner.lock and may still be writing its first record),
-# records validate_restore_record rejects or of unknown type, source paths that
+# records validate_restore_record rejects or of unknown type, duplicate staging
+# root claims across active records, source paths that
 # escape the session or traverse/are a symlink, unretirable aged-restored
 # staging, and full/aged records whose payload is gone. A payload-less full
 # record whose non-symlink original path exists again under real directory
@@ -4848,12 +4845,12 @@ quarantine_session_problem_count() {
         pending_rc=2 # The mapping cannot name two safe paths to inventory.
       fi
       [[ "$pending_rc" != 2 ]] || incomplete=true
-      if [[ "$valid" != true || "$pending_rc" != 0 || -n "${pending_collisions[$root]+set}" ]]; then
+      if [[ "$valid" != true || "$pending_rc" != 0 || ( -n "$root" && -n "${pending_collisions[$root]+set}" ) ]]; then
         count=$((count + 1))
       fi
       continue
     fi
-    if [[ "$valid" != true || -n "${pending_collisions[$root]+set}" ]]; then
+    if [[ "$valid" != true || ( -n "$root" && -n "${pending_collisions[$root]+set}" ) ]]; then
       count=$((count + 1))
       continue
     fi
@@ -6615,7 +6612,7 @@ restore_quarantine() {
   # Format: TYPE|RELATIVE_PATH|ORIGINAL_PATH|USE_SUDO|UID|GID
   local type rel_path original_path use_sudo uid gid meta_line trimmed_line=""
   local RESTORE_RECORD_ERROR="" RESTORE_SRC_CONFLICT="" RESTORE_ANCESTOR_CONFLICT=""
-  local pending_status root access identity durable=false
+  local pending_status root access identity durable=false reconcile_key=""
   local -a records=()
   local -A pending_collisions=()
   read_quarantine_metadata "$meta_file" records || return 1
@@ -6695,7 +6692,7 @@ restore_quarantine() {
     done
     root=${rel_path%%/*}
     pending_status=""
-    if [[ "$type" == pending-full || "$type" == pending-aged || -n "${pending_collisions[$root]+set}" ]]; then
+    if [[ "$type" == pending-full || "$type" == pending-aged || ( -n "$root" && -n "${pending_collisions[$root]+set}" ) ]]; then
       pending_status=conflict
       access=false
       if [[ -z "${pending_collisions[$root]+set}" ]]; then
@@ -6716,7 +6713,8 @@ restore_quarantine() {
            && _restore_cleanup_path_safe "$access" "$original_path" \
            && check_tree_mounts "$access" "$original_path" >&2; then
           chown_unshared_tree "$access" "$uid:$gid" "$original_path" 2>/dev/null || true
-          restored["pending:$meta_line"]=1
+          reconcile_key="rec:$meta_line"
+          restored["$reconcile_key"]=$(( ${restored[$reconcile_key]:-0} + 1 ))
           log_restore_outcome "$restore_dir" "$original_path" success
         else
           echo "Error: Recovery mapping for '$original_path' needs manual inspection. Keeping the record." >&2
@@ -6883,7 +6881,8 @@ restore_quarantine() {
     if [[ "$type" == aged-restored ]]; then
       if ! restore_source_conflict false "$restore_dir" "$src_path" false \
          && retire_aged_staging "$src_path"; then
-        restored["rel:$rel_path"]=1
+        reconcile_key="rec:$meta_line"
+        restored["$reconcile_key"]=$(( ${restored[$reconcile_key]:-0} + 1 ))
         log_restore_outcome "$restore_dir" "$original_path" success
       else
         echo "${RED}Error: Completed restore staging '$src_path' still contains payload or could not be removed. Keeping its recovery record.${NC}" >&2
@@ -6930,7 +6929,8 @@ restore_quarantine() {
             continue
           fi
           echo "Note: '$original_path' is already restored; dropping its stale record."
-          restored["rel:$rel_path"]=1
+          reconcile_key="rec:$meta_line"
+          restored["$reconcile_key"]=$(( ${restored[$reconcile_key]:-0} + 1 ))
           log_restore_outcome "$restore_dir" "$original_path" success
           continue
         fi
@@ -7443,23 +7443,21 @@ restore_quarantine() {
       continue
     fi
     
+    local reconcile_line="$meta_line"
     if [[ "$success" == true && "$type" == aged ]]; then
       local -a checkpoint=()
-      local checkpoint_line checkpoint_trimmed="" checkpoint_rel idx
+      local checkpoint_record="aged-restored|${meta_line#*|}" checkpoint_updated=false idx
       read_quarantine_metadata "$meta_file" checkpoint || return 1
       metadata_has_pending checkpoint && durable=true
       for idx in "${!checkpoint[@]}"; do
-        checkpoint_line=${checkpoint[idx]}
-        trim_to checkpoint_trimmed "$checkpoint_line"
-        if [[ -n "$checkpoint_trimmed" && "$checkpoint_trimmed" != \#* ]]; then
-          IFS='|' read -r _ checkpoint_rel _ <<< "$checkpoint_line" || return 1
-          trim_to checkpoint_rel "$checkpoint_rel"
-          if [[ "$checkpoint_rel" == "$rel_path" && ! "$checkpoint_trimmed" =~ ^pending-(full|aged)[[:space:]]*\| ]]; then
-            checkpoint[idx]="aged-restored|${checkpoint_line#*|}"
-          fi
+        if [[ "${checkpoint[idx]}" == "$meta_line" ]]; then
+          checkpoint[idx]="$checkpoint_record"
+          checkpoint_updated=true
+          break
         fi
       done
       if write_quarantine_metadata "$meta_file" "$durable" "${checkpoint[@]}"; then
+        [[ "$checkpoint_updated" == true ]] && reconcile_line="$checkpoint_record"
         retire_aged_staging "$src_path" || success=false
       else
         success=false
@@ -7475,7 +7473,8 @@ restore_quarantine() {
         log_restore_outcome "$restore_dir" "$original_path" failed
       fi
     else
-      restored["rel:$rel_path"]=1
+      reconcile_key="rec:$reconcile_line"
+      restored["$reconcile_key"]=$(( ${restored[$reconcile_key]:-0} + 1 ))
       log_restore_outcome "$restore_dir" "$original_path" success
     fi
   done
@@ -7553,20 +7552,18 @@ restore_quarantine() {
   # already moved out and must not poison a later retry as missing sources.
   local -a retained=()
   if [[ ( "$overall_success" != true || -n "${RESTORE_ONLY:-}" ) && ${#restored[@]} -gt 0 ]]; then
-    local line reconcile_trimmed="" rp key
+    local line reconcile_trimmed=""
     read_quarantine_metadata "$meta_file" records || return 1
     metadata_has_pending records && durable=true
     for line in "${records[@]}"; do
       trim_to reconcile_trimmed "$line"
       [[ -z "$reconcile_trimmed" || "$reconcile_trimmed" == \#* ]] && continue
-      if [[ "$reconcile_trimmed" =~ ^pending-(full|aged)[[:space:]]*\| ]]; then
-        key="pending:$line"
+      reconcile_key="rec:$line"
+      if (( ${restored[$reconcile_key]:-0} > 0 )); then
+        restored["$reconcile_key"]=$(( ${restored[$reconcile_key]} - 1 ))
       else
-        IFS='|' read -r _ rp _ <<< "$line" || return 1
-        trim_to rp "$rp"
-        key="rel:$rp"
+        retained+=("$line")
       fi
-      [[ -n "${restored[$key]+set}" ]] || retained+=("$line")
     done
 
     if ! write_quarantine_metadata "$meta_file" "$durable" "${retained[@]}"; then

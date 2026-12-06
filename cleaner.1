@@ -862,7 +862,8 @@ record whose payload is missing, and an
 .B aged-restored
 checkpoint whose staging cannot be retired (symlink, non-directory, or still
 holding files) each count as one problem. A pending recovery mapping that requires
-manual inspection and any record sharing its staging name also count. A payload-less
+manual inspection and any active records sharing a staging root (including
+ancestor/descendant staging paths) also count. A payload-less
 .B full
 record whose original path exists again (and is neither a symlink nor under a
 symlinked or non-directory ancestor) is already restored, an
@@ -2281,9 +2282,12 @@ The destination mount must be writable even for privileged moves.
 Unprivileged restore also requires write and search access to the staging parent
 and the nearest existing destination directory. For an aged target, restore checks the staged
 leaves against the selection recorded before the move.
-When a check fails or an older pending row lacks identity information,
+When a check fails, an older pending row lacks identity information, or two or more active records claim the same staging root (including ancestor/descendant staging paths),
 restore keeps the mapping and all copies for manual inspection and exits 1, including with
-.BR \-\-backup\-conflicts .
+.BR \-\-backup\-conflicts
+or a
+.BR \-\-only / \-\-only\-exact
+selector.
 Restore rejects a record whose relative payload path has
 .B quarantine.meta
 or
