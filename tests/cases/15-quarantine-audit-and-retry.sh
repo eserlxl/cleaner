@@ -299,9 +299,11 @@ py_mv = stub("python3", f"""
 if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "$HOME/interrupted" ]]; then
   dst=${{!#}}
   if cmp -s -- "$TEST_ENV_DIR/synced" "${{dst%/*}}/quarantine.meta"; then touch "$TEST_ENV_DIR/synced-before-mv"; fi
+  if [[ ! -e /proc/$$/fd/9 ]]; then touch "$TEST_ENV_DIR/child-no-fd9"; fi
   "{sys.executable}" "$@"
   kill -KILL "$CLEANER_TEST_PID"
-  if flock -w 2 "$HOME/.cache/linux-cleaner/cleaner.lock" true; then touch "$TEST_ENV_DIR/released"; fi
+  while [[ -e "/proc/$CLEANER_TEST_PID/fd/9" ]]; do sleep 0.01; done
+  if ! flock -n "$HOME/.cache/linux-cleaner/cleaner.lock" true; then touch "$TEST_ENV_DIR/locked-during-mv"; fi
   exit
 fi
 exec "{sys.executable}" "$@"
@@ -310,9 +312,11 @@ mv_mv = stub("mv", """
 if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == "$HOME/interrupted" ]]; then
   dst=${!#}
   if cmp -s -- "$TEST_ENV_DIR/synced" "${dst%/*}/quarantine.meta"; then touch "$TEST_ENV_DIR/synced-before-mv"; fi
+  if [[ ! -e /proc/$$/fd/9 ]]; then touch "$TEST_ENV_DIR/child-no-fd9"; fi
   /usr/bin/mv "$@"
   kill -KILL "$CLEANER_TEST_PID"
-  if flock -w 2 "$HOME/.cache/linux-cleaner/cleaner.lock" true; then touch "$TEST_ENV_DIR/released"; fi
+  while [[ -e "/proc/$CLEANER_TEST_PID/fd/9" ]]; do sleep 0.01; done
+  if ! flock -n "$HOME/.cache/linux-cleaner/cleaner.lock" true; then touch "$TEST_ENV_DIR/locked-during-mv"; fi
   exit
 fi
 exec /usr/bin/mv "$@"
@@ -323,7 +327,8 @@ mv_mv.unlink()
 sync.unlink()
 session, = base.iterdir()
 assert (work / "synced-before-mv").exists() and (session / "quarantine.meta").read_text() == row
-assert (work / "released").exists()
+assert (work / "child-no-fd9").exists() and (work / "locked-during-mv").exists()
+assert subprocess.run(["flock", "-w", "2", str(home / ".cache/linux-cleaner/cleaner.lock"), "true"], check=False).returncode == 0
 assert (session / "0_Interrupted").read_text() == "recover me" and not source.exists()
 assert json.loads(run("--list-sessions", "--json").stdout)["sessions"][0]["healthy"]
 run("--restore", session.name)
@@ -5943,4 +5948,498 @@ AGED_SYNC_PY
   exit 1
 fi
 echo -e "${GREEN}PASS: cross-filesystem aged and payload moves sync staged data and destination directories before source unlink and handle sync errors and signals safely.${NC}"
+
+echo -e "\n${BOLD}Test Case: Killed Cleaner Keeps Lock Until Transfer Exits${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$MOCK_HOME" "$TEST_ENV_DIR" <<'SUPERVISOR_LOCK_PY'; then
+import os
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+cleaner, home, work = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+base = home / ".cache" / "linux-cleaner" / "quarantine"
+lock_file = home / ".cache" / "linux-cleaner" / "cleaner.lock"
+real_py = sys.executable
+real_mv = shutil.which("mv")
+real_unlink = shutil.which("unlink")
+real_cp = shutil.which("cp")
+orig_sudo = (work / "bin" / "sudo").read_text(encoding="utf-8")
+
+env = {
+    "HOME": str(home),
+    "XDG_STATE_HOME": str(work / "state"),
+    "PATH": f"{work}/bin:{os.environ['PATH']}",
+    "NO_COLOR": "1",
+    "TEST_ENV_DIR": str(work),
+}
+
+def stub(name, script):
+    path = work / "bin" / name
+    path.write_text("#!/usr/bin/env bash\nset -eu\n" + script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+def reset_quarantine():
+    if base.exists():
+        for p in sorted(base.rglob("*"), reverse=True):
+            if p.is_dir() and not p.is_symlink():
+                try:
+                    p.chmod(0o700)
+                except OSError:
+                    pass
+                p.rmdir()
+            else:
+                p.unlink()
+        base.rmdir()
+
+def run_cmd(*args, rc=0, extra_env=None):
+    run_env = dict(env)
+    if extra_env:
+        run_env.update(extra_env)
+    p = subprocess.run(
+        [cleaner, *args],
+        env=run_env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert p.returncode == rc, (args, p.returncode, p.stdout, p.stderr)
+    return p
+
+def flock_is_free():
+    p = subprocess.run(["flock", "-n", str(lock_file), "true"], stdin=subprocess.DEVNULL, check=False)
+    return p.returncode == 0
+
+def wait_for(pred, msg, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while not pred():
+        assert time.monotonic() < deadline, msg
+        time.sleep(0.02)
+
+def kill_pid_if_alive(pid_file):
+    if not pid_file.exists():
+        return
+    for tok in pid_file.read_text(encoding="utf-8").split():
+        try:
+            os.kill(int(tok), signal.SIGKILL)
+        except (ValueError, OSError):
+            pass
+
+def run_killed_transfer(label, cleaner_args, *, started, release, bad, pids_file, extra_env=None, check_json_eof=False):
+    for p in (started, release, bad, pids_file):
+        p.unlink(missing_ok=True)
+    run_env = dict(env)
+    if extra_env:
+        run_env.update(extra_env)
+    err_log = work / f"sup_{label}.err"
+    json_r = None
+    json_w = None
+    if check_json_eof:
+        json_r, json_w = os.pipe()
+    with open(err_log, "wb") as err_fh:
+        proc = subprocess.Popen(
+            ["bash", "-c", 'export CLEANER_TEST_PID=$$; exec "$@"', "_", cleaner, *cleaner_args],
+            env=run_env,
+            stdin=subprocess.DEVNULL,
+            stdout=json_w if check_json_eof else subprocess.DEVNULL,
+            stderr=err_fh,
+        )
+    if json_w is not None:
+        os.close(json_w)
+    try:
+        wait_for(
+            lambda: started.exists() or proc.poll() is not None,
+            f"{label}: transfer child never started (stderr={err_log.read_text(encoding='utf-8', errors='replace')})",
+        )
+        assert started.exists(), f"{label}: cleaner exited early (rc={proc.returncode}, stderr={err_log.read_text(encoding='utf-8', errors='replace')})"
+        assert not bad.exists(), f"{label}: fd/supervisor invariant failed: {bad.read_text(encoding='utf-8')}"
+
+        os.kill(proc.pid, signal.SIGKILL)
+        rc = proc.wait(timeout=10)
+        assert rc == -signal.SIGKILL, (label, rc)
+
+        if json_r is not None:
+            ready, _, _ = select.select([json_r], [], [], 2.0)
+            assert ready, f"{label}: --json stdout pipe stayed open after SIGKILL while transfer child slept"
+            assert os.read(json_r, 64) == b"", f"{label}: unexpected data on --json pipe after SIGKILL"
+
+        # While transfer child is still sleeping, cleaner.lock MUST remain held and block forced purge.
+        assert not flock_is_free(), f"{label}: cleaner.lock was released before transfer child exited"
+        purge_blocked = run_cmd("--purge-sessions", "all", "--force", rc=1)
+        assert "another linux-cleaner run is in progress" in purge_blocked.stderr, (label, purge_blocked.stderr)
+
+        # Let transfer child finish and exit; supervisor must release cleaner.lock right after.
+        release.touch()
+        wait_for(flock_is_free, f"{label}: cleaner.lock stayed held after transfer child exited")
+        assert not bad.exists(), f"{label}: post-kill invariant failed: {bad.read_text(encoding='utf-8')}"
+    finally:
+        if json_r is not None:
+            os.close(json_r)
+        if proc.poll() is None:
+            try:
+                os.kill(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5)
+            except OSError:
+                pass
+        release.touch()
+        # Give any still-running stub a brief moment to exit cleanly; otherwise kill it.
+        if not flock_is_free():
+            time.sleep(0.2)
+            if not flock_is_free():
+                kill_pid_if_alive(pids_file)
+
+# 1. Unprivileged same-filesystem mv --no-copy path (with --json to also verify fd 8 is closed
+#    in both supervisor and transfer child while fd 9 stays held in the supervisor).
+reset_quarantine()
+s1_src = home / "sup_mv_src"
+s1_src.write_text("keep-mv\n", encoding="utf-8")
+s1_cfg = work / "sup_mv.conf"
+s1_cfg.write_text(f"safe|Sup MV|{s1_src}|same-fs supervisor test|0||\n", encoding="utf-8")
+s1_started = work / "s1.started"
+s1_release = work / "s1.release"
+s1_bad = work / "s1.bad"
+s1_pids = work / "s1.pids"
+s1_check = f"""
+  if [[ -e /proc/$$/fd/9 ]]; then echo "child-has-fd9" >> "{s1_bad}"; fi
+  if [[ -e /proc/$$/fd/8 ]]; then echo "child-has-fd8" >> "{s1_bad}"; fi
+  if [[ "$PPID" == "${{CLEANER_TEST_PID:-}}" ]]; then echo "no-supervisor-exec-opt" >> "{s1_bad}"; fi
+  if [[ ! /proc/$PPID/fd/9 -ef "{lock_file}" ]]; then echo "supervisor-missing-fd9" >> "{s1_bad}"; fi
+  if [[ -e /proc/$PPID/fd/8 ]]; then echo "supervisor-has-fd8" >> "{s1_bad}"; fi
+  printf '%s %s\\n' "$$" "$PPID" > "{s1_pids}"
+  touch "{s1_started}"
+  while [[ ! -e "{s1_release}" ]]; do sleep 0.02; done
+"""
+mv_s1 = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* && "${{@: -2:1}}" == "{s1_src}" ]]; then
+{s1_check}
+  exec "{real_mv}" "$@"
+fi
+exec "{real_mv}" "$@"
+""")
+py_s1 = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{s1_src}" ]]; then
+{s1_check}
+  exec "{real_py}" "$@"
+fi
+exec "{real_py}" "$@"
+""")
+try:
+    run_killed_transfer(
+        "samefs_mv",
+        ["--config", str(s1_cfg), "--trash", "--force", "--json"],
+        started=s1_started,
+        release=s1_release,
+        bad=s1_bad,
+        pids_file=s1_pids,
+        check_json_eof=True,
+    )
+finally:
+    mv_s1.unlink(missing_ok=True)
+    py_s1.unlink(missing_ok=True)
+sess_s1, = base.iterdir()
+assert not s1_src.exists() and (sess_s1 / "0_Sup_MV").read_text(encoding="utf-8") == "keep-mv\n"
+run_cmd("--purge-sessions", "all", "--force")
+assert not base.exists() or list(base.iterdir()) == []
+
+# 2. Unprivileged cross-filesystem (EXDEV) Python 3 mover path:
+#    simulate copy+publish completed before source unlink; forced purge must be blocked while
+#    python3 is still active so staged copy and mapping survive for restore.
+reset_quarantine()
+s2_src = home / "sup_py_src"
+s2_src.write_text("keep-py-xdev\n", encoding="utf-8")
+s2_cfg = work / "sup_py.conf"
+s2_cfg.write_text(f"safe|Sup Py|{s2_src}|xdev python supervisor test|0||\n", encoding="utf-8")
+s2_started = work / "s2.started"
+s2_release = work / "s2.release"
+s2_bad = work / "s2.bad"
+s2_pids = work / "s2.pids"
+mv_s2 = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* && "${{@: -2:1}}" == "{s2_src}" ]]; then
+  printf "mv: cannot move '%s' to '%s': Invalid cross-device link\\n" "${{@: -2:1}}" "${{!#}}" >&2
+  exit 1
+fi
+exec "{real_mv}" "$@"
+""")
+py_s2 = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{s2_src}" ]]; then
+  src="${{@: -2:1}}"
+  dst="${{!#}}"
+  if [[ -e /proc/$$/fd/9 ]]; then echo "child-has-fd9" >> "{s2_bad}"; fi
+  if [[ -e /proc/$$/fd/8 ]]; then echo "child-has-fd8" >> "{s2_bad}"; fi
+  if [[ "$PPID" == "${{CLEANER_TEST_PID:-}}" ]]; then echo "no-supervisor-exec-opt" >> "{s2_bad}"; fi
+  if [[ ! /proc/$PPID/fd/9 -ef "{lock_file}" ]]; then echo "supervisor-missing-fd9" >> "{s2_bad}"; fi
+  "{real_cp}" -a -- "$src" "$dst"
+  printf '%s %s\\n' "$$" "$PPID" > "{s2_pids}"
+  touch "{s2_started}"
+  while [[ ! -e "{s2_release}" ]]; do sleep 0.02; done
+  rm -f -- "$src"
+  exit 0
+fi
+exec "{real_py}" "$@"
+""")
+try:
+    run_killed_transfer(
+        "xdev_py",
+        ["--config", str(s2_cfg), "--trash", "--force"],
+        started=s2_started,
+        release=s2_release,
+        bad=s2_bad,
+        pids_file=s2_pids,
+    )
+finally:
+    mv_s2.unlink(missing_ok=True)
+    py_s2.unlink(missing_ok=True)
+sess_s2, = base.iterdir()
+assert not s2_src.exists() and (sess_s2 / "0_Sup_Py").read_text(encoding="utf-8") == "keep-py-xdev\n"
+assert (sess_s2 / "quarantine.meta").read_text(encoding="utf-8").startswith("pending-full|0_Sup_Py|")
+run_cmd("--purge-sessions", "all", "--force")
+assert not base.exists() or list(base.iterdir()) == []
+
+# 3. Unprivileged shell fallback path (no python3): EXDEV copy + publish complete, sleeping at unlink.
+reset_quarantine()
+s3_src = home / "sup_fb_src"
+s3_src.write_text("keep-fb-xdev\n", encoding="utf-8")
+s3_cfg = work / "sup_fb.conf"
+s3_cfg.write_text(f"safe|Sup Fb|{s3_src}|shell fallback supervisor test|0||\n", encoding="utf-8")
+s3_started = work / "s3.started"
+s3_release = work / "s3.release"
+s3_bad = work / "s3.bad"
+s3_pids = work / "s3.pids"
+hide_py_sup = work / "sup_hide_py.env"
+hide_py_sup.write_text(
+    'command() {\n'
+    '  if [[ "$*" == "-v python3" ]]; then return 1; fi\n'
+    '  builtin command "$@"\n'
+    '}\n'
+    'python3() { return 127; }\n',
+    encoding="utf-8",
+)
+mv_s3 = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* && "${{@: -2:1}}" == "{s3_src}" ]]; then
+  printf "mv: cannot move '%s' to '%s': Invalid cross-device link\\n" "${{@: -2:1}}" "${{!#}}" >&2
+  exit 1
+fi
+exec "{real_mv}" "$@"
+""")
+unlink_s3 = stub("unlink", f"""
+if [[ "${{!#}}" == "{s3_src}" ]]; then
+  if [[ -e /proc/$$/fd/9 ]]; then echo "unlink-has-fd9" >> "{s3_bad}"; fi
+  if [[ -e /proc/$$/fd/8 ]]; then echo "unlink-has-fd8" >> "{s3_bad}"; fi
+  if [[ -e /proc/$PPID/fd/9 ]]; then echo "fallback-shell-has-fd9" >> "{s3_bad}"; fi
+  printf '%s %s\\n' "$$" "$PPID" > "{s3_pids}"
+  touch "{s3_started}"
+  while [[ ! -e "{s3_release}" ]]; do sleep 0.02; done
+  exec "{real_unlink}" "$@"
+fi
+exec "{real_unlink}" "$@"
+""")
+try:
+    run_killed_transfer(
+        "xdev_shell_fb",
+        ["--config", str(s3_cfg), "--trash", "--force", "--no-sudo"],
+        started=s3_started,
+        release=s3_release,
+        bad=s3_bad,
+        pids_file=s3_pids,
+        extra_env={"BASH_ENV": str(hide_py_sup)},
+    )
+finally:
+    mv_s3.unlink(missing_ok=True)
+    unlink_s3.unlink(missing_ok=True)
+sess_s3, = base.iterdir()
+assert not s3_src.exists() and (sess_s3 / "0_Sup_Fb").read_text(encoding="utf-8") == "keep-fb-xdev\n"
+assert (sess_s3 / "quarantine.meta").read_text(encoding="utf-8").startswith("pending-full|0_Sup_Fb|")
+run_cmd("--purge-sessions", "all", "--force")
+assert not base.exists() or list(base.iterdir()) == []
+
+# 4. Privileged payload transfers: whole-target python3, whole-target shell fallback, and
+#    privileged aged move (quarantine_privileged_aged_move).
+if os.geteuid() != 0:
+    # Build a PATH without python3 for the privileged shell-fallback subcase.
+    no_py_sup = work / "sup_no_py_bin"
+    no_py_sup.mkdir(exist_ok=True)
+    for tool in ("bash", "sh", "mv", "cp", "rm", "rmdir", "mkdir", "mktemp", "stat",
+                 "find", "sync", "unlink", "chmod", "chown", "realpath", "du", "df",
+                 "awk", "sed", "grep", "sort", "tr", "id", "cut", "head", "tail",
+                 "dirname", "basename", "env", "true", "test", "sleep", "touch"):
+        tp = shutil.which(tool)
+        if tp:
+            dst_link = no_py_sup / tool
+            if not dst_link.exists():
+                dst_link.symlink_to(tp)
+
+    # 4a & 4b: Privileged whole-target (_move_payload_noreplace true with python3 and shell fallback).
+    for priv_mode in ("python3", "shell_fb"):
+        reset_quarantine()
+        p_parent = work / f"sup_priv_parent_{priv_mode}"
+        p_parent.mkdir(exist_ok=True)
+        p_src = p_parent / "target_file"
+        p_src.write_text(f"keep-priv-{priv_mode}\n", encoding="utf-8")
+        p_parent.chmod(0o555)
+        p_cfg = work / f"sup_priv_{priv_mode}.conf"
+        p_cfg.write_text(f"safe|Sup Priv {priv_mode}|{p_src}|priv whole supervisor test|0||\n", encoding="utf-8")
+        p_started = work / f"s4_{priv_mode}.started"
+        p_release = work / f"s4_{priv_mode}.release"
+        p_bad = work / f"s4_{priv_mode}.bad"
+        p_pids = work / f"s4_{priv_mode}.pids"
+        match_expr = (
+            '[[ "${1:-}" == python3 && "$*" == *"# payload-move-noreplace"* ]]'
+            if priv_mode == "python3"
+            else '[[ "${1:-}" == bash && "${2:-}" == -c && "${3:-}" == *"_payload_move_shell_fallback"* ]]'
+        )
+        path_override = f'export PATH="{no_py_sup}"' if priv_mode == "shell_fb" else ""
+        stub("sudo", f"""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -n|-v) exit 0 ;;
+    *) break ;;
+  esac
+done
+{path_override}
+if {match_expr}; then
+  if [[ -e /proc/$$/fd/9 ]]; then echo "sudo-has-fd9" >> "{p_bad}"; fi
+  if [[ -e /proc/$$/fd/8 ]]; then echo "sudo-has-fd8" >> "{p_bad}"; fi
+  if [[ "$PPID" == "${{CLEANER_TEST_PID:-}}" ]]; then echo "no-supervisor-exec-opt" >> "{p_bad}"; fi
+  if [[ ! /proc/$PPID/fd/9 -ef "{lock_file}" ]]; then echo "supervisor-missing-fd9" >> "{p_bad}"; fi
+  printf '%s %s\\n' "$$" "$PPID" > "{p_pids}"
+  touch "{p_started}"
+  while [[ ! -e "{p_release}" ]]; do sleep 0.02; done
+  chmod 0700 "{p_parent}"
+fi
+exec "$@"
+""")
+        try:
+            run_killed_transfer(
+                f"priv_full_{priv_mode}",
+                ["--config", str(p_cfg), "--trash", "--force"],
+                started=p_started,
+                release=p_release,
+                bad=p_bad,
+                pids_file=p_pids,
+            )
+        finally:
+            (work / "bin" / "sudo").write_text(orig_sudo, encoding="utf-8")
+            (work / "bin" / "sudo").chmod(0o755)
+            p_parent.chmod(0o700)
+        sess_p, = base.iterdir()
+        assert not p_src.exists()
+        assert (sess_p / f"0_Sup_Priv_{priv_mode}").read_text(encoding="utf-8") == f"keep-priv-{priv_mode}\n"
+        run_cmd("--purge-sessions", "all", "--force")
+
+    # 4c: Privileged aged move (quarantine_privileged_aged_move).
+    reset_quarantine()
+    pa_dir = home / "sup_priv_aged"
+    (pa_dir / "sub").mkdir(parents=True)
+    pa_file = pa_dir / "sub" / "old.txt"
+    pa_file.write_text("keep-priv-aged\n", encoding="utf-8")
+    os.utime(pa_file, (1, 1))
+    pa_dir.chmod(0)
+    pa_cfg = work / "sup_priv_aged.conf"
+    pa_cfg.write_text(f"safe|Sup Priv Aged|{pa_dir}|priv aged supervisor test|5||\n", encoding="utf-8")
+    pa_started = work / "s4_aged.started"
+    pa_release = work / "s4_aged.release"
+    pa_bad = work / "s4_aged.bad"
+    pa_pids = work / "s4_aged.pids"
+    stub("sudo", f"""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -n|-v) exit 0 ;;
+    *) break ;;
+  esac
+done
+if [[ -n "${{MOCK_SUDO_UNLOCK_PATH:-}}" && "${{1:-}}" == "find" ]]; then
+  chmod u+rwx "$MOCK_SUDO_UNLOCK_PATH"
+fi
+if [[ "${{1:-}}" == bash && "${{2:-}}" == -c && "${{3:-}}" == *'dest_file=$4'* ]]; then
+  if [[ -e /proc/$$/fd/9 ]]; then echo "sudo-aged-has-fd9" >> "{pa_bad}"; fi
+  if [[ -e /proc/$$/fd/8 ]]; then echo "sudo-aged-has-fd8" >> "{pa_bad}"; fi
+  if [[ "$PPID" == "${{CLEANER_TEST_PID:-}}" ]]; then echo "no-supervisor-exec-opt" >> "{pa_bad}"; fi
+  if [[ ! /proc/$PPID/fd/9 -ef "{lock_file}" ]]; then echo "supervisor-missing-fd9" >> "{pa_bad}"; fi
+  printf '%s %s\\n' "$$" "$PPID" > "{pa_pids}"
+  touch "{pa_started}"
+  while [[ ! -e "{pa_release}" ]]; do sleep 0.02; done
+fi
+exec "$@"
+""")
+    try:
+        run_killed_transfer(
+            "priv_aged",
+            ["--config", str(pa_cfg), "--trash", "--force"],
+            started=pa_started,
+            release=pa_release,
+            bad=pa_bad,
+            pids_file=pa_pids,
+            extra_env={"MOCK_SUDO_UNLOCK_PATH": str(pa_dir)},
+        )
+    finally:
+        (work / "bin" / "sudo").write_text(orig_sudo, encoding="utf-8")
+        (work / "bin" / "sudo").chmod(0o755)
+        pa_dir.chmod(0o700)
+    sess_pa, = base.iterdir()
+    assert not pa_file.exists()
+    assert (sess_pa / "0_Sup_Priv_Aged" / "sub" / "old.txt").read_text(encoding="utf-8") == "keep-priv-aged\n"
+    run_cmd("--purge-sessions", "all", "--force")
+
+# 5. Restore path (_restore_move_noreplace -> _move_payload_noreplace): killing cleaner during
+#    restore keeps cleaner.lock held until the restore transfer finishes.
+reset_quarantine()
+s5_src = home / "sup_restore_src"
+s5_src.write_text("keep-restore\n", encoding="utf-8")
+s5_cfg = work / "sup_restore.conf"
+s5_cfg.write_text(f"safe|Sup Restore|{s5_src}|restore supervisor test|0||\n", encoding="utf-8")
+run_cmd("--config", str(s5_cfg), "--trash", "--force")
+sess_s5, = base.iterdir()
+s5_payload = sess_s5 / "0_Sup_Restore"
+assert not s5_src.exists() and s5_payload.read_text(encoding="utf-8") == "keep-restore\n"
+s5_started = work / "s5.started"
+s5_release = work / "s5.release"
+s5_bad = work / "s5.bad"
+s5_pids = work / "s5.pids"
+s5_check = f"""
+  if [[ -e /proc/$$/fd/9 ]]; then echo "restore-child-has-fd9" >> "{s5_bad}"; fi
+  if [[ "$PPID" == "${{CLEANER_TEST_PID:-}}" ]]; then echo "restore-no-supervisor" >> "{s5_bad}"; fi
+  if [[ ! /proc/$PPID/fd/9 -ef "{lock_file}" ]]; then echo "restore-supervisor-missing-fd9" >> "{s5_bad}"; fi
+  printf '%s %s\\n' "$$" "$PPID" > "{s5_pids}"
+  touch "{s5_started}"
+  while [[ ! -e "{s5_release}" ]]; do sleep 0.02; done
+"""
+mv_s5 = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* && "${{@: -2:1}}" == "{s5_payload}" ]]; then
+{s5_check}
+  exec "{real_mv}" "$@"
+fi
+exec "{real_mv}" "$@"
+""")
+py_s5 = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{s5_payload}" ]]; then
+{s5_check}
+  exec "{real_py}" "$@"
+fi
+exec "{real_py}" "$@"
+""")
+try:
+    run_killed_transfer(
+        "restore_mv",
+        ["--restore", sess_s5.name],
+        started=s5_started,
+        release=s5_release,
+        bad=s5_bad,
+        pids_file=s5_pids,
+    )
+finally:
+    mv_s5.unlink(missing_ok=True)
+    py_s5.unlink(missing_ok=True)
+assert s5_src.read_text(encoding="utf-8") == "keep-restore\n" and not s5_payload.exists()
+SUPERVISOR_LOCK_PY
+  echo -e "${RED}FAIL: Killed Cleaner Keeps Lock Until Transfer Exits failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: killing cleaner during a payload transfer keeps cleaner.lock held in the supervisor until the transfer exits.${NC}"
 

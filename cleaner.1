@@ -3419,6 +3419,7 @@ and
 .BR \-\-release\-session ).
 The directory is created mode 0700 and symlinks are refused.
 An existing lock must be a regular file. Lock acquisition preserves its contents.
+During payload transfers, an unprivileged supervisor retains the lock descriptor until the transfer child exits even if the main process is killed, while external helpers and privileged children do not inherit it.
 .TP
 .I ~/.cache/linux\-cleaner/quarantine/
 Quarantine sessions for

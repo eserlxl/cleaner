@@ -6663,11 +6663,19 @@ _payload_move_py_build="${_payload_move_py_build//$'\n'/\\n}"
 readonly _PAYLOAD_MOVE_PY_ONELINE="exec(\"# payload-move-noreplace\\n${_payload_move_py_build}\")"
 unset _payload_move_py_build
 
-# Rename SRC to DEST with GNU mv --no-copy -vnT (no copy fallback).
+# Rename SRC to DEST with GNU mv --no-copy -vnT (no copy fallback), keeping
+# cleaner.lock (fd 9) open in the command-substitution supervisor until mv
+# exits while closing fd 9 in mv and closing the JSON result fd (8) in both.
 # Exit codes: 0 moved, 2 EEXIST (destination exists), 18 EXDEV, 1 other error.
 _mv_noreplace_rename_only() {
   local src="$1" dest="$2" out="" rc=0 mv_prog="" mv_msg=""
-  out=$(exec 9>&- 8>&-; LC_ALL=C mv --no-copy -vnT -- "$src" "$dest" 2>&1) || rc=$?
+  out=$(
+    exec 8>&-
+    trap : INT TERM HUP QUIT
+    local sup_rc=0
+    LC_ALL=C mv --no-copy -vnT -- "$src" "$dest" 2>&1 9>&- || sup_rc=$?
+    exit "$sup_rc"
+  ) || rc=$?
   if [[ "$rc" -eq 0 ]]; then
     if [[ "$out" == "renamed "* && "$out" != *$'\n'* ]]; then
       return 0
@@ -6991,7 +6999,11 @@ _retire_aged_staging_privileged() {
 # Publish a payload move with kernel no-replace rename (renameat2 with
 # RENAME_NOREPLACE); on EXDEV, copy via GNU cp into an exclusive 0700 staging
 # directory (in optional STAGE_PARENT or DEST's parent) and publish without
-# replacement before verifying and removing the source.
+# replacement before verifying and removing the source. Every transfer child
+# runs under an unprivileged supervisor subshell that retains cleaner.lock
+# (fd 9) until the child exits (defeating bash's exec optimization with an
+# explicit rc capture and exit) while closing fd 9 in the transfer child and
+# closing the JSON result fd (8) in both.
 # Exit codes: 0 moved, 1 error before publish, 2 EEXIST conflict,
 # 3 published after EXDEV but source removal failed, 23 safe publish unavailable.
 _move_payload_noreplace() {
@@ -7000,12 +7012,24 @@ _move_payload_noreplace() {
   [[ -n "$stage_parent" ]] && py_stage_args=(--stage-dir "$stage_parent")
   if [[ "$use_sudo" == true ]]; then
     if _sudo_has_python3; then
-      with_sudo true python3 -IBS -c "$_PAYLOAD_MOVE_PY_ONELINE" "${py_stage_args[@]}" -- "$src" "$dest"
+      (
+        exec 8>&-
+        trap : INT TERM HUP QUIT
+        local sup_rc=0
+        with_sudo true python3 -IBS -c "$_PAYLOAD_MOVE_PY_ONELINE" "${py_stage_args[@]}" -- "$src" "$dest" || sup_rc=$?
+        exit "$sup_rc"
+      )
       return
     fi
     helper_defs=$(declare -f _mv_lacks_no_copy _mv_noreplace_rename_only _payload_rename_same_fs _payload_stage_cleanup_local _payload_root_dir_chain_safe _payload_move_shell_fallback)
-    # shellcheck disable=SC2016
-    with_sudo true bash -c "$helper_defs"$'\n''trap true INT TERM; _payload_move_shell_fallback "$1" "$2" "$3"' _ "$src" "$dest" "$stage_parent"
+    (
+      exec 8>&-
+      trap : INT TERM HUP QUIT
+      local sup_rc=0
+      # shellcheck disable=SC2016
+      with_sudo true bash -c "$helper_defs"$'\n''trap true INT TERM; _payload_move_shell_fallback "$1" "$2" "$3"' _ "$src" "$dest" "$stage_parent" || sup_rc=$?
+      exit "$sup_rc"
+    )
     return
   fi
   if command -v python3 >/dev/null 2>&1; then
@@ -7032,10 +7056,26 @@ _move_payload_noreplace() {
         esac
       fi
     fi
-    python3 -IBS -c "$_PAYLOAD_MOVE_PY_ONELINE" "${py_stage_args[@]}" -- "$src" "$dest" 9>&- 8>&-
+    (
+      exec 8>&-
+      trap : INT TERM HUP QUIT
+      local sup_rc=0
+      python3 -IBS -c "$_PAYLOAD_MOVE_PY_ONELINE" "${py_stage_args[@]}" -- "$src" "$dest" 9>&- || sup_rc=$?
+      exit "$sup_rc"
+    )
     return
   fi
-  (exec 9>&- 8>&-; _payload_move_shell_fallback "$src" "$dest" "$stage_parent")
+  (
+    exec 8>&-
+    trap : INT TERM HUP QUIT
+    local sup_rc=0
+    (
+      exec 9>&-
+      trap true INT TERM
+      _payload_move_shell_fallback "$src" "$dest" "$stage_parent"
+    ) || sup_rc=$?
+    exit "$sup_rc"
+  )
 }
 
 # Move one aged/filtered file into quarantine, checking the file and both
@@ -7087,7 +7127,13 @@ quarantine_privileged_aged_move() {
     script+='rc=0; error=$(LC_ALL=C stat -- "$file" 2>&1 >/dev/null) || rc=$?; '
     script+='[[ "$rc" == 1 && "$error" == "stat: cannot stat"*": No such file or directory" ]] || exit 14'
   }
-  with_sudo true bash -c "$script" _ "$clean_path" "$file" "$clean_q_target" "$dest_file" "${@:5}"
+  (
+    exec 8>&-
+    trap : INT TERM HUP QUIT
+    local sup_rc=0
+    with_sudo true bash -c "$script" _ "$clean_path" "$file" "$clean_q_target" "$dest_file" "${@:5}" || sup_rc=$?
+    exit "$sup_rc"
+  )
 }
 
 # True when SRC and DEST_DIR sit on different filesystems or mounts and SRC is
@@ -8216,7 +8262,7 @@ restore_quarantine() {
             if [[ "$use_sudo" == true ]]; then
               # Steady state: 1 root call checks source confinement, destination
               # ancestors, intermediate dirs (creating missing ones without -p),
-              # and leaf state; 1 mv -nT; 1 root call re-checks ancestors + chown -h.
+              # and leaf state; 1 no-replace payload move; 1 root call re-checks ancestors + chown -h.
               local prep_rc=0 prep_tries=0 prep_ready=false dir_mkdir_rc=0
               while (( prep_tries < 3 )); do
                 prep_tries=$((prep_tries + 1))
