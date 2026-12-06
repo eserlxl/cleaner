@@ -245,8 +245,11 @@ RETENTION_FAILED=false
 CLEANUP_METRICS_WRITTEN=false
 CLEANUP_METRICS_ARMED=false
 CLEANUP_EXIT_OK=false
+unset _PAYLOAD_MOVE_PY_ONELINE _SUDO_HAS_PYTHON3 _SUDO_MV_LACKS_NO_COPY QUARANTINE_STAGE_WARNED
 _QU_META_TMP=""
 _MV_LACKS_NO_COPY=""
+_SUDO_HAS_PYTHON3=""
+QUARANTINE_STAGE_WARNED=false
 
 # Operation log (opt-in, OFF by default). Enable via --log or by setting the
 # LINUX_CLEANER_LOG environment variable. The log lives under $HOME (see the
@@ -4363,7 +4366,7 @@ cfg_selected_quarantine_for_only_path() {
 # so neither mode can escape ~/.cache/linux-cleaner/quarantine/ via a crafted SESSION.
 validate_quarantine_session_name() {
   local target="$1"
-  if [[ "$target" == */* || "$target" == *$'\n'* || "$target" == "." || "$target" == ".." ]]; then
+  if [[ "$target" == */* || "$target" == *$'\n'* || "$target" == "." || "$target" == ".." || "$target" == .cleaner-stage.* ]]; then
     printf '%b%s%b\n' "$RED" "Error: Invalid session name '$target'." "$NC" >&2
     exit 1
   fi
@@ -4371,7 +4374,7 @@ validate_quarantine_session_name() {
 
 # Emit NUL-delimited session paths. Inventory, all and older-than use C name order.
 sorted_quarantine_session_paths() {
-  local -a scan=("$1" -mindepth 1 -maxdepth 1 -type d)
+  local -a scan=("$1" -mindepth 1 -maxdepth 1 -type d ! -name '.cleaner-stage.*')
   shift
   if [[ "${1:-}" != --newest-first ]]; then
     find "${scan[@]}" "$@" -print0 | sort -z
@@ -4418,6 +4421,7 @@ collect_quarantine_sessions() {
       continue
     fi
     name="${entry#"$prefix"}"
+    [[ "$name" == .cleaner-stage.* ]] && continue
     if [[ -z "$name" || "$name" == "." || "$name" == ".." || "$name" == */* || "$name" == *$'\n'* ]]; then
       echo "Warning: Skipping quarantine entry with a line feed in its name." >&2
       continue
@@ -4944,10 +4948,26 @@ print_session_contents() {
   done
 }
 
+# Escape fnmatch glob characters so du --exclude matches a literal prefix.
+_du_escape_glob() {
+  local s="$1"
+  s=${s//\\/\\\\}
+  s=${s//\*/\\*}
+  s=${s//\?/\\?}
+  s=${s//\[/\\[}
+  printf '%s' "$s"
+}
+
 # Exact session sizes are required for JSON inventory and purge budgets.
+# Optional arg 2 = exclude-staging skips immediate .cleaner-stage.* entries
+# in the quarantine root so leftover staging never inflates quarantine_bytes.
 quarantine_size_bytes() {
   local output size
-  if output=$(du -sb -- "$1" 2>/dev/null); then
+  local -a du_args=(-sb)
+  if [[ "${2:-}" == exclude-staging ]]; then
+    du_args+=("--exclude=$(_du_escape_glob "${1%/}")/.cleaner-stage.*")
+  fi
+  if output=$(du "${du_args[@]}" -- "$1" 2>/dev/null); then
     size=${output%%[[:space:]]*}
     if [[ "$size" =~ ^(0|[123456789][[:digit:]]*)$ ]]; then
       printf '%s\n' "$size"
@@ -5123,6 +5143,41 @@ warn_private_state_location() {
   fi
 }
 
+# Describe any leftover .cleaner-stage.* staging directories sitting directly in
+# the quarantine root (beside sessions) so operators can inspect and remove them
+# by hand. Never treats them as sessions or deletes them automatically.
+leftover_quarantine_stage_warning() {
+  local quarantine_base="$1"
+  [[ ! -L "$quarantine_base" && -d "$quarantine_base" ]] || return 0
+  local -a leftover=()
+  local entry="" stream_rc="" read_rc=0
+  while read_rc=0; IFS= read -r -d '' entry || read_rc=$?; (( read_rc == 0 )); do
+    if [[ -z "$entry" ]]; then
+      IFS= read -r -d '' stream_rc || { read_rc=$?; stream_rc=""; }
+      break
+    fi
+    leftover+=("$entry")
+  done < <(LC_ALL=C print0_with_status find "$quarantine_base" -mindepth 1 -maxdepth 1 -name '.cleaner-stage.*' -print0 2>/dev/null)
+  if (( read_rc <= 128 )) && [[ "$stream_rc" == 0 && ${#leftover[@]} -gt 0 ]]; then
+    if (( ${#leftover[@]} == 1 )); then
+      printf "leftover staging directory '%s' in quarantine root; inspect and remove it by hand when no cleaner run is active" "${leftover[0]}"
+    else
+      printf "%d leftover staging directories in quarantine root '%s' (including '%s'); inspect and remove them by hand when no cleaner run is active" \
+        "${#leftover[@]}" "$quarantine_base" "${leftover[0]}"
+    fi
+  fi
+}
+
+warn_leftover_quarantine_stages() {
+  [[ "${QUARANTINE_STAGE_WARNED:-false}" == false && ! -L "$1" && -d "$1" ]] || return 0
+  local warning
+  warning=$(leftover_quarantine_stage_warning "$1")
+  if [[ -n "$warning" ]]; then
+    printf 'Warning: %s\n' "$warning" >&2
+    QUARANTINE_STAGE_WARNED=true
+  fi
+}
+
 # find does not descend a symlinked start point, so a link at the quarantine
 # base hides every session written through it, and an existing non-directory
 # blocks quarantine. Refuse before any move or any "no sessions" report. A
@@ -5138,6 +5193,7 @@ refuse_symlinked_quarantine() {
     printf '%b%s%b\n' "$RED" "Error: Quarantine path '$quarantine_base' exists and is not a directory." "$NC" >&2
     return 1
   fi
+  warn_leftover_quarantine_stages "$quarantine_base"
 }
 
 list_quarantine_sessions() {
@@ -5852,7 +5908,7 @@ _aged_restore_prepare_privileged() {
 # redundant partial copy. Fails closed on missing entries, differing bytes or
 # types, special files, unreadable entries, mount points, or symlinked paths.
 partial_copy_still_in_source() {
-  local use_sudo="$1" dest="$2" src="$3" script=""
+  local use_sudo="$1" dest="$2" src="$3" allow_leaf_link="${4:-false}" script=""
   while [[ "$dest" == */ || "$dest" == */. ]]; do
     dest=${dest%/}
     dest=${dest%/.}
@@ -5866,16 +5922,32 @@ partial_copy_still_in_source() {
      && -n "$src" && "$src" == /* && "$src" != "/" \
      && "$src" != */.. && "$src" != */../* \
      && "$dest" != "$src" ]] || return 1
-  _restore_cleanup_path_safe "$use_sudo" "$dest" || return 1
-  _restore_cleanup_path_safe "$use_sudo" "$src" || return 1
-  check_tree_mounts "$use_sudo" "$dest" >/dev/null 2>&1 || return 1
-  check_tree_mounts "$use_sudo" "$src" >/dev/null 2>&1 || return 1
+  _restore_cleanup_path_safe "$use_sudo" "$dest" "$allow_leaf_link" || return 1
+  _restore_cleanup_path_safe "$use_sudo" "$src" "$allow_leaf_link" || return 1
+  if [[ "$allow_leaf_link" != true ]] || ! with_sudo "$use_sudo" test -L "$dest"; then
+    check_tree_mounts "$use_sudo" "$dest" >/dev/null 2>&1 || return 1
+    check_tree_mounts "$use_sudo" "$src" >/dev/null 2>&1 || return 1
+  fi
   # shellcheck disable=SC2016
   {
-    script='dest=$1; src=$2; printf -v nl "\n"; '
-    script+='for p in "$dest" "$src"; do [[ ! -L "$p" && -e "$p" ]] || exit 1; '
+    script='dest=$1; src=$2; allow_link=$3; printf -v nl "\n"; '
+    script+='for p in "$dest" "$src"; do '
     script+='cur=$p; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
     script+='if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then exit 1; fi; done; done; '
+    script+='if [[ "$allow_link" == true && -L "$dest" ]]; then '
+    script+='[[ -L "$src" ]] || exit 1; '
+    script+='dp=${dest%/*}; sp=${src%/*}; [[ -n "$dp" ]] || dp=/; [[ -n "$sp" ]] || sp=/; '
+    script+='dp_real=$(realpath -e -- "$dp" 2>/dev/null && printf ".") || exit 1; dp_real=${dp_real%.}; dp_real=${dp_real%"$nl"}; '
+    script+='sp_real=$(realpath -e -- "$sp" 2>/dev/null && printf ".") || exit 1; sp_real=${sp_real%.}; sp_real=${sp_real%"$nl"}; '
+    script+='dest_real="${dp_real%/}/${dest##*/}"; src_real="${sp_real%/}/${src##*/}"; '
+    script+='[[ "$dest_real" != "$src_real" ]] || exit 1; '
+    script+='dest_id=$(LC_ALL=C stat -c "%d:%i" -- "$dest" 2>/dev/null) || exit 1; '
+    script+='src_id=$(LC_ALL=C stat -c "%d:%i" -- "$src" 2>/dev/null) || exit 1; '
+    script+='[[ -n "$dest_id" && "$dest_id" != "$src_id" ]] || exit 1; '
+    script+='dl=$(readlink -- "$dest" 2>/dev/null && printf ".") || exit 1; '
+    script+='sl=$(readlink -- "$src" 2>/dev/null && printf ".") || exit 1; '
+    script+='[[ "$dl" == "$sl" ]]; exit $?; fi; '
+    script+='for p in "$dest" "$src"; do [[ ! -L "$p" && -e "$p" ]] || exit 1; done; '
     script+='dest_real=$(realpath -e -- "$dest" 2>/dev/null && printf ".") || exit 1; '
     script+='dest_real=${dest_real%.}; dest_real=${dest_real%"$nl"}; '
     script+='src_real=$(realpath -e -- "$src" 2>/dev/null && printf ".") || exit 1; '
@@ -5907,7 +5979,7 @@ partial_copy_still_in_source() {
     script+='done < <(rc=0; find -P "$dest" -xdev -mindepth 1 -print0 2>/dev/null || rc=$?; printf "\0%s\0" "$rc"); '
     script+='[[ "$read_rc" -le 128 && "$stream_rc" == 0 ]]'
   }
-  with_sudo "$use_sudo" bash -c "$script" _ "$dest" "$src"
+  with_sudo "$use_sudo" bash -c "$script" _ "$dest" "$src" "$allow_leaf_link"
 }
 
 # True when DIR is an existing real directory with no symlinked or
@@ -6072,14 +6144,728 @@ restore_chown_leaf() {
   with_sudo "$use_sudo" bash -c "$script" _ "$owner" "$file" 2>/dev/null || true
 }
 
+# Shared Python 3 helper for kernel no-replace moves (renameat2 with
+# RENAME_NOREPLACE). Compiled once into readonly _PAYLOAD_MOVE_PY_ONELINE so
+# sudo invocations (and MOCK_SUDO_LOG) stay on one line per call and inherited
+# environment values can never override it.
+# Args: [--stage-dir DIR] [--] SRC DEST
+# Exit codes:
+#   0   moved (same-fs renameat2 or cross-fs exclusive stage + publish + rm src)
+#   1   move failed before publishing DEST (DEST and SRC untouched)
+#   2   EEXIST: DEST already exists (same-fs or late rival after EXDEV)
+#   3   DEST was published after EXDEV, but removing SRC failed or was signaled
+#   23  safe no-replace publication (renameat2 RENAME_NOREPLACE) unavailable
+#   130/143 SIGINT/SIGTERM before publish (STAGEDIR removed, SRC/DEST untouched)
+# shellcheck disable=SC2016,SC2089
+readonly _PAYLOAD_MOVE_PY='import signal, sys
+_state = [False]
+def _on_sig(signum, _frame):
+  raise SystemExit(3 if _state[0] else 128 + signum)
+signal.signal(signal.SIGINT, _on_sig)
+signal.signal(signal.SIGTERM, _on_sig)
+import ctypes, errno, os, secrets, stat, subprocess
+def _main():
+    args = sys.argv[1:]
+    stage_parent = None
+    while args:
+      if args[0] == "--":
+        args = args[1:]
+        break
+      if args[0] == "--stage-dir" and len(args) >= 2:
+        stage_parent = os.fsencode(args[1])
+        args = args[2:]
+      else:
+        break
+    if len(args) != 2:
+      sys.exit(1)
+    src = os.fsencode(args[0])
+    dest = os.fsencode(args[1])
+    while len(src) > 1 and src.endswith(b"/"):
+      src = src[:-1]
+    while len(dest) > 1 and dest.endswith(b"/"):
+      dest = dest[:-1]
+    if stage_parent is not None:
+      while len(stage_parent) > 1 and stage_parent.endswith(b"/"):
+        stage_parent = stage_parent[:-1]
+      if not stage_parent:
+        sys.exit(1)
+    if not src or src == b"/" or not dest or dest == b"/":
+      sys.exit(1)
+    src_parent, src_base = os.path.split(src)
+    if not src_parent:
+      src_parent = b"."
+    if not src_base or src_base in (b".", b".."):
+      sys.exit(1)
+    dest_parent, dest_base = os.path.split(dest)
+    if not dest_parent:
+      dest_parent = b"."
+    if not dest_base or dest_base in (b".", b".."):
+      sys.exit(1)
+    RENAME_NOREPLACE = 1
+    try:
+      libc = ctypes.CDLL(None, use_errno=True)
+    except OSError as exc:
+      sys.stderr.write(f"Error: Safe no-replace rename (renameat2 RENAME_NOREPLACE) is unavailable: {exc}\n")
+      sys.exit(23)
+    r2 = getattr(libc, "renameat2", None)
+    if r2 is not None:
+      r2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+      r2.restype = ctypes.c_int
+      def rename_noreplace(ofd, op, nfd, np):
+        ctypes.set_errno(0)
+        if r2(ofd, op, nfd, np, RENAME_NOREPLACE) == 0:
+          return 0
+        return ctypes.get_errno() or errno.EIO
+    else:
+      nr = {
+        "x86_64": 316, "amd64": 316,
+        "aarch64": 276, "arm64": 276, "riscv64": 276, "loongarch64": 276,
+        "i386": 353, "i686": 353,
+        "armv7l": 382, "armv6l": 382,
+        "ppc64le": 357, "ppc64": 357, "ppc": 357,
+        "s390x": 347,
+      }.get(os.uname().machine)
+      sc = getattr(libc, "syscall", None)
+      if nr is None or sc is None:
+        sys.stderr.write("Error: Safe no-replace rename (renameat2 RENAME_NOREPLACE) is unavailable on this platform.\n")
+        sys.exit(23)
+      sc.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+      sc.restype = ctypes.c_long
+      def rename_noreplace(ofd, op, nfd, np):
+        ctypes.set_errno(0)
+        if sc(nr, ofd, op, nfd, np, RENAME_NOREPLACE) == 0:
+          return 0
+        return ctypes.get_errno() or errno.EIO
+    unavail = (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, getattr(errno, "ENOTSUP", errno.EOPNOTSUPP))
+    o_path = getattr(os, "O_PATH", 0o10000000)
+    flags_ro = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    flags_path = o_path | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    def open_dir_walk(path):
+      if not path.startswith(b"/"):
+        path = os.path.join(os.fsencode(os.getcwd()), path)
+      parts = []
+      for comp in path.split(b"/"):
+        if not comp or comp == b".":
+          continue
+        if comp == b"..":
+          raise OSError(errno.EINVAL, "path contains parent directory reference")
+        parts.append(comp)
+      try:
+        cur = os.open(b"/", flags_ro)
+      except PermissionError:
+        cur = os.open(b"/", flags_path)
+      try:
+        for comp in parts:
+          try:
+            nxt = os.open(comp, flags_ro, dir_fd=cur)
+          except PermissionError:
+            nxt = os.open(comp, flags_path, dir_fd=cur)
+          old, cur = cur, nxt
+          os.close(old)
+      except BaseException:
+        try:
+          os.close(cur)
+        except OSError:
+          pass
+        raise
+      return cur
+    def empty_dir_fd(root_fd, root_dev, unlock=False):
+      if unlock:
+        rst = os.fstat(root_fd)
+        if (stat.S_IMODE(rst.st_mode) & 0o700) != 0o700:
+          os.fchmod(root_fd, stat.S_IMODE(rst.st_mode) | 0o700)
+      stack = [[root_fd, [os.fsencode(n) for n in os.listdir(root_fd)], 0, -1, None, None]]
+      try:
+        while stack:
+          frame = stack[-1]
+          dfd, names, idx, pfd, name, exp_ino = frame
+          if idx >= len(names):
+            stack.pop()
+            if pfd >= 0:
+              os.close(dfd)
+              cst = os.lstat(name, dir_fd=pfd)
+              if cst.st_dev != root_dev or cst.st_ino != exp_ino:
+                raise OSError(errno.EPERM, "directory changed during removal")
+              os.rmdir(name, dir_fd=pfd)
+            continue
+          entry = names[idx]
+          frame[2] = idx + 1
+          est = os.lstat(entry, dir_fd=dfd)
+          if stat.S_ISDIR(est.st_mode):
+            if est.st_dev != root_dev:
+              raise OSError(errno.EXDEV, "refusing to cross filesystem boundary")
+            try:
+              cfd = os.open(entry, flags_ro, dir_fd=dfd)
+            except PermissionError:
+              if not unlock:
+                raise
+              p_fd = os.open(entry, flags_path, dir_fd=dfd)
+              try:
+                pst = os.fstat(p_fd)
+                if pst.st_dev != root_dev:
+                  raise OSError(errno.EXDEV, "refusing to cross filesystem boundary")
+                os.chmod(b"/proc/self/fd/%d" % p_fd, stat.S_IMODE(pst.st_mode) | 0o700)
+              finally:
+                os.close(p_fd)
+              cfd = os.open(entry, flags_ro, dir_fd=dfd)
+            try:
+              cst = os.fstat(cfd)
+              if cst.st_dev != root_dev:
+                raise OSError(errno.EXDEV, "refusing to cross filesystem boundary")
+              if unlock and (stat.S_IMODE(cst.st_mode) & 0o700) != 0o700:
+                os.fchmod(cfd, stat.S_IMODE(cst.st_mode) | 0o700)
+              cnames = [os.fsencode(n) for n in os.listdir(cfd)]
+            except BaseException:
+              os.close(cfd)
+              raise
+            stack.append([cfd, cnames, 0, dfd, entry, cst.st_ino])
+          else:
+            os.unlink(entry, dir_fd=dfd)
+      finally:
+        for frame in stack:
+          if frame[3] >= 0:
+            try:
+              os.close(frame[0])
+            except OSError:
+              pass
+    sigset = {signal.SIGINT, signal.SIGTERM}
+    src_parent_fd = -1
+    dest_dir_fd = -1
+    stage_dir_fd = -1
+    stage_fd = -1
+    stage_name = None
+    stage_st = None
+    def rmdir_pinned_stage():
+      if stage_name is None or stage_st is None or stage_dir_fd < 0:
+        return
+      try:
+        cur = os.lstat(stage_name, dir_fd=stage_dir_fd)
+        if cur.st_dev == stage_st.st_dev and cur.st_ino == stage_st.st_ino:
+          os.rmdir(stage_name, dir_fd=stage_dir_fd)
+      except OSError:
+        pass
+    def cleanup_stage():
+      if stage_fd < 0 or stage_st is None:
+        return
+      signal.signal(signal.SIGINT, signal.SIG_IGN)
+      signal.signal(signal.SIGTERM, signal.SIG_IGN)
+      try:
+        empty_dir_fd(stage_fd, stage_st.st_dev, unlock=True)
+      except OSError:
+        pass
+      rmdir_pinned_stage()
+    def cleanup_empty_stage():
+      if stage_name is None or stage_st is None:
+        return
+      signal.signal(signal.SIGINT, signal.SIG_IGN)
+      signal.signal(signal.SIGTERM, signal.SIG_IGN)
+      rmdir_pinned_stage()
+    try:
+      try:
+        src_parent_fd = open_dir_walk(src_parent)
+        dest_dir_fd = open_dir_walk(dest_parent)
+      except OSError as exc:
+        sys.stderr.write(f"Error: Failed to open payload parent directory: {exc.strerror or exc}\n")
+        sys.exit(1)
+      # 1. Try direct kernel no-replace rename.
+      err = -1
+      signal.pthread_sigmask(signal.SIG_BLOCK, sigset)
+      try:
+        err = rename_noreplace(src_parent_fd, src_base, dest_dir_fd, dest_base)
+      finally:
+        if err != 0:
+          signal.pthread_sigmask(signal.SIG_UNBLOCK, sigset)
+      if err == 0:
+        sys.exit(0)
+      if err == errno.EEXIST:
+        sys.exit(2)
+      if err in unavail:
+        sys.stderr.write(f"Error: Safe no-replace rename (renameat2 RENAME_NOREPLACE) is unavailable on this filesystem or kernel: {os.strerror(err)}\n")
+        sys.exit(23)
+      if err != errno.EXDEV:
+        sys.stderr.write(f"Error: Failed to move payload: {os.strerror(err)}\n")
+        sys.exit(1)
+      # 2. EXDEV: create an exclusive 0700 staging directory on the destination
+      #    filesystem, copy via pinned fds with GNU cp -axT --sparse=auto,
+      #    publish atomically with renameat2(RENAME_NOREPLACE), remove STAGEDIR
+      #    only if it still matches its pinned identity, then verify and remove
+      #    SRC through its pinned parent fd.
+      try:
+        src_st = os.lstat(src_base, dir_fd=src_parent_fd)
+      except OSError as exc:
+        sys.stderr.write(f"Error: Cannot stat source payload: {exc.strerror or exc}\n")
+        sys.exit(1)
+      try:
+        if stage_parent is None:
+          stage_dir_fd = dest_dir_fd
+        else:
+          stage_dir_fd = open_dir_walk(stage_parent)
+          if os.fstat(stage_dir_fd).st_dev != os.fstat(dest_dir_fd).st_dev:
+            raise OSError(errno.EXDEV, "staging directory is on a different filesystem from destination")
+        try:
+          os.lstat(dest_base, dir_fd=dest_dir_fd)
+        except FileNotFoundError:
+          pass
+        else:
+          sys.exit(2)
+        cand_name = None
+        for _ in range(128):
+          cand = b".cleaner-stage." + secrets.token_hex(8).encode("ascii")
+          try:
+            os.mkdir(cand, 0o700, dir_fd=stage_dir_fd)
+            cand_name = cand
+            break
+          except FileExistsError:
+            continue
+        if cand_name is None:
+          raise OSError(errno.EEXIST, "could not allocate exclusive staging directory")
+        # Pin the new directory by fd before recording stage_name/stage_st for
+        # cleanup: if open or the ownership/mode/device check fails (swap right
+        # after mkdir), leave the entry untouched and exit 1.
+        sfd = os.open(cand_name, flags_ro, dir_fd=stage_dir_fd)
+        try:
+          sfst = os.fstat(sfd)
+          if sfst.st_uid != os.geteuid() or stat.S_IMODE(sfst.st_mode) & 0o077 or sfst.st_dev != os.fstat(stage_dir_fd).st_dev:
+            raise OSError(errno.EPERM, "staging directory changed after creation")
+        except BaseException:
+          os.close(sfd)
+          raise
+        stage_fd = sfd
+        stage_st = sfst
+        stage_name = cand_name
+        cp_res = subprocess.run(
+          [b"cp", b"-axT", b"--sparse=auto", b"--",
+           b"/proc/self/fd/%d/" % src_parent_fd + src_base,
+           b"/proc/self/fd/%d/p" % stage_fd],
+          pass_fds=(src_parent_fd, stage_fd),
+        )
+        if cp_res.returncode != 0:
+          raise OSError(errno.EIO, f"cp exited with status {cp_res.returncode}")
+        # 3. Publish staged copy atomically without replacement; block INT/TERM
+        #    across publish + state update so a signal after publish exits 3.
+        pub_err = -1
+        signal.pthread_sigmask(signal.SIG_BLOCK, sigset)
+        try:
+          pub_err = rename_noreplace(stage_fd, b"p", dest_dir_fd, dest_base)
+          if pub_err == 0:
+            _state[0] = True
+        finally:
+          signal.pthread_sigmask(signal.SIG_UNBLOCK, sigset)
+        if pub_err != 0:
+          cleanup_stage()
+          stage_name = None
+          stage_st = None
+          if pub_err == errno.EEXIST:
+            sys.exit(2)
+          if pub_err in unavail:
+            sys.stderr.write(f"Error: Safe no-replace publish (renameat2 RENAME_NOREPLACE) is unavailable on this filesystem or kernel: {os.strerror(pub_err)}\n")
+            sys.exit(23)
+          sys.stderr.write(f"Error: Failed to publish staged copy: {os.strerror(pub_err)}\n")
+          sys.exit(1)
+        rmdir_pinned_stage()
+        stage_name = None
+        stage_st = None
+      except SystemExit:
+        if _state[0]:
+          cleanup_empty_stage()
+          sys.exit(3)
+        if stage_fd >= 0 and stage_st is not None:
+          cleanup_stage()
+        raise
+      except OSError as exc:
+        if _state[0]:
+          cleanup_empty_stage()
+          sys.exit(3)
+        if stage_fd >= 0 and stage_st is not None:
+          cleanup_stage()
+        sys.stderr.write(f"Error: Cross-filesystem move failed: {exc.strerror or exc}\n")
+        sys.exit(1)
+      except BaseException:
+        if _state[0]:
+          cleanup_empty_stage()
+          sys.exit(3)
+        if stage_fd >= 0 and stage_st is not None:
+          cleanup_stage()
+        raise
+      finally:
+        # Forget each fd before closing it: a signal right after close() must not make
+        # the outer finally close it again.
+        for fd in {stage_fd, stage_dir_fd if stage_dir_fd != dest_dir_fd else -1} - {-1}:
+          try:
+            os.close(fd)
+          except OSError:
+            pass
+        stage_fd = -1
+        if stage_dir_fd != dest_dir_fd:
+          stage_dir_fd = -1
+      # 4. Published successfully; verify source (st_dev, st_ino) via pinned
+      #    src_parent_fd and remove source without path-based resolution.
+      src_fd = -1
+      try:
+        cur_st = os.lstat(src_base, dir_fd=src_parent_fd)
+        if cur_st.st_dev != src_st.st_dev or cur_st.st_ino != src_st.st_ino:
+          sys.exit(3)
+        if stat.S_ISDIR(src_st.st_mode):
+          if not stat.S_ISDIR(cur_st.st_mode):
+            sys.exit(3)
+          src_fd = os.open(src_base, flags_ro, dir_fd=src_parent_fd)
+          fd_st = os.fstat(src_fd)
+          if fd_st.st_dev != src_st.st_dev or fd_st.st_ino != src_st.st_ino or not stat.S_ISDIR(fd_st.st_mode):
+            sys.exit(3)
+          empty_dir_fd(src_fd, src_st.st_dev, unlock=False)
+          fd, src_fd = src_fd, -1
+          os.close(fd)
+          fin_st = os.lstat(src_base, dir_fd=src_parent_fd)
+          if fin_st.st_dev != src_st.st_dev or fin_st.st_ino != src_st.st_ino:
+            sys.exit(3)
+          os.rmdir(src_base, dir_fd=src_parent_fd)
+        else:
+          if stat.S_ISDIR(cur_st.st_mode):
+            sys.exit(3)
+          os.unlink(src_base, dir_fd=src_parent_fd)
+      except BaseException:
+        sys.exit(3)
+      finally:
+        if src_fd >= 0:
+          try:
+            os.close(src_fd)
+          except OSError:
+            pass
+      sys.exit(0)
+    finally:
+      for fd in {stage_fd, stage_dir_fd, dest_dir_fd, src_parent_fd} - {-1}:
+        try:
+          os.close(fd)
+        except OSError:
+          pass
+_main()'
+
+# Build readonly single-line Python -c invocation once so sudo invocations
+# (and MOCK_SUDO_LOG) stay on one line per call and inherited environment
+# values are ignored.
+_payload_move_py_build="${_PAYLOAD_MOVE_PY//\\/\\\\}"
+_payload_move_py_build="${_payload_move_py_build//\"/\\\"}"
+_payload_move_py_build="${_payload_move_py_build//$'\n'/\\n}"
+readonly _PAYLOAD_MOVE_PY_ONELINE="exec(\"# payload-move-noreplace\\n${_payload_move_py_build}\")"
+unset _payload_move_py_build
+
+# Rename SRC to DEST with GNU mv --no-copy -vnT (no copy fallback).
+# Exit codes: 0 moved, 2 EEXIST (destination exists), 18 EXDEV, 1 other error.
+_mv_noreplace_rename_only() {
+  local src="$1" dest="$2" out="" rc=0 mv_prog="" mv_msg=""
+  out=$(LC_ALL=C mv --no-copy -vnT -- "$src" "$dest" 2>&1) || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    if [[ "$out" == "renamed "* && "$out" != *$'\n'* ]]; then
+      return 0
+    fi
+    return 2
+  fi
+  if [[ "$out" == *": "* && "$out" != *$'\n'* ]]; then
+    mv_prog="${out%%: *}"
+    mv_msg="${out#*: }"
+    if [[ "$mv_prog" == "mv" || "$mv_prog" == */mv ]]; then
+      if [[ "$mv_msg" == "cannot move "*": Invalid cross-device link" ]]; then
+        return 18
+      fi
+      if [[ "$mv_msg" == "not replacing "* ]]; then
+        return 2
+      fi
+    fi
+  fi
+  [[ -n "$out" ]] && printf '%s\n' "$out" >&2
+  return 1
+}
+
+# Remove an exclusively created staging directory without following symlinks or
+# crossing filesystem boundaries.
+_payload_stage_cleanup_local() {
+  local stage="$1"
+  [[ -n "$stage" && "$stage" != "/" ]] || return 0
+  if [[ ! -L "$stage" && -d "$stage" ]]; then
+    find -P "$stage" -xdev -type d -exec chmod u+rwx -- {} + 2>/dev/null || true
+    rm -rf --one-file-system -- "$stage" 2>/dev/null || true
+  else
+    rm -f -- "$stage" 2>/dev/null || true
+  fi
+}
+
+# True when DIR and every ancestor up to "/" are existing real directories
+# owned by root (uid 0) and not group- or other-writable.
+_payload_root_dir_chain_safe() {
+  local dir="$1" cur="" base_pwd="" st="" uid="" mode=""
+  if [[ "$dir" != /* ]]; then
+    base_pwd=$(pwd -P 2>/dev/null) || return 1
+    [[ "$base_pwd" == /* ]] || return 1
+    if [[ "$dir" == "." ]]; then
+      dir="$base_pwd"
+    else
+      dir="${base_pwd%/}/${dir#./}"
+    fi
+  fi
+  while [[ ${#dir} -gt 1 && "$dir" == */ ]]; do dir=${dir%/}; done
+  [[ "$dir" == /* && "$dir" != */. && "$dir" != */./* && "$dir" != */.. && "$dir" != */../* ]] || return 1
+  cur="$dir"
+  while true; do
+    while [[ ${#cur} -gt 1 && "$cur" == */ ]]; do cur=${cur%/}; done
+    [[ ! -L "$cur" && -d "$cur" ]] || return 1
+    st=$(LC_ALL=C stat -c '%u %a' -- "$cur" 2>/dev/null) || return 1
+    read -r uid mode <<< "$st"
+    [[ "$uid" == "0" && "$mode" =~ ^[0-7]+$ ]] || return 1
+    # shellcheck disable=SC2004
+    (( (8#$mode & 8#022) == 0 )) || return 1
+    [[ "$cur" == "/" ]] && break
+    cur="${cur%/*}"
+    [[ -n "$cur" ]] || cur="/"
+  done
+  return 0
+}
+
+# Shell fallback when Python 3 is unavailable: requires GNU mv --no-copy and a
+# destination filesystem whose kernel renameat2 implements RENAME_NOREPLACE
+# (otherwise GNU mv --no-copy -n silently falls back to racy lstat + renameat;
+# note that a seccomp profile blocking renameat2 cannot be detected without
+# Python 3). Stages cross-filesystem (EXDEV) copies in an exclusive 0700
+# directory via GNU cp -axT --sparse=auto, publishes without replacement, then
+# checks source (st_dev, st_ino) before removing it.
+_payload_move_shell_fallback() {
+  local src="$1" dest="$2" stage_parent="${3:-}" rc=0 dest_parent="" dest_base="" fsmagic=""
+  local dp_dev="" sp_dev="" src_id="" src_is_dir=false
+  local stage="" published=false child_pid="" cp_rc=0 pub_rc=0 cur_id="" rm_rc=0 fb_sig_rc=0
+  while [[ ${#src} -gt 1 && "$src" == */ ]]; do src=${src%/}; done
+  while [[ ${#dest} -gt 1 && "$dest" == */ ]]; do dest=${dest%/}; done
+  [[ -n "$src" && -n "$dest" && "$dest" != "/" ]] || return 1
+  if [[ "$dest" == */* ]]; then
+    dest_parent="${dest%/*}"
+    [[ -n "$dest_parent" ]] || dest_parent="/"
+  else
+    dest_parent="."
+  fi
+  dest_base="${dest##*/}"
+  [[ -n "$dest_base" && "$dest_base" != "." && "$dest_base" != ".." ]] || return 1
+  if [[ -n "$stage_parent" ]]; then
+    while [[ ${#stage_parent} -gt 1 && "$stage_parent" == */ ]]; do stage_parent=${stage_parent%/}; done
+    [[ -n "$stage_parent" ]] || return 1
+  else
+    stage_parent="$dest_parent"
+  fi
+  if [[ "$dest_parent" != /* && "$dest_parent" != . && "$dest_parent" != ./* ]]; then
+    dest_parent="./$dest_parent"
+  fi
+  if [[ "$stage_parent" != /* && "$stage_parent" != . && "$stage_parent" != ./* ]]; then
+    stage_parent="./$stage_parent"
+  fi
+  if _mv_lacks_no_copy; then
+    echo "Error: Safe no-replace payload move requires Python 3 or GNU mv --no-copy." >&2
+    return 23
+  fi
+  [[ ! -L "$dest_parent" && -d "$dest_parent" ]] || return 1
+  fsmagic=$(LC_ALL=C stat -f -c '%t' -- "$dest_parent" 2>/dev/null) || fsmagic=""
+  fsmagic=${fsmagic,,}
+  while [[ "$fsmagic" == 0?* ]]; do fsmagic=${fsmagic#0}; done
+  case "$fsmagic" in
+    ef53|9123683e|58465342|1021994|f2f52010|ca451a4e|794c7630) ;;
+    *)
+      echo "Error: Safe no-replace payload move without Python 3 requires a filesystem supporting RENAME_NOREPLACE (ext2/ext3/ext4, btrfs, xfs, tmpfs, f2fs, bcachefs, or overlayfs); '${dest_parent}' has filesystem magic '0x${fsmagic:-unknown}'." >&2
+      return 23
+      ;;
+  esac
+  _mv_noreplace_rename_only "$src" "$dest" || rc=$?
+  if [[ "$rc" -ne 18 ]]; then
+    return "$rc"
+  fi
+  # Path-based staging as root is safe only when staging/destination parents
+  # and every ancestor up to "/" are root-owned and not group/other-writable.
+  if (( EUID == 0 )); then
+    local src_parent="."
+    if [[ "$src" == */* ]]; then
+      src_parent="${src%/*}"
+      [[ -n "$src_parent" ]] || src_parent="/"
+    fi
+    if ! _payload_root_dir_chain_safe "$src_parent" || ! _payload_root_dir_chain_safe "$stage_parent" \
+       || ! _payload_root_dir_chain_safe "$dest_parent"; then
+      echo "Error: Cross-filesystem payload moves as root without Python 3 require root-owned, non-group/other-writable source, destination and staging ancestors; leaving '$src' in place." >&2
+      return 23
+    fi
+  fi
+  [[ ! -L "$stage_parent" && -d "$stage_parent" ]] || return 1
+  dp_dev=$(LC_ALL=C stat -c '%d' -- "$dest_parent" 2>/dev/null) || return 1
+  sp_dev=$(LC_ALL=C stat -c '%d' -- "$stage_parent" 2>/dev/null) || return 1
+  [[ -n "$dp_dev" && "$dp_dev" == "$sp_dev" ]] || return 1
+  [[ ! -e "$dest" && ! -L "$dest" ]] || return 2
+  src_id=$(LC_ALL=C stat -c '%d:%i' -- "$src" 2>/dev/null) || return 1
+  [[ -n "$src_id" ]] || return 1
+  [[ ! -L "$src" && -d "$src" ]] && src_is_dir=true
+  (
+    # shellcheck disable=SC2329  # invoked via INT/TERM traps below
+    _on_fb_sig() {
+      local sig_rc="$1"
+      trap '' INT TERM
+      if [[ -n "$child_pid" ]]; then
+        kill -TERM "$child_pid" 2>/dev/null || true
+        wait "$child_pid" 2>/dev/null || true
+      fi
+      if [[ "$published" == true ]]; then
+        [[ -n "$stage" ]] && rmdir -- "$stage" 2>/dev/null || true
+        exit 3
+      fi
+      [[ -n "$stage" ]] && _payload_stage_cleanup_local "$stage"
+      exit "$sig_rc"
+    }
+    trap '_on_fb_sig 130' INT
+    trap '_on_fb_sig 143' TERM
+    stage=$(umask 077; mktemp -d -- "$stage_parent/.cleaner-stage.XXXXXXXXXX") || exit 1
+    cp -axT --sparse=auto -- "$src" "$stage/p" &
+    child_pid=$!
+    wait "$child_pid" || cp_rc=$?
+    child_pid=""
+    if [[ "$cp_rc" -ne 0 ]]; then
+      _payload_stage_cleanup_local "$stage"
+      exit 1
+    fi
+    fb_sig_rc=0
+    trap 'fb_sig_rc=130' INT
+    trap 'fb_sig_rc=143' TERM
+    _mv_noreplace_rename_only "$stage/p" "$dest" || pub_rc=$?
+    if [[ "$pub_rc" -eq 0 ]]; then
+      published=true
+    elif [[ ! -e "$stage/p" && ! -L "$stage/p" ]] && { [[ -e "$dest" || -L "$dest" ]]; }; then
+      published=true
+    fi
+    trap '_on_fb_sig 130' INT
+    trap '_on_fb_sig 143' TERM
+    if [[ "$fb_sig_rc" -ne 0 ]]; then
+      _on_fb_sig "$fb_sig_rc"
+    fi
+    if [[ "$pub_rc" -ne 0 ]]; then
+      if [[ "$published" == true ]]; then
+        rmdir -- "$stage" 2>/dev/null || true
+        exit 3
+      fi
+      _payload_stage_cleanup_local "$stage"
+      [[ "$pub_rc" -eq 2 ]] && exit 2
+      exit 1
+    fi
+    rmdir -- "$stage" 2>/dev/null || true
+    stage=""
+    cur_id=$(LC_ALL=C stat -c '%d:%i' -- "$src" 2>/dev/null) || exit 3
+    [[ "$cur_id" == "$src_id" ]] || exit 3
+    if [[ "$src_is_dir" == true ]]; then
+      rm -rf --one-file-system -- "$src" &
+      child_pid=$!
+      wait "$child_pid" || rm_rc=$?
+      child_pid=""
+      [[ "$rm_rc" -eq 0 ]] || exit 3
+    else
+      unlink -- "$src" || exit 3
+    fi
+    exit 0
+  )
+}
+
+# Cached check for python3 inside sudo's secure_path (never the caller's PATH).
+_sudo_has_python3() {
+  if [[ -z "${_SUDO_HAS_PYTHON3:-}" ]]; then
+    if with_sudo true sh -c 'command -v python3 >/dev/null 2>&1'; then
+      _SUDO_HAS_PYTHON3=true
+    else
+      _SUDO_HAS_PYTHON3=false
+    fi
+  fi
+  [[ "$_SUDO_HAS_PYTHON3" == true ]]
+}
+
+# Cached check, inside sudo's secure_path, that GNU mv lacks --no-copy.
+_sudo_mv_lacks_no_copy() {
+  if [[ -z "${_SUDO_MV_LACKS_NO_COPY:-}" ]]; then
+    local mv_help=""
+    if mv_help=$(with_sudo true env LC_ALL=C mv --help 2>/dev/null) \
+       && [[ "$mv_help" == *"--no-target-directory"* && "$mv_help" != *"--no-copy"* ]]; then
+      _SUDO_MV_LACKS_NO_COPY=true
+    else
+      _SUDO_MV_LACKS_NO_COPY=false
+    fi
+  fi
+  [[ "$_SUDO_MV_LACKS_NO_COPY" == true ]]
+}
+
+# Check before staging a quarantine mapping that the mover (and rename-only
+# metadata compaction) has either Python 3 or GNU mv --no-copy available, so a
+# legacy coreutils host without Python 3 never appends an unremovable pending row.
+_quarantine_mover_prereqs_ok() {
+  local use_sudo="$1"
+  if [[ "$use_sudo" == true ]]; then
+    if ! _sudo_has_python3 && _sudo_mv_lacks_no_copy; then
+      echo "Error: Safe no-replace payload move requires Python 3 or GNU mv --no-copy." >&2
+      return 1
+    fi
+    if ! command -v python3 >/dev/null 2>&1 && _mv_lacks_no_copy; then
+      echo "Error: Rename-only metadata replacement requires GNU mv --no-copy or Python 3." >&2
+      return 1
+    fi
+    return 0
+  fi
+  if ! command -v python3 >/dev/null 2>&1 && _mv_lacks_no_copy; then
+    echo "Error: Safe no-replace payload move requires Python 3 or GNU mv --no-copy." >&2
+    return 1
+  fi
+  return 0
+}
+
+# Safely retire an empty privileged aged staging directory after a pre-publish
+# exit-23 failure: re-verify q_target and every ancestor as real directories
+# inside the same root step immediately before find -empty -delete.
+_retire_aged_staging_privileged() {
+  local dir="" script=""
+  strip_trailing_slashes_to dir "$1"
+  [[ -n "$dir" && "$dir" == /* && "$dir" != "/" ]] || return 1
+  check_tree_mounts true "$dir" >/dev/null 2>&1 || return 1
+  # shellcheck disable=SC2016
+  {
+    script='dir=$1; [[ -d "$dir" && ! -L "$dir" ]] || exit 1; '
+    script+='cur=$dir; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
+    script+='[[ ! -L "$cur" && -d "$cur" ]] || exit 1; done; '
+    script+='find -P "$dir" -xdev -depth -type d -empty -delete 2>/dev/null || exit 1; '
+    script+='[[ ! -e "$dir" && ! -L "$dir" ]]'
+  }
+  with_sudo true bash -c "$script" _ "$dir"
+}
+
+# Publish a payload move with kernel no-replace rename (renameat2 with
+# RENAME_NOREPLACE); on EXDEV, copy via GNU cp into an exclusive 0700 staging
+# directory (in optional STAGE_PARENT or DEST's parent) and publish without
+# replacement before verifying and removing the source.
+# Exit codes: 0 moved, 1 error before publish, 2 EEXIST conflict,
+# 3 published after EXDEV but source removal failed, 23 safe publish unavailable.
+_move_payload_noreplace() {
+  local use_sudo="$1" src="$2" dest="$3" stage_parent="${4:-}" helper_defs=""
+  local -a py_stage_args=()
+  [[ -n "$stage_parent" ]] && py_stage_args=(--stage-dir "$stage_parent")
+  if [[ "$use_sudo" == true ]]; then
+    if _sudo_has_python3; then
+      with_sudo true python3 -IBS -c "$_PAYLOAD_MOVE_PY_ONELINE" "${py_stage_args[@]}" -- "$src" "$dest"
+      return
+    fi
+    helper_defs=$(declare -f _mv_lacks_no_copy _mv_noreplace_rename_only _payload_stage_cleanup_local _payload_root_dir_chain_safe _payload_move_shell_fallback)
+    # shellcheck disable=SC2016
+    with_sudo true bash -c "$helper_defs"$'\n''trap true INT TERM; _payload_move_shell_fallback "$1" "$2" "$3"' _ "$src" "$dest" "$stage_parent"
+    return
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -IBS -c "$_PAYLOAD_MOVE_PY_ONELINE" "${py_stage_args[@]}" -- "$src" "$dest" 9>&- 8>&-
+    return
+  fi
+  _payload_move_shell_fallback "$src" "$dest" "$stage_parent" 9>&- 8>&-
+}
+
 # Move one aged/filtered file into quarantine, checking the file and both
-# paths in the same sudo call as mv -vnT. Args after DEST_FILE are find predicates.
+# paths in the same sudo call as the no-replace move. Args after DEST_FILE are
+# find predicates.
 # Exit codes: 0 moved, 10 staging dir unsafe/mkdir failed, 11 target root
 # changed, 12 source ancestor chain unsafe, 13 destination exists,
 # 14 move failed or could not be verified, 16 source link count is not
-# verifiably one, 17 no longer matches.
+# verifiably one, 17 no longer matches, 23 safe no-replace publish unavailable.
 quarantine_privileged_aged_move() {
-  local clean_path="" file="$2" clean_q_target="" dest_file="$4" script=""
+  local clean_path="" file="$2" clean_q_target="" dest_file="$4" script="" py_q="" helper_defs=""
   strip_trailing_slashes_to clean_path "$1"
   strip_trailing_slashes_to clean_q_target "$3"
   [[ -n "$clean_path" && "$clean_path" == /* && "$clean_path" != "/" ]] || return 11
@@ -6098,6 +6884,8 @@ quarantine_privileged_aged_move() {
     script+='cur="$cur/$comp"; [[ ! -L "$cur" && -d "$cur" ]] || exit 12; done; '
     script+='[[ -n "$rest" && "$rest" != "." && "$rest" != ".." ]] || exit 12; '
     script+='[[ "$dest_file" == "$q_target/$rel" ]] || exit 10; [[ ! -L "$q_target" && -d "$q_target" ]] || exit 10; '
+    script+='q_session=${q_target%/*}; q_root=${q_session%/*}; '
+    script+='[[ -n "$q_root" && "$q_root" == /* && "$q_root" != "$q_session" ]] || exit 10; '
     script+='cur=$q_target; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
     script+='if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then exit 10; fi; done; '
     script+='cur=$q_target; rest=$rel; while [[ "$rest" == */* ]]; do comp=${rest%%/*}; rest=${rest#*/}; '
@@ -6106,7 +6894,14 @@ quarantine_privileged_aged_move() {
     script+='if [[ -e "$dest_file" || -L "$dest_file" ]]; then exit 13; fi; '
     script+='links=$(find -P "$file" -maxdepth 0 "${@:5}" -printf %n) || exit 16; '
     script+='[[ -n "$links" ]] || exit 17; [[ "$links" == 1 ]] || exit 16; '
-    script+='moved=$(mv -vnT -- "$file" "$dest_file") && [[ -n "$moved" ]] || exit 14; '
+    if _sudo_has_python3; then
+      py_q="'${_PAYLOAD_MOVE_PY_ONELINE//\'/\'\\\'\'}'"
+      script+="mv_rc=0; python3 -IBS -c ${py_q} --stage-dir \"\$q_root\" -- \"\$file\" \"\$dest_file\" || mv_rc=\$?; "
+    else
+      helper_defs=$(declare -f _mv_lacks_no_copy _mv_noreplace_rename_only _payload_stage_cleanup_local _payload_root_dir_chain_safe _payload_move_shell_fallback)
+      script="$helper_defs"$'\n'"$script"'trap true INT TERM; mv_rc=0; _payload_move_shell_fallback "$file" "$dest_file" "$q_root" || mv_rc=$?; '
+    fi
+    script+='if [[ "$mv_rc" -eq 2 ]]; then exit 13; elif [[ "$mv_rc" -eq 23 ]]; then exit 23; elif [[ "$mv_rc" -ne 0 ]]; then exit 14; fi; '
     script+='stat -- "$dest_file" >/dev/null || exit 14; '
     script+='rc=0; error=$(LC_ALL=C stat -- "$file" 2>&1 >/dev/null) || rc=$?; '
     script+='[[ "$rc" == 1 && "$error" == "stat: cannot stat"*": No such file or directory" ]] || exit 14'
@@ -6161,6 +6956,10 @@ complete_quarantine_mapping() {
   quarantine_moved=true
 }
 
+drop_quarantine_mapping() {
+  quarantine_row_updates["pending-$1|$2"]=""
+}
+
 # 0 present (including dangling symlinks), 1 ENOENT, 2 inconclusive.
 path_lookup_status() {
   local error rc=0
@@ -6170,14 +6969,15 @@ path_lookup_status() {
   return 2
 }
 
-# GNU mv -v reports an actual move on stdout and stays silent on a -n skip.
-# Drain the whole stream (cross-device directory moves can report many files).
+# Publish a pending quarantine or restore payload with kernel no-replace rename
+# (and exclusive staging + no-replace publish on EXDEV), then verify destination
+# presence and source absence without symlinked source ancestors.
 move_pending_payload() {
-  local bytes rc=0
-  bytes=$(
-    exec 9>&- 8>&-
-    with_sudo "$1" mv -vnT -- "$2" "$3" | wc -c
-  ) && (( bytes > 0 )) || return 1
+  local move_rc=0 rc=0
+  _move_payload_noreplace "$1" "$2" "$3" "${4:-}" || move_rc=$?
+  if [[ "$move_rc" -ne 0 ]]; then
+    return "$move_rc"
+  fi
   path_lookup_status "$1" "$3" || return 1
   path_lookup_status "$1" "$2" || rc=$?
   [[ "$rc" == 1 ]] && ! restore_ancestor_conflict "$1" "$2"
@@ -6186,6 +6986,7 @@ move_pending_payload() {
 quarantine_move_full() {
   local src="$1" dest="$2" rel="$3" use_sudo="$4" owner_info="$5" planned_identity="$6"
   local record="full|$rel|$src|$use_sudo|$owner_info" identity=${planned_identity%|*}
+  local move_rc=0 dest_rc=0
 
   check_tree_mounts "$use_sudo" "$src" >&2 || return 1
   if [[ "$use_sudo" = true ]]; then
@@ -6203,10 +7004,22 @@ quarantine_move_full() {
     echo "  ${RED}Error: Quarantine destination '$dest' already exists or has a symlinked/non-directory ancestor; refusing to move '$src'.${NC}" >&2
     return 1
   fi
+  _quarantine_mover_prereqs_ok "$use_sudo" || return 1
   stage_quarantine_mapping "$record" "$identity" || return 1
   if ! cleanup_target_path_unchanged "$use_sudo" "$src" "$planned_identity" \
-     || ! quarantine_new_dest_safe "$use_sudo" "$dest" \
-     || ! move_pending_payload "$use_sudo" "$src" "$dest"; then
+     || ! quarantine_new_dest_safe "$use_sudo" "$dest"; then
+    echo "Warning: kept partial quarantine copy if present at '$dest'. Pending mapping needs manual inspection." >&2
+    return 1
+  fi
+  move_pending_payload "$use_sudo" "$src" "$dest" "${QUARANTINE_DIR%/*}" || move_rc=$?
+  if [[ "$move_rc" -ne 0 ]]; then
+    if [[ "$move_rc" -eq 23 ]]; then
+      path_lookup_status "$use_sudo" "$dest" || dest_rc=$?
+      if [[ "$dest_rc" -eq 1 ]] && cleanup_target_path_unchanged "$use_sudo" "$src" "$planned_identity"; then
+        drop_quarantine_mapping "$record" "$identity"
+        return 1
+      fi
+    fi
     echo "Warning: kept partial quarantine copy if present at '$dest'. Pending mapping needs manual inspection." >&2
     return 1
   fi
@@ -6358,8 +7171,8 @@ write_quarantine_metadata() {
 
 # Publish once, only if the snapshot contains every synced row exactly once.
 compact_quarantine_metadata() {
-  local meta="$QUARANTINE_DIR/quarantine.meta" line i
-  local -a rows=()
+  local meta="$QUARANTINE_DIR/quarantine.meta" line i val
+  local -a rows=() out_rows=()
   local -A seen=()
   quarantine_dir_safe false "$QUARANTINE_DIR" && [[ -f "$meta" && ! -L "$meta" ]] || return 1
   read_quarantine_metadata "$meta" rows || return 1
@@ -6368,11 +7181,14 @@ compact_quarantine_metadata() {
     if [[ -n "$line" && -n "${quarantine_row_updates[$line]+set}" ]]; then
       [[ -z "${seen[$line]+set}" ]] || return 1
       seen["$line"]=1
-      rows[i]=${quarantine_row_updates[$line]}
+      val=${quarantine_row_updates[$line]}
+      [[ -n "$val" ]] && out_rows+=("$val")
+    else
+      out_rows+=("$line")
     fi
   done
   (( ${#seen[@]} == ${#quarantine_row_updates[@]} )) || return 1
-  write_quarantine_metadata "$meta" true "${rows[@]}"
+  write_quarantine_metadata "$meta" true "${out_rows[@]}"
 }
 
 # A completed checkpoint authorizes only empty-directory removal, never payload.
@@ -6483,33 +7299,36 @@ validate_restore_record() {
 }
 
 # Return 0 for a move, 2 for a conflict (setting the record's move_conflict),
-# and 1 for a move error. For a payload, return 3 if a failed copy left both
+# and 1 for a move error. For a payload, return 3 if a cross-filesystem move
+# published the destination and then failed to remove the source, leaving both
 # paths to check before cleanup.
 _restore_move_noreplace() {
-  local use_sudo="$1" src="$2" dest="$3" kind="${4:-backup}"
-  if ! with_sudo "$use_sudo" mv -nT -- "$src" "$dest"; then
-    if ! path_present "$use_sudo" "$src" || ! path_present "$use_sudo" "$dest"; then
-      return 1
+  local use_sudo="$1" src="$2" dest="$3" kind="${4:-backup}" move_rc=0
+  _move_payload_noreplace "$use_sudo" "$src" "$dest" || move_rc=$?
+  if [[ "$move_rc" -eq 0 ]]; then
+    if [[ -x "${src%/*}/" ]]; then
+      # The quarantine tree is normally searchable without another sudo call.
+      [[ -e "$src" || -L "$src" ]] || return 0
+    elif [[ "$use_sudo" == true ]]; then
+      # shellcheck disable=SC2016
+      if with_sudo true bash -c '[[ -x "${1%/*}/" && ! -e "$1" && ! -L "$1" ]]' _ "$src"; then
+        return 0
+      fi
     fi
-    # Some GNU mv versions fail even for a no-clobber skip. Check the
-    # installed mv with an occupied name that cannot be renamed. If skips
-    # fail too, the destination might belong to the other writer.
-    local parent="${src%/*}/."
-    if [[ "$kind" == payload ]] && with_sudo "$use_sudo" mv -nT -- "$parent" "$parent" 2>/dev/null; then
-      return 3
-    fi
-  elif [[ -x "${src%/*}/" ]]; then
-    # The quarantine tree is normally searchable without another sudo call.
-    [[ -e "$src" || -L "$src" ]] || return 0
-  elif [[ "$use_sudo" == true ]]; then
-    # shellcheck disable=SC2016
-    if with_sudo true bash -c '[[ -x "${1%/*}/" && ! -e "$1" && ! -L "$1" ]]' _ "$src"; then
-      return 0
-    fi
+    move_conflict=true
+    echo "${RED}Error: Could not confirm the move of '$src' to '$dest'. Conflict detected, skipping.${NC}" >&2
+    return 2
   fi
-  move_conflict=true
-  echo "${RED}Error: Could not confirm the move of '$src' to '$dest'. Conflict detected, skipping.${NC}" >&2
-  return 2
+  if [[ "$move_rc" -eq 2 ]]; then
+    move_conflict=true
+    echo "${RED}Error: Could not confirm the move of '$src' to '$dest'. Conflict detected, skipping.${NC}" >&2
+    return 2
+  fi
+  if [[ "$move_rc" -eq 3 && "$kind" == payload ]] \
+     && path_present "$use_sudo" "$src" && path_present "$use_sudo" "$dest"; then
+    return 3
+  fi
+  return 1
 }
 
 # Rollbacks are only attempted on failed records. A late arrival at the
@@ -7077,6 +7896,8 @@ restore_quarantine() {
           echo "${RED}Error: Quarantined source path '$src_path' escapes the session or traverses a symlink ('$RESTORE_SRC_CONFLICT'). Conflict detected, skipping.${NC}" >&2
           success=false
           had_conflict=true
+        elif ! check_tree_mounts "$use_sudo" "$src_path" >&2; then
+          success=false
         elif restore_ancestor_conflict "$use_sudo" "$clean_full_orig" \
              || with_sudo "$use_sudo" test -L "$clean_full_orig"; then
           echo "${RED}Error: Restore destination path '$original_path' or an ancestor ('${RESTORE_ANCESTOR_CONFLICT:-$original_path}') is a symlink or not a directory. Conflict detected, skipping.${NC}" >&2
@@ -7316,6 +8137,10 @@ restore_quarantine() {
                   fi
                   if ! _restore_cleanup_path_safe true "$dest_file" "$allow_leaf_link"; then
                     echo "${YELLOW}Warning: skipping cleanup of partial restore copy '$dest_file': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
+                  elif ! partial_copy_still_in_source true "$dest_file" "$file" "$allow_leaf_link"; then
+                    echo "${YELLOW}Warning: kept partial restore copy '$dest_file': could not verify every entry matches '$file'.${NC}" >&2
+                  elif ! _restore_cleanup_path_safe true "$dest_file" "$allow_leaf_link"; then
+                    echo "${YELLOW}Warning: skipping cleanup of partial restore copy '$dest_file': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
                   elif ! with_sudo true rm -f -- "$dest_file"; then
                     echo "${YELLOW}Warning: could not remove partial restore copy '$dest_file'.${NC}" >&2
                   fi
@@ -7447,6 +8272,8 @@ restore_quarantine() {
                   fi
                   if ! _restore_cleanup_path_safe false "$dest_file" "$allow_leaf_link"; then
                     echo "${YELLOW}Warning: skipping cleanup of partial restore copy '$dest_file': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
+                  elif ! partial_copy_still_in_source false "$dest_file" "$file" "$allow_leaf_link"; then
+                    echo "${YELLOW}Warning: kept partial restore copy '$dest_file': could not verify every entry matches '$file'.${NC}" >&2
                   elif ! with_sudo false rm -f -- "$dest_file"; then
                     echo "${YELLOW}Warning: could not remove partial restore copy '$dest_file'.${NC}" >&2
                   fi
@@ -8864,7 +9691,7 @@ write_cleanup_metrics() {
       q_held=""
       q_corrupted=""
     else
-      if ! quarantine_bytes=$(quarantine_size_bytes "$quarantine_base" 2>/dev/null); then
+      if ! quarantine_bytes=$(quarantine_size_bytes "$quarantine_base" exclude-staging 2>/dev/null); then
         echo "Warning: could not measure quarantine size at '$quarantine_base'; omitting linux_cleaner_quarantine_bytes." >&2
         quarantine_bytes=""
       fi
@@ -8878,7 +9705,7 @@ write_cleanup_metrics() {
         session_is_held "$q_session" && q_held_cnt=$((q_held_cnt + 1))
         q_problems=$(quarantine_session_problem_count "$q_session")
         (( q_problems == 0 )) || q_corrupted_cnt=$((q_corrupted_cnt + 1))
-      done < <(print0_with_status find "$quarantine_base" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null)
+      done < <(print0_with_status find "$quarantine_base" -mindepth 1 -maxdepth 1 -type d ! -name '.cleaner-stage.*' -print0 2>/dev/null)
       if (( q_read_rc > 128 )) || [[ "$q_stream_rc" != 0 ]]; then
         echo "Warning: could not enumerate quarantine sessions at '$quarantine_base'; omitting linux_cleaner_quarantine_sessions, linux_cleaner_quarantine_held_sessions, and linux_cleaner_quarantine_corrupted_sessions." >&2
         q_sessions=""
@@ -10402,6 +11229,12 @@ run_doctor() {
     if (( q_corrupted_count > 0 )); then
       doc_warnings+=("quarantine: $q_corrupted_count corrupted session(s) detected ($quarantine_base)")
       [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: quarantine: %d corrupted session(s) detected (%s)\n' "$q_corrupted_count" "$quarantine_base"
+    fi
+    local q_stage_warning=""
+    q_stage_warning=$(leftover_quarantine_stage_warning "$quarantine_base")
+    if [[ -n "$q_stage_warning" ]]; then
+      doc_warnings+=("quarantine: $q_stage_warning")
+      [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: quarantine: %s\n' "$q_stage_warning"
     fi
   fi
 
@@ -12079,6 +12912,10 @@ for i in "${!parsed_names[@]}"; do
                   success=false
                   break
                 fi
+                if ! _quarantine_mover_prereqs_ok "$use_sudo"; then
+                  success=false
+                  break
+                fi
                 if ! mkdir -m 700 -- "$q_target" || ! root_id=$(pending_file_identity false "$q_target") \
                    || ! leaf_id=$(aged_leaf_identity "$use_sudo" "$path" "${EXCLUDE_FIND_ARGS[@]}" "${file_match_args[@]}"); then
                   success=false
@@ -12126,6 +12963,23 @@ for i in "${!parsed_names[@]}"; do
                     aged_match_changed=true
                     continue
                     ;;
+                  23)
+                    aged_dropped=false
+                    if [[ "$aged_moved" == false ]]; then
+                      aged_dest_rc=0
+                      path_lookup_status true "$dest_file" || aged_dest_rc=$?
+                      if [[ "$aged_dest_rc" -eq 1 ]] && _retire_aged_staging_privileged "$q_target"; then
+                        drop_quarantine_mapping "$aged_record" "$aged_identity"
+                        aged_pending=false
+                        aged_dropped=true
+                      fi
+                    fi
+                    if [[ "$aged_dropped" != true ]]; then
+                      echo "Error: Move of '$file' could not be verified. Pending mapping needs manual inspection." >&2
+                    fi
+                    success=false
+                    break
+                    ;;
                   *)
                     echo "Error: Move of '$file' could not be verified. Pending mapping needs manual inspection." >&2
                     success=false
@@ -12144,8 +12998,27 @@ for i in "${!parsed_names[@]}"; do
                   aged_match_changed=true
                   continue
                 fi
-                if ! quarantine_new_dest_safe false "$dest_file" || ! move_pending_payload false "$file" "$dest_file"; then
+                if ! quarantine_new_dest_safe false "$dest_file"; then
                   echo "Error: Move of '$file' could not be verified. Pending mapping needs manual inspection." >&2
+                  success=false
+                  break
+                fi
+                aged_mv_rc=0
+                move_pending_payload false "$file" "$dest_file" "${QUARANTINE_DIR%/*}" || aged_mv_rc=$?
+                if [[ "$aged_mv_rc" -ne 0 ]]; then
+                  aged_dropped=false
+                  if [[ "$aged_mv_rc" -eq 23 && "$aged_moved" == false ]]; then
+                    aged_dest_rc=0
+                    path_lookup_status false "$dest_file" || aged_dest_rc=$?
+                    if [[ "$aged_dest_rc" -eq 1 ]] && retire_aged_staging "$q_target"; then
+                      drop_quarantine_mapping "$aged_record" "$aged_identity"
+                      aged_pending=false
+                      aged_dropped=true
+                    fi
+                  fi
+                  if [[ "$aged_dropped" != true ]]; then
+                    echo "Error: Move of '$file' could not be verified. Pending mapping needs manual inspection." >&2
+                  fi
                   success=false
                   break
                 fi

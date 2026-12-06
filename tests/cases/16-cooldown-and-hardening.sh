@@ -702,7 +702,7 @@ EOF
      || ! grep -qx 'cache-inner-qfull' "$in_q_saved/priv_inner_qfull/payload.txt" \
      || ! grep -qF "changed since analysis; refusing to move to quarantine." "$TEST_ENV_DIR/priv_inner_qfull.log" \
      || grep -qF "Error: Skipping 'Priv Inner QFull'" "$TEST_ENV_DIR/priv_inner_qfull.log" \
-     || grep -qE '^mv ' "$in_q_log"; then
+     || grep -qE '^(mv |python3 -IBS -c exec\("# payload-move-noreplace)' "$in_q_log"; then
     echo -e "${RED}FAIL: inner quarantine_move_full path recheck did not refuse post-outer-check swap.${NC}"
     cat "$TEST_ENV_DIR/priv_inner_qfull.log" "$in_q_log" 2>/dev/null || true
     exit 1
@@ -1389,19 +1389,21 @@ chmod 0500 "$xfs_q_src/ro_sub"
 cat > "$TEST_ENV_DIR/xfs_link_q.conf" <<'EOF'
 safe|Xfs Link Q|$HOME/.cache/xfs_link_q|Cross-fs symlink in 0500 parent|7||
 EOF
-cat > "$TEST_ENV_DIR/bin/mv" <<'XFS_Q_MV'
+cat > "$TEST_ENV_DIR/bin/python3" <<'XFS_Q_PY'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -vnT && "$3" == */ro_sub/old_link ]]; then
-  /usr/bin/cp -P -- "$3" "$4"
-  exit 1
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == */ro_sub/old_link ]]; then
+  /usr/bin/cp -P -- "$src" "$dest"
+  exit 3
 fi
-exec /usr/bin/mv "$@"
-XFS_Q_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+XFS_Q_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
 xfs_q_ok=true
 run_test_case "Unprivileged Aged Quarantine Keeps Copied Partial Symlink" 1 "xfs_link_q.log" \
   --config "$TEST_ENV_DIR/xfs_link_q.conf" --clean --trash --force --no-sudo || xfs_q_ok=false
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 chmod 700 "$xfs_q_src/ro_sub" 2>/dev/null || true
 xfs_q_sess=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
 xfs_q_ls_ok=true
@@ -1435,19 +1437,21 @@ touch -d '10 days ago' "$xfs_neg_src/sub/reg.txt"
 cat > "$TEST_ENV_DIR/xfs_neg_q.conf" <<'EOF'
 safe|Xfs Neg Q|$HOME/.cache/xfs_neg_q|Regular source with symlink at dest|7||
 EOF
-cat > "$TEST_ENV_DIR/bin/mv" <<EOF
+cat > "$TEST_ENV_DIR/bin/python3" <<EOF
 #!/usr/bin/env bash
-if [[ \$# -eq 4 && "\$1" == -vnT && "\$3" == */sub/reg.txt ]]; then
-  ln -s "$xfs_neg_canary" "\$4"
-  exit 1
+src="\${@: -2:1}" dest="\${!#}"
+if [[ "\$*" == *"# payload-move-noreplace"* && "\$src" == */sub/reg.txt ]]; then
+  ln -s "$xfs_neg_canary" "\$dest"
+  exit 3
 fi
-exec /usr/bin/mv "\$@"
+real_py=\$(PATH="\${PATH#"\$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "\$real_py" "\$@"
 EOF
-chmod +x "$TEST_ENV_DIR/bin/mv"
+chmod +x "$TEST_ENV_DIR/bin/python3"
 xfs_neg_ok=true
 run_test_case "Unprivileged Aged Quarantine Keeps Unexpected Dest Symlink For Regular Source" 1 "xfs_neg_q.log" \
   --config "$TEST_ENV_DIR/xfs_neg_q.conf" --clean --trash --force --no-sudo || xfs_neg_ok=false
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 xfs_neg_sess=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
 if [[ "$xfs_neg_ok" != true || -z "$xfs_neg_sess" ]] \
    || [[ ! -L "$xfs_neg_sess/0_Xfs_Neg_Q/sub/reg.txt" ]] \
@@ -1469,19 +1473,21 @@ mkdir -p "$xfs_ur_sess/0_UrLink/sub" "$xfs_ur_orig/sub"
 ln -s "$xfs_ur_canary" "$xfs_ur_sess/0_UrLink/sub/old_link"
 printf 'orig-before-ur\n' > "$xfs_ur_orig/sub/old_link"
 printf 'aged|0_UrLink|%s|false|%s|%s\n' "$xfs_ur_orig" "$xfs_uid" "$xfs_gid" > "$xfs_ur_sess/quarantine.meta"
-cat > "$TEST_ENV_DIR/bin/mv" <<'XFS_UR_MV'
+cat > "$TEST_ENV_DIR/bin/python3" <<'XFS_UR_PY'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_UrLink/sub/old_link ]]; then
-  /usr/bin/cp -P -- "$3" "$4"
-  exit 1
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == */0_UrLink/sub/old_link ]]; then
+  /usr/bin/cp -P -- "$src" "$dest"
+  exit 3
 fi
-exec /usr/bin/mv "$@"
-XFS_UR_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+XFS_UR_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
 xfs_ur_ok=true
 run_test_case "Unprivileged Aged Restore Removes Copied Partial Symlink And Rolls Back" 1 "xfs_ur.log" \
   --restore 2026-02-01_00-00-01 --backup-conflicts || xfs_ur_ok=false
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 if [[ "$xfs_ur_ok" != true ]] \
    || grep -qF 'Warning: skipping cleanup of partial restore copy' "$TEST_ENV_DIR/xfs_ur.log" \
    || [[ -L "$xfs_ur_orig/sub/old_link" ]] \
@@ -1498,19 +1504,21 @@ xfs_ur_neg_orig="$MOCK_HOME/.cache/xfs_ur_neg_orig"
 mkdir -p "$xfs_ur_neg_sess/0_UrReg/sub" "$xfs_ur_neg_orig/sub"
 printf 'staged-reg\n' > "$xfs_ur_neg_sess/0_UrReg/sub/reg.txt"
 printf 'aged|0_UrReg|%s|false|%s|%s\n' "$xfs_ur_neg_orig" "$xfs_uid" "$xfs_gid" > "$xfs_ur_neg_sess/quarantine.meta"
-cat > "$TEST_ENV_DIR/bin/mv" <<EOF
+cat > "$TEST_ENV_DIR/bin/python3" <<EOF
 #!/usr/bin/env bash
-if [[ \$# -eq 4 && "\$1" == -nT && "\$2" == -- && "\$3" == */0_UrReg/sub/reg.txt ]]; then
-  ln -s "$xfs_ur_canary" "\$4"
-  exit 1
+src="\${@: -2:1}" dest="\${!#}"
+if [[ "\$*" == *"# payload-move-noreplace"* && "\$src" == */0_UrReg/sub/reg.txt ]]; then
+  ln -s "$xfs_ur_canary" "\$dest"
+  exit 3
 fi
-exec /usr/bin/mv "\$@"
+real_py=\$(PATH="\${PATH#"\$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "\$real_py" "\$@"
 EOF
-chmod +x "$TEST_ENV_DIR/bin/mv"
+chmod +x "$TEST_ENV_DIR/bin/python3"
 xfs_ur_neg_ok=true
 run_test_case "Unprivileged Aged Restore Refuses Unexpected Dest Symlink For Regular Source" 1 "xfs_ur_neg.log" \
   --restore 2026-02-01_00-00-02 || xfs_ur_neg_ok=false
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 if [[ "$xfs_ur_neg_ok" != true ]] \
    || ! grep -qF 'Warning: skipping cleanup of partial restore copy' "$TEST_ENV_DIR/xfs_ur_neg.log" \
    || [[ ! -L "$xfs_ur_neg_orig/sub/reg.txt" ]] \
@@ -1528,19 +1536,21 @@ mkdir -p "$xfs_pr_sess/0_PrLink/sub" "$xfs_pr_orig/sub"
 ln -s "$xfs_pr_canary" "$xfs_pr_sess/0_PrLink/sub/old_link"
 printf 'orig-before-pr\n' > "$xfs_pr_orig/sub/old_link"
 printf 'aged|0_PrLink|%s|true|%s|%s\n' "$xfs_pr_orig" "$xfs_uid" "$xfs_gid" > "$xfs_pr_sess/quarantine.meta"
-cat > "$TEST_ENV_DIR/bin/mv" <<'XFS_PR_MV'
+cat > "$TEST_ENV_DIR/bin/python3" <<'XFS_PR_PY'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_PrLink/sub/old_link ]]; then
-  /usr/bin/cp -P -- "$3" "$4"
-  exit 1
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == */0_PrLink/sub/old_link ]]; then
+  /usr/bin/cp -P -- "$src" "$dest"
+  exit 3
 fi
-exec /usr/bin/mv "$@"
-XFS_PR_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+XFS_PR_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
 xfs_pr_ok=true
 run_test_case "Privileged Aged Restore Removes Copied Partial Symlink And Rolls Back" 1 "xfs_pr.log" \
   --restore 2026-02-01_00-00-03 --backup-conflicts || xfs_pr_ok=false
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 if [[ "$xfs_pr_ok" != true ]] \
    || grep -qF 'Warning: skipping cleanup of partial restore copy' "$TEST_ENV_DIR/xfs_pr.log" \
    || [[ -L "$xfs_pr_orig/sub/old_link" ]] \
@@ -1560,24 +1570,26 @@ mkdir -p "$xfs_pr_anc_sess/0_PrAnc/sub" "$xfs_pr_anc_canary/root/sub" "$xfs_pr_a
 ln -s "$xfs_pr_canary" "$xfs_pr_anc_sess/0_PrAnc/sub/old_link"
 ln -s "$xfs_pr_canary" "$xfs_pr_anc_canary/root/sub/old_link"
 printf 'aged|0_PrAnc|%s|true|%s|%s\n' "$xfs_pr_anc_orig" "$xfs_uid" "$xfs_gid" > "$xfs_pr_anc_sess/quarantine.meta"
-cat > "$TEST_ENV_DIR/bin/mv" <<'XFS_PR_ANC_MV'
+cat > "$TEST_ENV_DIR/bin/python3" <<'XFS_PR_ANC_PY'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_PrAnc/sub/old_link ]]; then
-  /usr/bin/cp -P -- "$3" "$4"
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == */0_PrAnc/sub/old_link ]]; then
+  /usr/bin/cp -P -- "$src" "$dest"
   /usr/bin/mv -T -- "$XFS_ANC_PARENT" "${XFS_ANC_PARENT}.aside"
   ln -s -- "$XFS_ANC_CANARY" "$XFS_ANC_PARENT"
-  exit 1
+  exit 3
 fi
-exec /usr/bin/mv "$@"
-XFS_PR_ANC_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+XFS_PR_ANC_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
 xfs_pr_anc_sudo="$TEST_ENV_DIR/xfs_pr_anc.sudo"
 : > "$xfs_pr_anc_sudo"
 xfs_pr_anc_ok=true
 MOCK_SUDO_LOG="$xfs_pr_anc_sudo" XFS_ANC_PARENT="$xfs_pr_anc_parent" XFS_ANC_CANARY="$xfs_pr_anc_canary" \
   run_test_case "Privileged Aged Restore Symlink Cleanup Still Refuses Swapped Ancestor" 1 "xfs_pr_anc.log" \
     --restore 2026-02-01_00-00-04 || xfs_pr_anc_ok=false
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 if [[ "$xfs_pr_anc_ok" != true ]] \
    || ! grep -qF 'Warning: skipping cleanup of partial restore copy' "$TEST_ENV_DIR/xfs_pr_anc.log" \
    || grep -q '^rm -f ' "$xfs_pr_anc_sudo" \
@@ -1757,20 +1769,22 @@ EOF
   cat > "$TEST_ENV_DIR/priv_q14.conf" <<'EOF'
 safe|Priv Q14|$HOME/.cache/priv_q14|Privileged aged failed cross-fs mv regular file|7||
 EOF
-  cat > "$TEST_ENV_DIR/bin/mv" <<'Q14_MV'
+  cat > "$TEST_ENV_DIR/bin/python3" <<'Q14_PY'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -vnT && "$2" == -- && "$3" == */priv_q14/sub/old.txt ]]; then
-  printf 'partial' > "$4"
-  exit 1
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == */priv_q14/sub/old.txt ]]; then
+  printf 'partial' > "$dest"
+  exit 3
 fi
-exec /usr/bin/mv "$@"
-Q14_MV
-  chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+Q14_PY
+  chmod +x "$TEST_ENV_DIR/bin/python3"
   q14_ok=true
   MOCK_SUDO_UNLOCK_PATH="$q14_src" \
     run_test_case "Privileged Aged Quarantine Exit 14 (Partial Regular File Preserved)" 1 "priv_q14.log" \
       --config "$TEST_ENV_DIR/priv_q14.conf" --clean --trash --force || q14_ok=false
-  rm -f "$TEST_ENV_DIR/bin/mv"
+  rm -f "$TEST_ENV_DIR/bin/python3"
   chmod 755 "$q14_src" 2>/dev/null || true
   q14_sess=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
   if [[ "$q14_ok" != true || -z "$q14_sess" ]] \
@@ -1795,20 +1809,22 @@ Q14_MV
   cat > "$TEST_ENV_DIR/priv_q14l.conf" <<'EOF'
 safe|Priv Q14L|$HOME/.cache/priv_q14l|Privileged aged failed cross-fs mv symlink|7||
 EOF
-  cat > "$TEST_ENV_DIR/bin/mv" <<'Q14L_MV'
+  cat > "$TEST_ENV_DIR/bin/python3" <<'Q14L_PY'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -vnT && "$2" == -- && "$3" == */priv_q14l/sub/old_link ]]; then
-  /usr/bin/cp -P -- "$3" "$4"
-  exit 1
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == */priv_q14l/sub/old_link ]]; then
+  /usr/bin/cp -P -- "$src" "$dest"
+  exit 3
 fi
-exec /usr/bin/mv "$@"
-Q14L_MV
-  chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+Q14L_PY
+  chmod +x "$TEST_ENV_DIR/bin/python3"
   q14l_ok=true
   MOCK_SUDO_UNLOCK_PATH="$q14l_src" \
     run_test_case "Privileged Aged Quarantine Exit 14 (Partial Symlink Preserved)" 1 "priv_q14l.log" \
       --config "$TEST_ENV_DIR/priv_q14l.conf" --clean --trash --force || q14l_ok=false
-  rm -f "$TEST_ENV_DIR/bin/mv"
+  rm -f "$TEST_ENV_DIR/bin/python3"
   chmod 755 "$q14l_src" 2>/dev/null || true
   q14l_sess=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
   q14l_ls_ok=true
@@ -1845,20 +1861,22 @@ PY
   cat > "$TEST_ENV_DIR/priv_q14n.conf" <<'EOF'
 safe|Priv Q14N|$HOME/.cache/priv_q14n|Privileged aged regular source with dest symlink|7||
 EOF
-  cat > "$TEST_ENV_DIR/bin/mv" <<EOF
+  cat > "$TEST_ENV_DIR/bin/python3" <<EOF
 #!/usr/bin/env bash
-if [[ \$# -eq 4 && "\$1" == -vnT && "\$2" == -- && "\$3" == */priv_q14n/sub/old.txt ]]; then
-  ln -s "$q14n_canary" "\$4"
-  exit 1
+src="\${@: -2:1}" dest="\${!#}"
+if [[ "\$*" == *"# payload-move-noreplace"* && "\$src" == */priv_q14n/sub/old.txt ]]; then
+  ln -s "$q14n_canary" "\$dest"
+  exit 3
 fi
-exec /usr/bin/mv "\$@"
+real_py=\$(PATH="\${PATH#"\$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "\$real_py" "\$@"
 EOF
-  chmod +x "$TEST_ENV_DIR/bin/mv"
+  chmod +x "$TEST_ENV_DIR/bin/python3"
   q14n_ok=true
   MOCK_SUDO_UNLOCK_PATH="$q14n_src" \
     run_test_case "Privileged Aged Quarantine Exit 14 Keeps Unexpected Dest Symlink For Regular Source" 1 "priv_q14n.log" \
       --config "$TEST_ENV_DIR/priv_q14n.conf" --clean --trash --force || q14n_ok=false
-  rm -f "$TEST_ENV_DIR/bin/mv"
+  rm -f "$TEST_ENV_DIR/bin/python3"
   chmod 755 "$q14n_src" 2>/dev/null || true
   q14n_sess=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
   if [[ "$q14n_ok" != true || -z "$q14n_sess" ]] \
@@ -1880,14 +1898,16 @@ EOF
   cat > "$TEST_ENV_DIR/priv_q15.conf" <<'EOF'
 safe|Priv Q15|$HOME/.cache/priv_q15|Privileged aged failed partial-copy rm|7||
 EOF
-  cat > "$TEST_ENV_DIR/bin/mv" <<'Q15_MV'
+  cat > "$TEST_ENV_DIR/bin/python3" <<'Q15_PY'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -vnT && "$2" == -- && "$3" == */priv_q15/sub/old.txt ]]; then
-  printf 'partial' > "$4"
-  exit 1
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == */priv_q15/sub/old.txt ]]; then
+  printf 'partial' > "$dest"
+  exit 3
 fi
-exec /usr/bin/mv "$@"
-Q15_MV
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+Q15_PY
   cat > "$TEST_ENV_DIR/bin/rm" <<'Q15_RM'
 #!/usr/bin/env bash
 for arg in "$@"; do
@@ -1897,12 +1917,12 @@ for arg in "$@"; do
 done
 exec /usr/bin/rm "$@"
 Q15_RM
-  chmod +x "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/rm"
+  chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/rm"
   q15_ok=true
   MOCK_SUDO_UNLOCK_PATH="$q15_src" \
     run_test_case "Privileged Aged Quarantine Never Removes A Partial Copy" 1 "priv_q15.log" \
       --config "$TEST_ENV_DIR/priv_q15.conf" --clean --trash --force || q15_ok=false
-  rm -f "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/rm"
+  rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/rm"
   chmod 755 "$q15_src" 2>/dev/null || true
   q15_sess=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
   if [[ "$q15_ok" != true || -z "$q15_sess" ]] \

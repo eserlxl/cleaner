@@ -8,7 +8,7 @@ _cleaner() {
   if [[ -n "${HOME:-}" && ! -L "$quarantine_dir" && -d "$quarantine_dir" ]]; then
     local session
     for session in "$quarantine_dir/"*(ND/:t); do
-      [[ "$session" == *$'\n'* ]] || sessions+=("$session")
+      [[ "$session" == *$'\n'* || "$session" == .cleaner-stage.* ]] || sessions+=("$session")
     done
   fi
   _arguments \

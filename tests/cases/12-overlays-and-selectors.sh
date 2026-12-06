@@ -208,7 +208,7 @@ EOF
      || ! grep -qx 'keep-source' "$pq_src_full/payload.txt" \
      || ! grep -qx 'root-canary' "$pq_canary_full/passwd" \
      || [[ -e "$pq_canary_full/priv_q_full" ]] \
-     || grep -qE '^(mv|chown|rm) ' "$pq_full_log" \
+     || grep -qE '^(mv |chown |rm |python3 -IBS -c exec\("# payload-move-noreplace)' "$pq_full_log" \
      || grep -qF "$pq_canary_full" "$pq_full_log"; then
     echo -e "${RED}FAIL: privileged full quarantine followed or mutated a swapped staging symlink.${NC}"
     cat "$TEST_ENV_DIR/priv_q_full.log" "$pq_full_log" 2>/dev/null || true
@@ -250,7 +250,7 @@ EOF
      || ! grep -qx 'keep-aged' "$pq_src_aged/nested/old.txt" \
      || ! grep -qx 'root-canary-aged' "$pq_canary_aged/passwd" \
      || [[ -e "$pq_canary_aged/nested" ]] \
-     || grep -qE '^(mkdir|mv|chown|rm) ' "$pq_aged_log" \
+     || grep -qE '^(mkdir |mv |chown |rm |python3 -IBS -c exec\("# payload-move-noreplace)' "$pq_aged_log" \
      || grep -qF "$pq_canary_aged" "$pq_aged_log"; then
     echo -e "${RED}FAIL: privileged aged quarantine followed or mutated a swapped staging symlink.${NC}"
     cat "$TEST_ENV_DIR/priv_q_aged.log" "$pq_aged_log" 2>/dev/null || true
@@ -295,7 +295,7 @@ EOF
      || [[ ! -f "$pq_sess_marker" ]] \
      || ! grep -qx 'keep-source' "$pq_src_sess/payload.txt" \
      || [[ "$(find "$pq_canary_sess" -mindepth 1 | wc -l)" -ne 1 ]] \
-     || grep -qE '^(mv|chown|rm|mkdir) ' "$pq_sess_log"; then
+     || grep -qE '^(mv |chown |rm |mkdir |python3 -IBS -c exec\("# payload-move-noreplace)' "$pq_sess_log"; then
     echo -e "${RED}FAIL: privileged quarantine moved into a session directory swapped for a symlink.${NC}"
     cat "$TEST_ENV_DIR/priv_q_sess.log" "$pq_sess_log" 2>/dev/null || true
     exit 1
@@ -341,7 +341,7 @@ EOF
   chmod 755 "$pqc_src_full" 2>/dev/null || true
   if [[ "$pqc_full_ok" != true ]] \
      || [[ ! -f "$pqc_full_marker" ]] \
-     || ! grep -qE '^mv ' "$pqc_full_log" \
+     || ! grep -qE '^(mv |python3 -IBS -c exec\("# payload-move-noreplace)' "$pqc_full_log" \
      || grep -qE '^chown ' "$pqc_full_log" \
      || ! grep -qF "refusing to chown" "$TEST_ENV_DIR/priv_q_full_chown.log" \
      || ! grep -qx 'root-canary-full-chown' "$pqc_canary_full/passwd" \
@@ -413,17 +413,19 @@ EOF
   pqp_marker="$TEST_ENV_DIR/q_partial_swapped"
   pqp_log="$TEST_ENV_DIR/q_partial.sudo"
   : > "$pqp_log"
-  cat > "$TEST_ENV_DIR/bin/mv" <<'PQP_MV'
+  cat > "$TEST_ENV_DIR/bin/python3" <<'PQP_PY'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -vnT && "$2" == -- && "$3" == */.cache/priv_q_partial ]]; then
-  cp -a -- "$3" "$4" || exit 1
-  sess=${4%/*}
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == */.cache/priv_q_partial ]]; then
+  cp -a -- "$src" "$dest" || exit 1
+  sess=${dest%/*}
   /usr/bin/mv -T -- "$sess" "$sess.aside" && ln -s -- "$PQP_CANARY" "$sess" && touch "$PQP_MARKER"
-  exit 1
+  exit 3
 fi
-exec /usr/bin/mv "$@"
-PQP_MV
-  chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+PQP_PY
+  chmod +x "$TEST_ENV_DIR/bin/python3"
   cat > "$TEST_ENV_DIR/hook_q_partial.sh" <<EOF
 #!/usr/bin/env bash
 if [[ "\${1:-}" == "du" ]]; then chmod 755 "$pqp_src"; fi
@@ -433,7 +435,7 @@ EOF
   PQP_CANARY="$pqp_canary" PQP_MARKER="$pqp_marker" MOCK_SUDO_LOG="$pqp_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_q_partial.sh" \
     run_test_case "Privileged Quarantine Keeps Partial Copy In Swapped Session" 1 "priv_q_partial.log" \
       --config "$TEST_ENV_DIR/priv_q_partial.conf" --clean --trash --force || pqp_ok=false
-  rm -f "$TEST_ENV_DIR/bin/mv"
+  rm -f "$TEST_ENV_DIR/bin/python3"
   chmod 755 "$pqp_src" 2>/dev/null || true
   if [[ "$pqp_ok" != true ]] \
      || [[ ! -f "$pqp_marker" ]] \
@@ -587,8 +589,8 @@ EOF
   fi
 
   # Steady-state sudo cost for 20 files at depth 1: at most 2 sudo calls per file
-  # plus a constant 25 covering analysis probes, session/staging setup, find,
-  # chown, and staging cleanup.
+  # plus a constant 26 covering analysis probes, session/staging setup, find,
+  # chown, staging cleanup, and the once-per-run root python3 probe.
   setup_mock_env
   ac_cost_src="$MOCK_HOME/.cache/priv_aged_cost"
   mkdir -p "$ac_cost_src/sub"
@@ -608,7 +610,7 @@ EOF
       --config "$TEST_ENV_DIR/priv_aged_cost.conf" --clean --trash --force || ac_cost_ok=false
   chmod 755 "$ac_cost_src" 2>/dev/null || true
   ac_sudo_calls=$(wc -l < "$ac_cost_log")
-  ac_sudo_budget=$((2 * 20 + 25))
+  ac_sudo_budget=$((2 * 20 + 26))
   ac_moved_count=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -type f -name 'f_*.txt' 2>/dev/null | wc -l)
   if [[ "$ac_cost_ok" != true ]] \
      || [[ "$ac_moved_count" -ne 20 ]] \

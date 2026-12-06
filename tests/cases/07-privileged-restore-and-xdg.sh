@@ -142,7 +142,7 @@ if [[ "$sym_pay_ok" != true ]] \
    || ! grep -qx 'root-canary-direct' "$sym_pay_canary/direct_secret" \
    || ! grep -qx 'root-canary-raced' "$sym_pay_canary/raced_dir/secret.txt" \
    || [[ -e "$MOCK_HOME/out_shadow" || -e "$MOCK_HOME/out_cron" || -e "$MOCK_HOME/out_direct" || -e "$MOCK_HOME/out_escape_cron" || -e "$MOCK_HOME/out_raced/sub/secret.txt" ]] \
-   || grep -Eq '^mv ' "$sym_pay_sudo_log" \
+   || grep -Eq '^(mv |python3 -IBS -c exec\("# payload-move-noreplace)' "$sym_pay_sudo_log" \
    || grep -Eq '^chown .*(out_shadow|out_cron|out_direct|out_escape_cron|secret\.txt|etc_canary)' "$sym_pay_sudo_log" \
    || [[ "$(grep -c '^[^#[:space:]]' "$sym_pay_session/quarantine.meta")" -ne 5 ]] \
    || ! grep -q "path='$MOCK_HOME/out_shadow' outcome=conflict" "$sym_pay_ops_log" \
@@ -179,7 +179,7 @@ rc_marker="$TEST_ENV_DIR/rc_aged_swapped"
 rm -f "$rc_mv_seen" "$rc_marker"
 cat > "$TEST_ENV_DIR/rc_aged_hook.sh" <<'RC_AGED_HOOK'
 #!/usr/bin/env bash
-if [[ "${1:-}" == "mv" ]]; then
+if [[ "${1:-}" == "mv" || ( "${1:-}" == "python3" && "$*" == *"# payload-move-noreplace"* ) ]]; then
   : > "$RC_MV_SEEN"
 elif [[ -e "$RC_MV_SEEN" && ! -e "$RC_MARKER" ]] && [[ "${1:-}" == "chown" || ( "${1:-}" == "bash" && "$*" == *"chown -h"* ) ]]; then
   : > "$RC_MARKER"
@@ -238,7 +238,7 @@ rc_full_swapped="$TEST_ENV_DIR/rc_full_swapped"
 rm -f "$rc_full_mv_seen" "$rc_full_swapped"
 cat > "$TEST_ENV_DIR/rc_full_hook.sh" <<'RC_FULL_HOOK'
 #!/usr/bin/env bash
-if [[ "${1:-}" == "mv" ]]; then
+if [[ "${1:-}" == "mv" || ( "${1:-}" == "python3" && "$*" == *"# payload-move-noreplace"* ) ]]; then
   : > "$RC_FULL_MV_SEEN"
 elif [[ -e "$RC_FULL_MV_SEEN" && ! -e "$RC_FULL_SWAPPED" ]] && [[ "${1:-}" == "test" || "${1:-}" == "bash" || "${1:-}" == "chown" ]]; then
   : > "$RC_FULL_SWAPPED"
@@ -388,7 +388,7 @@ if [[ "$ra_aged_ok" != true ]] \
    || ! grep -qx 'staged-nested' "$ra_session/0_a/2_new/sub/x" \
    || ! grep -qx 'staged-leaf' "$ra_session/0_a/1_leaf" \
    || ! grep -q '^aged|0_a|' "$ra_session/quarantine.meta" \
-   || grep -q '^mv ' "$ra_sudo_log"; then
+   || grep -qE '^(mv |python3 -IBS -c exec\("# payload-move-noreplace)' "$ra_sudo_log"; then
   echo -e "${RED}FAIL: privileged aged restore created dirs or backed up/moved files through a swapped symlinked ancestor.${NC}"
   cat "$TEST_ENV_DIR/ra_aged_restore.log" "$ra_sudo_log" 2>/dev/null || true
   exit 1
@@ -433,7 +433,7 @@ if [[ "$ra_full_ok" != true ]] \
    || [[ -e "$ra_full_canary/deep" ]] \
    || ! grep -qx 'full-item' "$ra_full_session/0_Full/item.txt" \
    || ! grep -q '^full|0_Full|' "$ra_full_session/quarantine.meta" \
-   || grep -q '^mv ' "$ra_full_sudo_log"; then
+   || grep -qE '^(mv |python3 -IBS -c exec\("# payload-move-noreplace)' "$ra_full_sudo_log"; then
   echo -e "${RED}FAIL: privileged full restore parent mkdir followed a swapped symlinked ancestor into the canary tree.${NC}"
   cat "$TEST_ENV_DIR/ra_full_restore.log" "$ra_full_sudo_log" 2>/dev/null || true
   exit 1
@@ -509,18 +509,20 @@ printf 'orig-live\n' > "$rb_full_target/live.txt"
 printf 'must-not-delete\n' > "$rb_full_canary/target/canary.txt"
 printf 'canary-bak\n' > "$rb_full_canary/target.pre-restore-2020-02-06_00-00-12"
 printf 'full|0_Full|%s|true|%s|%s\n' "$rb_full_target" "$rb_uid" "$rb_gid" > "$rb_full_session/quarantine.meta"
-cat > "$TEST_ENV_DIR/bin/mv" <<'RB_FULL_MV'
+cat > "$TEST_ENV_DIR/bin/python3" <<'RB_FULL_PY'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_Full ]]; then
-  mkdir -p -- "$4"
-  printf 'partial' > "$4/canary.txt"
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == */0_Full ]]; then
+  mkdir -p -- "$dest"
+  printf 'partial' > "$dest/canary.txt"
   /usr/bin/mv -T -- "$RB_FULL_PARENT" "${RB_FULL_PARENT}.aside"
   ln -s -- "$RB_FULL_CANARY" "$RB_FULL_PARENT"
-  exit 1
+  exit 3
 fi
-exec /usr/bin/mv "$@"
-RB_FULL_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+RB_FULL_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
 rb_full_sudo_log="$TEST_ENV_DIR/rb_full_sudo.log"
 : > "$rb_full_sudo_log"
 export MOCK_SUDO_LOG="$rb_full_sudo_log"
@@ -530,7 +532,7 @@ rb_full_ok=true
 run_test_case "Privileged Restore Cleanup Refuses A Swapped Destination (Full Partial And Rollback)" 1 "rb_full_restore.log" \
   --restore 2020-02-06_00-00-12 --backup-conflicts || rb_full_ok=false
 unset MOCK_SUDO_LOG RB_FULL_PARENT RB_FULL_CANARY
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 if [[ "$rb_full_ok" != true ]] \
    || ! grep -qx 'must-not-delete' "$rb_full_canary/target/canary.txt" \
    || ! grep -qx 'canary-bak' "$rb_full_canary/target.pre-restore-2020-02-06_00-00-12" \
@@ -552,17 +554,19 @@ printf 'staged-leaf\n' > "$rb_leaf_session/0_Leaf/leaf.txt"
 printf 'orig-leaf\n' > "$rb_leaf_root/leaf.txt"
 printf 'canary-leaf\n' > "$rb_leaf_canary/root/leaf.txt"
 printf 'aged|0_Leaf|%s|true|%s|%s\n' "$rb_leaf_root" "$rb_uid" "$rb_gid" > "$rb_leaf_session/quarantine.meta"
-cat > "$TEST_ENV_DIR/bin/mv" <<'RB_LEAF_MV'
+cat > "$TEST_ENV_DIR/bin/python3" <<'RB_LEAF_PY'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_Leaf/leaf.txt ]]; then
-  printf 'partial' > "$4"
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == */0_Leaf/leaf.txt ]]; then
+  printf 'partial' > "$dest"
   /usr/bin/mv -T -- "$RB_LEAF_PARENT" "${RB_LEAF_PARENT}.aside"
   ln -s -- "$RB_LEAF_CANARY" "$RB_LEAF_PARENT"
-  exit 1
+  exit 3
 fi
-exec /usr/bin/mv "$@"
-RB_LEAF_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+RB_LEAF_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
 rb_leaf_sudo_log="$TEST_ENV_DIR/rb_leaf_sudo.log"
 : > "$rb_leaf_sudo_log"
 export MOCK_SUDO_LOG="$rb_leaf_sudo_log"
@@ -572,7 +576,7 @@ rb_leaf_ok=true
 run_test_case "Privileged Restore Cleanup Refuses A Swapped Destination (Aged Leaf Rm And Rollback)" 1 "rb_leaf_restore.log" \
   --restore 2020-02-06_00-00-13 --backup-conflicts || rb_leaf_ok=false
 unset MOCK_SUDO_LOG RB_LEAF_PARENT RB_LEAF_CANARY
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 if [[ "$rb_leaf_ok" != true ]] \
    || ! grep -qx 'canary-leaf' "$rb_leaf_canary/root/leaf.txt" \
    || ! grep -qx 'orig-leaf' "${rb_leaf_parent}.aside/root/leaf.txt.pre-restore-2020-02-06_00-00-13" \
@@ -610,7 +614,7 @@ unset MOCK_SUDO_LOG
 # Count sudo invocations (non-indented command lines; multiline bash -c bodies from
 # record-level restore_ancestor_conflict are indented continuation lines).
 cost_sudo_calls=$(grep -c '^[^[:space:]]' "$cost_sudo_log" || true)
-cost_mv_calls=$(grep -c '^mv -nT -- ' "$cost_sudo_log" || true)
+cost_mv_calls=$(grep -c '^python3 -IBS -c exec("# payload-move-noreplace' "$cost_sudo_log" || true)
 # Budget: at most 3 sudo calls per file (60) + constant 20 for auth/record checks/deferred chown = 80.
 cost_limit=$((3 * 20 + 20))
 cost_files_ok=true

@@ -1501,23 +1501,25 @@ chmod 0555 "$ro_q_src/ro_sub/deep" "$ro_q_src/ro_sub" "$ro_q_ext"
 cat << 'RO_Q_CONF' > "$TEST_ENV_DIR/ro_partial_q.conf"
 safe|RO Partial Q|$HOME/.cache/ro_partial_q_src|Whole target with 0555 subdir whose copy fails|0||
 RO_Q_CONF
-cat << 'RO_Q_MV' > "$TEST_ENV_DIR/bin/mv"
+cat << 'RO_Q_PY' > "$TEST_ENV_DIR/bin/python3"
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -vnT && "$4" == *"/.cache/linux-cleaner/quarantine/"*/* ]]; then
-  case "$3" in
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$dest" == *"/.cache/linux-cleaner/quarantine/"*/* ]]; then
+  case "$src" in
     */.cache/ro_partial_q_src)
-      cp -a -- "$3" "$4"
-      exit 1
+      cp -a -- "$src" "$dest"
+      exit 3
       ;;
   esac
 fi
-exec /usr/bin/mv "$@"
-RO_Q_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+RO_Q_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
 ro_q_ok=true
 run_test_case "Failed Quarantine Move Preserves 0555 Partial Copy" 1 "ro_partial_q.log" \
   --config "$TEST_ENV_DIR/ro_partial_q.conf" --clean --force --trash || ro_q_ok=false
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 ro_q_base="$MOCK_HOME/.cache/linux-cleaner/quarantine"
 ro_q_sess=""
 ro_q_left=""
@@ -1567,19 +1569,21 @@ printf 'ext-keep\n' > "$ro_r_ext/ext.txt"
 ln -s "$ro_r_ext" "$ro_r_sess/0_FullRoPartial/ext_link"
 chmod 0555 "$ro_r_sess/0_FullRoPartial/ro_sub/deep" "$ro_r_sess/0_FullRoPartial/ro_sub" "$ro_r_ext"
 printf 'full|0_FullRoPartial|%s|false|%s|%s\n' "$ro_r_orig" "$ro_r_uid" "$ro_r_gid" > "$ro_r_sess/quarantine.meta"
-cat << 'RO_R_MV' > "$TEST_ENV_DIR/bin/mv"
+cat << 'RO_R_PY' > "$TEST_ENV_DIR/bin/python3"
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_FullRoPartial ]]; then
-  cp -a -- "$3" "$4"
-  exit 1
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == */0_FullRoPartial ]]; then
+  cp -a -- "$src" "$dest"
+  exit 3
 fi
-exec /usr/bin/mv "$@"
-RO_R_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+RO_R_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
 ro_r_ok=true
 run_test_case "Failed Full Restore Removes 0555 Partial Copy" 1 "ro_partial_r_fail.log" \
   --restore 2026-03-11_00-00-02 --backup-conflicts || ro_r_ok=false
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 ro_r_ext_mode=$(stat -c '%a' "$ro_r_ext")
 if [[ "$ro_r_ok" != true ]] \
    || ! grep -qF "Rolled back pre-restore backup" "$TEST_ENV_DIR/ro_partial_r_fail.log" \
@@ -1627,21 +1631,23 @@ printf 'live-original\n' > "$ro_u_orig/live.txt"
 ln -s "$ro_u_ext" "$ro_u_sess/0_FullRoDiverged/ext_link"
 chmod 0555 "$ro_u_sess/0_FullRoDiverged/ro_sub/deep" "$ro_u_sess/0_FullRoDiverged/ro_sub" "$ro_u_ext"
 printf 'full|0_FullRoDiverged|%s|false|%s|%s\n' "$ro_u_orig" "$ro_u_uid" "$ro_u_gid" > "$ro_u_sess/quarantine.meta"
-cat << RO_U_MV > "$TEST_ENV_DIR/bin/mv"
+cat << RO_U_PY > "$TEST_ENV_DIR/bin/python3"
 #!/usr/bin/env bash
-if [[ \$# -eq 4 && "\$1" == -nT && "\$2" == -- && "\$3" == */0_FullRoDiverged ]]; then
-  cp -a -- "\$3" "\$4"
-  rm -f -- "\$3/ext_link"
-  ln -s "$ro_u_other" "\$3/ext_link"
-  exit 1
+src="\${@: -2:1}" dest="\${!#}"
+if [[ "\$*" == *"# payload-move-noreplace"* && "\$src" == */0_FullRoDiverged ]]; then
+  cp -a -- "\$src" "\$dest"
+  rm -f -- "\$src/ext_link"
+  ln -s "$ro_u_other" "\$src/ext_link"
+  exit 3
 fi
-exec /usr/bin/mv "\$@"
-RO_U_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=\$(PATH="\${PATH#"\$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "\$real_py" "\$@"
+RO_U_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
 ro_u_ok=true
 run_test_case "Failed Full Restore Preserves Diverged 0555 Partial Copy" 1 "ro_unprovable_r_fail.log" \
   --restore 2026-03-11_00-00-03 --backup-conflicts || ro_u_ok=false
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 ro_u_copy_mode=$(stat -c '%a' "$ro_u_orig/ro_sub/deep" 2>/dev/null || true)
 ro_u_ext_mode=$(stat -c '%a' "$ro_u_ext")
 ro_u_dest_link=$(readlink -- "$ro_u_orig/ext_link" 2>/dev/null || true)
@@ -1669,22 +1675,24 @@ if [[ "$EUID" -ne 0 ]]; then
   chmod 0000 "$ro_nr_sess/0_FullRoUnreadable/ro_sub/unreadable.txt"
   chmod 0555 "$ro_nr_sess/0_FullRoUnreadable/ro_sub"
   printf 'full|0_FullRoUnreadable|%s|false|%s|%s\n' "$ro_nr_orig" "$ro_u_uid" "$ro_u_gid" > "$ro_nr_sess/quarantine.meta"
-  cat << 'RO_NR_MV' > "$TEST_ENV_DIR/bin/mv"
+  cat << 'RO_NR_PY' > "$TEST_ENV_DIR/bin/python3"
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_FullRoUnreadable ]]; then
-  mkdir -p -- "$4/ro_sub"
-  printf 'secret-item\n' > "$4/ro_sub/unreadable.txt"
-  chmod 0000 "$4/ro_sub/unreadable.txt"
-  chmod 0555 "$4/ro_sub"
-  exit 1
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == */0_FullRoUnreadable ]]; then
+  mkdir -p -- "$dest/ro_sub"
+  printf 'secret-item\n' > "$dest/ro_sub/unreadable.txt"
+  chmod 0000 "$dest/ro_sub/unreadable.txt"
+  chmod 0555 "$dest/ro_sub"
+  exit 3
 fi
-exec /usr/bin/mv "$@"
-RO_NR_MV
-  chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+RO_NR_PY
+  chmod +x "$TEST_ENV_DIR/bin/python3"
   ro_nr_ok=true
   run_test_case "Failed Full Restore Preserves Unreadable 0000 Partial Copy" 1 "ro_unreadable_r_fail.log" \
     --restore 2026-03-11_00-00-04 --backup-conflicts || ro_nr_ok=false
-  rm -f "$TEST_ENV_DIR/bin/mv"
+  rm -f "$TEST_ENV_DIR/bin/python3"
   ro_nr_dir_mode=$(stat -c '%a' "$ro_nr_orig/ro_sub" 2>/dev/null || true)
   ro_nr_file_mode=$(stat -c '%a' "$ro_nr_orig/ro_sub/unreadable.txt" 2>/dev/null || true)
   chmod -R u+rwx "$ro_nr_orig" "$ro_nr_sess" 2>/dev/null || true
@@ -1792,7 +1800,15 @@ cat > "$TEST_ENV_DIR/bin/mv" <<XRO_MV
 printf '%s\n' "\$*" >> "$xro_mv_log"
 exec /usr/bin/mv "\$@"
 XRO_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+cat > "$TEST_ENV_DIR/bin/python3" <<XRO_PY
+#!/usr/bin/env bash
+if [[ "\$*" == *"# payload-move-noreplace"* ]]; then
+  printf '%s %s\n' "\${@: -2:1}" "\${!#}" >> "$xro_mv_log"
+fi
+real_py=\$(PATH="\${PATH#"\$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "\$real_py" "\$@"
+XRO_PY
+chmod +x "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/python3"
 
 xro_ok=true
 run_test_case "Cross-FS Read-Only Dir Refused" 1 "xro_nonempty.log" \
@@ -1806,7 +1822,7 @@ if [[ "$xro_ok" != true ]] \
    || ! grep -qx 'writable-untouched' "$xro_nonempty/writable.txt" \
    || ! grep -qx 'ro-untouched' "$xro_nonempty/ro_sub/keep.txt" \
    || [[ -n "$(find "$xro_qbase" -mindepth 2 -print -quit 2>/dev/null)" ]]; then
-  rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df" "$TEST_ENV_DIR/bin/mv"
+  rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df" "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/python3"
   chmod -R u+rwx "$xro_nonempty" "$xro_bind" "$xro_unreadable" "$xro_empty" "$xro_samefs" "$xro_ext" "$xro_qbase" 2>/dev/null || true
   echo -e "${RED}FAIL: cross-fs quarantine did not refuse non-empty 0555 dir before mv or modified source.${NC}"
   cat "$TEST_ENV_DIR/xro_nonempty.log" "$xro_mv_log" 2>/dev/null || true
@@ -1825,7 +1841,7 @@ if [[ "$xro_bind_ok" != true ]] \
    || ! grep -qx 'bind-writable-untouched' "$xro_bind/writable.txt" \
    || ! grep -qx 'bind-ro-untouched' "$xro_bind/ro_sub/keep.txt" \
    || [[ -n "$(find "$xro_qbase" -mindepth 2 -print -quit 2>/dev/null)" ]]; then
-  rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df" "$TEST_ENV_DIR/bin/mv"
+  rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df" "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/python3"
   chmod -R u+rwx "$xro_nonempty" "$xro_bind" "$xro_unreadable" "$xro_empty" "$xro_samefs" "$xro_ext" "$xro_qbase" 2>/dev/null || true
   echo -e "${RED}FAIL: cross-mount same-device (bind mount) quarantine did not refuse non-empty 0555 dir before mv.${NC}"
   cat "$TEST_ENV_DIR/xro_bind.log" "$xro_mv_log" 2>/dev/null || true
@@ -1845,7 +1861,7 @@ if [[ "$xro_unreadable_ok" != true ]] \
    || ! grep -qx 'unreadable-writable-untouched' "$xro_unreadable/writable.txt" \
    || [[ ! -d "$xro_unreadable/unreadable_sub" ]] \
    || [[ -n "$(find "$xro_qbase" -mindepth 2 -print -quit 2>/dev/null)" ]]; then
-  rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df" "$TEST_ENV_DIR/bin/mv"
+  rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df" "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/python3"
   chmod -R u+rwx "$xro_nonempty" "$xro_bind" "$xro_unreadable" "$xro_empty" "$xro_samefs" "$xro_ext" "$xro_qbase" 2>/dev/null || true
   echo -e "${RED}FAIL: cross-fs quarantine did not fail closed on unreadable writable (0300) dir before mv.${NC}"
   cat "$TEST_ENV_DIR/xro_unreadable.log" "$xro_mv_log" 2>/dev/null || true
@@ -1860,7 +1876,7 @@ if [[ "$xro_empty_ok" != true ]] \
    || [[ -e "$xro_empty" ]] \
    || ! grep -q '^Result: cleaned=1 skipped=0 failed=0 ' "$TEST_ENV_DIR/xro_empty.log" \
    || [[ "$(stat -c '%a' "$xro_ext")" != "555" ]]; then
-  rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df" "$TEST_ENV_DIR/bin/mv"
+  rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df" "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/python3"
   chmod -R u+rwx "$xro_nonempty" "$xro_bind" "$xro_unreadable" "$xro_empty" "$xro_samefs" "$xro_ext" "$xro_qbase" 2>/dev/null || true
   echo -e "${RED}FAIL: cross-fs quarantine wrongly refused empty 0555 dir or followed symlink.${NC}"
   cat "$TEST_ENV_DIR/xro_empty.log" 2>/dev/null || true
@@ -1868,7 +1884,7 @@ if [[ "$xro_empty_ok" != true ]] \
 fi
 
 # Same-fs non-empty 0555 dir renames cleanly without refusal.
-rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df" "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df" "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/python3"
 xro_same_ok=true
 run_test_case "Same-FS Non-Empty 0555 Dir Allowed" 0 "xro_samefs.log" \
   --config "$TEST_ENV_DIR/xro_samefs.conf" --clean --trash --force || xro_same_ok=false

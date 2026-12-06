@@ -295,19 +295,19 @@ sync = stub("sync", """
 /usr/bin/sync "$@"
 if [[ "${!#}" == */quarantine.meta ]]; then cp -- "${!#}" "$TEST_ENV_DIR/synced"; fi
 """)
-mv = stub("mv", """
-if [[ "${@: -2:1}" == "$HOME/interrupted" ]]; then
-  dst=${!#}
-  if cmp -s -- "$TEST_ENV_DIR/synced" "${dst%/*}/quarantine.meta"; then touch "$TEST_ENV_DIR/synced-before-mv"; fi
-  /usr/bin/mv "$@"
+py_mv = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "$HOME/interrupted" ]]; then
+  dst=${{!#}}
+  if cmp -s -- "$TEST_ENV_DIR/synced" "${{dst%/*}}/quarantine.meta"; then touch "$TEST_ENV_DIR/synced-before-mv"; fi
+  "{sys.executable}" "$@"
   kill -KILL "$CLEANER_TEST_PID"
   if flock -w 2 "$HOME/.cache/linux-cleaner/cleaner.lock" true; then touch "$TEST_ENV_DIR/released"; fi
   exit
 fi
-exec /usr/bin/mv "$@"
+exec "{sys.executable}" "$@"
 """)
 run("--config", cfg, "--trash", "--force", rc=-signal.SIGKILL)
-mv.unlink()
+py_mv.unlink()
 sync.unlink()
 session, = base.iterdir()
 assert (work / "synced-before-mv").exists() and (session / "quarantine.meta").read_text() == row
@@ -326,14 +326,14 @@ for leaf in (aged / "sub/file", aged / "link"):
     os.utime(leaf, (1, 1), follow_symlinks=False)
 aged_cfg = work / "aged.conf"
 aged_cfg.write_text(f"safe|Aged|{aged}|aged target|5||\n")
-mv = stub("mv", """
-/usr/bin/mv "$@"
-if [[ "${@: -2:1}" == "$HOME/aged/"* && ! -f "$HOME/aged/sub/file" && ! -L "$HOME/aged/link" ]]; then
+py_mv = stub("python3", f"""
+"{sys.executable}" "$@"
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "$HOME/aged/"* && ! -f "$HOME/aged/sub/file" && ! -L "$HOME/aged/link" ]]; then
   kill -KILL "$CLEANER_TEST_PID"
 fi
 """)
 run("--config", aged_cfg, "--trash", "--force", rc=-signal.SIGKILL)
-mv.unlink()
+py_mv.unlink()
 aged.rename(home / "rotated-aged")
 run("--restore", "latest")
 assert (aged / "sub/file").read_text() == "aged" and (aged / "link").is_symlink()
@@ -360,18 +360,19 @@ run("--restore", session.name)
 assert source.read_text() == "recover me" and second.read_text() == "second copy"
 second.unlink()
 
-# Publish a competing destination inside mv, after the cleaner's last check.
-mv = stub("mv", """
-if [[ "${@: -2:1}" == "$HOME/interrupted" ]]; then
-  printf rival > "${!#}"
-  /usr/bin/mv "$@" || :
+# Publish a competing destination inside the move, after the cleaner's last check.
+py_mv = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "$HOME/interrupted" ]]; then
+  printf rival > "${{!#}}"
+  rc=0
+  "{sys.executable}" "$@" || rc=$?
   /usr/bin/mv "$HOME/interrupted" "$HOME/rotated"
-  exit 0
+  exit "$rc"
 fi
-exec /usr/bin/mv "$@"
+exec "{sys.executable}" "$@"
 """)
 run("--config", cfg, "--trash", "--force", rc=1)
-mv.unlink()
+py_mv.unlink()
 raced, = base.iterdir()
 assert (raced / "quarantine.meta").read_text() == row.rstrip() + "|manual\n"
 assert (raced / "0_Interrupted").read_text() == "rival" and not source.exists()
@@ -436,19 +437,19 @@ find.unlink()
 # An incomplete cross-filesystem restore must leave the new partial destination
 # beside the staged original, including when retry requests backups.
 partial = fixture("partial")
-mv = stub("mv", """
-if [[ "${@: -2:1}" == */partial/payload ]]; then
-  mkdir -- "${!#}"
-  printf part > "${!#}/data"
-  exit 1
+py_mv = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == */partial/payload ]]; then
+  mkdir -- "${{!#}}"
+  printf part > "${{!#}}/data"
+  exit 3
 fi
-exec /usr/bin/mv "$@"
+exec "{sys.executable}" "$@"
 """)
 partial_before = snapshot(partial)
 for _ in range(2):
     assert "manual inspection" in run("--restore", "partial", "--backup-conflicts", rc=1).stderr
     assert snapshot(partial) == partial_before and (home / "partial/data").read_text() == "part"
-mv.unlink()
+py_mv.unlink()
 if os.geteuid() != 0:
     blocked = partial / "payload"
     blocked.chmod(0)
@@ -564,18 +565,18 @@ run("--restore", session.name)
 
 # A competing entry and a rotated original still have different identities
 # if SIGKILL prevents cleanup from marking the collision manual.
-mv = stub("mv", """
-if [[ "${@: -2:1}" == "$HOME/interrupted" ]]; then
-  printf rival > "${!#}"
-  /usr/bin/mv "$@" || :
+py_mv = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "$HOME/interrupted" ]]; then
+  printf rival > "${{!#}}"
+  "{sys.executable}" "$@" || :
   /usr/bin/mv "$HOME/interrupted" "$HOME/rotated"
   kill -KILL "$CLEANER_TEST_PID"
   exit 1
 fi
-exec /usr/bin/mv "$@"
+exec "{sys.executable}" "$@"
 """)
 run("--config", cfg, "--trash", "--force", rc=-signal.SIGKILL)
-mv.unlink()
+py_mv.unlink()
 session, = base.iterdir()
 before = snapshot(session)
 assert "manual inspection" in run("--restore", session.name, rc=1).stderr
@@ -583,8 +584,8 @@ assert snapshot(session) == before and not source.exists() and (home / "rotated"
 run("--purge-sessions", session.name, "--force")
 (home / "rotated").rename(source)
 
-# The privileged aged helper must also distinguish a silent skip from a move.
-# Rotate the whole original after cleanup so presence alone would accept the rival.
+# The aged quarantine helpers must reject an existing destination (EEXIST -> exit 2 / 13)
+# rather than treating it as moved. Rotate the whole original after cleanup so presence alone would accept the rival.
 for privileged in (False, True) if os.geteuid() else (False,):
     (aged / "sub/file").unlink()
     (aged / "link").unlink(missing_ok=True)
@@ -592,22 +593,23 @@ for privileged in (False, True) if os.geteuid() else (False,):
     os.utime(aged / "sub/file", (1, 1))
     if privileged:
         aged.chmod(0)
-    mv = stub("mv", """
-if [[ "${@: -2:1}" == "$HOME/aged/sub/file" ]]; then
-  printf rival > "${!#}"
-  /usr/bin/mv "$@" || :
+    py_mv = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "$HOME/aged/sub/file" ]]; then
+  printf rival > "${{!#}}"
+  rc=0
+  "{sys.executable}" "$@" || rc=$?
   /usr/bin/mv "$HOME/aged/sub/file" "$HOME/aged/save"
   if [[ "$KILL_BEFORE_COMPACTION" == yes ]]; then kill -KILL "$CLEANER_TEST_PID"; fi
-  exit 0
+  exit "$rc"
 fi
-exec /usr/bin/mv "$@"
+exec "{sys.executable}" "$@"
 """)
     try:
         run("--config", aged_cfg, "--trash", "--force", rc=1 if privileged else -signal.SIGKILL,
             MOCK_SUDO_UNLOCK_PATH=str(aged), KILL_BEFORE_COMPACTION="no" if privileged else "yes")
     finally:
         aged.chmod(0o700)
-        mv.unlink()
+        py_mv.unlink()
     session, = base.iterdir()
     metadata = (session / "quarantine.meta").read_text()
     assert f"|{str(privileged).lower()}|" in metadata and metadata.endswith("|manual\n") == privileged
@@ -871,8 +873,8 @@ run("--config", policy_cfg, "--force", "--only-path", permanent, BASH_ENV=str(mi
 assert not permanent.exists() and not base.exists() and source.read_text() == "recover me"
 second.write_text("second copy")
 cfg.write_text(cfg.read_text() + f"safe|Second|{second}|second target|0||\n")
-mv = stub("mv", """
-if [[ "${@: -2:1}" == "$HOME/second" ]]; then
+py_mv = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "$HOME/second" ]]; then
   for mode in native fallback; do
     [[ "$mode" == fallback ]] || unset BASH_ENV
     [[ "$mode" == native ]] || export BASH_ENV="$TEST_ENV_DIR/hide-flock"
@@ -881,10 +883,10 @@ if [[ "${@: -2:1}" == "$HOME/second" ]]; then
     [[ $rc == 1 ]] && grep -q 'another linux-cleaner run' "$TEST_ENV_DIR/$mode.log" || exit 1
   done
 fi
-exec /usr/bin/mv "$@"
+exec "{sys.executable}" "$@"
 """)
 run("--config", cfg, "--trash", "--force", BASH_ENV=str(missing_flock), TEST_CLEANER=cleaner)
-mv.unlink()
+py_mv.unlink()
 session, = base.iterdir()
 run("--restore", "latest", "--only-exact", source, BASH_ENV=str(missing_flock))
 assert source.read_text() == "recover me" and (session / "1_Second").read_text() == "second copy"
@@ -899,12 +901,17 @@ d = base / "checkpoint"
 (d / "payload/file").write_text("aged leaf")
 dest = home / "checkpoint-dest"
 (d / "quarantine.meta").write_text(f"aged|payload|{dest}|{owner}\n")
+py_mv = stub("python3", f"""
+"{sys.executable}" "$@"
+meta="$HOME/.cache/linux-cleaner/quarantine/checkpoint/quarantine.meta"
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == */checkpoint/payload/file ]]; then
+  printf '%s\\n' "$ROW_B" >> "$meta"
+fi
+""")
 mv = stub("mv", """
 /usr/bin/mv "$@"
 meta="$HOME/.cache/linux-cleaner/quarantine/checkpoint/quarantine.meta"
-if [[ "${@: -2:1}" == */checkpoint/payload/file ]]; then
-  printf '%s\n' "$ROW_B" >> "$meta"
-elif [[ "${!#}" == "$meta" ]] && grep -q '^aged-restored|' "$meta"; then
+if [[ "${!#}" == "$meta" ]] && grep -q '^aged-restored|' "$meta"; then
   cp -- "$meta" "$TEST_ENV_DIR/checkpoint"
   printf '%s\n' "$ROW_C" >> "$meta"
 fi
@@ -912,6 +919,7 @@ fi
 b = full_row("payload", home / "b", "manual")
 c = full_row("c", home / "c", "manual")
 run("--restore", "checkpoint", "--only-exact", dest, ROW_B=b.rstrip(), ROW_C=c.rstrip())
+py_mv.unlink()
 mv.unlink()
 assert (work / "checkpoint").read_text() == f"aged-restored|payload|{dest}|{owner}\n" + b
 assert (d / "quarantine.meta").read_text() == b + c and (dest / "file").read_text() == "aged leaf"
@@ -2685,6 +2693,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -3295,12 +3304,17 @@ row_rec_a = f"aged|payload|{rec_a}|{owner}\n"
 row_rec_b = f"aged|payload|{rec_b}|{owner}\n"
 row_rec_c = f"full|payload|{rec_c}|{owner}\n"
 (s_rec / "quarantine.meta").write_text(row_rec_a, encoding="utf-8")
+py_stub = stub("python3", f"""
+"{sys.executable}" "$@"
+meta="{s_rec}/quarantine.meta"
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{s_rec}/payload/leaf" ]]; then
+  printf '%s\\n%s\\n' "$ROW_B" "$ROW_C" >> "$meta"
+fi
+""")
 mv_stub = stub("mv", f"""
 /usr/bin/mv "$@"
 meta="{s_rec}/quarantine.meta"
-if [[ "${{@: -2:1}}" == "{s_rec}/payload/leaf" ]]; then
-  printf '%s\\n%s\\n' "$ROW_B" "$ROW_C" >> "$meta"
-elif [[ "${{!#}}" == "$meta" ]] && grep -q '^aged-restored|' "$meta"; then
+if [[ "${{!#}}" == "$meta" ]] && grep -q '^aged-restored|' "$meta"; then
   cp -- "$meta" "$TEST_ENV_DIR/rec_checkpoint"
 fi
 """)
@@ -3308,6 +3322,7 @@ try:
     run("--restore", s_rec.name, "--only-exact", str(rec_a),
         extra_env={"ROW_B": row_rec_b.rstrip("\n"), "ROW_C": row_rec_c.rstrip("\n")})
 finally:
+    py_stub.unlink()
     mv_stub.unlink()
 assert (rec_a / "leaf").read_text(encoding="utf-8") == "aged data\n"
 assert (work / "rec_checkpoint").read_text(encoding="utf-8") == (
@@ -3325,10 +3340,10 @@ frec_b = home / "frec_b"
 row_frec_a = f"full|payload|{frec_a}|{owner}\n"
 row_frec_b = f"full|payload|{frec_b}|{owner}\n"
 (s_frec / "quarantine.meta").write_text(row_frec_a, encoding="utf-8")
-mv_stub = stub("mv", f"""
-/usr/bin/mv "$@"
+py_stub = stub("python3", f"""
+"{sys.executable}" "$@"
 meta="{s_frec}/quarantine.meta"
-if [[ "${{@: -2:1}}" == "{s_frec}/payload" ]]; then
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{s_frec}/payload" ]]; then
   printf '%s\\n%s\\n' "$ROW_B" "$ROW_A" >> "$meta"
 fi
 """)
@@ -3336,7 +3351,7 @@ try:
     run("--restore", s_frec.name, "--only-exact", str(frec_a),
         extra_env={"ROW_A": row_frec_a.rstrip("\n"), "ROW_B": row_frec_b.rstrip("\n")})
 finally:
-    mv_stub.unlink()
+    py_stub.unlink()
 assert frec_a.read_text(encoding="utf-8") == "full data\n"
 assert (s_frec / "quarantine.meta").read_text(encoding="utf-8") == row_frec_b + row_frec_a
 
@@ -3366,4 +3381,1719 @@ DUP_STAGING_PY
   exit 1
 fi
 echo -e "${GREEN}PASS: audit, preview, and restore reject duplicate completed staging claims and reconcile completed rows per record.${NC}"
+
+echo -e "\n${BOLD}Test Case: Cross-Filesystem Move Preserves Late Rival Destination${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$MOCK_HOME" "$TEST_ENV_DIR" <<'XFS_RIVAL_PY'; then
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+cleaner, home, work = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+base = home / ".cache" / "linux-cleaner" / "quarantine"
+owner = f"false|{os.getuid()}|{os.getgid()}"
+real_py = sys.executable
+real_mv = shutil.which("mv")
+real_cp = shutil.which("cp")
+real_rm = shutil.which("rm")
+real_stat = shutil.which("stat")
+real_realpath = shutil.which("realpath")
+strace_bin = shutil.which("strace")
+
+env = {
+    "HOME": str(home),
+    "XDG_STATE_HOME": str(work / "state"),
+    "PATH": f"{work}/bin:{os.environ['PATH']}",
+    "NO_COLOR": "1",
+    "TEST_ENV_DIR": str(work),
+}
+
+def run_cmd(*args, rc=0, extra_env=None):
+    run_env = dict(env)
+    if extra_env:
+        run_env.update(extra_env)
+    p = subprocess.run([cleaner, *args], env=run_env, stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True, timeout=30, check=False)
+    assert p.returncode == rc, (args, p.returncode, p.stdout, p.stderr)
+    return p
+
+def stub(name, script):
+    path = work / "bin" / name
+    path.write_text("#!/usr/bin/env bash\nset -eu\n" + script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+def reset_quarantine():
+    if base.exists():
+        for p in sorted(base.rglob("*"), reverse=True):
+            if p.is_dir() and not p.is_symlink():
+                try:
+                    p.chmod(0o700)
+                except OSError:
+                    pass
+                p.rmdir()
+            else:
+                p.unlink()
+        base.rmdir()
+
+def no_stage_left(directory):
+    return not list(directory.glob(".cleaner-stage.*"))
+
+# Probe whether strace syscall injection works in this environment.
+strace_ok = False
+if strace_bin:
+    probe_src = work / "strace_probe_src"
+    probe_dst = work / "strace_probe_dst"
+    probe_src.write_text("p", encoding="utf-8")
+    probe_res = subprocess.run(
+        [strace_bin, "-qq", "-o", "/dev/null",
+         "-e", "inject=renameat2:error=EXDEV:when=1",
+         real_py, "-IBS", "-c",
+         "import ctypes, errno, os, sys; libc=ctypes.CDLL(None, use_errno=True); "
+         "fn=libc.renameat2; fn.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint]; "
+         "fn.restype=ctypes.c_int; ctypes.set_errno(0); "
+         "rc=fn(-100, os.fsencode(sys.argv[1]), -100, os.fsencode(sys.argv[2]), 1); "
+         "sys.exit(0 if rc==-1 and ctypes.get_errno()==errno.EXDEV else 1)",
+         str(probe_src), str(probe_dst)],
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    strace_ok = probe_res.returncode == 0 and probe_src.exists() and not probe_dst.exists()
+    probe_src.unlink(missing_ok=True)
+    probe_dst.unlink(missing_ok=True)
+
+assert strace_ok, "strace renameat2 EXDEV injection is required to exercise late rival races"
+
+def run_with_late_rival(args, match_src, rival_content, expected_stage_parent=None,
+                        rival_symlink=None, extra_env=None, expected_rc=1):
+    dest_file = work / "xfs_rival.dest"
+    stage_log = work / "xfs_rival.stage"
+    dest_file.unlink(missing_ok=True)
+    stage_log.unlink(missing_ok=True)
+    py_stub = stub("python3", f"""
+src="${{@: -2:1}}" dest="${{!#}}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == "{match_src}" ]]; then
+  printf '%s' "$dest" > "{dest_file}"
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_py}" "$@"
+fi
+exec "{real_py}" "$@"
+""")
+    if rival_symlink is not None:
+        plant_cmd = f'ln -s -- {shlex.quote(rival_symlink)} "$dest"'
+    else:
+        plant_cmd = f'printf %s {shlex.quote(rival_content)} > "$dest"'
+    cp_stub = stub("cp", f"""
+src_arg="${{@: -2:1}}" stage_p="${{!#}}"
+src="$src_arg"
+if [[ "$src_arg" == /proc/self/fd/*/* ]]; then
+  src_rest="${{src_arg#/proc/self/fd/}}"
+  src_parent_abs=$(readlink "/proc/$$/fd/${{src_rest%%/*}}")
+  src="${{src_parent_abs%/}}/${{src_rest#*/}}"
+fi
+if [[ "$src_arg" == /proc/self/fd/*/* && "$src" == "{match_src}" && "$stage_p" == /proc/self/fd/*/p && -f "{dest_file}" ]]; then
+  # The mover hands cp both its pinned source parent and staging directory as inherited fds.
+  stage_fd="${{stage_p#/proc/self/fd/}}"
+  stage_abs=$(readlink "/proc/$$/fd/${{stage_fd%/p}}")
+  stage_dir="${{stage_abs##*/}}"
+  stage_mode=$("{real_stat}" -c '%a' -- "$stage_abs")
+  printf '%s|%s|%s\\n' "${{stage_abs%/*}}" "$stage_dir" "$stage_mode" > "{stage_log}"
+  dest=$(cat "{dest_file}")
+  {plant_cmd}
+fi
+exec "{real_cp}" "$@"
+""")
+    try:
+        res = run_cmd(*args, rc=expected_rc, extra_env=extra_env)
+    finally:
+        py_stub.unlink(missing_ok=True)
+        cp_stub.unlink(missing_ok=True)
+    assert dest_file.exists(), ("mover was not invoked", res)
+    assert stage_log.exists(), ("expected exclusive staging directory during EXDEV cp", res)
+    stage_pwd, stage_dir, stage_mode = stage_log.read_text(encoding="utf-8").strip().split("|")
+    assert stage_dir.startswith(".cleaner-stage."), stage_dir
+    assert stage_mode == "700", stage_mode
+    dest_path = Path(dest_file.read_text(encoding="utf-8"))
+    want_parent = expected_stage_parent if expected_stage_parent is not None else dest_path.parent
+    assert Path(stage_pwd).resolve() == Path(want_parent).resolve(), (stage_pwd, want_parent)
+    return res, dest_path
+
+# 1. Unprivileged whole-target single-file quarantine (move_pending_payload via quarantine_move_full).
+#    STAGEDIR must live in quarantine root beside the session, never inside the session.
+reset_quarantine()
+src_full = home / "xfs_full_file"
+src_full.write_text("source-full-payload\n", encoding="utf-8")
+cfg_full = work / "xfs_full.conf"
+cfg_full.write_text(f"safe|Xfs Full|{src_full}|single file xfs|0||\n", encoding="utf-8")
+res_full, dest_full = run_with_late_rival(
+    ["--config", str(cfg_full), "--clean", "--trash", "--force"],
+    match_src=str(src_full),
+    rival_content="precious-rival-full\n",
+    expected_stage_parent=base,
+)
+sess_full, = base.iterdir()
+assert dest_full == sess_full / "0_Xfs_Full", dest_full
+assert dest_full.read_text(encoding="utf-8") == "precious-rival-full\n", dest_full.read_text()
+assert src_full.read_text(encoding="utf-8") == "source-full-payload\n"
+assert no_stage_left(base) and no_stage_left(sess_full), (list(base.iterdir()), list(sess_full.iterdir()))
+meta_full = (sess_full / "quarantine.meta").read_text(encoding="utf-8")
+assert meta_full.startswith("pending-full|0_Xfs_Full|") and meta_full.endswith("|manual\n"), meta_full
+
+# 2. Unprivileged aged single-file quarantine (move_pending_payload in aged loop).
+#    STAGEDIR must live in quarantine root beside the session, never inside 0_Aged subtrees.
+reset_quarantine()
+aged_unpriv = home / "xfs_aged_unpriv"
+(aged_unpriv / "sub").mkdir(parents=True)
+aged_file = aged_unpriv / "sub" / "old.txt"
+aged_file.write_text("source-aged-unpriv\n", encoding="utf-8")
+os.utime(aged_file, (1, 1))
+cfg_aged = work / "xfs_aged_unpriv.conf"
+cfg_aged.write_text(f"safe|Xfs Aged|{aged_unpriv}|aged unpriv xfs|5||\n", encoding="utf-8")
+res_aged, dest_aged = run_with_late_rival(
+    ["--config", str(cfg_aged), "--clean", "--trash", "--force", "--no-sudo"],
+    match_src=str(aged_file),
+    rival_content="precious-rival-aged\n",
+    expected_stage_parent=base,
+)
+sess_aged, = base.iterdir()
+assert dest_aged == sess_aged / "0_Xfs_Aged" / "sub" / "old.txt", dest_aged
+assert dest_aged.read_text(encoding="utf-8") == "precious-rival-aged\n"
+assert aged_file.read_text(encoding="utf-8") == "source-aged-unpriv\n"
+assert no_stage_left(base) and no_stage_left(sess_aged) and no_stage_left(dest_aged.parent)
+meta_aged = (sess_aged / "quarantine.meta").read_text(encoding="utf-8")
+assert meta_aged.startswith("pending-aged|0_Xfs_Aged|") and meta_aged.endswith("|manual\n"), meta_aged
+
+# 3. Privileged aged single-file quarantine (quarantine_privileged_aged_move).
+#    STAGEDIR must live in quarantine root beside the session.
+if os.geteuid() != 0:
+    reset_quarantine()
+    aged_priv = home / "xfs_aged_priv"
+    (aged_priv / "sub").mkdir(parents=True)
+    priv_file = aged_priv / "sub" / "old.txt"
+    priv_file.write_text("source-aged-priv\n", encoding="utf-8")
+    os.utime(priv_file, (1, 1))
+    aged_priv.chmod(0)
+    cfg_priv = work / "xfs_aged_priv.conf"
+    cfg_priv.write_text(f"safe|Xfs Priv|{aged_priv}|aged priv xfs|5||\n", encoding="utf-8")
+    try:
+        res_priv, dest_priv = run_with_late_rival(
+            ["--config", str(cfg_priv), "--clean", "--trash", "--force"],
+            match_src=str(priv_file),
+            rival_content="precious-rival-priv\n",
+            expected_stage_parent=base,
+            extra_env={"MOCK_SUDO_UNLOCK_PATH": str(aged_priv)},
+        )
+    finally:
+        aged_priv.chmod(0o700)
+    sess_priv, = base.iterdir()
+    assert dest_priv == sess_priv / "0_Xfs_Priv" / "sub" / "old.txt", dest_priv
+    assert dest_priv.read_text(encoding="utf-8") == "precious-rival-priv\n"
+    assert priv_file.read_text(encoding="utf-8") == "source-aged-priv\n"
+    assert no_stage_left(base) and no_stage_left(sess_priv) and no_stage_left(dest_priv.parent)
+    meta_priv = (sess_priv / "quarantine.meta").read_text(encoding="utf-8")
+    assert meta_priv.startswith("pending-aged|0_Xfs_Priv|") and "|true|" in meta_priv and meta_priv.endswith("|manual\n"), meta_priv
+
+# 4. Restore (_restore_move_noreplace): full single-file, aged leaf (regular rival and dangling-symlink rival).
+#    STAGEDIR lives in destination parent.
+for case_kind, use_sudo_str, rival_sym in (
+    ("full", "false", None),
+    ("aged", "false", None),
+    ("aged", "true", "/nonexistent-rival-target"),
+):
+    reset_quarantine()
+    sess_r = base / "2026-04-01_00-00-00"
+    orig_r = home / f"restore_rival_{case_kind}_{use_sudo_str}"
+    if case_kind == "full":
+        sess_r.mkdir(parents=True)
+        src_r = sess_r / "0_Payload"
+        src_r.write_text("quarantined-restore-data\n", encoding="utf-8")
+        dest_expect = orig_r
+    else:
+        (sess_r / "0_Payload" / "sub").mkdir(parents=True)
+        src_r = sess_r / "0_Payload" / "sub" / "leaf.txt"
+        src_r.write_text("quarantined-restore-data\n", encoding="utf-8")
+        dest_expect = orig_r / "sub" / "leaf.txt"
+    rec_r = f"{case_kind}|0_Payload|{orig_r}|{use_sudo_str}|{os.getuid()}|{os.getgid()}\n"
+    (sess_r / "quarantine.meta").write_text(rec_r, encoding="utf-8")
+    ops_log = home / f"xfs_ops_{case_kind}_{use_sudo_str}.log"
+    ops_log.unlink(missing_ok=True)
+    res_r, dest_r = run_with_late_rival(
+        ["--restore", sess_r.name, "--log", str(ops_log)],
+        match_src=str(src_r),
+        rival_content="precious-restore-rival\n",
+        rival_symlink=rival_sym,
+    )
+    assert dest_r == dest_expect, (dest_r, dest_expect)
+    if rival_sym is not None:
+        assert dest_r.is_symlink() and os.readlink(dest_r) == rival_sym
+    else:
+        assert dest_r.read_text(encoding="utf-8") == "precious-restore-rival\n"
+    assert src_r.read_text(encoding="utf-8") == "quarantined-restore-data\n"
+    assert no_stage_left(dest_r.parent), list(dest_r.parent.iterdir())
+    assert (sess_r / "quarantine.meta").read_text(encoding="utf-8") == rec_r
+    assert f"path='{orig_r}' outcome=conflict" in ops_log.read_text(encoding="utf-8")
+
+# 5. Directory restore (_restore_move_noreplace): EXDEV + late rival created mid-cp before publish.
+reset_quarantine()
+sess_dir = base / "2026-04-02_00-00-00"
+orig_dir = home / "restore_rival_dir"
+(sess_dir / "0_Dir" / "sub").mkdir(parents=True)
+(sess_dir / "0_Dir" / "sub" / "item.txt").write_text("dir-payload\n", encoding="utf-8")
+rec_dir = f"full|0_Dir|{orig_dir}|{owner}\n"
+(sess_dir / "quarantine.meta").write_text(rec_dir, encoding="utf-8")
+py_dir_stub = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{sess_dir}/0_Dir" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_py}" "$@"
+fi
+exec "{real_py}" "$@"
+""")
+cp_dir_stub = stub("cp", f"""
+src_arg="${{@: -2:1}}" stage_p="${{!#}}"
+src="$src_arg"
+if [[ "$src_arg" == /proc/self/fd/*/* ]]; then
+  src_rest="${{src_arg#/proc/self/fd/}}"
+  src_parent_abs=$(readlink "/proc/$$/fd/${{src_rest%%/*}}")
+  src="${{src_parent_abs%/}}/${{src_rest#*/}}"
+fi
+if [[ "$src" == "{sess_dir}/0_Dir" && "$stage_p" == /proc/self/fd/*/p ]]; then
+  printf 'precious-dir-rival\\n' > "{orig_dir}"
+fi
+exec "{real_cp}" "$@"
+""")
+try:
+    run_cmd("--restore", sess_dir.name, rc=1)
+finally:
+    py_dir_stub.unlink(missing_ok=True)
+    cp_dir_stub.unlink(missing_ok=True)
+assert orig_dir.is_file() and orig_dir.read_text(encoding="utf-8") == "precious-dir-rival\n"
+assert (sess_dir / "0_Dir" / "sub" / "item.txt").read_text(encoding="utf-8") == "dir-payload\n"
+assert no_stage_left(home), list(home.glob(".cleaner-stage.*"))
+assert (sess_dir / "quarantine.meta").read_text(encoding="utf-8") == rec_dir
+
+# 6. Pending row restore (move_pending_payload in restore_quarantine): EXDEV + late rival.
+reset_quarantine()
+sess_pend = base / "2026-04-03_00-00-00"
+sess_pend.mkdir(parents=True)
+pend_src = sess_pend / "0_Pend"
+pend_src.write_text("pending-payload\n", encoding="utf-8")
+pend_orig = home / "restore_rival_pending"
+pend_id = subprocess.check_output(
+    ["stat", "-c", "%d:%i:%.9W", "--", str(pend_src)],
+    env=env | {"LC_ALL": "C"}, text=True,
+).strip()
+pend_rec = f"pending-full|0_Pend|{pend_orig}|{owner}|{pend_id}\n"
+(sess_pend / "quarantine.meta").write_text(pend_rec, encoding="utf-8")
+res_pend, dest_pend = run_with_late_rival(
+    ["--restore", sess_pend.name],
+    match_src=str(pend_src),
+    rival_content="precious-pending-rival\n",
+)
+assert "manual inspection" in res_pend.stderr, res_pend.stderr
+assert dest_pend == pend_orig and pend_orig.read_text(encoding="utf-8") == "precious-pending-rival\n"
+assert pend_src.read_text(encoding="utf-8") == "pending-payload\n"
+assert no_stage_left(home), list(home.glob(".cleaner-stage.*"))
+assert (sess_pend / "quarantine.meta").read_text(encoding="utf-8") == pend_rec
+
+# 7. Positive cross-filesystem moves without rival succeed cleanly: 0444 file, dangling symlink,
+#    directory with 0555 subdir + symlink + internal hard link + FIFO + socket, and a 4 MiB sparse
+#    file that keeps its allocated size small across quarantine and restore.
+reset_quarantine()
+pos_dir = home / "xfs_pos_dir"
+(pos_dir / "ro_sub").mkdir(parents=True)
+(pos_dir / "ro_sub" / "keep.txt").write_text("ro-sub-data\n", encoding="utf-8")
+(pos_dir / "ro.txt").write_text("readonly-file\n", encoding="utf-8")
+os.link(pos_dir / "ro.txt", pos_dir / "ro_link.txt")
+(pos_dir / "dangling").symlink_to("/nonexistent-pos-target")
+os.mkfifo(pos_dir / "pipe")
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+prev_cwd = os.getcwd()
+try:
+    os.chdir(pos_dir)
+    sock.bind("sock")
+finally:
+    os.chdir(prev_cwd)
+    sock.close()
+(pos_dir / "ro.txt").chmod(0o444)
+if os.geteuid() == 0:
+    (pos_dir / "ro_sub").chmod(0o555)
+pos_file = home / "xfs_pos_file"
+pos_file.write_text("single-ro-file\n", encoding="utf-8")
+pos_file.chmod(0o444)
+sparse_size = 4 * 1024 * 1024
+sparse_file = home / "xfs_sparse_4m"
+with open(sparse_file, "wb") as sfp:
+    sfp.write(b"HEAD")
+    sfp.seek(sparse_size - 4)
+    sfp.write(b"TAIL")
+assert sparse_file.stat().st_size == sparse_size
+assert sparse_file.stat().st_blocks * 512 < 512 * 1024, sparse_file.stat().st_blocks
+cfg_pos = work / "xfs_pos.conf"
+cfg_pos.write_text(
+    f"safe|Pos Dir|{pos_dir}|pos dir xfs|0||\n"
+    f"safe|Pos File|{pos_file}|pos file xfs|0||\n"
+    f"safe|Pos Sparse|{sparse_file}|4 MiB sparse file xfs|0||\n",
+    encoding="utf-8",
+)
+py_pos_stub = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+  case "${{@: -2:1}}" in
+    "{pos_dir}"|"{pos_file}"|"{sparse_file}"|*/0_Pos_Dir|*/1_Pos_File|*/2_Pos_Sparse)
+      exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_py}" "$@"
+      ;;
+  esac
+fi
+exec "{real_py}" "$@"
+""")
+try:
+    run_cmd("--config", str(cfg_pos), "--clean", "--trash", "--force")
+    sess_pos, = base.iterdir()
+    assert not pos_dir.exists() and not pos_file.exists() and not sparse_file.exists()
+    assert no_stage_left(base) and no_stage_left(sess_pos)
+    assert stat.S_IMODE((sess_pos / "1_Pos_File").stat().st_mode) == 0o444
+    assert (sess_pos / "0_Pos_Dir" / "ro.txt").stat().st_ino == (sess_pos / "0_Pos_Dir" / "ro_link.txt").stat().st_ino
+    assert os.readlink(sess_pos / "0_Pos_Dir" / "dangling") == "/nonexistent-pos-target"
+    assert stat.S_ISFIFO((sess_pos / "0_Pos_Dir" / "pipe").lstat().st_mode)
+    assert stat.S_ISSOCK((sess_pos / "0_Pos_Dir" / "sock").lstat().st_mode)
+    q_sparse_st = (sess_pos / "2_Pos_Sparse").stat()
+    assert q_sparse_st.st_size == sparse_size
+    assert q_sparse_st.st_blocks * 512 < 512 * 1024, q_sparse_st.st_blocks
+    run_cmd("--restore", sess_pos.name)
+finally:
+    py_pos_stub.unlink(missing_ok=True)
+assert not base.exists()
+assert pos_file.read_text(encoding="utf-8") == "single-ro-file\n" and stat.S_IMODE(pos_file.stat().st_mode) == 0o444
+assert (pos_dir / "ro_sub" / "keep.txt").read_text(encoding="utf-8") == "ro-sub-data\n"
+assert (pos_dir / "ro.txt").stat().st_ino == (pos_dir / "ro_link.txt").stat().st_ino
+assert os.readlink(pos_dir / "dangling") == "/nonexistent-pos-target"
+assert stat.S_ISFIFO((pos_dir / "pipe").lstat().st_mode)
+assert stat.S_ISSOCK((pos_dir / "sock").lstat().st_mode)
+r_sparse_st = sparse_file.stat()
+assert r_sparse_st.st_size == sparse_size
+assert r_sparse_st.st_blocks * 512 < 512 * 1024, r_sparse_st.st_blocks
+with open(sparse_file, "rb") as sfp:
+    assert sfp.read(4) == b"HEAD"
+    sfp.seek(sparse_size - 4)
+    assert sfp.read(4) == b"TAIL"
+assert no_stage_left(home)
+
+# Real cross-device move when /tmp is on a different filesystem from MOCK_HOME.
+if os.stat("/tmp").st_dev != os.stat(home).st_dev:
+    real_xdev_dir = Path(tempfile.mkdtemp(dir="/tmp", prefix="cleaner_real_xdev_"))
+    try:
+        rx_file = real_xdev_dir / "payload.txt"
+        rx_file.write_text("real-cross-device\n", encoding="utf-8")
+        rx_file.chmod(0o444)
+        rx_cfg = work / "rx.conf"
+        rx_cfg.write_text(f"safe|Real Xdev|{rx_file}|real cross-device file|0||\n", encoding="utf-8")
+        run_cmd("--config", str(rx_cfg), "--clean", "--trash", "--force")
+        assert not rx_file.exists()
+        rx_sess, = base.iterdir()
+        assert (rx_sess / "0_Real_Xdev").read_text(encoding="utf-8") == "real-cross-device\n"
+        run_cmd("--restore", rx_sess.name)
+        assert rx_file.read_text(encoding="utf-8") == "real-cross-device\n"
+        assert stat.S_IMODE(rx_file.stat().st_mode) == 0o444
+        assert not base.exists()
+    finally:
+        shutil.rmtree(real_xdev_dir, ignore_errors=True)
+
+# 8. Safe publication unavailable (exit 23: ENOSYS, EINVAL, EOPNOTSUPP) fails closed and drops
+#    the staged mapping when nothing moved (no pending-*|manual row left behind).
+for err_name in ("ENOSYS", "EINVAL", "EOPNOTSUPP"):
+    reset_quarantine()
+    unavail_src = home / f"xfs_unavail_{err_name}"
+    unavail_src.write_text("must-stay\n", encoding="utf-8")
+    unavail_ok = home / f"xfs_ok_{err_name}"
+    unavail_ok.write_text("moves-ok\n", encoding="utf-8")
+    unavail_cfg = work / f"xfs_unavail_{err_name}.conf"
+    unavail_cfg.write_text(
+        f"safe|Unavail {err_name}|{unavail_src}|unavail test|0||\n"
+        f"safe|Ok {err_name}|{unavail_ok}|sibling ok|0||\n",
+        encoding="utf-8",
+    )
+    py_unavail = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{unavail_src}" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error={err_name} "{real_py}" "$@"
+fi
+exec "{real_py}" "$@"
+""")
+    try:
+        r_unavail = run_cmd("--config", str(unavail_cfg), "--clean", "--trash", "--force", rc=1)
+    finally:
+        py_unavail.unlink(missing_ok=True)
+    assert "Safe no-replace rename" in r_unavail.stderr, (err_name, r_unavail.stderr)
+    assert "Pending mapping needs manual inspection" not in r_unavail.stderr, r_unavail.stderr
+    assert unavail_src.read_text(encoding="utf-8") == "must-stay\n"
+    assert not unavail_ok.exists()
+    sess_u, = base.iterdir()
+    assert not (sess_u / f"0_Unavail_{err_name}").exists()
+    assert no_stage_left(base) and no_stage_left(sess_u)
+    meta_u = (sess_u / "quarantine.meta").read_text(encoding="utf-8")
+    assert "pending-" not in meta_u and "|manual" not in meta_u, meta_u
+    assert meta_u.startswith(f"full|1_Ok_{err_name}|"), meta_u
+    ls_u = json.loads(run_cmd("--list-sessions", "--json").stdout)
+    assert ls_u["corrupted_count"] == 0 and ls_u["sessions"][0]["healthy"] is True, ls_u
+    run_cmd("--restore", sess_u.name)
+    assert unavail_ok.read_text(encoding="utf-8") == "moves-ok\n"
+    assert not base.exists()
+
+# Aged quarantine exit 23 before any file moves also drops the staged mapping and retires empty staging dir.
+reset_quarantine()
+unavail_aged = home / "xfs_unavail_aged"
+(unavail_aged / "sub").mkdir(parents=True)
+ua_file = unavail_aged / "sub" / "old.txt"
+ua_file.write_text("aged-must-stay\n", encoding="utf-8")
+os.utime(ua_file, (1, 1))
+ua_cfg = work / "xfs_unavail_aged.conf"
+ua_cfg.write_text(f"safe|Unavail Aged|{unavail_aged}|unavail aged test|5||\n", encoding="utf-8")
+py_ua = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{ua_file}" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=ENOSYS "{real_py}" "$@"
+fi
+exec "{real_py}" "$@"
+""")
+try:
+    r_ua = run_cmd("--config", str(ua_cfg), "--clean", "--trash", "--force", "--no-sudo", rc=1)
+finally:
+    py_ua.unlink(missing_ok=True)
+assert "Safe no-replace rename" in r_ua.stderr and "manual inspection" not in r_ua.stderr, r_ua.stderr
+assert ua_file.read_text(encoding="utf-8") == "aged-must-stay\n"
+sess_ua, = base.iterdir()
+assert not (sess_ua / "0_Unavail_Aged").exists()
+assert (sess_ua / "quarantine.meta").read_text(encoding="utf-8") == ""
+ls_ua = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert ls_ua["corrupted_count"] == 0 and ls_ua["sessions"][0]["healthy"] is True, ls_ua
+
+# 8b (T3a, guards R3). Privileged aged quarantine exit 23 before any file moves removes empty
+#    staging directory and drops the pending-aged mapping.
+if os.geteuid() != 0:
+    reset_quarantine()
+    unavail_priv = home / "xfs_unavail_priv_aged"
+    (unavail_priv / "sub").mkdir(parents=True)
+    up_file = unavail_priv / "sub" / "old.txt"
+    up_file.write_text("priv-aged-must-stay\n", encoding="utf-8")
+    os.utime(up_file, (1, 1))
+    unavail_priv.chmod(0)
+    up_cfg = work / "xfs_unavail_priv_aged.conf"
+    up_cfg.write_text(f"safe|Unavail Priv|{unavail_priv}|unavail priv aged test|5||\n", encoding="utf-8")
+    py_up = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{up_file}" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=ENOSYS "{real_py}" "$@"
+fi
+exec "{real_py}" "$@"
+""")
+    try:
+        r_up = run_cmd("--config", str(up_cfg), "--clean", "--trash", "--force",
+                       rc=1, extra_env={"MOCK_SUDO_UNLOCK_PATH": str(unavail_priv)})
+    finally:
+        py_up.unlink(missing_ok=True)
+        unavail_priv.chmod(0o700)
+    assert "Safe no-replace rename" in r_up.stderr and "manual inspection" not in r_up.stderr, r_up.stderr
+    assert up_file.read_text(encoding="utf-8") == "priv-aged-must-stay\n"
+    sess_up, = base.iterdir()
+    assert not (sess_up / "0_Unavail_Priv").exists()
+    assert (sess_up / "quarantine.meta").read_text(encoding="utf-8") == ""
+    ls_up = json.loads(run_cmd("--list-sessions", "--json").stdout)
+    assert ls_up["corrupted_count"] == 0 and ls_up["sessions"][0]["healthy"] is True, ls_up
+
+    # 8c (T3b, guards R3). If the session directory is swapped for a symlink before the privileged
+    #    exit-23 empty-dir cleanup runs, the root step re-checks ancestors immediately before find
+    #    and refuses to delete the symlink target, keeping the pending row for manual inspection.
+    reset_quarantine()
+    r3_src = home / "xfs_r3_priv_aged"
+    (r3_src / "sub").mkdir(parents=True)
+    r3_file = r3_src / "sub" / "old.txt"
+    r3_file.write_text("r3-must-stay\n", encoding="utf-8")
+    os.utime(r3_file, (1, 1))
+    r3_src.chmod(0)
+    r3_decoy = work / "r3_decoy_session"
+    (r3_decoy / "0_R3_Swap" / "keep_empty").mkdir(parents=True)
+    r3_cfg = work / "xfs_r3_priv_aged.conf"
+    r3_cfg.write_text(f"safe|R3 Swap|{r3_src}|r3 swap test|5||\n", encoding="utf-8")
+    r3_swapped = work / "r3_swapped.flag"
+    r3_swapped.unlink(missing_ok=True)
+    r3_hook = work / "r3_swap_hook.sh"
+    r3_hook.write_text(f"""#!/usr/bin/env bash
+set -eu
+if [[ ! -f "{r3_swapped}" && ( ( "${{1:-}}" == bash && "${{2:-}}" == -c && "${{3:-}}" == *"-empty -delete"* ) || ( "${{1:-}}" == find && "${{2:-}}" == -P && "$*" == *"-empty -delete"* ) ) ]]; then
+  if [[ "${{1:-}}" == bash ]]; then
+    q_target="${{5:-}}"
+  else
+    q_target="${{3:-}}"
+  fi
+  sess_dir="${{q_target%/*}}"
+  if [[ -d "$sess_dir" && ! -L "$sess_dir" ]]; then
+    "{real_mv}" -T -- "$sess_dir" "${{sess_dir}}.aside"
+    ln -s -- "{r3_decoy}" "$sess_dir"
+    : > "{r3_swapped}"
+  fi
+fi
+""", encoding="utf-8")
+    r3_hook.chmod(0o755)
+    py_r3 = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{r3_file}" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=ENOSYS "{real_py}" "$@"
+fi
+exec "{real_py}" "$@"
+""")
+    try:
+        r_r3 = run_cmd("--config", str(r3_cfg), "--clean", "--trash", "--force", rc=1,
+                       extra_env={"MOCK_SUDO_UNLOCK_PATH": str(r3_src), "MOCK_SUDO_BEFORE": str(r3_hook)})
+    finally:
+        py_r3.unlink(missing_ok=True)
+        r3_hook.unlink(missing_ok=True)
+        r3_src.chmod(0o700)
+        if base.exists():
+            for item in list(base.iterdir()):
+                if item.is_symlink():
+                    item.unlink()
+    assert r3_swapped.exists(), ("expected R3 swap hook to trigger on exit-23 cleanup", r_r3.stderr)
+    assert (r3_decoy / "0_R3_Swap" / "keep_empty").is_dir(), "exit-23 cleanup deleted through swapped session symlink!"
+    assert "manual inspection" in r_r3.stderr, r_r3.stderr
+    assert r3_file.read_text(encoding="utf-8") == "r3-must-stay\n"
+
+# Restore also fails closed on ENOSYS without touching destination or removing source.
+reset_quarantine()
+sess_u_res = base / "2026-04-04_00-00-00"
+sess_u_res.mkdir(parents=True)
+(sess_u_res / "0_U").write_text("keep-in-quarantine\n", encoding="utf-8")
+u_orig = home / "xfs_unavail_restore"
+u_rec = f"full|0_U|{u_orig}|{owner}\n"
+(sess_u_res / "quarantine.meta").write_text(u_rec, encoding="utf-8")
+py_u_res = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{sess_u_res}/0_U" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=ENOSYS "{real_py}" "$@"
+fi
+exec "{real_py}" "$@"
+""")
+try:
+    r_u_res = run_cmd("--restore", sess_u_res.name, rc=1)
+finally:
+    py_u_res.unlink(missing_ok=True)
+assert "Safe no-replace rename" in r_u_res.stderr, r_u_res.stderr
+assert not u_orig.exists() and (sess_u_res / "0_U").read_text(encoding="utf-8") == "keep-in-quarantine\n"
+assert (sess_u_res / "quarantine.meta").read_text(encoding="utf-8") == u_rec
+
+# 9. Shell fallback (no Python 3, GNU mv --no-copy available):
+hide_py = work / "xfs_hide_py.env"
+hide_py.write_text(
+    'command() {\n'
+    '  if [[ "$*" == "-v python3" ]]; then return 1; fi\n'
+    '  builtin command "$@"\n'
+    '}\n'
+    'python3() { return 127; }\n',
+    encoding="utf-8",
+)
+
+# 9a. EXDEV + late rival planted during cp -axT --sparse=auto preserves rival, leaves source intact,
+#     removes staging directory, and retains mapping.
+reset_quarantine()
+fb_sess = base / "2026-04-05_00-00-00"
+fb_sess.mkdir(parents=True)
+fb_src = fb_sess / "0_Fb"
+fb_src.write_text("fallback-source\n", encoding="utf-8")
+fb_orig = home / "xfs_fallback_rival"
+fb_rec = f"full|0_Fb|{fb_orig}|{owner}\n"
+(fb_sess / "quarantine.meta").write_text(fb_rec, encoding="utf-8")
+mv_fb = stub("mv", f"""
+if [[ "${{@: -2:1}}" == "{fb_src}" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_mv}" "$@"
+fi
+exec "{real_mv}" "$@"
+""")
+cp_fb = stub("cp", f"""
+if [[ "${{@: -2:1}}" == "{fb_src}" && "${{!#}}" == "{home}/.cleaner-stage."*"/p" ]]; then
+  printf 'precious-fallback-rival\\n' > "{fb_orig}"
+fi
+exec "{real_cp}" "$@"
+""")
+try:
+    run_cmd("--restore", fb_sess.name, rc=1, extra_env={"BASH_ENV": str(hide_py)})
+finally:
+    mv_fb.unlink(missing_ok=True)
+    cp_fb.unlink(missing_ok=True)
+assert fb_orig.read_text(encoding="utf-8") == "precious-fallback-rival\n"
+assert fb_src.read_text(encoding="utf-8") == "fallback-source\n"
+assert no_stage_left(home), list(home.glob(".cleaner-stage.*"))
+assert (fb_sess / "quarantine.meta").read_text(encoding="utf-8") == fb_rec
+
+# 9b (T6, guards R6). No Python 3 + EINVAL injected on renameat2 (strace) + destination filesystem
+#     magic outside the RENAME_NOREPLACE allowlist (e.g. 6969 for nfs): must fail closed with exit 23
+#     without running racy mv, keeping late rival intact and source untouched.
+reset_quarantine()
+nfs_src = home / "xfs_nfs_src"
+nfs_src.write_text("nfs-source\n", encoding="utf-8")
+nfs_cfg = work / "xfs_nfs.conf"
+nfs_cfg.write_text(f"safe|Nfs Target|{nfs_src}|unsupported fs fallback|0||\n", encoding="utf-8")
+mv_called_flag = work / "xfs_nfs_mv_called"
+mv_called_flag.unlink(missing_ok=True)
+stat_nfs = stub("stat", f"""
+if [[ "$*" == *"-f"* && "$*" == *"%t"* ]]; then
+  printf '6969\\n'
+  exit 0
+fi
+exec "{real_stat}" "$@"
+""")
+mv_einval = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* && "${{@: -2:1}}" == "{nfs_src}" ]]; then
+  : > "{mv_called_flag}"
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EINVAL "{real_mv}" "$@"
+fi
+exec "{real_mv}" "$@"
+""")
+try:
+    r_nfs = run_cmd("--config", str(nfs_cfg), "--clean", "--trash", "--force",
+                    rc=1, extra_env={"BASH_ENV": str(hide_py)})
+finally:
+    stat_nfs.unlink(missing_ok=True)
+    mv_einval.unlink(missing_ok=True)
+assert "RENAME_NOREPLACE" in r_nfs.stderr and "0x6969" in r_nfs.stderr, r_nfs.stderr
+assert not mv_called_flag.exists(), "fallback must reject unsupported filesystem before calling mv"
+assert nfs_src.read_text(encoding="utf-8") == "nfs-source\n"
+sess_nfs, = base.iterdir()
+assert (sess_nfs / "quarantine.meta").read_text(encoding="utf-8") == ""
+
+# Also verify shell fallback directly returns exit 23 on unsupported fs magic (fuseblk 65735546,
+# nfs 6969) and accepts allowed magic numbers (794c7630 overlayfs, ca451a4e bcachefs).
+helper_script = Path(cleaner).read_text(encoding="utf-8")
+def extract_bash_funcs(src_text, names):
+    out = []
+    lines = src_text.splitlines()
+    for name in names:
+        start = next(i for i, l in enumerate(lines) if l.startswith(f"{name}() {{"))
+        end = next(i for i in range(start + 1, len(lines)) if lines[i] == "}")
+        out.append("\n".join(lines[start:end + 1]))
+    return "\n".join(out)
+
+fb_funcs = extract_bash_funcs(
+    helper_script,
+    ["_mv_lacks_no_copy", "_mv_noreplace_rename_only", "_payload_stage_cleanup_local",
+     "_payload_root_dir_chain_safe", "_payload_move_shell_fallback"],
+)
+mover_funcs = extract_bash_funcs(helper_script, ["_move_payload_noreplace"])
+direct_dir = work / "fb_direct"
+direct_dir.mkdir(exist_ok=True)
+d_src = direct_dir / "src"
+d_dst = direct_dir / "dst"
+d_src.write_text("direct-src\n", encoding="utf-8")
+d_dst.write_text("late-rival\n", encoding="utf-8")
+for bad_magic in ("6969", "65735546"):
+    stat_bad = stub("stat", f"""
+if [[ "$*" == *"-f"* && "$*" == *"%t"* ]]; then
+  printf '{bad_magic}\\n'
+  exit 0
+fi
+exec "{real_stat}" "$@"
+""")
+    mv_einval2 = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EINVAL "{real_mv}" "$@"
+fi
+exec "{real_mv}" "$@"
+""")
+    try:
+        p_fb23 = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c",
+             fb_funcs + '\n_MV_LACKS_NO_COPY=""\n_payload_move_shell_fallback "$1" "$2"',
+             "_", str(d_src), str(d_dst)],
+            env=env, capture_output=True, text=True, check=False,
+        )
+    finally:
+        stat_bad.unlink(missing_ok=True)
+        mv_einval2.unlink(missing_ok=True)
+    assert p_fb23.returncode == 23, (bad_magic, p_fb23.returncode, p_fb23.stderr)
+    assert f"0x{bad_magic}" in p_fb23.stderr, (bad_magic, p_fb23.stderr)
+    assert d_dst.read_text(encoding="utf-8") == "late-rival\n"
+    assert d_src.read_text(encoding="utf-8") == "direct-src\n"
+
+# T6 positive: overlayfs (794c7630) and bcachefs (ca451a4e) magic numbers are accepted.
+for ok_magic in ("794c7630", "ca451a4e"):
+    ok_dir = work / f"fb_magic_{ok_magic}"
+    ok_dir.mkdir(exist_ok=True)
+    ok_src = ok_dir / "src"
+    ok_dst = ok_dir / "dst"
+    ok_src.write_text(f"magic-{ok_magic}\n", encoding="utf-8")
+    stat_ok = stub("stat", f"""
+if [[ "$*" == *"-f"* && "$*" == *"%t"* ]]; then
+  printf '{ok_magic}\\n'
+  exit 0
+fi
+exec "{real_stat}" "$@"
+""")
+    try:
+        p_ok = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c",
+             fb_funcs + '\n_MV_LACKS_NO_COPY=""\n_payload_move_shell_fallback "$1" "$2"',
+             "_", str(ok_src), str(ok_dst)],
+            env=env, capture_output=True, text=True, check=False,
+        )
+    finally:
+        stat_ok.unlink(missing_ok=True)
+    assert p_ok.returncode == 0, (ok_magic, p_ok.returncode, p_ok.stderr)
+    assert not ok_src.exists() and ok_dst.read_text(encoding="utf-8") == f"magic-{ok_magic}\n"
+
+# 9d (guards R7). Root-run EXDEV shell fallback is allowed only when staging parent, destination
+#     parent, and every ancestor up to "/" are owned by root and not group- or other-writable.
+r7_dir = work / "r7_root_chain"
+(r7_dir / "stage").mkdir(parents=True, exist_ok=True)
+(r7_dir / "dest").mkdir(parents=True, exist_ok=True)
+r7_fb_as_root = fb_funcs.replace("(( EUID == 0 ))", "(( 1 == 1 ))")
+for r7_case, stat_out, want_rc in (
+    ("root_safe", "0 700", 0),
+    ("non_root_owner", "1000 700", 23),
+    ("group_writable", "0 770", 23),
+    ("other_writable", "0 1777", 23),
+):
+    r7_src = r7_dir / f"src_{r7_case}"
+    r7_dst = r7_dir / "dest" / f"dst_{r7_case}"
+    r7_src.write_text(f"r7-{r7_case}\n", encoding="utf-8")
+    r7_dst.unlink(missing_ok=True)
+    stat_r7 = stub("stat", f"""
+if [[ "$*" == *"%u %a"* ]]; then
+  printf '{stat_out}\\n'
+  exit 0
+fi
+exec "{real_stat}" "$@"
+""")
+    mv_r7 = stub("mv", f"""
+if [[ "${{@: -2:1}}" == "{r7_src}" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_mv}" "$@"
+fi
+exec "{real_mv}" "$@"
+""")
+    try:
+        p_r7 = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c",
+             r7_fb_as_root + '\n_MV_LACKS_NO_COPY=""\n_payload_move_shell_fallback "$1" "$2" "$3"',
+             "_", str(r7_src), str(r7_dst), str(r7_dir / "stage")],
+            env=env, capture_output=True, text=True, check=False,
+        )
+    finally:
+        stat_r7.unlink(missing_ok=True)
+        mv_r7.unlink(missing_ok=True)
+    assert p_r7.returncode == want_rc, (r7_case, p_r7.returncode, p_r7.stderr)
+    if want_rc == 0:
+        assert not r7_src.exists() and r7_dst.read_text(encoding="utf-8") == f"r7-{r7_case}\n"
+    else:
+        assert r7_src.read_text(encoding="utf-8") == f"r7-{r7_case}\n" and not r7_dst.exists()
+    assert no_stage_left(r7_dir / "stage")
+# Symlinked ancestor is also refused even if every stat reports 0 700.
+r7_sym_anc = r7_dir / "sym_anc"
+if r7_sym_anc.is_symlink():
+    r7_sym_anc.unlink()
+r7_sym_anc.symlink_to(r7_dir / "dest")
+(r7_dir / "dest" / "sub").mkdir(exist_ok=True)
+stat_r7_sym = stub("stat", f"""
+if [[ "$*" == *"%u %a"* ]]; then
+  printf '0 700\\n'
+  exit 0
+fi
+exec "{real_stat}" "$@"
+""")
+try:
+    p_r7_sym = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c",
+         fb_funcs + '\n_payload_root_dir_chain_safe "$1"',
+         "_", str(r7_sym_anc / "sub")],
+        env=env, capture_output=True, text=True, check=False,
+    )
+finally:
+    stat_r7_sym.unlink(missing_ok=True)
+assert p_r7_sym.returncode == 1, (p_r7_sym.returncode, p_r7_sym.stderr)
+
+# 9c. Shell fallback silent exit-0 skip from mv --no-copy -vnT becomes exit 2 (conflict),
+#     and anchored error matching ignores paths containing 'Invalid cross-device link' or 'not replacing'.
+mv_silent = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* && "$*" == *"-vnT"* ]]; then
+  exit 0
+fi
+exec "{real_mv}" "$@"
+""")
+try:
+    p_silent = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c",
+         fb_funcs + '\n_MV_LACKS_NO_COPY=""\n_payload_move_shell_fallback "$1" "$2"',
+         "_", str(d_src), str(d_dst)],
+        env=env, capture_output=True, text=True, check=False,
+    )
+finally:
+    mv_silent.unlink(missing_ok=True)
+assert p_silent.returncode == 2, (p_silent.returncode, p_silent.stderr)
+assert d_dst.read_text(encoding="utf-8") == "late-rival\n"
+assert d_src.read_text(encoding="utf-8") == "direct-src\n"
+
+tricky_missing = direct_dir / "not replacing: Invalid cross-device link"
+p_tricky = subprocess.run(
+    ["bash", "-euo", "pipefail", "-c",
+     fb_funcs + '\n_MV_LACKS_NO_COPY=""\n_mv_noreplace_rename_only "$1" "$2"',
+     "_", str(tricky_missing), str(direct_dir / "unused_dst")],
+    env=env, capture_output=True, text=True, check=False,
+)
+assert p_tricky.returncode == 1, (p_tricky.returncode, p_tricky.stderr)
+
+# Slash-free relative DEST in shell fallback gives parent "." and publishes cleanly on EXDEV.
+rel_dir = work / "fb_rel"
+rel_dir.mkdir(exist_ok=True)
+(rel_dir / "rel_src").write_text("rel-payload\n", encoding="utf-8")
+mv_rel = stub("mv", f"""
+if [[ "${{@: -2:1}}" == "rel_src" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_mv}" "$@"
+fi
+exec "{real_mv}" "$@"
+""")
+try:
+    p_rel = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c",
+         fb_funcs + '\n_MV_LACKS_NO_COPY=""\n_payload_move_shell_fallback "rel_src" "rel_dst"',
+         "_"],
+        cwd=str(rel_dir), env=env, capture_output=True, text=True, check=False,
+    )
+finally:
+    mv_rel.unlink(missing_ok=True)
+assert p_rel.returncode == 0, (p_rel.returncode, p_rel.stderr)
+assert not (rel_dir / "rel_src").exists()
+assert (rel_dir / "rel_dst").read_text(encoding="utf-8") == "rel-payload\n"
+assert no_stage_left(rel_dir)
+
+# 10 (T4, guards R4). Neither Python 3 nor GNU mv --no-copy available: quarantine fails closed
+#     before stage_quarantine_mapping, leaving no pending row and no compaction error (whole and aged).
+reset_quarantine()
+legacy_src = home / "xfs_legacy_src"
+legacy_src.write_text("keep-legacy\n", encoding="utf-8")
+legacy_aged = home / "xfs_legacy_aged"
+(legacy_aged / "sub").mkdir(parents=True)
+legacy_aged_file = legacy_aged / "sub" / "old.txt"
+legacy_aged_file.write_text("keep-legacy-aged\n", encoding="utf-8")
+os.utime(legacy_aged_file, (1, 1))
+legacy_cfg = work / "xfs_legacy.conf"
+legacy_cfg.write_text(
+    f"safe|Legacy|{legacy_src}|legacy fail closed|0||\n"
+    f"safe|Legacy Aged|{legacy_aged}|legacy aged fail closed|5||\n",
+    encoding="utf-8",
+)
+mv_leg = stub("mv", f"""
+if [[ "${{1:-}}" == --help ]]; then
+  "{real_mv}" --help | grep -v -- '--no-copy'
+  exit 0
+fi
+exec "{real_mv}" "$@"
+""")
+try:
+    r_leg = run_cmd("--config", str(legacy_cfg), "--clean", "--trash", "--force", "--no-sudo",
+                    rc=1, extra_env={"BASH_ENV": str(hide_py)})
+finally:
+    mv_leg.unlink(missing_ok=True)
+assert "Safe no-replace payload move requires Python 3 or GNU mv --no-copy" in r_leg.stderr, r_leg.stderr
+assert "Could not finalize recovery mappings" not in r_leg.stderr, r_leg.stderr
+assert "manual inspection" not in r_leg.stderr, r_leg.stderr
+assert legacy_src.read_text(encoding="utf-8") == "keep-legacy\n"
+assert legacy_aged_file.read_text(encoding="utf-8") == "keep-legacy-aged\n"
+sess_leg, = base.iterdir()
+assert not (sess_leg / "0_Legacy").exists()
+assert not (sess_leg / "1_Legacy_Aged").exists()
+assert not (sess_leg / "quarantine.meta").exists(), (sess_leg / "quarantine.meta").read_text(encoding="utf-8")
+ls_leg = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert ls_leg["corrupted_count"] == 0 and ls_leg["sessions"][0]["healthy"] is True, ls_leg
+
+# 11. Exported _PAYLOAD_MOVE_PY_ONELINE from environment is completely ignored (unprivileged and sudo).
+reset_quarantine()
+env_canary = work / "env_inject_pwned"
+env_canary.unlink(missing_ok=True)
+inject_code = f'open({str(env_canary)!r}, "w").write("pwned")'
+sess_env = base / "2026-04-05_01-00-00"
+sess_env.mkdir(parents=True)
+(sess_env / "0_Unpriv").write_text("env-unpriv\n", encoding="utf-8")
+(sess_env / "1_Priv").write_text("env-priv\n", encoding="utf-8")
+orig_env_u = home / "env_unpriv_dest"
+orig_env_p = home / "env_priv_dest"
+(sess_env / "quarantine.meta").write_text(
+    f"full|0_Unpriv|{orig_env_u}|false|{os.getuid()}|{os.getgid()}\n"
+    f"full|1_Priv|{orig_env_p}|true|{os.getuid()}|{os.getgid()}\n",
+    encoding="utf-8",
+)
+run_cmd("--restore", sess_env.name, extra_env={"_PAYLOAD_MOVE_PY_ONELINE": inject_code})
+assert not env_canary.exists(), "exported _PAYLOAD_MOVE_PY_ONELINE was executed!"
+assert orig_env_u.read_text(encoding="utf-8") == "env-unpriv\n"
+assert orig_env_p.read_text(encoding="utf-8") == "env-priv\n"
+
+# 12. Sudo path checks python3 inside sudo's secure_path (cached once), falling back to shell
+#     fallback under sudo when root lacks python3 even though the invoking user's PATH has it.
+reset_quarantine()
+no_py_dir = work / "root_secure_bin"
+no_py_dir.mkdir(exist_ok=True)
+for tool in ("sh", "bash", "mv", "cp", "rm", "rmdir", "unlink", "stat", "mktemp", "find",
+             "chmod", "chown", "realpath", "awk", "test", "env", "mkdir", "grep", "sort",
+             "sha256sum", "du", "df", "cat", "cmp", "readlink", "dirname", "basename", "tr", "cut"):
+    tpath = shutil.which(tool)
+    if tpath:
+        link = no_py_dir / tool
+        if not link.exists():
+            link.symlink_to(tpath)
+orig_sudo = (work / "bin" / "sudo").read_text(encoding="utf-8")
+sudo_log_f4 = work / "f4_sudo.log"
+sudo_log_f4.write_text("", encoding="utf-8")
+sudo_f4 = stub("sudo", f"""
+printf '%s\\n' "$*" >> "{sudo_log_f4}"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -n|-v) exit 0 ;;
+    *) break ;;
+  esac
+done
+export PATH="{no_py_dir}"
+exec "$@"
+""")
+sess_f4 = base / "2026-04-05_02-00-00"
+(sess_f4 / "0_F4" / "sub").mkdir(parents=True)
+(sess_f4 / "0_F4" / "sub" / "a.txt").write_text("f4-a\n", encoding="utf-8")
+(sess_f4 / "0_F4" / "sub" / "b.txt").write_text("f4-b\n", encoding="utf-8")
+f4_orig = home / "f4_restored"
+(sess_f4 / "quarantine.meta").write_text(
+    f"aged|0_F4|{f4_orig}|true|{os.getuid()}|{os.getgid()}\n",
+    encoding="utf-8",
+)
+try:
+    run_cmd("--restore", sess_f4.name)
+finally:
+    (work / "bin" / "sudo").write_text(orig_sudo, encoding="utf-8")
+    (work / "bin" / "sudo").chmod(0o755)
+assert (f4_orig / "sub" / "a.txt").read_text(encoding="utf-8") == "f4-a\n"
+assert (f4_orig / "sub" / "b.txt").read_text(encoding="utf-8") == "f4-b\n"
+f4_lines = sudo_log_f4.read_text(encoding="utf-8").splitlines()
+probe_lines = [l for l in f4_lines if l == "sh -c command -v python3 >/dev/null 2>&1"]
+assert len(probe_lines) == 1, f4_lines
+assert not any(l.startswith("python3 ") for l in f4_lines), f4_lines
+
+# 12b (T7). quarantine_privileged_aged_move uses _sudo_has_python3: privileged aged quarantine
+#     with python3 absent from sudo's PATH falls back to shell fallback with one cached probe.
+if os.geteuid() != 0:
+    reset_quarantine()
+    f7_dir = home / "xfs_f7_priv_aged"
+    (f7_dir / "sub").mkdir(parents=True)
+    for fn in ("a.txt", "b.txt"):
+        fp = f7_dir / "sub" / fn
+        fp.write_text(f"f7-{fn}\n", encoding="utf-8")
+        os.utime(fp, (1, 1))
+    f7_dir.chmod(0)
+    f7_cfg = work / "xfs_f7.conf"
+    f7_cfg.write_text(f"safe|F7 Priv|{f7_dir}|priv aged sudo no-python3 fallback|5||\n", encoding="utf-8")
+    sudo_log_f7 = work / "f7_sudo.log"
+    sudo_log_f7.write_text("", encoding="utf-8")
+    stub("sudo", f"""
+printf '%s\\n' "$*" >> "{sudo_log_f7}"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -n|-v) exit 0 ;;
+    *) break ;;
+  esac
+done
+if [[ -n "${{MOCK_SUDO_UNLOCK_PATH:-}}" && "${{1:-}}" == "find" ]]; then
+  chmod u+rwx "$MOCK_SUDO_UNLOCK_PATH"
+fi
+export PATH="{no_py_dir}"
+exec "$@"
+""")
+    try:
+        run_cmd("--config", str(f7_cfg), "--clean", "--trash", "--force",
+                extra_env={"MOCK_SUDO_UNLOCK_PATH": str(f7_dir)})
+    finally:
+        (work / "bin" / "sudo").write_text(orig_sudo, encoding="utf-8")
+        (work / "bin" / "sudo").chmod(0o755)
+        f7_dir.chmod(0o700)
+    sess_f7, = base.iterdir()
+    assert (sess_f7 / "0_F7_Priv" / "sub" / "a.txt").read_text(encoding="utf-8") == "f7-a.txt\n"
+    assert (sess_f7 / "0_F7_Priv" / "sub" / "b.txt").read_text(encoding="utf-8") == "f7-b.txt\n"
+    assert list((f7_dir / "sub").iterdir()) == []
+    meta_f7 = (sess_f7 / "quarantine.meta").read_text(encoding="utf-8")
+    assert meta_f7.startswith("aged|0_F7_Priv|") and "|true|" in meta_f7, meta_f7
+    f7_lines = sudo_log_f7.read_text(encoding="utf-8").splitlines()
+    f7_probes = [l for l in f7_lines if l == "sh -c command -v python3 >/dev/null 2>&1"]
+    assert len(f7_probes) == 1, f7_lines
+    assert not any("python3 -IBS" in l for l in f7_lines), f7_lines
+
+# 13. Python mover signals: SIGINT -> 130 (no traceback, STAGEDIR removed), SIGTERM -> 143
+#     (no traceback, STAGEDIR removed), SIGINT/SIGTERM during/after publish -> 3 (no traceback).
+m_py = re.search(r"readonly _PAYLOAD_MOVE_PY='(.*?)'\n", helper_script, re.S)
+assert m_py, "could not locate _PAYLOAD_MOVE_PY in cleaner.sh"
+mover_src = m_py.group(1)
+
+for sig_num, want_rc in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
+    sig_dir = work / f"sig_pre_{sig_num}"
+    sig_dir.mkdir(exist_ok=True)
+    s_src = sig_dir / "src"
+    s_dst = sig_dir / "dst"
+    s_src.write_text("sig-data\n", encoding="utf-8")
+    cp_sig = stub("cp", f"""
+src_arg="${{@: -2:1}}" stage_p="${{!#}}"
+src="$src_arg"
+if [[ "$src_arg" == /proc/self/fd/*/* ]]; then
+  src_rest="${{src_arg#/proc/self/fd/}}"
+  src_parent_abs=$(readlink "/proc/$$/fd/${{src_rest%%/*}}")
+  src="${{src_parent_abs%/}}/${{src_rest#*/}}"
+fi
+if [[ "$src" == "{s_src}" && "$stage_p" == /proc/self/fd/*/p ]]; then
+  kill -{int(sig_num)} "$PPID"
+  exec sleep 5
+fi
+exec "{real_cp}" "$@"
+""")
+    try:
+        p_sig = subprocess.run(
+            [strace_bin, "-qq", "-o", "/dev/null", "-e", "inject=renameat2:error=EXDEV:when=1",
+             real_py, "-IBS", "-c", mover_src, "--", str(s_src), str(s_dst)],
+            env=env, capture_output=True, text=True, timeout=15, check=False,
+        )
+    finally:
+        cp_sig.unlink(missing_ok=True)
+    assert p_sig.returncode == want_rc, (sig_num, p_sig.returncode, p_sig.stderr)
+    assert "Traceback" not in p_sig.stderr and "KeyboardInterrupt" not in p_sig.stderr, p_sig.stderr
+    assert no_stage_left(sig_dir), list(sig_dir.iterdir())
+    assert s_src.read_text(encoding="utf-8") == "sig-data\n" and not s_dst.exists()
+
+# Signals arriving right across renameat2 (guards R5 pthread_sigmask), during post-publish
+# rmdir_pinned_stage (unlinkat when=1), and during fd-relative source removal (unlinkat when=2).
+for sig_num, sig_name in ((signal.SIGINT, "SIGINT"), (signal.SIGTERM, "SIGTERM")):
+    same_sig = work / f"sig_samefs_{sig_num}"
+    same_sig.mkdir(exist_ok=True)
+    ss_src = same_sig / "src"
+    ss_dst = same_sig / "dst"
+    ss_src.write_text("samefs-sig\n", encoding="utf-8")
+    p_same = subprocess.run(
+        [strace_bin, "-qq", "-o", "/dev/null",
+         "-e", f"inject=renameat2:signal={sig_name}:when=1",
+         real_py, "-IBS", "-c", mover_src, "--", str(ss_src), str(ss_dst)],
+        env=env, capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert p_same.returncode == 0, (sig_name, p_same.returncode, p_same.stderr)
+    assert "Traceback" not in p_same.stderr and "KeyboardInterrupt" not in p_same.stderr, p_same.stderr
+    assert ss_dst.read_text(encoding="utf-8") == "samefs-sig\n" and not ss_src.exists()
+
+    for inject_spec, tag in (
+        (f"unlinkat:signal={sig_name}:when=1", "at_rmdir_stage"),
+        (f"unlinkat:signal={sig_name}:when=2", "during_src_rm"),
+    ):
+        sig_post = work / f"sig_post_{sig_num}_{tag}"
+        sig_post.mkdir(exist_ok=True)
+        sp_src = sig_post / "src_dir"
+        sp_src.mkdir()
+        (sp_src / "f").write_text("post-pub\n", encoding="utf-8")
+        sp_dst = sig_post / "dst_dir"
+        p_post = subprocess.run(
+            [strace_bin, "-qq", "-o", "/dev/null",
+             "-e", "inject=renameat2:error=EXDEV:when=1",
+             "-e", f"inject={inject_spec}",
+             real_py, "-IBS", "-c", mover_src, "--", str(sp_src), str(sp_dst)],
+            env=env, capture_output=True, text=True, timeout=15, check=False,
+        )
+        assert p_post.returncode == 3, (sig_name, tag, p_post.returncode, p_post.stderr)
+        assert "Traceback" not in p_post.stderr and "KeyboardInterrupt" not in p_post.stderr, p_post.stderr
+        assert no_stage_left(sig_post), list(sig_post.iterdir())
+        assert (sp_dst / "f").read_text(encoding="utf-8") == "post-pub\n"
+
+    if os.stat("/tmp").st_dev != os.stat(work).st_dev:
+        xpub_tmp = Path(tempfile.mkdtemp(dir="/tmp", prefix="cleaner_xpub_sig_"))
+        xpub_dst_dir = work / f"sig_xpub_{sig_num}"
+        xpub_dst_dir.mkdir(exist_ok=True)
+        try:
+            xpub_src = xpub_tmp / "src"
+            xpub_src.write_text("xpub-sig\n", encoding="utf-8")
+            xpub_dst = xpub_dst_dir / "dst"
+            p_xpub = subprocess.run(
+                [strace_bin, "-qq", "-o", "/dev/null",
+                 "-e", f"inject=renameat2:signal={sig_name}:when=2",
+                 real_py, "-IBS", "-c", mover_src, "--", str(xpub_src), str(xpub_dst)],
+                env=env, capture_output=True, text=True, timeout=15, check=False,
+            )
+            assert p_xpub.returncode == 3, (sig_name, p_xpub.returncode, p_xpub.stderr)
+            assert "Traceback" not in p_xpub.stderr and "KeyboardInterrupt" not in p_xpub.stderr, p_xpub.stderr
+            assert no_stage_left(xpub_dst_dir), list(xpub_dst_dir.iterdir())
+            assert xpub_dst.read_text(encoding="utf-8") == "xpub-sig\n"
+        finally:
+            shutil.rmtree(xpub_tmp, ignore_errors=True)
+
+# 13b. The staging directory is pinned by fd: renaming it during cp and planting a symlink at its
+#      name (possible for whoever owns the destination parent of a privileged restore) must not
+#      redirect the copy or the publish into the symlink's target.
+swap_dir = work / "swap_case"
+swap_dir.mkdir(exist_ok=True)
+swap_src = swap_dir / "src"
+swap_dst = swap_dir / "dst"
+swap_src.write_text("swap-data\n", encoding="utf-8")
+swap_decoy = work / "swap_decoy"
+swap_decoy.mkdir(exist_ok=True)
+(swap_decoy / "p").write_text("victim\n", encoding="utf-8")
+cp_swap = stub("cp", f"""
+src_arg="${{@: -2:1}}" stage_p="${{!#}}"
+src="$src_arg"
+if [[ "$src_arg" == /proc/self/fd/*/* ]]; then
+  src_rest="${{src_arg#/proc/self/fd/}}"
+  src_parent_abs=$(readlink "/proc/$$/fd/${{src_rest%%/*}}")
+  src="${{src_parent_abs%/}}/${{src_rest#*/}}"
+fi
+if [[ "$src" == "{swap_src}" && "$stage_p" == /proc/self/fd/*/p ]]; then
+  for d in "{swap_dir}"/.cleaner-stage.*; do
+    mv -- "$d" "{swap_dir}/moved-stage"
+    ln -s -- "{swap_decoy}" "$d"
+  done
+fi
+exec "{real_cp}" "$@"
+""")
+try:
+    p_swap = subprocess.run(
+        [strace_bin, "-qq", "-o", "/dev/null", "-e", "inject=renameat2:error=EXDEV:when=1",
+         real_py, "-IBS", "-c", mover_src, "--", str(swap_src), str(swap_dst)],
+        env=env, capture_output=True, text=True, timeout=15, check=False,
+    )
+finally:
+    cp_swap.unlink(missing_ok=True)
+assert (swap_dir / "moved-stage").is_dir(), list(swap_dir.iterdir())
+assert (swap_decoy / "p").read_text(encoding="utf-8") == "victim\n", p_swap.stderr
+assert sorted(x.name for x in swap_decoy.iterdir()) == ["p"], list(swap_decoy.iterdir())
+assert p_swap.returncode == 0, (p_swap.returncode, p_swap.stderr)
+assert swap_dst.read_text(encoding="utf-8") == "swap-data\n" and not swap_src.exists()
+
+# 13c (T1a, guards R1 & R8). During cp move a non-empty decoy directory onto .cleaner-stage.<hex>
+#     and plant a rival at DEST: cleanup_stage must empty only the pinned (renamed) stage_fd, leave
+#     the decoy intact (including read-only subdir permissions), and exit 2. Also verify post-publish
+#     rmdir refuses to remove an empty decoy swapped onto .cleaner-stage.<hex> (R8).
+r1_dir = work / "r1_swap_rival"
+r1_dir.mkdir(exist_ok=True)
+r1_src = r1_dir / "src"
+r1_dst = r1_dir / "dst"
+r1_src.write_text("r1-src-data\n", encoding="utf-8")
+r1_decoy = work / "r1_decoy"
+(r1_decoy / "ro_sub").mkdir(parents=True)
+(r1_decoy / "victim.txt").write_text("do-not-delete\n", encoding="utf-8")
+(r1_decoy / "ro_sub" / "keep.txt").write_text("keep-ro\n", encoding="utf-8")
+(r1_decoy / "ro_sub").chmod(0o555)
+r1_stage_name_file = work / "r1_stage_name"
+r1_stage_name_file.unlink(missing_ok=True)
+cp_r1 = stub("cp", f"""
+src_arg="${{@: -2:1}}" stage_p="${{!#}}"
+src="$src_arg"
+if [[ "$src_arg" == /proc/self/fd/*/* ]]; then
+  src_rest="${{src_arg#/proc/self/fd/}}"
+  src_parent_abs=$(readlink "/proc/$$/fd/${{src_rest%%/*}}")
+  src="${{src_parent_abs%/}}/${{src_rest#*/}}"
+fi
+if [[ "$src" == "{r1_src}" && "$stage_p" == /proc/self/fd/*/p ]]; then
+  for d in "{r1_dir}"/.cleaner-stage.*; do
+    printf '%s' "${{d##*/}}" > "{r1_stage_name_file}"
+    "{real_mv}" -- "$d" "{r1_dir}/moved-stage"
+    "{real_mv}" -- "{r1_decoy}" "$d"
+  done
+  printf 'r1-rival\\n' > "{r1_dst}"
+fi
+exec "{real_cp}" "$@"
+""")
+try:
+    p_r1 = subprocess.run(
+        [strace_bin, "-qq", "-o", "/dev/null", "-e", "inject=renameat2:error=EXDEV:when=1",
+         real_py, "-IBS", "-c", mover_src, "--", str(r1_src), str(r1_dst)],
+        env=env, capture_output=True, text=True, timeout=15, check=False,
+    )
+finally:
+    cp_r1.unlink(missing_ok=True)
+r1_swapped_decoy = r1_dir / r1_stage_name_file.read_text(encoding="utf-8")
+try:
+    assert p_r1.returncode == 2, (p_r1.returncode, p_r1.stderr)
+    assert r1_dst.read_text(encoding="utf-8") == "r1-rival\n"
+    assert r1_src.read_text(encoding="utf-8") == "r1-src-data\n"
+    assert (r1_swapped_decoy / "victim.txt").read_text(encoding="utf-8") == "do-not-delete\n"
+    assert (r1_swapped_decoy / "ro_sub" / "keep.txt").read_text(encoding="utf-8") == "keep-ro\n"
+    assert stat.S_IMODE((r1_swapped_decoy / "ro_sub").lstat().st_mode) == 0o555
+    assert (r1_dir / "moved-stage").is_dir() and list((r1_dir / "moved-stage").iterdir()) == []
+finally:
+    if (r1_swapped_decoy / "ro_sub").exists():
+        (r1_swapped_decoy / "ro_sub").chmod(0o700)
+
+# R8: post-publish rmdir must not remove an empty decoy directory swapped onto .cleaner-stage.<hex>.
+r8_dir = work / "r8_swap_empty"
+r8_dir.mkdir(exist_ok=True)
+r8_src = r8_dir / "src"
+r8_dst = r8_dir / "dst"
+r8_src.write_text("r8-src-data\n", encoding="utf-8")
+r8_empty_decoy = work / "r8_empty_decoy"
+r8_empty_decoy.mkdir()
+r8_stage_name_file = work / "r8_stage_name"
+r8_stage_name_file.unlink(missing_ok=True)
+cp_r8 = stub("cp", f"""
+src_arg="${{@: -2:1}}" stage_p="${{!#}}"
+src="$src_arg"
+if [[ "$src_arg" == /proc/self/fd/*/* ]]; then
+  src_rest="${{src_arg#/proc/self/fd/}}"
+  src_parent_abs=$(readlink "/proc/$$/fd/${{src_rest%%/*}}")
+  src="${{src_parent_abs%/}}/${{src_rest#*/}}"
+fi
+if [[ "$src" == "{r8_src}" && "$stage_p" == /proc/self/fd/*/p ]]; then
+  for d in "{r8_dir}"/.cleaner-stage.*; do
+    printf '%s' "${{d##*/}}" > "{r8_stage_name_file}"
+    "{real_mv}" -- "$d" "{r8_dir}/moved-stage"
+    "{real_mv}" -- "{r8_empty_decoy}" "$d"
+  done
+fi
+exec "{real_cp}" "$@"
+""")
+try:
+    p_r8 = subprocess.run(
+        [strace_bin, "-qq", "-o", "/dev/null", "-e", "inject=renameat2:error=EXDEV:when=1",
+         real_py, "-IBS", "-c", mover_src, "--", str(r8_src), str(r8_dst)],
+        env=env, capture_output=True, text=True, timeout=15, check=False,
+    )
+finally:
+    cp_r8.unlink(missing_ok=True)
+assert p_r8.returncode == 0, (p_r8.returncode, p_r8.stderr)
+assert r8_dst.read_text(encoding="utf-8") == "r8-src-data\n" and not r8_src.exists()
+r8_swapped_decoy = r8_dir / r8_stage_name_file.read_text(encoding="utf-8")
+assert r8_swapped_decoy.is_dir() and not r8_swapped_decoy.is_symlink(), "post-publish rmdir deleted swapped empty decoy!"
+
+# 13d (T1b, guards R1 mkdir->open swap). From a wrapper around the mover's os.mkdir, swap the new
+#     .cleaner-stage.<hex> between mkdir and open with (a) a mode-0755 non-empty decoy directory
+#     and (b) a symlink to a non-empty decoy directory: mover must leave both untouched and exit 1.
+for swap_kind in ("mode0755", "symlink"):
+    m_dir = work / f"r1_mkdir_open_{swap_kind}"
+    m_dir.mkdir(exist_ok=True)
+    m_src = m_dir / "src"
+    m_dst = m_dir / "dst"
+    m_src.write_text("m-src\n", encoding="utf-8")
+    m_decoy = work / f"r1_mkdir_decoy_{swap_kind}"
+    m_decoy.mkdir(mode=0o755)
+    m_decoy.chmod(0o755)
+    (m_decoy / "precious.txt").write_text(f"keep-{swap_kind}\n", encoding="utf-8")
+    # Swap synchronously inside the mover's own os.mkdir (no timing race): a prefix wraps
+    # os.mkdir so the new .cleaner-stage.<hex> is replaced before the mover opens it.
+    swap_prefix = (
+        "import os as _sw_os\n"
+        "_sw_real_mkdir = _sw_os.mkdir\n"
+        "def _sw_mkdir(name, mode=0o777, *, dir_fd=None):\n"
+        "    _sw_real_mkdir(name, mode, dir_fd=dir_fd)\n"
+        "    if dir_fd is not None and bytes(name).startswith(b'.cleaner-stage.'):\n"
+        "        _sw_os.rename(name, b'real-stage-aside', src_dir_fd=dir_fd, dst_dir_fd=dir_fd)\n"
+        f"        if {swap_kind!r} == 'mode0755':\n"
+        f"            _sw_os.rename({str(m_decoy)!r}, name, dst_dir_fd=dir_fd)\n"
+        "        else:\n"
+        f"            _sw_os.symlink({str(m_decoy)!r}, name, dir_fd=dir_fd)\n"
+        "_sw_os.mkdir = _sw_mkdir\n"
+    )
+    p_m = subprocess.run(
+        [strace_bin, "-qq", "-o", "/dev/null",
+         "-e", "inject=renameat2:error=EXDEV:when=1",
+         real_py, "-IBS", "-c", swap_prefix + mover_src, "--", str(m_src), str(m_dst)],
+        env=env, capture_output=True, text=True, timeout=15, check=False,
+    )
+    swapped_path = list(m_dir.glob(".cleaner-stage.*"))
+    assert len(swapped_path) == 1 and (m_dir / "real-stage-aside").is_dir(), (swap_kind, p_m.stderr)
+    assert p_m.returncode == 1, (swap_kind, p_m.returncode, p_m.stderr)
+    assert m_src.read_text(encoding="utf-8") == "m-src\n" and not m_dst.exists()
+    if swap_kind == "mode0755":
+        assert (swapped_path[0] / "precious.txt").read_text(encoding="utf-8") == "keep-mode0755\n"
+    else:
+        assert swapped_path[0].is_symlink()
+        assert (m_decoy / "precious.txt").read_text(encoding="utf-8") == "keep-symlink\n"
+
+# 13e (T5, guards R5 shell fallback). Mirror test #13 signals for _payload_move_shell_fallback:
+#     pre-publish SIGINT -> 130 and SIGTERM -> 143 with stage removed; during-publish and
+#     post-publish SIGINT/SIGTERM -> 3 with stage removed and DEST intact.
+for sig_num, want_rc in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
+    fb_sig_dir = work / f"fb_sig_pre_{sig_num}"
+    fb_sig_dir.mkdir(exist_ok=True)
+    fs_src = fb_sig_dir / "src"
+    fs_dst = fb_sig_dir / "dst"
+    fs_src.write_text("fb-sig-data\n", encoding="utf-8")
+    mv_fb_sig = stub("mv", f"""
+if [[ "${{@: -2:1}}" == "{fs_src}" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_mv}" "$@"
+fi
+exec "{real_mv}" "$@"
+""")
+    cp_fb_sig = stub("cp", f"""
+if [[ "${{@: -2:1}}" == "{fs_src}" && "${{!#}}" == "{fb_sig_dir}/.cleaner-stage."*"/p" ]]; then
+  kill -{int(sig_num)} "$PPID"
+  exec sleep 5
+fi
+exec "{real_cp}" "$@"
+""")
+    try:
+        p_fb_sig = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c",
+             fb_funcs + '\n_MV_LACKS_NO_COPY=""\n_payload_move_shell_fallback "$1" "$2"',
+             "_", str(fs_src), str(fs_dst)],
+            env=env, capture_output=True, text=True, timeout=15, check=False,
+        )
+    finally:
+        mv_fb_sig.unlink(missing_ok=True)
+        cp_fb_sig.unlink(missing_ok=True)
+    assert p_fb_sig.returncode == want_rc, (sig_num, p_fb_sig.returncode, p_fb_sig.stderr)
+    assert no_stage_left(fb_sig_dir), list(fb_sig_dir.iterdir())
+    assert fs_src.read_text(encoding="utf-8") == "fb-sig-data\n" and not fs_dst.exists()
+
+for sig_num in (signal.SIGINT, signal.SIGTERM):
+    # Signal to the whole process group right after the publishing mv renamed stage/p -> dst,
+    # through the privileged entry point (sudo mocked, no root python3): the outer bash -c must
+    # wait and the fallback must defer the signal and exit 3, never 130/143 or killed. The
+    # wrapper's own trap stands in for the cleaner's main-shell handlers.
+    fb_pub_dir = work / f"fb_sig_pub_{sig_num}"
+    fb_pub_dir.mkdir(exist_ok=True)
+    fp_src = fb_pub_dir / "src"
+    fp_dst = fb_pub_dir / "dst"
+    fp_src.write_text("fb-pub-sig\n", encoding="utf-8")
+    mv_fb_pub = stub("mv", f"""
+if [[ "${{@: -2:1}}" == "{fp_src}" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_mv}" "$@"
+fi
+if [[ "${{@: -2:1}}" == "{fb_pub_dir}/.cleaner-stage."*"/p" ]]; then
+  trap '' INT TERM
+  rc=0
+  "{real_mv}" "$@" || rc=$?
+  kill -{int(sig_num)} 0
+  exit "$rc"
+fi
+exec "{real_mv}" "$@"
+""")
+    try:
+        p_fb_pub = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c",
+             fb_funcs + "\n" + mover_funcs
+             + '\nwith_sudo() { shift; "$@"; }\n_sudo_has_python3() { return 1; }'
+             + '\n_MV_LACKS_NO_COPY=""\ntrap true INT TERM\nrc=0\n_move_payload_noreplace true "$1" "$2" || rc=$?\nexit "$rc"',
+             "_", str(fp_src), str(fp_dst)],
+            env=env, capture_output=True, text=True, timeout=15, check=False,
+            start_new_session=True,
+        )
+    finally:
+        mv_fb_pub.unlink(missing_ok=True)
+    assert p_fb_pub.returncode == 3, (sig_num, p_fb_pub.returncode, p_fb_pub.stderr)
+    assert no_stage_left(fb_pub_dir), list(fb_pub_dir.iterdir())
+    assert fp_dst.read_text(encoding="utf-8") == "fb-pub-sig\n"
+    assert fp_src.read_text(encoding="utf-8") == "fb-pub-sig\n"
+
+    # Signal arriving post-publish during directory source removal.
+    fb_post_dir = work / f"fb_sig_post_{sig_num}"
+    fb_post_dir.mkdir(exist_ok=True)
+    fpost_src = fb_post_dir / "src_dir"
+    fpost_src.mkdir()
+    (fpost_src / "f").write_text("fb-post-pub\n", encoding="utf-8")
+    fpost_dst = fb_post_dir / "dst_dir"
+    mv_fb_post = stub("mv", f"""
+if [[ "${{@: -2:1}}" == "{fpost_src}" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_mv}" "$@"
+fi
+exec "{real_mv}" "$@"
+""")
+    rm_fb_post = stub("rm", f"""
+if [[ "${{!#}}" == "{fpost_src}" ]]; then
+  kill -{int(sig_num)} "$PPID"
+  exec sleep 5
+fi
+exec "{real_rm}" "$@"
+""")
+    try:
+        p_fb_post = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c",
+             fb_funcs + '\n_MV_LACKS_NO_COPY=""\n_payload_move_shell_fallback "$1" "$2"',
+             "_", str(fpost_src), str(fpost_dst)],
+            env=env, capture_output=True, text=True, timeout=15, check=False,
+        )
+    finally:
+        mv_fb_post.unlink(missing_ok=True)
+        rm_fb_post.unlink(missing_ok=True)
+    assert p_fb_post.returncode == 3, (sig_num, p_fb_post.returncode, p_fb_post.stderr)
+    assert no_stage_left(fb_post_dir), list(fb_post_dir.iterdir())
+    assert (fpost_dst / "f").read_text(encoding="utf-8") == "fb-post-pub\n"
+
+# 13f (T2, guards R2). Replacing the source after cp copies must exit 3 leaving the replacement
+#     intact (Python mover file & directory, and shell fallback). Also verify swapped source
+#     ancestor during cp does not redirect removal, and symlinked non-final destination/staging
+#     ancestors are refused by the component-by-component O_NOFOLLOW walk.
+t2_dir = work / "t2_replace"
+t2_dir.mkdir(exist_ok=True)
+t2_py_src = t2_dir / "py_file_src"
+t2_py_dst = t2_dir / "py_file_dst"
+t2_py_src.write_text("t2-orig-file\n", encoding="utf-8")
+cp_t2_py = stub("cp", f"""
+src_arg="${{@: -2:1}}" stage_p="${{!#}}"
+"{real_cp}" "$@"
+src="$src_arg"
+if [[ "$src_arg" == /proc/self/fd/*/* ]]; then
+  src_rest="${{src_arg#/proc/self/fd/}}"
+  src_parent_abs=$(readlink "/proc/$$/fd/${{src_rest%%/*}}")
+  src="${{src_parent_abs%/}}/${{src_rest#*/}}"
+fi
+if [[ "$src" == "{t2_py_src}" && "$stage_p" == /proc/self/fd/*/p ]]; then
+  printf 't2-replacement-file\\n' > "{t2_py_src}.new"
+  "{real_mv}" -f -- "{t2_py_src}.new" "{t2_py_src}"
+fi
+""")
+try:
+    p_t2_py = subprocess.run(
+        [strace_bin, "-qq", "-o", "/dev/null", "-e", "inject=renameat2:error=EXDEV:when=1",
+         real_py, "-IBS", "-c", mover_src, "--", str(t2_py_src), str(t2_py_dst)],
+        env=env, capture_output=True, text=True, timeout=15, check=False,
+    )
+finally:
+    cp_t2_py.unlink(missing_ok=True)
+assert p_t2_py.returncode == 3, (p_t2_py.returncode, p_t2_py.stderr)
+assert t2_py_dst.read_text(encoding="utf-8") == "t2-orig-file\n"
+assert t2_py_src.read_text(encoding="utf-8") == "t2-replacement-file\n"
+assert no_stage_left(t2_dir)
+
+# Python mover directory source replaced after cp.
+t2_dsrc = t2_dir / "py_dir_src"
+t2_ddst = t2_dir / "py_dir_dst"
+t2_dsrc.mkdir()
+(t2_dsrc / "orig.txt").write_text("t2-orig-dir\n", encoding="utf-8")
+cp_t2_dir = stub("cp", f"""
+src_arg="${{@: -2:1}}" stage_p="${{!#}}"
+"{real_cp}" "$@"
+src="$src_arg"
+if [[ "$src_arg" == /proc/self/fd/*/* ]]; then
+  src_rest="${{src_arg#/proc/self/fd/}}"
+  src_parent_abs=$(readlink "/proc/$$/fd/${{src_rest%%/*}}")
+  src="${{src_parent_abs%/}}/${{src_rest#*/}}"
+fi
+if [[ "$src" == "{t2_dsrc}" && "$stage_p" == /proc/self/fd/*/p ]]; then
+  "{real_mv}" -- "{t2_dsrc}" "{t2_dsrc}.aside"
+  mkdir -- "{t2_dsrc}"
+  printf 't2-replacement-dir\\n' > "{t2_dsrc}/new.txt"
+fi
+""")
+try:
+    p_t2_dir = subprocess.run(
+        [strace_bin, "-qq", "-o", "/dev/null", "-e", "inject=renameat2:error=EXDEV:when=1",
+         real_py, "-IBS", "-c", mover_src, "--", str(t2_dsrc), str(t2_ddst)],
+        env=env, capture_output=True, text=True, timeout=15, check=False,
+    )
+finally:
+    cp_t2_dir.unlink(missing_ok=True)
+assert p_t2_dir.returncode == 3, (p_t2_dir.returncode, p_t2_dir.stderr)
+assert (t2_ddst / "orig.txt").read_text(encoding="utf-8") == "t2-orig-dir\n"
+assert (t2_dsrc / "new.txt").read_text(encoding="utf-8") == "t2-replacement-dir\n"
+assert no_stage_left(t2_dir)
+
+# Swapped source ancestor during cp cannot redirect directory removal onto a decoy tree.
+t2_anc_dir = work / "t2_anc_swap"
+(t2_anc_dir / "real_anc" / "sub" / "src_tree").mkdir(parents=True)
+(t2_anc_dir / "real_anc" / "sub" / "src_tree" / "item.txt").write_text("anc-payload\n", encoding="utf-8")
+(t2_anc_dir / "decoy_anc" / "sub" / "src_tree").mkdir(parents=True)
+(t2_anc_dir / "decoy_anc" / "sub" / "src_tree" / "victim.txt").write_text("anc-decoy-intact\n", encoding="utf-8")
+t2_anc_src = t2_anc_dir / "real_anc" / "sub" / "src_tree"
+t2_anc_dst = t2_anc_dir / "dst_tree"
+cp_t2_anc = stub("cp", f"""
+src_arg="${{@: -2:1}}" stage_p="${{!#}}"
+"{real_cp}" "$@"
+src="$src_arg"
+if [[ "$src_arg" == /proc/self/fd/*/* ]]; then
+  src_rest="${{src_arg#/proc/self/fd/}}"
+  src_parent_abs=$(readlink "/proc/$$/fd/${{src_rest%%/*}}")
+  src="${{src_parent_abs%/}}/${{src_rest#*/}}"
+fi
+if [[ "$src" == "{t2_anc_src}" && "$stage_p" == /proc/self/fd/*/p ]]; then
+  "{real_mv}" -- "{t2_anc_dir}/real_anc" "{t2_anc_dir}/real_anc.moved"
+  ln -s -- "{t2_anc_dir}/decoy_anc" "{t2_anc_dir}/real_anc"
+fi
+""")
+try:
+    p_t2_anc = subprocess.run(
+        [strace_bin, "-qq", "-o", "/dev/null", "-e", "inject=renameat2:error=EXDEV:when=1",
+         real_py, "-IBS", "-c", mover_src, "--", str(t2_anc_src), str(t2_anc_dst)],
+        env=env, capture_output=True, text=True, timeout=15, check=False,
+    )
+finally:
+    cp_t2_anc.unlink(missing_ok=True)
+assert p_t2_anc.returncode == 0, (p_t2_anc.returncode, p_t2_anc.stderr)
+assert (t2_anc_dst / "item.txt").read_text(encoding="utf-8") == "anc-payload\n"
+assert not (t2_anc_dir / "real_anc.moved" / "sub" / "src_tree").exists()
+assert (t2_anc_dir / "decoy_anc" / "sub" / "src_tree" / "victim.txt").read_text(encoding="utf-8") == "anc-decoy-intact\n"
+
+# Non-final symlinked ancestor in dest_parent or stage_parent is refused by open_dir_walk.
+t2_sym_dir = work / "t2_sym_parent"
+(t2_sym_dir / "real_target" / "sub").mkdir(parents=True)
+(t2_sym_dir / "sym_anc").symlink_to(t2_sym_dir / "real_target")
+t2_sym_src = t2_sym_dir / "src"
+t2_sym_src.write_text("stay-put\n", encoding="utf-8")
+p_t2_sym = subprocess.run(
+    [real_py, "-IBS", "-c", mover_src, "--", str(t2_sym_src), str(t2_sym_dir / "sym_anc" / "sub" / "dst")],
+    env=env, capture_output=True, text=True, timeout=15, check=False,
+)
+assert p_t2_sym.returncode == 1, (p_t2_sym.returncode, p_t2_sym.stderr)
+assert t2_sym_src.read_text(encoding="utf-8") == "stay-put\n"
+assert not (t2_sym_dir / "real_target" / "sub" / "dst").exists()
+
+# Shell fallback source replaced after cp.
+t2_fb_src = t2_dir / "fb_file_src"
+t2_fb_dst = t2_dir / "fb_file_dst"
+t2_fb_src.write_text("t2-fb-orig\n", encoding="utf-8")
+mv_t2_fb = stub("mv", f"""
+if [[ "${{@: -2:1}}" == "{t2_fb_src}" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_mv}" "$@"
+fi
+exec "{real_mv}" "$@"
+""")
+cp_t2_fb = stub("cp", f"""
+"{real_cp}" "$@"
+if [[ "${{@: -2:1}}" == "{t2_fb_src}" && "${{!#}}" == "{t2_dir}/.cleaner-stage."*"/p" ]]; then
+  printf 't2-fb-replacement\\n' > "{t2_fb_src}.new"
+  "{real_mv}" -f -- "{t2_fb_src}.new" "{t2_fb_src}"
+fi
+""")
+try:
+    p_t2_fb = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c",
+         fb_funcs + '\n_MV_LACKS_NO_COPY=""\n_payload_move_shell_fallback "$1" "$2"',
+         "_", str(t2_fb_src), str(t2_fb_dst)],
+        env=env, capture_output=True, text=True, timeout=15, check=False,
+    )
+finally:
+    mv_t2_fb.unlink(missing_ok=True)
+    cp_t2_fb.unlink(missing_ok=True)
+assert p_t2_fb.returncode == 3, (p_t2_fb.returncode, p_t2_fb.stderr)
+assert t2_fb_dst.read_text(encoding="utf-8") == "t2-fb-orig\n"
+assert t2_fb_src.read_text(encoding="utf-8") == "t2-fb-replacement\n"
+assert no_stage_left(t2_dir)
+
+# 14. Real-mover exit-3 test (publish succeeds on EXDEV, source unlink fails with EACCES on 0500
+#     source parent): both copies and the pending mapping are retained and reported.
+if os.geteuid() != 0:
+    reset_quarantine()
+    e3_root = home / "xfs_real_exit3"
+    (e3_root / "ro_sub").mkdir(parents=True)
+    e3_file = e3_root / "ro_sub" / "old.txt"
+    e3_file.write_text("real-exit3-data\n", encoding="utf-8")
+    os.utime(e3_file, (1, 1))
+    (e3_root / "ro_sub").chmod(0o500)
+    e3_cfg = work / "xfs_real_exit3.conf"
+    e3_cfg.write_text(f"safe|Real Exit3|{e3_root}|real exit 3 test|5||\n", encoding="utf-8")
+    py_e3 = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{e3_file}" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_py}" "$@"
+fi
+exec "{real_py}" "$@"
+""")
+    try:
+        r_e3 = run_cmd("--config", str(e3_cfg), "--clean", "--trash", "--force", "--no-sudo", rc=1)
+    finally:
+        py_e3.unlink(missing_ok=True)
+        (e3_root / "ro_sub").chmod(0o700)
+    assert "manual inspection" in r_e3.stderr, r_e3.stderr
+    sess_e3, = base.iterdir()
+    assert no_stage_left(base) and no_stage_left(sess_e3)
+    assert e3_file.read_text(encoding="utf-8") == "real-exit3-data\n"
+    assert (sess_e3 / "0_Real_Exit3" / "ro_sub" / "old.txt").read_text(encoding="utf-8") == "real-exit3-data\n"
+    meta_e3 = (sess_e3 / "quarantine.meta").read_text(encoding="utf-8")
+    assert meta_e3.startswith("pending-aged|0_Real_Exit3|") and meta_e3.endswith("|manual\n"), meta_e3
+
+# 14b (T8, guards partial_copy_still_in_source matching-symlink branch). Real-mover aged symlink
+#     exit-3 rollback with --backup-conflicts: published dangling symlink matches quarantined source,
+#     so restore removes the published symlink and rolls back the pre-restore backup.
+reset_quarantine()
+sess_sym3 = base / "2026-04-05_03-00-00"
+(sess_sym3 / "0_SymE3" / "sub").mkdir(parents=True)
+sym3_src = sess_sym3 / "0_SymE3" / "sub" / "link"
+sym3_src.symlink_to("/nonexistent-sym3-target")
+sym3_orig = home / "xfs_sym3_orig"
+(sym3_orig / "sub").mkdir(parents=True)
+sym3_dest = sym3_orig / "sub" / "link"
+sym3_dest.write_text("orig-before-rollback\n", encoding="utf-8")
+sym3_rec = f"aged|0_SymE3|{sym3_orig}|{owner}\n"
+(sess_sym3 / "quarantine.meta").write_text(sym3_rec, encoding="utf-8")
+py_sym3 = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{sym3_src}" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 -e inject=unlinkat:error=EACCES:when=2 "{real_py}" "$@"
+fi
+exec "{real_py}" "$@"
+""")
+try:
+    r_sym3 = run_cmd("--restore", sess_sym3.name, "--backup-conflicts", rc=1)
+finally:
+    py_sym3.unlink(missing_ok=True)
+assert "kept partial restore copy" not in r_sym3.stderr, r_sym3.stderr
+assert "skipping cleanup of partial restore copy" not in r_sym3.stderr, r_sym3.stderr
+assert not sym3_dest.is_symlink() and sym3_dest.read_text(encoding="utf-8") == "orig-before-rollback\n"
+assert not (sym3_orig / "sub" / f"link.pre-restore-{sess_sym3.name}").exists()
+assert sym3_src.is_symlink() and os.readlink(sym3_src) == "/nonexistent-sym3-target"
+assert (sess_sym3 / "quarantine.meta").read_text(encoding="utf-8") == sym3_rec
+assert no_stage_left(sym3_orig / "sub")
+
+# 15. Leftover .cleaner-stage.* directory in quarantine root is reported once as a leftover staging
+#     directory to remove by hand, excluded from inventory/du/metrics/doctor session counts, refused
+#     by name, and skipped by purge.
+reset_quarantine()
+keep_sess = base / "2026-04-06_00-00-00"
+keep_sess.mkdir(parents=True)
+(keep_sess / "0_Item").write_text("small\n", encoding="utf-8")
+(keep_sess / "quarantine.meta").write_text(
+    f"full|0_Item|{home}/keep_item|{owner}\n", encoding="utf-8"
+)
+leftover_stage = base / ".cleaner-stage.deadbeef00112233"
+leftover_stage.mkdir(mode=0o700)
+(leftover_stage / "p").write_bytes(b"X" * 100000)
+
+r_ls_txt = run_cmd("--list-sessions")
+assert r_ls_txt.stderr.count("leftover staging directory") == 1, r_ls_txt.stderr
+assert "remove it by hand" in r_ls_txt.stderr, r_ls_txt.stderr
+assert ".cleaner-stage." not in r_ls_txt.stdout, r_ls_txt.stdout
+assert "2026-04-06_00-00-00" in r_ls_txt.stdout
+
+r_ls_json = run_cmd("--list-sessions", "--json")
+assert r_ls_json.stderr.count("leftover staging directory") == 1, r_ls_json.stderr
+ls_data = json.loads(r_ls_json.stdout)
+assert [s["timestamp"] for s in ls_data["sessions"]] == ["2026-04-06_00-00-00"], ls_data
+assert ls_data["corrupted_count"] == 0 and ls_data["sessions"][0]["unrecorded_entry_count"] == 0, ls_data
+
+r_doc = run_cmd("--doctor", "--json")
+doc_data = json.loads(r_doc.stdout)
+assert doc_data["quarantine"]["session_count"] == 1 and doc_data["quarantine"]["corrupted_count"] == 0, doc_data
+assert any("leftover staging directory" in w for w in doc_data["warnings"]), doc_data["warnings"]
+
+empty_cfg = work / "xfs_metrics_empty.conf"
+empty_cfg.write_text("# empty\n", encoding="utf-8")
+metrics_path = work / "xfs_stage_metrics.prom"
+run_cmd("--config", str(empty_cfg), "--clean", "--force",
+        extra_env={"LINUX_CLEANER_METRICS_FILE": str(metrics_path)})
+m_text = metrics_path.read_text(encoding="utf-8")
+assert "linux_cleaner_quarantine_sessions 1\n" in m_text, m_text
+assert "linux_cleaner_quarantine_corrupted_sessions 0\n" in m_text, m_text
+m_bytes = int(re.search(r"^linux_cleaner_quarantine_bytes (\d+)$", m_text, re.M).group(1))
+assert m_bytes < 50000, f"leftover 100 KiB staging dir was counted in quarantine_bytes={m_bytes}"
+
+run_cmd("--restore", leftover_stage.name, rc=1)
+run_cmd("--purge-sessions", leftover_stage.name, "--force", rc=1)
+assert leftover_stage.is_dir() and (leftover_stage / "p").stat().st_size == 100000
+
+r_purge = run_cmd("--purge-sessions", "all", "--force")
+assert r_purge.stderr.count("leftover staging directory") == 1, r_purge.stderr
+assert not keep_sess.exists()
+assert leftover_stage.is_dir() and (leftover_stage / "p").stat().st_size == 100000
+
+# 16. Completed full restore calls check_tree_mounts on source before moving (fails closed on mount check error).
+reset_quarantine()
+sess_mnt = base / "2026-04-07_00-00-00"
+(sess_mnt / "0_Mnt").mkdir(parents=True)
+(sess_mnt / "0_Mnt" / "data.txt").write_text("mnt-payload\n", encoding="utf-8")
+mnt_orig = home / "mnt_full_orig"
+(sess_mnt / "quarantine.meta").write_text(f"full|0_Mnt|{mnt_orig}|{owner}\n", encoding="utf-8")
+rp_stub = stub("realpath", f"""
+if [[ "${{1:-}}" == -m && "${{!#}}" == "{sess_mnt}/0_Mnt" ]]; then
+  exit 1
+fi
+exec "{real_realpath}" "$@"
+""")
+try:
+    r_mnt = run_cmd("--restore", sess_mnt.name, rc=1)
+finally:
+    rp_stub.unlink(missing_ok=True)
+assert "cannot verify mount points" in r_mnt.stderr, r_mnt.stderr
+assert not mnt_orig.exists() and (sess_mnt / "0_Mnt" / "data.txt").read_text(encoding="utf-8") == "mnt-payload\n"
+XFS_RIVAL_PY
+  echo -e "${RED}FAIL: Cross-Filesystem Move Preserves Late Rival Destination failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: cross-filesystem payload moves stage exclusively, publish via renameat2(RENAME_NOREPLACE), preserve late rivals, and fail closed when safe publication is unavailable.${NC}"
 

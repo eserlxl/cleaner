@@ -2270,7 +2270,7 @@ if [[ "$aged_restore_ok" != true ]] \
    || ! grep -qx 'existing' "$aged_dest/clash.txt" \
    || ! grep -qx 'quarantined' "$aged_session/0_Aged/clash.txt" \
    || ! grep -q '^aged|0_Aged|' "$aged_session/quarantine.meta" \
-   || ! grep -q '^mv .*new\.txt' "$TEST_ENV_DIR/sudo_calls.log" \
+   || ! grep -qE '^(mv |python3 -IBS -c exec\("# payload-move-noreplace).*new\.txt' "$TEST_ENV_DIR/sudo_calls.log" \
    || ! grep -q 'Conflict detected' "$TEST_ENV_DIR/sudo_aged_restore.log"; then
   echo -e "${RED}FAIL: sudo-owned aged restore did not route through sudo or mishandled a conflict.${NC}"
   cat "$TEST_ENV_DIR/sudo_aged_restore.log" "$TEST_ENV_DIR/sudo_calls.log"
@@ -2343,7 +2343,7 @@ created = [existing + "/kept/new_sub", existing + "/kept/new_sub/deep", existing
            existing + "/blocked/nested", missing, missing + "/sub"]
 pos = {d: lines.index("chown -h 33:33 -- " + d) for d in created}
 def last_mv_into(root):
-    return max(i for i, l in enumerate(lines) if l.startswith("mv ") and l.split(" ")[-1].startswith(root))
+    return max(i for i, l in enumerate(lines) if l.startswith(("mv ", 'python3 -IBS -c exec("# payload-move-noreplace')) and l.split(" ")[-1].startswith(root))
 for d, p in pos.items():
     root = existing if d.startswith(existing + "/") else missing
     assert p > last_mv_into(root), (d, p, last_mv_into(root))
@@ -2370,14 +2370,15 @@ printf 'root original\n' > "$aged_roll_root"
 printf 'mid original\n' > "$aged_roll_mid/blk"
 printf 'aged|0_AgedRoll|%s|true|33|33\naged|1_AgedRollMid|%s|true|33|33\n' \
   "$aged_roll_root" "$aged_roll_mid" > "$aged_roll_session/quarantine.meta"
-cat > "$TEST_ENV_DIR/bin/mv" <<'AGED_ROLL_MV'
+cat > "$TEST_ENV_DIR/bin/python3" <<'AGED_ROLL_PY'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */failme.txt ]]; then
+if [[ "$*" == *"# payload-move-noreplace"* && "${@: -2:1}" == */failme.txt ]]; then
   exit 1
 fi
-exec /usr/bin/mv "$@"
-AGED_ROLL_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+AGED_ROLL_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
 aged_roll_log="$TEST_ENV_DIR/aged_roll_sudo.log"
 : > "$aged_roll_log"
 cat > "$TEST_ENV_DIR/bin/chown" <<'AGED_ROLL_CHOWN'
@@ -2393,7 +2394,7 @@ aged_roll_ok=true
 run_test_case "Privileged Aged Restore Rollback Keeps Original Ownership" 1 "aged_roll_restore.log" \
   --restore 2020-02-05_00-00-00 --backup-conflicts || aged_roll_ok=false
 unset MOCK_SUDO_LOG
-rm -f "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/chown"
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/chown"
 if [[ "$aged_roll_ok" != true ]] \
    || ! grep -qx 'root original' "$aged_roll_root" \
    || ! grep -qx 'mid original' "$aged_roll_mid/blk" \

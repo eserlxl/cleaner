@@ -41,27 +41,27 @@ for race in full aged aged-sudo backup rollback; do
   fi
   race_record="$race_type|payload|$race_target|$race_sudo|$(id -u)|$(id -g)"
   printf '%s\n' "$race_record" > "$race_dir/quarantine.meta"
-  cat > "$TEST_ENV_DIR/bin/mv" <<'RACE_MV'
+  cat > "$TEST_ENV_DIR/bin/python3" <<'RACE_PY'
 #!/usr/bin/env bash
-if [[ ${@: -2:1} == "$RACE_FROM" && ${!#} == "$RACE_TO" ]]; then
-  if [[ "$RACE_PHASE" == aged-sudo ]]; then
-    mkdir -- "$RACE_TO"
-  else
-    printf 'late arrival\n' > "$RACE_TO"
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+  if [[ ${@: -2:1} == "$RACE_FROM" && ${!#} == "$RACE_TO" ]]; then
+    if [[ "$RACE_PHASE" == aged-sudo ]]; then
+      mkdir -- "$RACE_TO"
+    else
+      printf 'late arrival\n' > "$RACE_TO"
+    fi
+  elif [[ "$RACE_PHASE" == rollback && ${@: -2:1} == "$RACE_PAYLOAD" ]]; then
+    exit 1
   fi
-elif [[ "$RACE_PHASE" == rollback && ${@: -2:1} == "$RACE_PAYLOAD" ]]; then
-  exit 1
 fi
-# GNU mv versions differ in the status of a no-clobber skip.
-if [[ "$RACE_PHASE" == aged && "$1" == -nT && ( -e ${!#} || -L ${!#} ) ]]; then
-  exit 1
-fi
-exec /usr/bin/mv "$@"
-RACE_MV
-  chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+RACE_PY
+  chmod +x "$TEST_ENV_DIR/bin/python3"
   RACE_FROM="$race_from" RACE_TO="$race_to" RACE_PHASE="$race" RACE_PAYLOAD="$race_payload" \
     run_test_case "Restore preserves a late destination ($race)" 1 restore-race.log \
       --restore "$race_session" "${race_args[@]}" --log "$MOCK_HOME/operations.log"
+  rm -f "$TEST_ENV_DIR/bin/python3"
   race_ok=true
   if [[ "$race" == aged-sudo ]]; then
     [[ -d "$race_to" && "$(readlink -- "$race_src")" == missing ]] || race_ok=false
@@ -171,15 +171,15 @@ try:
 
     wrapper_bin = tmp / "case3_bin"
     wrapper_bin.mkdir()
-    real_mv = shutil.which("mv")
-    mv_wrap = wrapper_bin / "mv"
-    mv_wrap.write_text(
+    real_py = sys.executable
+    py_wrap = wrapper_bin / "python3"
+    py_wrap.write_text(
         f"#!/usr/bin/env bash\n"
-        f"if [[ \"$*\" == *'/quarantine/'* ]]; then exit 1; fi\n"
-        f"exec {real_mv!r} \"$@\"\n",
+        f"if [[ \"$*\" == *'# payload-move-noreplace'* && \"${{@: -2:1}}\" == *'/quarantine/'* ]]; then exit 1; fi\n"
+        f"exec {real_py!r} \"$@\"\n",
         encoding="utf-8",
     )
-    mv_wrap.chmod(0o755)
+    py_wrap.chmod(0o755)
     env3_wrap = dict(env3)
     env3_wrap["PATH"] = f"{wrapper_bin}:{env3['PATH']}"
     r_rb = run_cli(env3_wrap, ["--restore", "latest", "--backup-conflicts"])
@@ -362,11 +362,11 @@ try:
     (sess10 / "quarantine.meta").write_text(meta10_line, encoding="utf-8")
     mvfail_bin = tmp / "case10_bin"
     mvfail_bin.mkdir()
-    mvfail_wrap = mvfail_bin / "mv"
+    mvfail_wrap = mvfail_bin / "python3"
     mvfail_wrap.write_text(
         f"#!/usr/bin/env bash\n"
-        f"if [[ \"$*\" == *'.pre-restore-'* ]]; then exit 1; fi\n"
-        f"exec {real_mv!r} \"$@\"\n",
+        f"if [[ \"$*\" == *'# payload-move-noreplace'* && \"${{!#}}\" == *'.pre-restore-'* ]]; then exit 1; fi\n"
+        f"exec {real_py!r} \"$@\"\n",
         encoding="utf-8",
     )
     mvfail_wrap.chmod(0o755)
@@ -522,6 +522,9 @@ fi
 echo -e "${GREEN}PASS: --backup-conflicts backs up non-symlink conflicts safely, rolls back on restore failure, and still refuses symlinks.${NC}"
 
 echo -e "\n${BOLD}Test Case: Restore Backup Conflicts Privileged${NC}"
+_priv_sudo_moved() {
+  awk -v s="$1" -v d="$2" 'index($0, "python3 -IBS -c exec(\"# payload-move-noreplace") == 1 && substr($0, length($0) - length(" -- " s " " d) + 1) == " -- " s " " d { found=1; exit } END { exit !found }' "$3"
+}
 # 1. Privileged full target backup created via sudo (including .1 collision suffix).
 setup_mock_env
 priv_uid=$(id -u)
@@ -550,8 +553,8 @@ if [[ "$priv_ok" != true ]] \
    || ! grep -qxF -- '-n true' "$priv_sudo_log" \
    || ! grep -qxF -- "test -L $priv_full" "$priv_sudo_log" \
    || ! grep -qxF -- "test -e ${priv_full}.pre-restore-2026-03-10_00-00-00" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -nT -- $priv_full ${priv_full}.pre-restore-2026-03-10_00-00-00.1" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -nT -- $priv_sess/0_Full $priv_full" "$priv_sudo_log"; then
+   || ! _priv_sudo_moved "$priv_full" "${priv_full}.pre-restore-2026-03-10_00-00-00.1" "$priv_sudo_log" \
+   || ! _priv_sudo_moved "$priv_sess/0_Full" "$priv_full" "$priv_sudo_log"; then
   echo -e "${RED}FAIL: privileged full --backup-conflicts did not back up and restore through sudo.${NC}"
   cat "$TEST_ENV_DIR/priv_bc_full_ok.log" "$priv_sudo_log" 2>/dev/null || true
   exit 1
@@ -583,7 +586,7 @@ if [[ "$priv_ok" != true ]] \
    || ! grep -q '^full|0_FullSym|' "$priv_sess/quarantine.meta" \
    || ! grep -qxF -- '-n true' "$priv_sudo_log" \
    || ! grep -qxF -- "test -L $priv_fsym" "$priv_sudo_log" \
-   || grep -q '^mv ' "$priv_sudo_log"; then
+   || grep -qE '^(mv |python3 -IBS -c exec\("# payload-move-noreplace)' "$priv_sudo_log"; then
   echo -e "${RED}FAIL: privileged full --backup-conflicts did not refuse symlink destination through sudo.${NC}"
   cat "$TEST_ENV_DIR/priv_bc_fsym.log" "$priv_sudo_log" 2>/dev/null || true
   exit 1
@@ -597,15 +600,15 @@ mkdir -p "$priv_sess/0_FullRb" "$priv_frb"
 printf 'quarantined-rb\n' > "$priv_sess/0_FullRb/old.txt"
 printf 'must-survive\n' > "$priv_frb/live.txt"
 printf 'full|0_FullRb|%s|true|%s|%s\n' "$priv_frb" "$priv_uid" "$priv_gid" > "$priv_sess/quarantine.meta"
-priv_real_mv=$(command -v mv)
-cat > "$TEST_ENV_DIR/bin/mv" <<PRIV_MV_FULL_WRAP
+priv_real_py=$(command -v python3)
+cat > "$TEST_ENV_DIR/bin/python3" <<PRIV_PY_FULL_WRAP
 #!/usr/bin/env bash
-if [[ "\$*" == *'/quarantine/'* ]]; then
+if [[ "\$*" == *"# payload-move-noreplace"* && "\${@: -2:1}" == *'/quarantine/'* ]]; then
   exit 1
 fi
-exec "$priv_real_mv" "\$@"
-PRIV_MV_FULL_WRAP
-chmod +x "$TEST_ENV_DIR/bin/mv"
+exec "$priv_real_py" "\$@"
+PRIV_PY_FULL_WRAP
+chmod +x "$TEST_ENV_DIR/bin/python3"
 priv_sudo_log="$TEST_ENV_DIR/priv_bc_full_rb.sudo"
 : > "$priv_sudo_log"
 export MOCK_SUDO_LOG="$priv_sudo_log"
@@ -613,7 +616,7 @@ priv_ok=true
 run_test_case "Restore Backup Conflicts Privileged (full rollback)" 1 "priv_bc_full_rb.log" \
   --restore 2026-03-10_00-00-02 --backup-conflicts || priv_ok=false
 unset MOCK_SUDO_LOG
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 if [[ "$priv_ok" != true ]] \
    || ! grep -qF "Rolled back pre-restore backup" "$TEST_ENV_DIR/priv_bc_full_rb.log" \
    || ! grep -qx 'must-survive' "$priv_frb/live.txt" \
@@ -621,9 +624,9 @@ if [[ "$priv_ok" != true ]] \
    || ! grep -qx 'quarantined-rb' "$priv_sess/0_FullRb/old.txt" \
    || ! grep -q '^full|0_FullRb|' "$priv_sess/quarantine.meta" \
    || ! grep -qxF -- '-n true' "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -nT -- $priv_frb ${priv_frb}.pre-restore-2026-03-10_00-00-02" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -nT -- $priv_sess/0_FullRb $priv_frb" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -nT -- ${priv_frb}.pre-restore-2026-03-10_00-00-02 $priv_frb" "$priv_sudo_log"; then
+   || ! _priv_sudo_moved "$priv_frb" "${priv_frb}.pre-restore-2026-03-10_00-00-02" "$priv_sudo_log" \
+   || ! _priv_sudo_moved "$priv_sess/0_FullRb" "$priv_frb" "$priv_sudo_log" \
+   || ! _priv_sudo_moved "${priv_frb}.pre-restore-2026-03-10_00-00-02" "$priv_frb" "$priv_sudo_log"; then
   echo -e "${RED}FAIL: privileged full --backup-conflicts rollback on failing mv did not route through sudo.${NC}"
   cat "$TEST_ENV_DIR/priv_bc_full_rb.log" "$priv_sudo_log" 2>/dev/null || true
   exit 1
@@ -661,12 +664,12 @@ if [[ "$priv_ok" != true ]] \
    || ! grep -qx 'live-leaf' "$priv_atree/leaf.txt.pre-restore-2026-03-10_00-00-03" \
    || [[ -d "$priv_sess" ]] \
    || ! grep -qxF -- '-n true' "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -nT -- $priv_aroot ${priv_aroot}.pre-restore-2026-03-10_00-00-03" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -nT -- $priv_atree/sub $priv_atree/sub.pre-restore-2026-03-10_00-00-03" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -nT -- $priv_atree/leaf.txt $priv_atree/leaf.txt.pre-restore-2026-03-10_00-00-03" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -nT -- $priv_sess/0_AgedRoot/item.txt $priv_aroot/item.txt" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -nT -- $priv_sess/1_AgedTree/sub/item.txt $priv_atree/sub/item.txt" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -nT -- $priv_sess/1_AgedTree/leaf.txt $priv_atree/leaf.txt" "$priv_sudo_log"; then
+   || ! _priv_sudo_moved "$priv_aroot" "${priv_aroot}.pre-restore-2026-03-10_00-00-03" "$priv_sudo_log" \
+   || ! _priv_sudo_moved "$priv_atree/sub" "$priv_atree/sub.pre-restore-2026-03-10_00-00-03" "$priv_sudo_log" \
+   || ! _priv_sudo_moved "$priv_atree/leaf.txt" "$priv_atree/leaf.txt.pre-restore-2026-03-10_00-00-03" "$priv_sudo_log" \
+   || ! _priv_sudo_moved "$priv_sess/0_AgedRoot/item.txt" "$priv_aroot/item.txt" "$priv_sudo_log" \
+   || ! _priv_sudo_moved "$priv_sess/1_AgedTree/sub/item.txt" "$priv_atree/sub/item.txt" "$priv_sudo_log" \
+   || ! _priv_sudo_moved "$priv_sess/1_AgedTree/leaf.txt" "$priv_atree/leaf.txt" "$priv_sudo_log"; then
   echo -e "${RED}FAIL: privileged aged --backup-conflicts did not back up and restore through sudo.${NC}"
   cat "$TEST_ENV_DIR/priv_bc_aged_ok.log" "$priv_sudo_log" 2>/dev/null || true
   exit 1
@@ -708,7 +711,7 @@ if [[ "$priv_ok" != true ]] \
    || ! grep -qF -- "$priv_aisym/leaf.txt" "$priv_sudo_log" \
    || ! grep -qF -- "Restore destination path '$priv_aisym/dir' is a symlink. Conflict detected" "$TEST_ENV_DIR/priv_bc_aged_sym.log" \
    || ! grep -qF -- "Restore destination file '$priv_aisym/leaf.txt' is a symlink. Conflict detected" "$TEST_ENV_DIR/priv_bc_aged_sym.log" \
-   || grep -q '^mv ' "$priv_sudo_log"; then
+   || grep -qE '^(mv |python3 -IBS -c exec\("# payload-move-noreplace)' "$priv_sudo_log"; then
   echo -e "${RED}FAIL: privileged aged --backup-conflicts did not refuse symlink destinations through sudo.${NC}"
   cat "$TEST_ENV_DIR/priv_bc_aged_sym.log" "$priv_sudo_log" 2>/dev/null || true
   exit 1
@@ -728,15 +731,15 @@ printf 'dir-rb-orig\n' > "$priv_ainner_rb/sub"
 printf 'leaf-rb-orig\n' > "$priv_ainner_rb/leaf.txt"
 printf 'aged|0_AgedRootRb|%s|true|%s|%s\naged|1_AgedInnerRb|%s|true|%s|%s\n' \
   "$priv_aroot_rb" "$priv_uid" "$priv_gid" "$priv_ainner_rb" "$priv_uid" "$priv_gid" > "$priv_sess/quarantine.meta"
-priv_real_mv=$(command -v mv)
-cat > "$TEST_ENV_DIR/bin/mv" <<PRIV_MV_AGED_WRAP
+priv_real_py=$(command -v python3)
+cat > "$TEST_ENV_DIR/bin/python3" <<PRIV_PY_AGED_WRAP
 #!/usr/bin/env bash
-if [[ "\$*" == *'/quarantine/'* ]]; then
+if [[ "\$*" == *"# payload-move-noreplace"* && "\${@: -2:1}" == *'/quarantine/'* ]]; then
   exit 1
 fi
-exec "$priv_real_mv" "\$@"
-PRIV_MV_AGED_WRAP
-chmod +x "$TEST_ENV_DIR/bin/mv"
+exec "$priv_real_py" "\$@"
+PRIV_PY_AGED_WRAP
+chmod +x "$TEST_ENV_DIR/bin/python3"
 priv_sudo_log="$TEST_ENV_DIR/priv_bc_aged_rb.sudo"
 : > "$priv_sudo_log"
 export MOCK_SUDO_LOG="$priv_sudo_log"
@@ -744,7 +747,7 @@ priv_ok=true
 run_test_case "Restore Backup Conflicts Privileged (aged rollback)" 1 "priv_bc_aged_rb.log" \
   --restore 2026-03-10_00-00-05 --backup-conflicts || priv_ok=false
 unset MOCK_SUDO_LOG
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 if [[ "$priv_ok" != true ]] \
    || [[ ! -f "$priv_aroot_rb" || -d "$priv_aroot_rb" ]] \
    || ! grep -qx 'root-rb-orig' "$priv_aroot_rb" \
@@ -757,15 +760,15 @@ if [[ "$priv_ok" != true ]] \
    || ! grep -qx 'aged-dir-rb-q' "$priv_sess/1_AgedInnerRb/sub/deep/item.txt" \
    || ! grep -qx 'aged-leaf-rb-q' "$priv_sess/1_AgedInnerRb/leaf.txt" \
    || ! grep -qxF -- '-n true' "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -nT -- $priv_aroot_rb ${priv_aroot_rb}.pre-restore-2026-03-10_00-00-05" "$priv_sudo_log" \
+   || ! _priv_sudo_moved "$priv_aroot_rb" "${priv_aroot_rb}.pre-restore-2026-03-10_00-00-05" "$priv_sudo_log" \
    || ! grep -qxF -- "find $priv_aroot_rb -mindepth 1 -depth -type d -empty -delete" "$priv_sudo_log" \
    || ! grep -qxF -- "rmdir -- $priv_aroot_rb" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -nT -- ${priv_aroot_rb}.pre-restore-2026-03-10_00-00-05 $priv_aroot_rb" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -nT -- $priv_ainner_rb/sub $priv_ainner_rb/sub.pre-restore-2026-03-10_00-00-05" "$priv_sudo_log" \
+   || ! _priv_sudo_moved "${priv_aroot_rb}.pre-restore-2026-03-10_00-00-05" "$priv_aroot_rb" "$priv_sudo_log" \
+   || ! _priv_sudo_moved "$priv_ainner_rb/sub" "$priv_ainner_rb/sub.pre-restore-2026-03-10_00-00-05" "$priv_sudo_log" \
    || ! grep -qxF -- "find $priv_ainner_rb/sub -depth -type d -empty -delete" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -nT -- $priv_ainner_rb/sub.pre-restore-2026-03-10_00-00-05 $priv_ainner_rb/sub" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -nT -- $priv_ainner_rb/leaf.txt $priv_ainner_rb/leaf.txt.pre-restore-2026-03-10_00-00-05" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -nT -- $priv_ainner_rb/leaf.txt.pre-restore-2026-03-10_00-00-05 $priv_ainner_rb/leaf.txt" "$priv_sudo_log"; then
+   || ! _priv_sudo_moved "$priv_ainner_rb/sub.pre-restore-2026-03-10_00-00-05" "$priv_ainner_rb/sub" "$priv_sudo_log" \
+   || ! _priv_sudo_moved "$priv_ainner_rb/leaf.txt" "$priv_ainner_rb/leaf.txt.pre-restore-2026-03-10_00-00-05" "$priv_sudo_log" \
+   || ! _priv_sudo_moved "$priv_ainner_rb/leaf.txt.pre-restore-2026-03-10_00-00-05" "$priv_ainner_rb/leaf.txt" "$priv_sudo_log"; then
   echo -e "${RED}FAIL: privileged aged --backup-conflicts rollback on failing mv did not route through sudo.${NC}"
   cat "$TEST_ENV_DIR/priv_bc_aged_rb.log" "$priv_sudo_log" 2>/dev/null || true
   exit 1
@@ -784,15 +787,15 @@ printf 'leaf-live-priv\n' > "$priv_aleaf_fail/leaf.txt"
 priv_meta7="aged|0_AgedMidFail|${priv_amid_fail}|true|${priv_uid}|${priv_gid}
 aged|1_AgedLeafFail|${priv_aleaf_fail}|true|${priv_uid}|${priv_gid}"
 printf '%s\n' "$priv_meta7" > "$priv_sess/quarantine.meta"
-priv_real_mv=$(command -v mv)
-cat > "$TEST_ENV_DIR/bin/mv" <<PRIV_MV_BAKFAIL_WRAP
+priv_real_py=$(command -v python3)
+cat > "$TEST_ENV_DIR/bin/python3" <<PRIV_PY_BAKFAIL_WRAP
 #!/usr/bin/env bash
-if [[ "\$*" == *'.pre-restore-'* ]]; then
+if [[ "\$*" == *"# payload-move-noreplace"* && "\${!#}" == *'.pre-restore-'* ]]; then
   exit 1
 fi
-exec "$priv_real_mv" "\$@"
-PRIV_MV_BAKFAIL_WRAP
-chmod +x "$TEST_ENV_DIR/bin/mv"
+exec "$priv_real_py" "\$@"
+PRIV_PY_BAKFAIL_WRAP
+chmod +x "$TEST_ENV_DIR/bin/python3"
 priv_ops_log="$MOCK_HOME/priv_bc_aged_bakfail_ops.log"
 priv_sudo_log="$TEST_ENV_DIR/priv_bc_aged_bakfail.sudo"
 : > "$priv_sudo_log"
@@ -801,7 +804,7 @@ priv_ok=true
 run_test_case "Restore Backup Conflicts Privileged (aged intermediate and leaf backup mv failure)" 1 "priv_bc_aged_bakfail.log" \
   --restore 2026-03-10_00-00-06 --backup-conflicts --log "$priv_ops_log" || priv_ok=false
 unset MOCK_SUDO_LOG
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 if [[ "$priv_ok" != true ]] \
    || ! grep -qF "Error: Failed to back up existing restore conflict '$priv_amid_fail/sub' to '$priv_amid_fail/sub.pre-restore-2026-03-10_00-00-06'." "$TEST_ENV_DIR/priv_bc_aged_bakfail.log" \
    || ! grep -qF "Error: Failed to back up existing restore conflict '$priv_aleaf_fail/leaf.txt' to '$priv_aleaf_fail/leaf.txt.pre-restore-2026-03-10_00-00-06'." "$TEST_ENV_DIR/priv_bc_aged_bakfail.log" \
@@ -816,8 +819,8 @@ if [[ "$priv_ok" != true ]] \
    || ! grep -qF "mode=restore session='2026-03-10_00-00-06' path='$priv_amid_fail' outcome=failed" "$priv_ops_log" \
    || ! grep -qF "mode=restore session='2026-03-10_00-00-06' path='$priv_aleaf_fail' outcome=failed" "$priv_ops_log" \
    || ! grep -qxF -- '-n true' "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -nT -- $priv_amid_fail/sub $priv_amid_fail/sub.pre-restore-2026-03-10_00-00-06" "$priv_sudo_log" \
-   || ! grep -qxF -- "mv -nT -- $priv_aleaf_fail/leaf.txt $priv_aleaf_fail/leaf.txt.pre-restore-2026-03-10_00-00-06" "$priv_sudo_log"; then
+   || ! _priv_sudo_moved "$priv_amid_fail/sub" "$priv_amid_fail/sub.pre-restore-2026-03-10_00-00-06" "$priv_sudo_log" \
+   || ! _priv_sudo_moved "$priv_aleaf_fail/leaf.txt" "$priv_aleaf_fail/leaf.txt.pre-restore-2026-03-10_00-00-06" "$priv_sudo_log"; then
   echo -e "${RED}FAIL: privileged aged --backup-conflicts backup mv failure did not log outcome=failed cleanly.${NC}"
   cat "$TEST_ENV_DIR/priv_bc_aged_bakfail.log" "$priv_ops_log" "$priv_sudo_log" 2>/dev/null || true
   exit 1
@@ -841,21 +844,22 @@ printf 'quarantined-full-content\n' > "$pc_sess/0_FullPartial/payload.txt"
 printf 'quarantined-other\n' > "$pc_sess/0_FullPartial/other.txt"
 printf 'original-full-content\n' > "$pc_full/live.txt"
 printf 'full|0_FullPartial|%s|false|%s|%s\n' "$pc_full" "$pc_uid" "$pc_gid" > "$pc_sess/quarantine.meta"
-cat > "$TEST_ENV_DIR/bin/mv" <<'PC_FULL_MV'
+cat > "$TEST_ENV_DIR/bin/python3" <<'PC_FULL_PY'
 #!/usr/bin/env bash
-# The full restore moves with "mv -nT -- SRC DEST".
-if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_FullPartial ]]; then
-  mkdir -p -- "$4"
-  cp -a -- "$3/payload.txt" "$4/payload.txt"
-  exit 1
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == */0_FullPartial ]]; then
+  mkdir -p -- "$dest"
+  cp -a -- "$src/payload.txt" "$dest/payload.txt"
+  exit 3
 fi
-exec /usr/bin/mv "$@"
-PC_FULL_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+PC_FULL_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
 pc_ok=true
 run_test_case "Backup Conflicts Restore Rolls Back After Partial Copy (full)" 1 "bc_partial_full_fail.log" \
   --restore 2026-03-11_00-00-00 --backup-conflicts || pc_ok=false
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 if [[ "$pc_ok" != true ]] \
    || ! grep -qF "Rolled back pre-restore backup" "$TEST_ENV_DIR/bc_partial_full_fail.log" \
    || ! grep -qx 'original-full-content' "$pc_full/live.txt" \
@@ -892,20 +896,22 @@ printf 'quarantined-full-content\n' > "$pc_sess/0_FullTrunc/payload.txt"
 printf 'quarantined-other\n' > "$pc_sess/0_FullTrunc/other.txt"
 printf 'original-full-content\n' > "$pc_trunc/live.txt"
 printf 'full|0_FullTrunc|%s|false|%s|%s\n' "$pc_trunc" "$pc_uid" "$pc_gid" > "$pc_sess/quarantine.meta"
-cat > "$TEST_ENV_DIR/bin/mv" <<'PC_TRUNC_MV'
+cat > "$TEST_ENV_DIR/bin/python3" <<'PC_TRUNC_PY'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_FullTrunc ]]; then
-  mkdir -p -- "$4"
-  printf 'quar' > "$4/payload.txt"
-  exit 1
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == */0_FullTrunc ]]; then
+  mkdir -p -- "$dest"
+  printf 'quar' > "$dest/payload.txt"
+  exit 3
 fi
-exec /usr/bin/mv "$@"
-PC_TRUNC_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+PC_TRUNC_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
 pc_ok=true
 run_test_case "Backup Conflicts Restore Preserves Truncated Partial Full Copy" 1 "bc_partial_trunc_fail.log" \
   --restore 2026-03-11_00-00-09 --backup-conflicts || pc_ok=false
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 if [[ "$pc_ok" != true ]] \
    || ! grep -qF "kept partial restore copy" "$TEST_ENV_DIR/bc_partial_trunc_fail.log" \
    || grep -qF "Rolled back pre-restore backup" "$TEST_ENV_DIR/bc_partial_trunc_fail.log" \
@@ -919,7 +925,7 @@ if [[ "$pc_ok" != true ]] \
   exit 1
 fi
 
-# 2. Aged leaf file conflict: truncated destination file is removed, leaf backup rolls back, retry restores cleanly.
+# 2. Aged leaf file conflict: provably redundant destination copy is removed, leaf backup rolls back, retry restores cleanly.
 setup_mock_env
 pc_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-11_00-00-01"
 pc_aged="$MOCK_HOME/.cache/bc_partial_aged"
@@ -927,19 +933,21 @@ mkdir -p "$pc_sess/0_AgedPartial" "$pc_aged"
 printf 'quarantined-aged-leaf\n' > "$pc_sess/0_AgedPartial/leaf.txt"
 printf 'original-aged-leaf\n' > "$pc_aged/leaf.txt"
 printf 'aged|0_AgedPartial|%s|false|%s|%s\n' "$pc_aged" "$pc_uid" "$pc_gid" > "$pc_sess/quarantine.meta"
-cat > "$TEST_ENV_DIR/bin/mv" <<'PC_AGED_LEAF_MV'
+cat > "$TEST_ENV_DIR/bin/python3" <<'PC_AGED_LEAF_PY'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_AgedPartial/leaf.txt ]]; then
-  printf 'quar' > "$4"
-  exit 1
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == */0_AgedPartial/leaf.txt ]]; then
+  cp -a -- "$src" "$dest"
+  exit 3
 fi
-exec /usr/bin/mv "$@"
-PC_AGED_LEAF_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+PC_AGED_LEAF_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
 pc_ok=true
 run_test_case "Backup Conflicts Restore Rolls Back After Partial Copy (aged leaf)" 1 "bc_partial_aged_fail.log" \
   --restore 2026-03-11_00-00-01 --backup-conflicts || pc_ok=false
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 if [[ "$pc_ok" != true ]] \
    || ! grep -qF "Rolled back pre-restore backup" "$TEST_ENV_DIR/bc_partial_aged_fail.log" \
    || ! grep -qx 'original-aged-leaf' "$pc_aged/leaf.txt" \
@@ -962,7 +970,7 @@ if [[ "$pc_ok" != true ]] \
   exit 1
 fi
 
-# 3. Privileged aged intermediate-dir conflict: truncated file removed through sudo so dir backup rolls back, retry restores cleanly.
+# 3. Privileged aged intermediate-dir conflict: provably redundant file removed through sudo so dir backup rolls back, retry restores cleanly.
 setup_mock_env
 pc_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-11_00-00-02"
 pc_priv_aged="$OUTSIDE_DIR/bc_partial_priv_aged"
@@ -970,15 +978,17 @@ mkdir -p "$pc_sess/0_AgedPriv/sub" "$pc_priv_aged"
 printf 'quarantined-priv-item\n' > "$pc_sess/0_AgedPriv/sub/item.txt"
 printf 'original-priv-blocker\n' > "$pc_priv_aged/sub"
 printf 'aged|0_AgedPriv|%s|true|%s|%s\n' "$pc_priv_aged" "$pc_uid" "$pc_gid" > "$pc_sess/quarantine.meta"
-cat > "$TEST_ENV_DIR/bin/mv" <<'PC_AGED_PRIV_MV'
+cat > "$TEST_ENV_DIR/bin/python3" <<'PC_AGED_PRIV_PY'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_AgedPriv/sub/item.txt ]]; then
-  printf 'quar' > "$4"
-  exit 1
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == */0_AgedPriv/sub/item.txt ]]; then
+  cp -a -- "$src" "$dest"
+  exit 3
 fi
-exec /usr/bin/mv "$@"
-PC_AGED_PRIV_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+PC_AGED_PRIV_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
 pc_sudo_log="$TEST_ENV_DIR/bc_partial_priv.sudo"
 : > "$pc_sudo_log"
 export MOCK_SUDO_LOG="$pc_sudo_log"
@@ -986,7 +996,7 @@ pc_ok=true
 run_test_case "Backup Conflicts Restore Rolls Back After Partial Copy (privileged aged dir)" 1 "bc_partial_priv_fail.log" \
   --restore 2026-03-11_00-00-02 --backup-conflicts || pc_ok=false
 unset MOCK_SUDO_LOG
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 if [[ "$pc_ok" != true ]] \
    || [[ ! -f "$pc_priv_aged/sub" || -d "$pc_priv_aged/sub" ]] \
    || ! grep -qx 'original-priv-blocker' "$pc_priv_aged/sub" \
@@ -994,7 +1004,7 @@ if [[ "$pc_ok" != true ]] \
    || ! grep -qx 'quarantined-priv-item' "$pc_sess/0_AgedPriv/sub/item.txt" \
    || ! grep -q '^aged|0_AgedPriv|' "$pc_sess/quarantine.meta" \
    || ! grep -qxF -- "rm -f -- $pc_priv_aged/sub/item.txt" "$pc_sudo_log" \
-   || ! grep -qxF -- "mv -nT -- $pc_priv_aged/sub.pre-restore-2026-03-11_00-00-02 $pc_priv_aged/sub" "$pc_sudo_log"; then
+   || ! _priv_sudo_moved "$pc_priv_aged/sub.pre-restore-2026-03-11_00-00-02" "$pc_priv_aged/sub" "$pc_sudo_log"; then
   echo -e "${RED}FAIL: privileged aged --backup-conflicts restore did not clean up partial copy and roll back via sudo.${NC}"
   cat "$TEST_ENV_DIR/bc_partial_priv_fail.log" "$pc_sudo_log" 2>/dev/null || true
   exit 1
@@ -1020,21 +1030,22 @@ printf 'only-copy\n' > "$pc_sess/0_FullLost/only.txt"
 printf 'stays\n' > "$pc_sess/0_FullLost/stays.txt"
 printf 'original-live\n' > "$pc_lost/live.txt"
 printf 'full|0_FullLost|%s|false|%s|%s\n' "$pc_lost" "$pc_uid" "$pc_gid" > "$pc_sess/quarantine.meta"
-cat > "$TEST_ENV_DIR/bin/mv" <<'PC_LOST_MV'
+cat > "$TEST_ENV_DIR/bin/python3" <<'PC_LOST_PY'
 #!/usr/bin/env bash
-# The full restore moves with "mv -nT -- SRC DEST".
-if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_FullLost ]]; then
-  cp -a -- "$3" "$4"
-  rm -f -- "$3/only.txt"
-  exit 1
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == */0_FullLost ]]; then
+  cp -a -- "$src" "$dest"
+  rm -f -- "$src/only.txt"
+  exit 3
 fi
-exec /usr/bin/mv "$@"
-PC_LOST_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+PC_LOST_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
 pc_ok=true
 run_test_case "Backup Conflicts Restore Rolls Back After Partial Copy (keeps non-redundant full copy)" 1 "bc_partial_lost_fail.log" \
   --restore 2026-03-11_00-00-03 --backup-conflicts || pc_ok=false
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 if [[ "$pc_ok" != true ]] \
    || ! grep -qF "kept partial restore copy" "$TEST_ENV_DIR/bc_partial_lost_fail.log" \
    || ! grep -qx 'only-copy' "$pc_lost/only.txt" \
@@ -1063,21 +1074,23 @@ printf 'old-bytes\n' > "$rec_sess/0_FullRecreated/a"
 printf 'keep-b\n' > "$rec_sess/0_FullRecreated/b"
 rec_record="full|0_FullRecreated|$rec_orig|false|$rec_uid|$rec_gid"
 printf '%s\n' "$rec_record" > "$rec_sess/quarantine.meta"
-cat > "$TEST_ENV_DIR/bin/mv" <<'REC_FULL_MV'
+cat > "$TEST_ENV_DIR/bin/python3" <<'REC_FULL_PY'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_FullRecreated ]]; then
-  cp -a -- "$3" "$4"
-  rm -f -- "$3/a"
-  printf 'new-bytes\n' > "$3/a"
-  exit 1
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == */0_FullRecreated ]]; then
+  cp -a -- "$src" "$dest"
+  rm -f -- "$src/a"
+  printf 'new-bytes\n' > "$src/a"
+  exit 3
 fi
-exec /usr/bin/mv "$@"
-REC_FULL_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+REC_FULL_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
 rec_ok=true
 run_test_case "Failed Move Preserves Recreated Source Name (failed full restore)" 1 "rec_full_fail.log" \
   --restore 2026-03-11_00-00-04 --log "$rec_ops_log" || rec_ok=false
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 if [[ "$rec_ok" != true ]] \
    || ! grep -qF "kept partial restore copy" "$TEST_ENV_DIR/rec_full_fail.log" \
    || ! grep -qx 'old-bytes' "$rec_orig/a" \
@@ -1114,21 +1127,23 @@ ln -s 'target-old' "$rec_sess/0_SymRecreated/a"
 printf 'keep-b\n' > "$rec_sess/0_SymRecreated/b"
 rec_record="full|0_SymRecreated|$rec_orig|false|$rec_uid|$rec_gid"
 printf '%s\n' "$rec_record" > "$rec_sess/quarantine.meta"
-cat > "$TEST_ENV_DIR/bin/mv" <<'REC_SYM_MV'
+cat > "$TEST_ENV_DIR/bin/python3" <<'REC_SYM_PY'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_SymRecreated ]]; then
-  cp -a -- "$3" "$4"
-  rm -f -- "$3/a"
-  ln -s $'target-old\n' "$3/a"
-  exit 1
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == */0_SymRecreated ]]; then
+  cp -a -- "$src" "$dest"
+  rm -f -- "$src/a"
+  ln -s $'target-old\n' "$src/a"
+  exit 3
 fi
-exec /usr/bin/mv "$@"
-REC_SYM_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+REC_SYM_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
 rec_ok=true
 run_test_case "Failed Move Preserves Recreated Source Name (symlink target mismatch)" 1 "rec_sym_fail.log" \
   --restore 2026-03-11_00-00-05 || rec_ok=false
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 rec_dest_link=$(readlink -- "$rec_orig/a" 2>/dev/null && printf '.' || true)
 rec_src_link=$(readlink -- "$rec_sess/0_SymRecreated/a" 2>/dev/null && printf '.' || true)
 if [[ "$rec_ok" != true ]] \
@@ -1153,21 +1168,23 @@ printf 'same-bytes\n' > "$rec_ext"
 printf 'keep-b\n' > "$rec_sess/0_TypeRecreated/b"
 rec_record="full|0_TypeRecreated|$rec_orig|false|$rec_uid|$rec_gid"
 printf '%s\n' "$rec_record" > "$rec_sess/quarantine.meta"
-cat > "$TEST_ENV_DIR/bin/mv" <<REC_TYPE_MV
+cat > "$TEST_ENV_DIR/bin/python3" <<REC_TYPE_PY
 #!/usr/bin/env bash
-if [[ \$# -eq 4 && "\$1" == -nT && "\$2" == -- && "\$3" == */0_TypeRecreated ]]; then
-  cp -a -- "\$3" "\$4"
-  rm -f -- "\$3/a"
-  ln -s "$rec_ext" "\$3/a"
-  exit 1
+src="\${@: -2:1}" dest="\${!#}"
+if [[ "\$*" == *"# payload-move-noreplace"* && "\$src" == */0_TypeRecreated ]]; then
+  cp -a -- "\$src" "\$dest"
+  rm -f -- "\$src/a"
+  ln -s "$rec_ext" "\$src/a"
+  exit 3
 fi
-exec /usr/bin/mv "\$@"
-REC_TYPE_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=\$(PATH="\${PATH#"\$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "\$real_py" "\$@"
+REC_TYPE_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
 rec_ok=true
 run_test_case "Failed Move Preserves Recreated Source Name (entry type mismatch)" 1 "rec_type_fail.log" \
   --restore 2026-03-11_00-00-06 || rec_ok=false
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 if [[ "$rec_ok" != true ]] \
    || ! grep -qF "kept partial restore copy" "$TEST_ENV_DIR/rec_type_fail.log" \
    || [[ ! -f "$rec_orig/a" || -L "$rec_orig/a" ]] \
@@ -1189,21 +1206,23 @@ mkdir -p "$rec_sess"
 printf 'old-single\n' > "$rec_sess/0_SingleRecreated"
 rec_record="full|0_SingleRecreated|$rec_orig|false|$rec_uid|$rec_gid"
 printf '%s\n' "$rec_record" > "$rec_sess/quarantine.meta"
-cat > "$TEST_ENV_DIR/bin/mv" <<'REC_SINGLE_MV'
+cat > "$TEST_ENV_DIR/bin/python3" <<'REC_SINGLE_PY'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_SingleRecreated ]]; then
-  cp -a -- "$3" "$4"
-  rm -f -- "$3"
-  printf 'new-single\n' > "$3"
-  exit 1
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == */0_SingleRecreated ]]; then
+  cp -a -- "$src" "$dest"
+  rm -f -- "$src"
+  printf 'new-single\n' > "$src"
+  exit 3
 fi
-exec /usr/bin/mv "$@"
-REC_SINGLE_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+REC_SINGLE_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
 rec_ok=true
 run_test_case "Failed Move Preserves Recreated Source Name (single-file full target)" 1 "rec_single_fail.log" \
   --restore 2026-03-11_00-00-07 || rec_ok=false
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 if [[ "$rec_ok" != true ]] \
    || ! grep -qF "kept partial restore copy" "$TEST_ENV_DIR/rec_single_fail.log" \
    || ! grep -qx 'old-single' "$rec_orig" \
@@ -1223,17 +1242,19 @@ printf 'old-priv\n' > "$rec_sess/0_PrivRecreated/a"
 printf 'keep-priv-b\n' > "$rec_sess/0_PrivRecreated/b"
 rec_record="full|0_PrivRecreated|$rec_orig|true|$rec_uid|$rec_gid"
 printf '%s\n' "$rec_record" > "$rec_sess/quarantine.meta"
-cat > "$TEST_ENV_DIR/bin/mv" <<'REC_PRIV_MV'
+cat > "$TEST_ENV_DIR/bin/python3" <<'REC_PRIV_PY'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -nT && "$2" == -- && "$3" == */0_PrivRecreated ]]; then
-  cp -a -- "$3" "$4"
-  rm -f -- "$3/a"
-  printf 'new-priv\n' > "$3/a"
-  exit 1
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == */0_PrivRecreated ]]; then
+  cp -a -- "$src" "$dest"
+  rm -f -- "$src/a"
+  printf 'new-priv\n' > "$src/a"
+  exit 3
 fi
-exec /usr/bin/mv "$@"
-REC_PRIV_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+REC_PRIV_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
 rec_sudo_log="$TEST_ENV_DIR/rec_priv.sudo"
 : > "$rec_sudo_log"
 export MOCK_SUDO_LOG="$rec_sudo_log"
@@ -1241,7 +1262,7 @@ rec_ok=true
 run_test_case "Failed Move Preserves Recreated Source Name (privileged)" 1 "rec_priv_fail.log" \
   --restore 2026-03-11_00-00-08 || rec_ok=false
 unset MOCK_SUDO_LOG
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 if [[ "$rec_ok" != true ]] \
    || ! grep -qF "kept partial restore copy" "$TEST_ENV_DIR/rec_priv_fail.log" \
    || grep -q '^rm -rf ' "$rec_sudo_log" \
@@ -1254,7 +1275,120 @@ if [[ "$rec_ok" != true ]] \
   cat "$TEST_ENV_DIR/rec_priv_fail.log" "$rec_sudo_log" 2>/dev/null || true
   exit 1
 fi
-echo -e "${GREEN}PASS: failed full restore preserves both trees and recovery mapping whenever redundancy cannot be proved.${NC}"
+
+# (f) Unprivileged aged restore: quarantined file replaced after publication keeps both copies, backup, and mapping.
+setup_mock_env
+rec_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-11_00-00-10"
+rec_aged="$MOCK_HOME/.cache/recreated_aged_orig"
+mkdir -p "$rec_sess/0_AgedRecreated/sub" "$rec_aged/sub"
+printf 'old-aged-bytes\n' > "$rec_sess/0_AgedRecreated/sub/leaf.txt"
+printf 'orig-aged-live\n' > "$rec_aged/sub/leaf.txt"
+rec_record="aged|0_AgedRecreated|$rec_aged|false|$rec_uid|$rec_gid"
+printf '%s\n' "$rec_record" > "$rec_sess/quarantine.meta"
+cat > "$TEST_ENV_DIR/bin/python3" <<'REC_AGED_PY'
+#!/usr/bin/env bash
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == */0_AgedRecreated/sub/leaf.txt ]]; then
+  cp -a -- "$src" "$dest"
+  rm -f -- "$src"
+  printf 'new-aged-bytes\n' > "$src"
+  exit 3
+fi
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+REC_AGED_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
+rec_ok=true
+run_test_case "Failed Move Preserves Recreated Source Name (aged regular file)" 1 "rec_aged_fail.log" \
+  --restore 2026-03-11_00-00-10 --backup-conflicts || rec_ok=false
+rm -f "$TEST_ENV_DIR/bin/python3"
+if [[ "$rec_ok" != true ]] \
+   || ! grep -qF "kept partial restore copy" "$TEST_ENV_DIR/rec_aged_fail.log" \
+   || ! grep -qx 'old-aged-bytes' "$rec_aged/sub/leaf.txt" \
+   || ! grep -qx 'new-aged-bytes' "$rec_sess/0_AgedRecreated/sub/leaf.txt" \
+   || ! grep -qx 'orig-aged-live' "$rec_aged/sub/leaf.txt.pre-restore-2026-03-11_00-00-10" \
+   || ! grep -Fxq "$rec_record" "$rec_sess/quarantine.meta"; then
+  echo -e "${RED}FAIL: failed unprivileged aged restore deleted published copy after quarantined file was replaced.${NC}"
+  cat "$TEST_ENV_DIR/rec_aged_fail.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (g) Privileged aged restore: quarantined file replaced after publication keeps both copies without rm -f.
+setup_mock_env
+rec_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-11_00-00-11"
+rec_aged="$OUTSIDE_DIR/recreated_aged_priv"
+mkdir -p "$rec_sess/0_AgedPrivRec/sub" "$rec_aged/sub"
+printf 'old-aged-priv\n' > "$rec_sess/0_AgedPrivRec/sub/leaf.txt"
+rec_record="aged|0_AgedPrivRec|$rec_aged|true|$rec_uid|$rec_gid"
+printf '%s\n' "$rec_record" > "$rec_sess/quarantine.meta"
+cat > "$TEST_ENV_DIR/bin/python3" <<'REC_AGED_PRIV_PY'
+#!/usr/bin/env bash
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == */0_AgedPrivRec/sub/leaf.txt ]]; then
+  cp -a -- "$src" "$dest"
+  rm -f -- "$src"
+  printf 'new-aged-priv\n' > "$src"
+  exit 3
+fi
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+REC_AGED_PRIV_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
+rec_sudo_log="$TEST_ENV_DIR/rec_aged_priv.sudo"
+: > "$rec_sudo_log"
+export MOCK_SUDO_LOG="$rec_sudo_log"
+rec_ok=true
+run_test_case "Failed Move Preserves Recreated Source Name (privileged aged file)" 1 "rec_aged_priv_fail.log" \
+  --restore 2026-03-11_00-00-11 || rec_ok=false
+unset MOCK_SUDO_LOG
+rm -f "$TEST_ENV_DIR/bin/python3"
+if [[ "$rec_ok" != true ]] \
+   || ! grep -qF "kept partial restore copy" "$TEST_ENV_DIR/rec_aged_priv_fail.log" \
+   || grep -q '^rm -f ' "$rec_sudo_log" \
+   || ! grep -qx 'old-aged-priv' "$rec_aged/sub/leaf.txt" \
+   || ! grep -qx 'new-aged-priv' "$rec_sess/0_AgedPrivRec/sub/leaf.txt" \
+   || ! grep -Fxq "$rec_record" "$rec_sess/quarantine.meta"; then
+  echo -e "${RED}FAIL: failed privileged aged restore deleted published copy after quarantined file was replaced.${NC}"
+  cat "$TEST_ENV_DIR/rec_aged_priv_fail.log" "$rec_sudo_log" 2>/dev/null || true
+  exit 1
+fi
+
+# (h) Aged restore: quarantined symlink replaced with different target after publication keeps both symlinks.
+setup_mock_env
+rec_sess="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-03-11_00-00-12"
+rec_aged="$MOCK_HOME/.cache/recreated_aged_sym"
+mkdir -p "$rec_sess/0_AgedSymRec/sub" "$rec_aged/sub"
+ln -s '/nonexistent-aged-old' "$rec_sess/0_AgedSymRec/sub/link"
+rec_record="aged|0_AgedSymRec|$rec_aged|false|$rec_uid|$rec_gid"
+printf '%s\n' "$rec_record" > "$rec_sess/quarantine.meta"
+cat > "$TEST_ENV_DIR/bin/python3" <<'REC_AGED_SYM_PY'
+#!/usr/bin/env bash
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$src" == */0_AgedSymRec/sub/link ]]; then
+  cp -P -- "$src" "$dest"
+  rm -f -- "$src"
+  ln -s '/nonexistent-aged-new' "$src"
+  exit 3
+fi
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+REC_AGED_SYM_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
+rec_ok=true
+run_test_case "Failed Move Preserves Recreated Source Name (aged symlink target)" 1 "rec_aged_sym_fail.log" \
+  --restore 2026-03-11_00-00-12 || rec_ok=false
+rm -f "$TEST_ENV_DIR/bin/python3"
+rec_dest_sym=$(readlink -- "$rec_aged/sub/link" 2>/dev/null || true)
+rec_src_sym=$(readlink -- "$rec_sess/0_AgedSymRec/sub/link" 2>/dev/null || true)
+if [[ "$rec_ok" != true ]] \
+   || ! grep -qF "kept partial restore copy" "$TEST_ENV_DIR/rec_aged_sym_fail.log" \
+   || [[ "$rec_dest_sym" != "/nonexistent-aged-old" || "$rec_src_sym" != "/nonexistent-aged-new" ]] \
+   || ! grep -Fxq "$rec_record" "$rec_sess/quarantine.meta"; then
+  echo -e "${RED}FAIL: failed aged restore deleted published symlink when quarantined symlink target changed.${NC}"
+  cat "$TEST_ENV_DIR/rec_aged_sym_fail.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: failed full and aged restores preserve both copies and recovery mapping whenever redundancy cannot be proved.${NC}"
 
 # --- U-177: --trash-max-size and LINUX_CLEANER_TRASH_MAX_SIZE inline quarantine size-budget retention ---
 echo -e "\n${BOLD}Test Case: TrashMaxSizeRetention${NC}"

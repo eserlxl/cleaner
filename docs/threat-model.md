@@ -38,16 +38,32 @@ cleaner re-verifies as root and refuses on any mismatch, keeping the data:
   a quarantine move;
 - quarantine: the session directory and every staging directory must be real
   directories with no symlinked ancestor; new staging directories are created one by
-  one without `mkdir -p`, files move with `mv -T` into destinations that must not exist,
-  and a non-directory entry must have a single hard link before a privileged move
-  and again before ownership changes.
+  one without `mkdir -p`, files move via kernel no-replace rename (`renameat2` with
+  `RENAME_NOREPLACE`) into destinations that must not exist, empty-staging cleanup
+  after a pre-publish privileged aged move refusal re-verifies real-directory
+  ancestors inside the same `sudo` step immediately before `find`, and a
+  non-directory entry must have a single hard link before a privileged move and
+  again before ownership changes. With Python 3, the mover opens the source,
+  destination, and staging parents by walking components from `/` with `O_NOFOLLOW`,
+  pins the newly created `0700` staging directory by file descriptor (verifying
+  ownership, mode, and device before copying via `/proc/self/fd`, leaving a swapped
+  entry untouched if verification fails), publishes via `renameat2(RENAME_NOREPLACE)`
+  on the pinned descriptors while blocking `SIGINT`/`SIGTERM`, empties staging only
+  through the pinned descriptor (removing the staging name only when its `(st_dev,
+  st_ino)` still matches), and after publication verifies the source's `(st_dev,
+  st_ino)` via `fstatat` on the pinned source parent before removing the source
+  through its file descriptor rather than by path.
 - restore: the quarantined source must stay inside its session with no symlinked
   component (per file for aged records), `.` and `..` record components are refused,
   and ownership changes require a safe destination ancestor chain and a single
   hard link for each non-directory entry.
 
 Residual risk: Bash has no `openat`/`O_NOFOLLOW`, and the link-count check and
-`chown` are separate operations. A rename or a new hard link can occur between
+`chown` are separate operations. Without Python 3, the GNU `mv --no-copy` shell
+fallback checks destination filesystem magic numbers (`stat -f -c %t`) and refuses
+cross-filesystem moves as `EUID 0` unless source, staging, and destination ancestors up to
+`/` are root-owned and not group- or other-writable; it cannot detect a seccomp
+profile that blocks `renameat2`. A rename or a new hard link can occur between
 the final check and the command it guards. Malware running as the user can
 also replace `sudo` itself (through `PATH` or a shell alias); that is outside what the
 cleaner can defend.

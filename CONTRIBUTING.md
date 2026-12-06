@@ -20,6 +20,7 @@ make check                            # runbook example validation + full safety
 - GNU `grep` for runbook validation and GNU `diffutils` (`cmp`, `diff`) for file comparisons.
 - `pgrep` (`procps` or `procps-ng`) for process checks. The suite uses `flock`, `script`, and `setsid` (util-linux) to hold a lock, allocate a terminal, and start a helper in a new session.
 - `getconf` and `locale` (libc utilities) for filesystem name limits and locale discovery.
+- `strace` (with `ptrace` allowed for child processes) for syscall-level fault injection in cross-filesystem late-rival move tests.
 
 The suite runs offline with a mock `$HOME` and stubs for `sudo`, package managers, and user-level prune tools. See [Hermetic test guards](docs/hermetic-test-guards.md).
 

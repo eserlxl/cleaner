@@ -1887,31 +1887,32 @@ touch -d '10 days ago' "$aged_int_target/first.txt" "$aged_int_target/second.txt
 cat > "$TEST_ENV_DIR/aged_interrupted.conf" <<'EOF'
 safe|Aged Interrupted|$HOME/.cache/aged_interrupted|Aged target interrupted mid-loop|7||
 EOF
-cat > "$TEST_ENV_DIR/bin/mv" <<'KILL_MV'
+cat > "$TEST_ENV_DIR/bin/python3" <<'KILL_PY'
 #!/usr/bin/env bash
-real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
-case "${@: -2:1}" in
-  *aged_interrupted*)
-    if [[ -f "$TEST_ENV_DIR/aged_mv_once" ]]; then
-      kill -9 "$AGED_CLEANER_PID"
-      exit 1
-    fi
-    : > "$TEST_ENV_DIR/aged_mv_once"
-    "$real_mv" "$@"
-    ;;
-  *)
-    exec "$real_mv" "$@"
-    ;;
-esac
-KILL_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+  case "${@: -2:1}" in
+    *aged_interrupted*)
+      if [[ -f "$TEST_ENV_DIR/aged_mv_once" ]]; then
+        kill -9 "$AGED_CLEANER_PID"
+        exit 1
+      fi
+      : > "$TEST_ENV_DIR/aged_mv_once"
+      "$real_py" "$@"
+      exit $?
+      ;;
+  esac
+fi
+exec "$real_py" "$@"
+KILL_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
 
 echo -e "\n${BOLD}Test Case: Trash Aged Interrupted Keeps Metadata${NC}"
 aged_int_ec=0
 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" bash -c 'export AGED_CLEANER_PID=$$; exec "$@"' _ "$CLEANER_SH" \
   --config "$TEST_ENV_DIR/aged_interrupted.conf" --clean --trash --force \
   < /dev/null > "$TEST_ENV_DIR/aged_interrupted.log" 2>&1 || aged_int_ec=$?
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 aged_int_meta=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -name quarantine.meta -print -quit 2>/dev/null)
 if [[ "$aged_int_ec" -ne 137 ]] \
    || [[ ! -f "$aged_int_meta" ]] \
@@ -2958,7 +2959,8 @@ fi
 rm -f "$TEST_ENV_DIR/bin/python3"
 unset MOCK_XDEV_USE_STRACE
 
-# Legacy mv without Python 3 fails closed rather than falling back to copy-capable mv -fT.
+# Legacy mv without Python 3 fails closed on both payload moves and metadata publication
+# rather than falling back to copy-capable mv -nT / mv -fT.
 rm -rf "$xdev_sel" "$xdev_sess"
 mkdir -p "$xdev_sess/0_Selected" "$xdev_sess/1_Sibling"
 printf 'legacy-selected\n' > "$xdev_sess/0_Selected/item.txt"
@@ -2974,6 +2976,22 @@ command() {
 }
 python3() { return 127; }
 HIDE_PY_ENV
+if ! BASH_ENV="$TEST_ENV_DIR/xdev_hide_python.env" \
+       run_test_case "Selective Restore Legacy mv Without Python Fails Closed (Payload Move)" 1 "xdev_legacy_nopy_move.log" \
+       --restore latest --only xdev_legacy_sel \
+   || [[ -e "$xdev_sel" ]] \
+   || ! grep -qx 'legacy-selected' "$xdev_sess/0_Selected/item.txt" \
+   || ! cmp -s "$xdev_sess/quarantine.meta" "$TEST_ENV_DIR/xdev_nopy_meta.before" \
+   || [[ "$(stat -c '%i' -- "$xdev_sess/quarantine.meta")" != "$xdev_nopy_ino" ]] \
+   || ! grep -qx 'legacy-sibling' "$xdev_sess/1_Sibling/item.txt" \
+   || ! grep -qF 'Safe no-replace payload move requires Python 3 or GNU mv --no-copy' "$TEST_ENV_DIR/xdev_legacy_nopy_move.log"; then
+  rm -f "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/xdev_hide_python.env"
+  echo -e "${RED}FAIL: legacy GNU mv without Python 3 did not fail closed on payload move.${NC}"
+  cat "$TEST_ENV_DIR/xdev_legacy_nopy_move.log" 2>/dev/null || true
+  exit 1
+fi
+# Also exercise metadata reconciliation directly (already-restored selected row) with legacy mv + no Python 3.
+mv -- "$xdev_sess/0_Selected" "$xdev_sel"
 if ! BASH_ENV="$TEST_ENV_DIR/xdev_hide_python.env" \
        run_test_case "Selective Restore Legacy mv Without Python Fails Closed" 1 "xdev_legacy_nopy.log" \
        --restore latest --only xdev_legacy_sel \

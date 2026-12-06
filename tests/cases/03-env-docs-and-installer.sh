@@ -257,7 +257,7 @@ check_documented_tools() {
 check_documented_tools README.md Installation awk sed
 check_documented_tools docs/installation.md 'Supported platforms and requirements' awk sed
 check_documented_tools README.md Development git python3
-check_documented_tools CONTRIBUTING.md 'Development gates' shellcheck git python3 grep cmp diff pgrep flock script setsid getconf locale
+check_documented_tools CONTRIBUTING.md 'Development gates' shellcheck git python3 grep cmp diff pgrep flock script setsid getconf locale strace
 check_documented_tools CONTRIBUTING.md 'Optional integration checks' zsh fish fakeroot groff mandoc man
 echo -e "${GREEN}PASS: runtime and gate prerequisites are documented.${NC}"
 
@@ -1316,20 +1316,22 @@ safe|Qfail Target|$HOME/.cache/qfail_test|Target whose quarantine move fails|0||
 safe|Qfail Aged|$HOME/.cache/qfail_aged|Aged target whose quarantine move fails|5||
 safe|Qok Target|$HOME/.cache/qok_test|Target that quarantines cleanly|0||
 EOF
-# Stub mv so only the qfail_test and qfail_aged moves fail; every other mv passes through.
-cat << 'EOF' > "$TEST_ENV_DIR/bin/mv"
+# Stub python3 payload move so only the qfail_test and qfail_aged moves fail; every other call passes through.
+cat << 'EOF' > "$TEST_ENV_DIR/bin/python3"
 #!/usr/bin/env bash
-case "${@: -2:1}" in
-  *qfail_test*|*qfail_aged*) exit 1 ;;
-esac
-real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
-exec "$real_mv" "$@"
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+  case "${@: -2:1}" in
+    *qfail_test*|*qfail_aged*) exit 1 ;;
+  esac
+fi
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
 EOF
-chmod +x "$TEST_ENV_DIR/bin/mv"
+chmod +x "$TEST_ENV_DIR/bin/python3"
 # Exit 1: a failed move is a failed operation (cleaner.1 EXIT STATUS contract).
 if run_test_case "Failed Quarantine Move Keeps Pending Mapping" 1 "qfail.log" \
      --config "$TEST_ENV_DIR/qfail.conf" --trash --force; then
-  rm -f "$TEST_ENV_DIR/bin/mv"
+  rm -f "$TEST_ENV_DIR/bin/python3"
   qmeta=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -name quarantine.meta -print -quit 2>/dev/null)
   if [[ -f "$qmeta" ]] \
      && grep -q "^pending-full|.*qfail_test|" "$qmeta" \
@@ -1360,7 +1362,7 @@ if run_test_case "Failed Quarantine Move Keeps Pending Mapping" 1 "qfail.log" \
     exit 1
   fi
 else
-  rm -f "$TEST_ENV_DIR/bin/mv"
+  rm -f "$TEST_ENV_DIR/bin/python3"
   exit 1
 fi
 
@@ -1373,28 +1375,30 @@ printf 'also-keep\n' > "$MOCK_HOME/.cache/partial_q_src/nested/other.txt"
 cat << 'EOF' > "$TEST_ENV_DIR/partial_q.conf"
 safe|Partial Target|$HOME/.cache/partial_q_src|Whole target whose quarantine copy stops mid-way|0||
 EOF
-# Stub mv so only the quarantine move of this target copies one file and fails.
-# Every other mv is the real /usr/bin/mv. The stub sits first on PATH.
-cat << 'EOF' > "$TEST_ENV_DIR/bin/mv"
+# Stub python3 payload move so only this target leaves a partial copy and fails.
+# Every other call passes through to the real python3. The stub sits first on PATH.
+cat << 'EOF' > "$TEST_ENV_DIR/bin/python3"
 #!/usr/bin/env bash
-if [[ ${1:-} == -vnT && ${2:-} == -- && "$4" == *"/.cache/linux-cleaner/quarantine/"*/* ]]; then
-  case "$3" in
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$dest" == *"/.cache/linux-cleaner/quarantine/"*/* ]]; then
+  case "$src" in
     */.cache/partial_q_src)
-      mkdir -p -- "$4"
-      cp -- "$3/keep.txt" "$4/keep.txt"
-      exit 1
+      mkdir -p -- "$dest"
+      cp -- "$src/keep.txt" "$dest/keep.txt"
+      exit 3
       ;;
   esac
 fi
-exec /usr/bin/mv "$@"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
 EOF
-chmod +x "$TEST_ENV_DIR/bin/mv"
+chmod +x "$TEST_ENV_DIR/bin/python3"
 partial_q_ok=true
 if ! run_test_case "Partial Quarantine Copy Preserved" 1 "partial_q.log" \
      --config "$TEST_ENV_DIR/partial_q.conf" --clean --force --trash; then
   partial_q_ok=false
 fi
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 partial_src="$MOCK_HOME/.cache/partial_q_src"
 partial_base="$MOCK_HOME/.cache/linux-cleaner/quarantine"
 partial_session=""
@@ -1437,24 +1441,26 @@ mkdir -p "$MOCK_HOME/.cache/lost_q_src"
 printf 'only-copy\n' > "$MOCK_HOME/.cache/lost_q_src/gone.txt"
 printf 'still-here\n' > "$MOCK_HOME/.cache/lost_q_src/stays.txt"
 printf 'safe|Lost Target|%s/.cache/lost_q_src|Whole target whose source removal fails part-way|0||\n' "$MOCK_HOME" > "$TEST_ENV_DIR/lost_q.conf"
-cat << 'LOST_MV' > "$TEST_ENV_DIR/bin/mv"
+cat << 'LOST_PY' > "$TEST_ENV_DIR/bin/python3"
 #!/usr/bin/env bash
-if [[ ${1:-} == -vnT && ${2:-} == -- && "$4" == *"/.cache/linux-cleaner/quarantine/"*/* ]]; then
-  case "$3" in
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$dest" == *"/.cache/linux-cleaner/quarantine/"*/* ]]; then
+  case "$src" in
     */.cache/lost_q_src)
-      cp -a -- "$3" "$4"
-      rm -f -- "$3/gone.txt"
-      exit 1
+      cp -a -- "$src" "$dest"
+      rm -f -- "$src/gone.txt"
+      exit 3
       ;;
   esac
 fi
-exec /usr/bin/mv "$@"
-LOST_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+LOST_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
 lost_q_ok=true
 run_test_case "Partial Quarantine Copy Kept When Source Lost Files" 1 "lost_q.log" \
   --config "$TEST_ENV_DIR/lost_q.conf" --clean --force --trash || lost_q_ok=false
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 lost_q_copy=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -name gone.txt -print -quit 2>/dev/null || true)
 if [[ "$lost_q_ok" == true && -n "$lost_q_copy" ]] \
    && grep -qx 'only-copy' "$lost_q_copy" \
@@ -1479,25 +1485,27 @@ touch -d '10 days ago' "$aged_partial_src/good.txt" "$aged_partial_src/nested/pa
 cat << 'EOF' > "$TEST_ENV_DIR/aged_partial_q.conf"
 safe|Aged Partial Target|$HOME/.cache/aged_partial_src|Aged target whose file mv fails mid-copy|7||
 EOF
-cat << 'AGED_PARTIAL_MV' > "$TEST_ENV_DIR/bin/mv"
+cat << 'AGED_PARTIAL_PY' > "$TEST_ENV_DIR/bin/python3"
 #!/usr/bin/env bash
-if [[ ${1:-} == -vnT && ${2:-} == -- && "$4" == *"/.cache/linux-cleaner/quarantine/"*/* ]]; then
-  case "$3" in
+src="${@: -2:1}" dest="${!#}"
+if [[ "$*" == *"# payload-move-noreplace"* && "$dest" == *"/.cache/linux-cleaner/quarantine/"*/* ]]; then
+  case "$src" in
     */.cache/aged_partial_src/nested/partial.txt)
-      printf 'full' > "$4"
-      exit 1
+      printf 'full' > "$dest"
+      exit 3
       ;;
   esac
 fi
-exec /usr/bin/mv "$@"
-AGED_PARTIAL_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+AGED_PARTIAL_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
 aged_partial_ok=true
 if ! run_test_case "Aged Quarantine Keeps Partial Copy" 1 "aged_partial_q.log" \
      --config "$TEST_ENV_DIR/aged_partial_q.conf" --clean --force --trash; then
   aged_partial_ok=false
 fi
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 aged_partial_base="$MOCK_HOME/.cache/linux-cleaner/quarantine"
 aged_partial_session=""
 aged_partial_left=""
@@ -1537,22 +1545,23 @@ safe|Recorded Sibling|$HOME/.cache/qmeta_recorded|Target recorded before metadat
 safe|Unrecorded Empty|$HOME/.cache/qmeta_unrecorded|Empty target whose metadata append fails|0||
 EOF
 # After the first payload moves, refuse the second append to the same metadata.
-cat << 'EOF' > "$TEST_ENV_DIR/bin/mv"
+cat << 'EOF' > "$TEST_ENV_DIR/bin/python3"
 #!/usr/bin/env bash
-/usr/bin/mv "$@" || exit 1
-if [[ "${@: -2:1}" == */qmeta_recorded ]]; then
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+"$real_py" "$@" || exit $?
+if [[ "$*" == *"# payload-move-noreplace"* && "${@: -2:1}" == */qmeta_recorded ]]; then
   dest="${!#}"
   chmod u-w "${dest%/*}/quarantine.meta"
 fi
 EOF
-chmod +x "$TEST_ENV_DIR/bin/mv"
+chmod +x "$TEST_ENV_DIR/bin/python3"
 
 qmeta_failure_reported=true
 if ! run_test_case "Quarantine Metadata Write Failure" 1 "qmeta_fail.log" \
      --config "$TEST_ENV_DIR/qmeta_fail.conf" --trash --force; then
   qmeta_failure_reported=false
 fi
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/python3"
 qmeta_file=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -name quarantine.meta -print -quit 2>/dev/null)
 qmeta_session=$(dirname "$qmeta_file")
 chmod u+w "$qmeta_file"

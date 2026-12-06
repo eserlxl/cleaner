@@ -1025,17 +1025,23 @@ for ff_kind in delete move action; do
     case "$ff_kind" in
       delete|move)
         ff_bin="rm"
+        ff_match=""
         if [[ "$ff_kind" == move ]]; then
-          ff_bin="mv"
+          # Payload moves run through the no-replace Python mover, not mv.
+          ff_bin="python3"
+          # shellcheck disable=SC2016
+          ff_match='[[ "$*" == *"# payload-move-noreplace"* ]] || exec "$real_bin" "$@"'
           ff_args+=(--trash)
         fi
         # Fail only this target, leaving report writes and retention functional.
         cat > "$TEST_ENV_DIR/bin/$ff_bin" <<EOF
 #!/usr/bin/env bash
+real_bin=\$(PATH="\${PATH#"\$TEST_ENV_DIR/bin:"}" command -v "$ff_bin")
+$ff_match
 for arg in "\$@"; do
   [[ "\$arg" == "$ff_first" ]] && exit 1
 done
-exec /bin/$ff_bin "\$@"
+exec "\$real_bin" "\$@"
 EOF
         chmod +x "$TEST_ENV_DIR/bin/$ff_bin"
         ;;
