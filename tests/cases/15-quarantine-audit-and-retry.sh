@@ -256,6 +256,7 @@ python3 - "$CLEANER_SH" "$MOCK_HOME" "$TEST_ENV_DIR" <<'PENDING'
 import fcntl
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -929,14 +930,14 @@ metrics_file = work / "sig-metrics.prom"
 op_log = home / "sig-op.log"
 report = Path(env["XDG_STATE_HOME"]) / "linux-cleaner/last-report.txt"
 
-def run_with_journal(*args, rc=0, **settings):
+def run_with_journal(*args, rc=0, stdin_text=None, **settings):
     err_path = work / "journal-stderr.log"
     err_path.write_text("")
     st = os.stat(err_path)
     jstream = f"{st.st_dev}:{st.st_ino}"
     cmd = ["bash", "-c", 'export CLEANER_TEST_PID=$$; exec "$@"', "_", cleaner, *args]
     with err_path.open("wb") as ef:
-        p = subprocess.run(cmd, env=env | {"JOURNAL_STREAM": jstream} | settings,
+        p = subprocess.run(cmd, env=env | {"JOURNAL_STREAM": jstream} | settings, input=stdin_text,
                            stdout=subprocess.PIPE, stderr=ef, text=True, timeout=30)
     err_text = err_path.read_text()
     assert p.returncode == rc, (args, p.returncode, p.stdout, err_text)
@@ -1029,6 +1030,40 @@ assert (work / "report-entered").read_text().strip() == "print_result_report"
 assert "linux_cleaner_last_run_success 0" in metrics_file.read_text(), metrics_file.read_text()
 assert "<3>linux-cleaner: Cleanup stopped by signal before finishing." in err_c2u, err_c2u
 assert "--urgency=critical" in notify_log.read_text() and "stopped by signal" in notify_log.read_text(), notify_log.read_text()
+# C.3: every successful exit of a real cleanup without quarantine stays a success once failure
+# metrics are armed: no journal error line, no critical notification, success metrics.
+ok_target = home / "ok_exit_target"
+ok_cfg = work / "ok_exit.conf"
+ok_cfg.write_text(f"safe|Ok Exit|{ok_target}|successful exit fixture|0||\n")
+for ok_name, ok_args, ok_input, ok_fill in (
+    ("delete", ["--force"], None, True),
+    ("json", ["--force", "--json"], None, True),
+    ("min-reclaim", ["--force", "--min-reclaim", "1G"], None, True),
+    ("max-reclaim", ["--force", "--max-reclaim", "1"], None, True),
+    ("min-free", ["--force", "--min-free", "1"], None, True),
+    ("nothing-to-clean", ["--force"], None, False),
+    ("declined", [], "n\n", True),
+):
+    shutil.rmtree(ok_target, ignore_errors=True)
+    if ok_fill:
+        ok_target.mkdir()
+        (ok_target / "f").write_text("x" * 4096)
+    notify_log.write_text("")
+    metrics_file.unlink(missing_ok=True)
+    out_ok, err_ok = run_with_journal(
+        "--config", ok_cfg, "--clean", "--notify", *ok_args, stdin_text=ok_input,
+        LINUX_CLEANER_METRICS_FILE=str(metrics_file),
+    )
+    assert "<3>linux-cleaner:" not in err_ok and "stopped" not in err_ok, (ok_name, err_ok)
+    assert "--urgency=critical" not in notify_log.read_text(), (ok_name, notify_log.read_text())
+    assert not metrics_file.exists() or "linux_cleaner_last_run_success 0" not in metrics_file.read_text(), (
+        ok_name, metrics_file.read_text())
+    if ok_name in ("delete", "json"):
+        assert not (ok_target / "f").exists() and "linux_cleaner_last_run_success 1" in metrics_file.read_text(), (
+            ok_name, metrics_file.read_text() if metrics_file.exists() else None)
+    elif ok_fill:
+        assert (ok_target / "f").exists(), ok_name
+shutil.rmtree(ok_target, ignore_errors=True)
 notify_stub.unlink()
 
 # A.1, A.2, A.3: TMOUT startup unsetting, interactive prompt timeout, and fail-closed slow reads.
