@@ -6163,7 +6163,7 @@ def _on_sig(signum, _frame):
   raise SystemExit(3 if _state[0] else 128 + signum)
 signal.signal(signal.SIGINT, _on_sig)
 signal.signal(signal.SIGTERM, _on_sig)
-import ctypes, errno, os, secrets, stat, subprocess
+import ctypes, errno, os, stat
 def _main():
     args = sys.argv[1:]
     stage_parent = None
@@ -6385,6 +6385,8 @@ def _main():
       if err != errno.EXDEV:
         sys.stderr.write(f"Error: Failed to move payload: {os.strerror(err)}\n")
         sys.exit(1)
+      # Imported only here: needed only for EXDEV, they cost ~15 ms per mover start.
+      import secrets, subprocess
       # 2. EXDEV: create an exclusive 0700 staging directory on the destination
       #    filesystem, copy via pinned fds with GNU cp -axT --sparse=auto,
       #    publish atomically with renameat2(RENAME_NOREPLACE), remove STAGEDIR
