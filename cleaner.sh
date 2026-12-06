@@ -6555,7 +6555,7 @@ unset _payload_move_py_build
 # Exit codes: 0 moved, 2 EEXIST (destination exists), 18 EXDEV, 1 other error.
 _mv_noreplace_rename_only() {
   local src="$1" dest="$2" out="" rc=0 mv_prog="" mv_msg=""
-  out=$(LC_ALL=C mv --no-copy -vnT -- "$src" "$dest" 2>&1) || rc=$?
+  out=$(exec 9>&- 8>&-; LC_ALL=C mv --no-copy -vnT -- "$src" "$dest" 2>&1) || rc=$?
   if [[ "$rc" -eq 0 ]]; then
     if [[ "$out" == "renamed "* && "$out" != *$'\n'* ]]; then
       return 0
@@ -6622,6 +6622,33 @@ _payload_root_dir_chain_safe() {
   return 0
 }
 
+# Same-filesystem half of a payload move without Python: rename SRC to DEST with
+# GNU mv --no-copy -vnT, only where DEST_PARENT's filesystem implements
+# RENAME_NOREPLACE (checked by magic number; elsewhere GNU mv -n falls back to a
+# racy lstat + rename; note that a seccomp profile blocking renameat2 cannot be
+# detected without Python 3). Returns 18 on EXDEV and 23 when this path is
+# unavailable (messages only unless QUIET is "quiet"); other codes as
+# _mv_noreplace_rename_only.
+_payload_rename_same_fs() {
+  local src="$1" dest="$2" dest_parent="$3" quiet="${4:-}" fsmagic=""
+  if _mv_lacks_no_copy; then
+    [[ "$quiet" == quiet ]] || echo "Error: Safe no-replace payload move requires Python 3 or GNU mv --no-copy." >&2
+    return 23
+  fi
+  [[ ! -L "$dest_parent" && -d "$dest_parent" ]] || return 1
+  fsmagic=$(exec 9>&- 8>&-; LC_ALL=C stat -f -c '%t' -- "$dest_parent" 2>/dev/null) || fsmagic=""
+  fsmagic=${fsmagic,,}
+  while [[ "$fsmagic" == 0?* ]]; do fsmagic=${fsmagic#0}; done
+  case "$fsmagic" in
+    ef53|9123683e|58465342|1021994|f2f52010|ca451a4e|794c7630) ;;
+    *)
+      [[ "$quiet" == quiet ]] || echo "Error: Safe no-replace payload move without Python 3 requires a filesystem supporting RENAME_NOREPLACE (ext2/ext3/ext4, btrfs, xfs, tmpfs, f2fs, bcachefs, or overlayfs); '${dest_parent}' has filesystem magic '0x${fsmagic:-unknown}'." >&2
+      return 23
+      ;;
+  esac
+  _mv_noreplace_rename_only "$src" "$dest"
+}
+
 # Shell fallback when Python 3 is unavailable: requires GNU mv --no-copy and a
 # destination filesystem whose kernel renameat2 implements RENAME_NOREPLACE
 # (otherwise GNU mv --no-copy -n silently falls back to racy lstat + renameat;
@@ -6630,7 +6657,7 @@ _payload_root_dir_chain_safe() {
 # directory via GNU cp -axT --sparse=auto, publishes without replacement, then
 # checks source (st_dev, st_ino) before removing it.
 _payload_move_shell_fallback() {
-  local src="$1" dest="$2" stage_parent="${3:-}" rc=0 dest_parent="" dest_base="" fsmagic=""
+  local src="$1" dest="$2" stage_parent="${3:-}" rc=0 dest_parent="" dest_base=""
   local dp_dev="" sp_dev="" src_id="" src_is_dir=false
   local stage="" published=false child_pid="" cp_rc=0 pub_rc=0 cur_id="" rm_rc=0 fb_sig_rc=0
   while [[ ${#src} -gt 1 && "$src" == */ ]]; do src=${src%/}; done
@@ -6656,22 +6683,7 @@ _payload_move_shell_fallback() {
   if [[ "$stage_parent" != /* && "$stage_parent" != . && "$stage_parent" != ./* ]]; then
     stage_parent="./$stage_parent"
   fi
-  if _mv_lacks_no_copy; then
-    echo "Error: Safe no-replace payload move requires Python 3 or GNU mv --no-copy." >&2
-    return 23
-  fi
-  [[ ! -L "$dest_parent" && -d "$dest_parent" ]] || return 1
-  fsmagic=$(LC_ALL=C stat -f -c '%t' -- "$dest_parent" 2>/dev/null) || fsmagic=""
-  fsmagic=${fsmagic,,}
-  while [[ "$fsmagic" == 0?* ]]; do fsmagic=${fsmagic#0}; done
-  case "$fsmagic" in
-    ef53|9123683e|58465342|1021994|f2f52010|ca451a4e|794c7630) ;;
-    *)
-      echo "Error: Safe no-replace payload move without Python 3 requires a filesystem supporting RENAME_NOREPLACE (ext2/ext3/ext4, btrfs, xfs, tmpfs, f2fs, bcachefs, or overlayfs); '${dest_parent}' has filesystem magic '0x${fsmagic:-unknown}'." >&2
-      return 23
-      ;;
-  esac
-  _mv_noreplace_rename_only "$src" "$dest" || rc=$?
+  _payload_rename_same_fs "$src" "$dest" "$dest_parent" || rc=$?
   if [[ "$rc" -ne 18 ]]; then
     return "$rc"
   fi
@@ -6847,16 +6859,39 @@ _move_payload_noreplace() {
       with_sudo true python3 -IBS -c "$_PAYLOAD_MOVE_PY_ONELINE" "${py_stage_args[@]}" -- "$src" "$dest"
       return
     fi
-    helper_defs=$(declare -f _mv_lacks_no_copy _mv_noreplace_rename_only _payload_stage_cleanup_local _payload_root_dir_chain_safe _payload_move_shell_fallback)
+    helper_defs=$(declare -f _mv_lacks_no_copy _mv_noreplace_rename_only _payload_rename_same_fs _payload_stage_cleanup_local _payload_root_dir_chain_safe _payload_move_shell_fallback)
     # shellcheck disable=SC2016
     with_sudo true bash -c "$helper_defs"$'\n''trap true INT TERM; _payload_move_shell_fallback "$1" "$2" "$3"' _ "$src" "$dest" "$stage_parent"
     return
   fi
   if command -v python3 >/dev/null 2>&1; then
+    # Unprivileged same-filesystem moves skip Python (~21 ms startup per file):
+    # a no-replace rename as the invoking user needs no fd pinning. Python runs
+    # only on EXDEV or where the mv --no-copy path is unavailable.
+    local fast_rc=0 dest_parent="." dest_base="" src_base=""
+    while [[ ${#src} -gt 1 && "$src" == */ ]]; do src=${src%/}; done
+    while [[ ${#dest} -gt 1 && "$dest" == */ ]]; do dest=${dest%/}; done
+    if [[ -n "$src" && "$src" != "/" && -n "$dest" && "$dest" != "/" ]]; then
+      dest_base="${dest##*/}"
+      src_base="${src##*/}"
+      if [[ -n "$dest_base" && "$dest_base" != "." && "$dest_base" != ".." \
+            && -n "$src_base" && "$src_base" != "." && "$src_base" != ".." ]]; then
+        [[ "$dest" == */* ]] && dest_parent="${dest%/*}"
+        [[ -n "$dest_parent" ]] || dest_parent="/"
+        if [[ "$dest_parent" != /* && "$dest_parent" != . && "$dest_parent" != ./* ]]; then
+          dest_parent="./$dest_parent"
+        fi
+        _payload_rename_same_fs "$src" "$dest" "$dest_parent" quiet || fast_rc=$?
+        case "$fast_rc" in
+          18|23) ;;
+          *) return "$fast_rc" ;;
+        esac
+      fi
+    fi
     python3 -IBS -c "$_PAYLOAD_MOVE_PY_ONELINE" "${py_stage_args[@]}" -- "$src" "$dest" 9>&- 8>&-
     return
   fi
-  _payload_move_shell_fallback "$src" "$dest" "$stage_parent" 9>&- 8>&-
+  (exec 9>&- 8>&-; _payload_move_shell_fallback "$src" "$dest" "$stage_parent")
 }
 
 # Move one aged/filtered file into quarantine, checking the file and both
@@ -6900,7 +6935,7 @@ quarantine_privileged_aged_move() {
       py_q="'${_PAYLOAD_MOVE_PY_ONELINE//\'/\'\\\'\'}'"
       script+="mv_rc=0; python3 -IBS -c ${py_q} --stage-dir \"\$q_root\" -- \"\$file\" \"\$dest_file\" || mv_rc=\$?; "
     else
-      helper_defs=$(declare -f _mv_lacks_no_copy _mv_noreplace_rename_only _payload_stage_cleanup_local _payload_root_dir_chain_safe _payload_move_shell_fallback)
+      helper_defs=$(declare -f _mv_lacks_no_copy _mv_noreplace_rename_only _payload_rename_same_fs _payload_stage_cleanup_local _payload_root_dir_chain_safe _payload_move_shell_fallback)
       script="$helper_defs"$'\n'"$script"'trap true INT TERM; mv_rc=0; _payload_move_shell_fallback "$file" "$dest_file" "$q_root" || mv_rc=$?; '
     fi
     script+='if [[ "$mv_rc" -eq 2 ]]; then exit 13; elif [[ "$mv_rc" -eq 23 ]]; then exit 23; elif [[ "$mv_rc" -ne 0 ]]; then exit 14; fi; '
@@ -7119,7 +7154,7 @@ log_restore_outcome() {
 _mv_lacks_no_copy() {
   if [[ -z "${_MV_LACKS_NO_COPY:-}" ]]; then
     local mv_help=""
-    if mv_help=$(LC_ALL=C mv --help 2>/dev/null) \
+    if mv_help=$(exec 9>&- 8>&-; LC_ALL=C mv --help 2>/dev/null) \
        && [[ "$mv_help" == *"--no-target-directory"* && "$mv_help" != *"--no-copy"* ]]; then
       _MV_LACKS_NO_COPY=true
     else

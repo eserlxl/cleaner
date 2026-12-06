@@ -1515,11 +1515,20 @@ fi
 real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
 exec "$real_py" "$@"
 RO_Q_PY
-chmod +x "$TEST_ENV_DIR/bin/python3"
+cat << 'RO_Q_MV' > "$TEST_ENV_DIR/bin/mv"
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */.cache/ro_partial_q_src && "${!#}" == *"/.cache/linux-cleaner/quarantine/"*/* ]]; then
+  echo "mv: cannot move '${@: -2:1}' to '${!#}': Invalid cross-device link" >&2
+  exit 1
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+RO_Q_MV
+chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 ro_q_ok=true
 run_test_case "Failed Quarantine Move Preserves 0555 Partial Copy" 1 "ro_partial_q.log" \
   --config "$TEST_ENV_DIR/ro_partial_q.conf" --clean --force --trash || ro_q_ok=false
-rm -f "$TEST_ENV_DIR/bin/python3"
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 ro_q_base="$MOCK_HOME/.cache/linux-cleaner/quarantine"
 ro_q_sess=""
 ro_q_left=""
@@ -1579,11 +1588,20 @@ fi
 real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
 exec "$real_py" "$@"
 RO_R_PY
-chmod +x "$TEST_ENV_DIR/bin/python3"
+cat << 'RO_R_MV' > "$TEST_ENV_DIR/bin/mv"
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */0_FullRoPartial ]]; then
+  echo "mv: cannot move '${@: -2:1}' to '${!#}': Invalid cross-device link" >&2
+  exit 1
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+RO_R_MV
+chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 ro_r_ok=true
 run_test_case "Failed Full Restore Removes 0555 Partial Copy" 1 "ro_partial_r_fail.log" \
   --restore 2026-03-11_00-00-02 --backup-conflicts || ro_r_ok=false
-rm -f "$TEST_ENV_DIR/bin/python3"
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 ro_r_ext_mode=$(stat -c '%a' "$ro_r_ext")
 if [[ "$ro_r_ok" != true ]] \
    || ! grep -qF "Rolled back pre-restore backup" "$TEST_ENV_DIR/ro_partial_r_fail.log" \
@@ -1643,11 +1661,20 @@ fi
 real_py=\$(PATH="\${PATH#"\$TEST_ENV_DIR/bin:"}" command -v python3)
 exec "\$real_py" "\$@"
 RO_U_PY
-chmod +x "$TEST_ENV_DIR/bin/python3"
+cat << 'RO_U_MV' > "$TEST_ENV_DIR/bin/mv"
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */0_FullRoDiverged ]]; then
+  echo "mv: cannot move '${@: -2:1}' to '${!#}': Invalid cross-device link" >&2
+  exit 1
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+RO_U_MV
+chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 ro_u_ok=true
 run_test_case "Failed Full Restore Preserves Diverged 0555 Partial Copy" 1 "ro_unprovable_r_fail.log" \
   --restore 2026-03-11_00-00-03 --backup-conflicts || ro_u_ok=false
-rm -f "$TEST_ENV_DIR/bin/python3"
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 ro_u_copy_mode=$(stat -c '%a' "$ro_u_orig/ro_sub/deep" 2>/dev/null || true)
 ro_u_ext_mode=$(stat -c '%a' "$ro_u_ext")
 ro_u_dest_link=$(readlink -- "$ro_u_orig/ext_link" 2>/dev/null || true)
@@ -1688,11 +1715,20 @@ fi
 real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
 exec "$real_py" "$@"
 RO_NR_PY
-  chmod +x "$TEST_ENV_DIR/bin/python3"
+  cat << 'RO_NR_MV' > "$TEST_ENV_DIR/bin/mv"
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */0_FullRoUnreadable ]]; then
+  echo "mv: cannot move '${@: -2:1}' to '${!#}': Invalid cross-device link" >&2
+  exit 1
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+RO_NR_MV
+  chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
   ro_nr_ok=true
   run_test_case "Failed Full Restore Preserves Unreadable 0000 Partial Copy" 1 "ro_unreadable_r_fail.log" \
     --restore 2026-03-11_00-00-04 --backup-conflicts || ro_nr_ok=false
-  rm -f "$TEST_ENV_DIR/bin/python3"
+  rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
   ro_nr_dir_mode=$(stat -c '%a' "$ro_nr_orig/ro_sub" 2>/dev/null || true)
   ro_nr_file_mode=$(stat -c '%a' "$ro_nr_orig/ro_sub/unreadable.txt" 2>/dev/null || true)
   chmod -R u+rwx "$ro_nr_orig" "$ro_nr_sess" 2>/dev/null || true

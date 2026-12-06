@@ -1316,7 +1316,7 @@ safe|Qfail Target|$HOME/.cache/qfail_test|Target whose quarantine move fails|0||
 safe|Qfail Aged|$HOME/.cache/qfail_aged|Aged target whose quarantine move fails|5||
 safe|Qok Target|$HOME/.cache/qok_test|Target that quarantines cleanly|0||
 EOF
-# Stub python3 payload move so only the qfail_test and qfail_aged moves fail; every other call passes through.
+# Stub python3 and mv --no-copy payload moves so only qfail_test and qfail_aged fail; every other call passes through.
 cat << 'EOF' > "$TEST_ENV_DIR/bin/python3"
 #!/usr/bin/env bash
 if [[ "$*" == *"# payload-move-noreplace"* ]]; then
@@ -1327,11 +1327,24 @@ fi
 real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
 exec "$real_py" "$@"
 EOF
-chmod +x "$TEST_ENV_DIR/bin/python3"
+cat << 'EOF' > "$TEST_ENV_DIR/bin/mv"
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* ]]; then
+  case "${@: -2:1}" in
+    *qfail_test*|*qfail_aged*)
+      echo "mv: cannot move '${@: -2:1}' to '${!#}': Permission denied" >&2
+      exit 1
+      ;;
+  esac
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 # Exit 1: a failed move is a failed operation (cleaner.1 EXIT STATUS contract).
 if run_test_case "Failed Quarantine Move Keeps Pending Mapping" 1 "qfail.log" \
      --config "$TEST_ENV_DIR/qfail.conf" --trash --force; then
-  rm -f "$TEST_ENV_DIR/bin/python3"
+  rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
   qmeta=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -name quarantine.meta -print -quit 2>/dev/null)
   if [[ -f "$qmeta" ]] \
      && grep -q "^pending-full|.*qfail_test|" "$qmeta" \
@@ -1362,7 +1375,7 @@ if run_test_case "Failed Quarantine Move Keeps Pending Mapping" 1 "qfail.log" \
     exit 1
   fi
 else
-  rm -f "$TEST_ENV_DIR/bin/python3"
+  rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
   exit 1
 fi
 
@@ -1392,13 +1405,22 @@ fi
 real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
 exec "$real_py" "$@"
 EOF
-chmod +x "$TEST_ENV_DIR/bin/python3"
+cat << 'EOF' > "$TEST_ENV_DIR/bin/mv"
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */.cache/partial_q_src && "${!#}" == *"/.cache/linux-cleaner/quarantine/"*/* ]]; then
+  echo "mv: cannot move '${@: -2:1}' to '${!#}': Invalid cross-device link" >&2
+  exit 1
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 partial_q_ok=true
 if ! run_test_case "Partial Quarantine Copy Preserved" 1 "partial_q.log" \
      --config "$TEST_ENV_DIR/partial_q.conf" --clean --force --trash; then
   partial_q_ok=false
 fi
-rm -f "$TEST_ENV_DIR/bin/python3"
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 partial_src="$MOCK_HOME/.cache/partial_q_src"
 partial_base="$MOCK_HOME/.cache/linux-cleaner/quarantine"
 partial_session=""
@@ -1456,11 +1478,20 @@ fi
 real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
 exec "$real_py" "$@"
 LOST_PY
-chmod +x "$TEST_ENV_DIR/bin/python3"
+cat << 'LOST_MV' > "$TEST_ENV_DIR/bin/mv"
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */.cache/lost_q_src && "${!#}" == *"/.cache/linux-cleaner/quarantine/"*/* ]]; then
+  echo "mv: cannot move '${@: -2:1}' to '${!#}': Invalid cross-device link" >&2
+  exit 1
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+LOST_MV
+chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 lost_q_ok=true
 run_test_case "Partial Quarantine Copy Kept When Source Lost Files" 1 "lost_q.log" \
   --config "$TEST_ENV_DIR/lost_q.conf" --clean --force --trash || lost_q_ok=false
-rm -f "$TEST_ENV_DIR/bin/python3"
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 lost_q_copy=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -name gone.txt -print -quit 2>/dev/null || true)
 if [[ "$lost_q_ok" == true && -n "$lost_q_copy" ]] \
    && grep -qx 'only-copy' "$lost_q_copy" \
@@ -1499,13 +1530,22 @@ fi
 real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
 exec "$real_py" "$@"
 AGED_PARTIAL_PY
-chmod +x "$TEST_ENV_DIR/bin/python3"
+cat << 'AGED_PARTIAL_MV' > "$TEST_ENV_DIR/bin/mv"
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */.cache/aged_partial_src/nested/partial.txt && "${!#}" == *"/.cache/linux-cleaner/quarantine/"*/* ]]; then
+  echo "mv: cannot move '${@: -2:1}' to '${!#}': Invalid cross-device link" >&2
+  exit 1
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+AGED_PARTIAL_MV
+chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 aged_partial_ok=true
 if ! run_test_case "Aged Quarantine Keeps Partial Copy" 1 "aged_partial_q.log" \
      --config "$TEST_ENV_DIR/aged_partial_q.conf" --clean --force --trash; then
   aged_partial_ok=false
 fi
-rm -f "$TEST_ENV_DIR/bin/python3"
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 aged_partial_base="$MOCK_HOME/.cache/linux-cleaner/quarantine"
 aged_partial_session=""
 aged_partial_left=""
@@ -1554,14 +1594,23 @@ if [[ "$*" == *"# payload-move-noreplace"* && "${@: -2:1}" == */qmeta_recorded ]
   chmod u-w "${dest%/*}/quarantine.meta"
 fi
 EOF
-chmod +x "$TEST_ENV_DIR/bin/python3"
+cat << 'EOF' > "$TEST_ENV_DIR/bin/mv"
+#!/usr/bin/env bash
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+"$real_mv" "$@" || exit $?
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */qmeta_recorded ]]; then
+  dest="${!#}"
+  chmod u-w "${dest%/*}/quarantine.meta"
+fi
+EOF
+chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 
 qmeta_failure_reported=true
 if ! run_test_case "Quarantine Metadata Write Failure" 1 "qmeta_fail.log" \
      --config "$TEST_ENV_DIR/qmeta_fail.conf" --trash --force; then
   qmeta_failure_reported=false
 fi
-rm -f "$TEST_ENV_DIR/bin/python3"
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 qmeta_file=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -name quarantine.meta -print -quit 2>/dev/null)
 qmeta_session=$(dirname "$qmeta_file")
 chmod u+w "$qmeta_file"

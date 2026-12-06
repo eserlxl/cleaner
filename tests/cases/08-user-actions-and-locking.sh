@@ -1905,14 +1905,32 @@ if [[ "$*" == *"# payload-move-noreplace"* ]]; then
 fi
 exec "$real_py" "$@"
 KILL_PY
-chmod +x "$TEST_ENV_DIR/bin/python3"
+cat > "$TEST_ENV_DIR/bin/mv" <<'KILL_MV'
+#!/usr/bin/env bash
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+if [[ "$*" == *"--no-copy"* ]]; then
+  case "${@: -2:1}" in
+    *aged_interrupted*)
+      if [[ -f "$TEST_ENV_DIR/aged_mv_once" ]]; then
+        kill -9 "$AGED_CLEANER_PID"
+        exit 1
+      fi
+      : > "$TEST_ENV_DIR/aged_mv_once"
+      "$real_mv" "$@"
+      exit $?
+      ;;
+  esac
+fi
+exec "$real_mv" "$@"
+KILL_MV
+chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 
 echo -e "\n${BOLD}Test Case: Trash Aged Interrupted Keeps Metadata${NC}"
 aged_int_ec=0
 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" bash -c 'export AGED_CLEANER_PID=$$; exec "$@"' _ "$CLEANER_SH" \
   --config "$TEST_ENV_DIR/aged_interrupted.conf" --clean --trash --force \
   < /dev/null > "$TEST_ENV_DIR/aged_interrupted.log" 2>&1 || aged_int_ec=$?
-rm -f "$TEST_ENV_DIR/bin/python3"
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 aged_int_meta=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -name quarantine.meta -print -quit 2>/dev/null)
 if [[ "$aged_int_ec" -ne 137 ]] \
    || [[ ! -f "$aged_int_meta" ]] \

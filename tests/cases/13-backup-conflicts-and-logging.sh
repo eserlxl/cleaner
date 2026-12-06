@@ -57,11 +57,24 @@ fi
 real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
 exec "$real_py" "$@"
 RACE_PY
-  chmod +x "$TEST_ENV_DIR/bin/python3"
+  cat > "$TEST_ENV_DIR/bin/mv" <<'RACE_MV'
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* ]]; then
+  if [[ ${@: -2:1} == "$RACE_FROM" && ${!#} == "$RACE_TO" ]]; then
+    printf 'late arrival\n' > "$RACE_TO"
+  elif [[ "$RACE_PHASE" == rollback && ${@: -2:1} == "$RACE_PAYLOAD" ]]; then
+    echo "mv: cannot move '${@: -2:1}' to '${!#}': Permission denied" >&2
+    exit 1
+  fi
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+RACE_MV
+  chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
   RACE_FROM="$race_from" RACE_TO="$race_to" RACE_PHASE="$race" RACE_PAYLOAD="$race_payload" \
     run_test_case "Restore preserves a late destination ($race)" 1 restore-race.log \
       --restore "$race_session" "${race_args[@]}" --log "$MOCK_HOME/operations.log"
-  rm -f "$TEST_ENV_DIR/bin/python3"
+  rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
   race_ok=true
   if [[ "$race" == aged-sudo ]]; then
     [[ -d "$race_to" && "$(readlink -- "$race_src")" == missing ]] || race_ok=false
@@ -172,6 +185,7 @@ try:
     wrapper_bin = tmp / "case3_bin"
     wrapper_bin.mkdir()
     real_py = sys.executable
+    real_mv = shutil.which("mv")
     py_wrap = wrapper_bin / "python3"
     py_wrap.write_text(
         f"#!/usr/bin/env bash\n"
@@ -180,6 +194,17 @@ try:
         encoding="utf-8",
     )
     py_wrap.chmod(0o755)
+    mv_wrap = wrapper_bin / "mv"
+    mv_wrap.write_text(
+        f"#!/usr/bin/env bash\n"
+        f"if [[ \"$*\" == *'--no-copy'* && \"${{@: -2:1}}\" == *'/quarantine/'* ]]; then\n"
+        f"  echo \"mv: cannot move '${{@: -2:1}}' to '${{!#}}': Permission denied\" >&2\n"
+        f"  exit 1\n"
+        f"fi\n"
+        f"exec {real_mv!r} \"$@\"\n",
+        encoding="utf-8",
+    )
+    mv_wrap.chmod(0o755)
     env3_wrap = dict(env3)
     env3_wrap["PATH"] = f"{wrapper_bin}:{env3['PATH']}"
     r_rb = run_cli(env3_wrap, ["--restore", "latest", "--backup-conflicts"])
@@ -370,6 +395,17 @@ try:
         encoding="utf-8",
     )
     mvfail_wrap.chmod(0o755)
+    mvfail_mv_wrap = mvfail_bin / "mv"
+    mvfail_mv_wrap.write_text(
+        f"#!/usr/bin/env bash\n"
+        f"if [[ \"$*\" == *'--no-copy'* && \"${{!#}}\" == *'.pre-restore-'* ]]; then\n"
+        f"  echo \"mv: cannot move '${{@: -2:1}}' to '${{!#}}': Permission denied\" >&2\n"
+        f"  exit 1\n"
+        f"fi\n"
+        f"exec {real_mv!r} \"$@\"\n",
+        encoding="utf-8",
+    )
+    mvfail_mv_wrap.chmod(0o755)
     env10_wrap = dict(env10)
     env10_wrap["PATH"] = f"{mvfail_bin}:{env10['PATH']}"
     log10 = h10 / "restore_mvfail.log"
@@ -855,11 +891,20 @@ fi
 real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
 exec "$real_py" "$@"
 PC_FULL_PY
-chmod +x "$TEST_ENV_DIR/bin/python3"
+cat > "$TEST_ENV_DIR/bin/mv" <<'PC_FULL_MV'
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */0_FullPartial ]]; then
+  echo "mv: cannot move '${@: -2:1}' to '${!#}': Invalid cross-device link" >&2
+  exit 1
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+PC_FULL_MV
+chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 pc_ok=true
 run_test_case "Backup Conflicts Restore Rolls Back After Partial Copy (full)" 1 "bc_partial_full_fail.log" \
   --restore 2026-03-11_00-00-00 --backup-conflicts || pc_ok=false
-rm -f "$TEST_ENV_DIR/bin/python3"
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 if [[ "$pc_ok" != true ]] \
    || ! grep -qF "Rolled back pre-restore backup" "$TEST_ENV_DIR/bc_partial_full_fail.log" \
    || ! grep -qx 'original-full-content' "$pc_full/live.txt" \
@@ -907,11 +952,20 @@ fi
 real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
 exec "$real_py" "$@"
 PC_TRUNC_PY
-chmod +x "$TEST_ENV_DIR/bin/python3"
+cat > "$TEST_ENV_DIR/bin/mv" <<'PC_TRUNC_MV'
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */0_FullTrunc ]]; then
+  echo "mv: cannot move '${@: -2:1}' to '${!#}': Invalid cross-device link" >&2
+  exit 1
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+PC_TRUNC_MV
+chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 pc_ok=true
 run_test_case "Backup Conflicts Restore Preserves Truncated Partial Full Copy" 1 "bc_partial_trunc_fail.log" \
   --restore 2026-03-11_00-00-09 --backup-conflicts || pc_ok=false
-rm -f "$TEST_ENV_DIR/bin/python3"
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 if [[ "$pc_ok" != true ]] \
    || ! grep -qF "kept partial restore copy" "$TEST_ENV_DIR/bc_partial_trunc_fail.log" \
    || grep -qF "Rolled back pre-restore backup" "$TEST_ENV_DIR/bc_partial_trunc_fail.log" \
@@ -943,11 +997,20 @@ fi
 real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
 exec "$real_py" "$@"
 PC_AGED_LEAF_PY
-chmod +x "$TEST_ENV_DIR/bin/python3"
+cat > "$TEST_ENV_DIR/bin/mv" <<'PC_AGED_LEAF_MV'
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */0_AgedPartial/leaf.txt ]]; then
+  echo "mv: cannot move '${@: -2:1}' to '${!#}': Invalid cross-device link" >&2
+  exit 1
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+PC_AGED_LEAF_MV
+chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 pc_ok=true
 run_test_case "Backup Conflicts Restore Rolls Back After Partial Copy (aged leaf)" 1 "bc_partial_aged_fail.log" \
   --restore 2026-03-11_00-00-01 --backup-conflicts || pc_ok=false
-rm -f "$TEST_ENV_DIR/bin/python3"
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 if [[ "$pc_ok" != true ]] \
    || ! grep -qF "Rolled back pre-restore backup" "$TEST_ENV_DIR/bc_partial_aged_fail.log" \
    || ! grep -qx 'original-aged-leaf' "$pc_aged/leaf.txt" \
@@ -1041,11 +1104,20 @@ fi
 real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
 exec "$real_py" "$@"
 PC_LOST_PY
-chmod +x "$TEST_ENV_DIR/bin/python3"
+cat > "$TEST_ENV_DIR/bin/mv" <<'PC_LOST_MV'
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */0_FullLost ]]; then
+  echo "mv: cannot move '${@: -2:1}' to '${!#}': Invalid cross-device link" >&2
+  exit 1
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+PC_LOST_MV
+chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 pc_ok=true
 run_test_case "Backup Conflicts Restore Rolls Back After Partial Copy (keeps non-redundant full copy)" 1 "bc_partial_lost_fail.log" \
   --restore 2026-03-11_00-00-03 --backup-conflicts || pc_ok=false
-rm -f "$TEST_ENV_DIR/bin/python3"
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 if [[ "$pc_ok" != true ]] \
    || ! grep -qF "kept partial restore copy" "$TEST_ENV_DIR/bc_partial_lost_fail.log" \
    || ! grep -qx 'only-copy' "$pc_lost/only.txt" \
@@ -1086,11 +1158,20 @@ fi
 real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
 exec "$real_py" "$@"
 REC_FULL_PY
-chmod +x "$TEST_ENV_DIR/bin/python3"
+cat > "$TEST_ENV_DIR/bin/mv" <<'REC_FULL_MV'
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */0_FullRecreated ]]; then
+  echo "mv: cannot move '${@: -2:1}' to '${!#}': Invalid cross-device link" >&2
+  exit 1
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+REC_FULL_MV
+chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 rec_ok=true
 run_test_case "Failed Move Preserves Recreated Source Name (failed full restore)" 1 "rec_full_fail.log" \
   --restore 2026-03-11_00-00-04 --log "$rec_ops_log" || rec_ok=false
-rm -f "$TEST_ENV_DIR/bin/python3"
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 if [[ "$rec_ok" != true ]] \
    || ! grep -qF "kept partial restore copy" "$TEST_ENV_DIR/rec_full_fail.log" \
    || ! grep -qx 'old-bytes' "$rec_orig/a" \
@@ -1139,11 +1220,20 @@ fi
 real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
 exec "$real_py" "$@"
 REC_SYM_PY
-chmod +x "$TEST_ENV_DIR/bin/python3"
+cat > "$TEST_ENV_DIR/bin/mv" <<'REC_SYM_MV'
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */0_SymRecreated ]]; then
+  echo "mv: cannot move '${@: -2:1}' to '${!#}': Invalid cross-device link" >&2
+  exit 1
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+REC_SYM_MV
+chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 rec_ok=true
 run_test_case "Failed Move Preserves Recreated Source Name (symlink target mismatch)" 1 "rec_sym_fail.log" \
   --restore 2026-03-11_00-00-05 || rec_ok=false
-rm -f "$TEST_ENV_DIR/bin/python3"
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 rec_dest_link=$(readlink -- "$rec_orig/a" 2>/dev/null && printf '.' || true)
 rec_src_link=$(readlink -- "$rec_sess/0_SymRecreated/a" 2>/dev/null && printf '.' || true)
 if [[ "$rec_ok" != true ]] \
@@ -1180,11 +1270,20 @@ fi
 real_py=\$(PATH="\${PATH#"\$TEST_ENV_DIR/bin:"}" command -v python3)
 exec "\$real_py" "\$@"
 REC_TYPE_PY
-chmod +x "$TEST_ENV_DIR/bin/python3"
+cat > "$TEST_ENV_DIR/bin/mv" <<'REC_TYPE_MV'
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */0_TypeRecreated ]]; then
+  echo "mv: cannot move '${@: -2:1}' to '${!#}': Invalid cross-device link" >&2
+  exit 1
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+REC_TYPE_MV
+chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 rec_ok=true
 run_test_case "Failed Move Preserves Recreated Source Name (entry type mismatch)" 1 "rec_type_fail.log" \
   --restore 2026-03-11_00-00-06 || rec_ok=false
-rm -f "$TEST_ENV_DIR/bin/python3"
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 if [[ "$rec_ok" != true ]] \
    || ! grep -qF "kept partial restore copy" "$TEST_ENV_DIR/rec_type_fail.log" \
    || [[ ! -f "$rec_orig/a" || -L "$rec_orig/a" ]] \
@@ -1218,11 +1317,20 @@ fi
 real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
 exec "$real_py" "$@"
 REC_SINGLE_PY
-chmod +x "$TEST_ENV_DIR/bin/python3"
+cat > "$TEST_ENV_DIR/bin/mv" <<'REC_SINGLE_MV'
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */0_SingleRecreated ]]; then
+  echo "mv: cannot move '${@: -2:1}' to '${!#}': Invalid cross-device link" >&2
+  exit 1
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+REC_SINGLE_MV
+chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 rec_ok=true
 run_test_case "Failed Move Preserves Recreated Source Name (single-file full target)" 1 "rec_single_fail.log" \
   --restore 2026-03-11_00-00-07 || rec_ok=false
-rm -f "$TEST_ENV_DIR/bin/python3"
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 if [[ "$rec_ok" != true ]] \
    || ! grep -qF "kept partial restore copy" "$TEST_ENV_DIR/rec_single_fail.log" \
    || ! grep -qx 'old-single' "$rec_orig" \
@@ -1297,11 +1405,20 @@ fi
 real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
 exec "$real_py" "$@"
 REC_AGED_PY
-chmod +x "$TEST_ENV_DIR/bin/python3"
+cat > "$TEST_ENV_DIR/bin/mv" <<'REC_AGED_MV'
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */0_AgedRecreated/sub/leaf.txt ]]; then
+  echo "mv: cannot move '${@: -2:1}' to '${!#}': Invalid cross-device link" >&2
+  exit 1
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+REC_AGED_MV
+chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 rec_ok=true
 run_test_case "Failed Move Preserves Recreated Source Name (aged regular file)" 1 "rec_aged_fail.log" \
   --restore 2026-03-11_00-00-10 --backup-conflicts || rec_ok=false
-rm -f "$TEST_ENV_DIR/bin/python3"
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 if [[ "$rec_ok" != true ]] \
    || ! grep -qF "kept partial restore copy" "$TEST_ENV_DIR/rec_aged_fail.log" \
    || ! grep -qx 'old-aged-bytes' "$rec_aged/sub/leaf.txt" \
@@ -1373,11 +1490,20 @@ fi
 real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
 exec "$real_py" "$@"
 REC_AGED_SYM_PY
-chmod +x "$TEST_ENV_DIR/bin/python3"
+cat > "$TEST_ENV_DIR/bin/mv" <<'REC_AGED_SYM_MV'
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */0_AgedSymRec/sub/link ]]; then
+  echo "mv: cannot move '${@: -2:1}' to '${!#}': Invalid cross-device link" >&2
+  exit 1
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+REC_AGED_SYM_MV
+chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 rec_ok=true
 run_test_case "Failed Move Preserves Recreated Source Name (aged symlink target)" 1 "rec_aged_sym_fail.log" \
   --restore 2026-03-11_00-00-12 || rec_ok=false
-rm -f "$TEST_ENV_DIR/bin/python3"
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 rec_dest_sym=$(readlink -- "$rec_aged/sub/link" 2>/dev/null || true)
 rec_src_sym=$(readlink -- "$rec_sess/0_AgedSymRec/sub/link" 2>/dev/null || true)
 if [[ "$rec_ok" != true ]] \

@@ -2294,10 +2294,21 @@ real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
 exec "$real_py" "$@"
 UNDO_PY
 chmod +x "$TEST_ENV_DIR/bin/python3"
+# Same-filesystem moves rename with mv --no-copy before any Python mover: fail that path too.
+cat > "$TEST_ENV_DIR/bin/mv" << 'UNDO_MV'
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == *'/.gemini/tmp/'* ]]; then
+  echo "mv: cannot move '${@: -2:1}' to '${!#}': Permission denied" >&2
+  exit 1
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+UNDO_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
 undo_aged_fail_rc=0
 run_test_case "Failed Aged Trash Prints No Undo" 1 "undo_aged_fail.log" \
   --config "$TEST_ENV_DIR/undo_aged_fail.conf" --trash --force || undo_aged_fail_rc=1
-rm -f "$TEST_ENV_DIR/bin/python3"
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 [[ "$undo_aged_fail_rc" -eq 0 ]] || exit 1
 if [[ ! -e "$MOCK_HOME/.gemini/tmp/old_file.tmp" ]] \
    || ! compgen -G "$MOCK_HOME/.cache/linux-cleaner/quarantine/*" > /dev/null \

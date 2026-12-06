@@ -306,8 +306,20 @@ if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "$HOME/interrupt
 fi
 exec "{sys.executable}" "$@"
 """)
+mv_mv = stub("mv", """
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == "$HOME/interrupted" ]]; then
+  dst=${!#}
+  if cmp -s -- "$TEST_ENV_DIR/synced" "${dst%/*}/quarantine.meta"; then touch "$TEST_ENV_DIR/synced-before-mv"; fi
+  /usr/bin/mv "$@"
+  kill -KILL "$CLEANER_TEST_PID"
+  if flock -w 2 "$HOME/.cache/linux-cleaner/cleaner.lock" true; then touch "$TEST_ENV_DIR/released"; fi
+  exit
+fi
+exec /usr/bin/mv "$@"
+""")
 run("--config", cfg, "--trash", "--force", rc=-signal.SIGKILL)
 py_mv.unlink()
+mv_mv.unlink()
 sync.unlink()
 session, = base.iterdir()
 assert (work / "synced-before-mv").exists() and (session / "quarantine.meta").read_text() == row
@@ -332,8 +344,15 @@ if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "$HOME/aged/"* &
   kill -KILL "$CLEANER_TEST_PID"
 fi
 """)
+mv_mv = stub("mv", """
+/usr/bin/mv "$@"
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == "$HOME/aged/"* && ! -f "$HOME/aged/sub/file" && ! -L "$HOME/aged/link" ]]; then
+  kill -KILL "$CLEANER_TEST_PID"
+fi
+""")
 run("--config", aged_cfg, "--trash", "--force", rc=-signal.SIGKILL)
 py_mv.unlink()
+mv_mv.unlink()
 aged.rename(home / "rotated-aged")
 run("--restore", "latest")
 assert (aged / "sub/file").read_text() == "aged" and (aged / "link").is_symlink()
@@ -371,8 +390,19 @@ if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "$HOME/interrupt
 fi
 exec "{sys.executable}" "$@"
 """)
+mv_mv = stub("mv", """
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == "$HOME/interrupted" ]]; then
+  printf rival > "${!#}"
+  rc=0
+  /usr/bin/mv "$@" || rc=$?
+  /usr/bin/mv "$HOME/interrupted" "$HOME/rotated"
+  exit "$rc"
+fi
+exec /usr/bin/mv "$@"
+""")
 run("--config", cfg, "--trash", "--force", rc=1)
 py_mv.unlink()
+mv_mv.unlink()
 raced, = base.iterdir()
 assert (raced / "quarantine.meta").read_text() == row.rstrip() + "|manual\n"
 assert (raced / "0_Interrupted").read_text() == "rival" and not source.exists()
@@ -445,11 +475,19 @@ if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == */partial/payloa
 fi
 exec "{sys.executable}" "$@"
 """)
+mv_mv = stub("mv", """
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */partial/payload ]]; then
+  echo "mv: cannot move '${@: -2:1}' to '${!#}': Invalid cross-device link" >&2
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+""")
 partial_before = snapshot(partial)
 for _ in range(2):
     assert "manual inspection" in run("--restore", "partial", "--backup-conflicts", rc=1).stderr
     assert snapshot(partial) == partial_before and (home / "partial/data").read_text() == "part"
 py_mv.unlink()
+mv_mv.unlink()
 if os.geteuid() != 0:
     blocked = partial / "payload"
     blocked.chmod(0)
@@ -575,8 +613,19 @@ if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "$HOME/interrupt
 fi
 exec "{sys.executable}" "$@"
 """)
+mv_mv = stub("mv", """
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == "$HOME/interrupted" ]]; then
+  printf rival > "${!#}"
+  /usr/bin/mv "$@" || :
+  /usr/bin/mv "$HOME/interrupted" "$HOME/rotated"
+  kill -KILL "$CLEANER_TEST_PID"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+""")
 run("--config", cfg, "--trash", "--force", rc=-signal.SIGKILL)
 py_mv.unlink()
+mv_mv.unlink()
 session, = base.iterdir()
 before = snapshot(session)
 assert "manual inspection" in run("--restore", session.name, rc=1).stderr
@@ -604,12 +653,24 @@ if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "$HOME/aged/sub/
 fi
 exec "{sys.executable}" "$@"
 """)
+    mv_mv = stub("mv", """
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == "$HOME/aged/sub/file" ]]; then
+  printf rival > "${!#}"
+  rc=0
+  /usr/bin/mv "$@" || rc=$?
+  /usr/bin/mv "$HOME/aged/sub/file" "$HOME/aged/save"
+  if [[ "$KILL_BEFORE_COMPACTION" == yes ]]; then kill -KILL "$CLEANER_TEST_PID"; fi
+  exit "$rc"
+fi
+exec /usr/bin/mv "$@"
+""")
     try:
         run("--config", aged_cfg, "--trash", "--force", rc=1 if privileged else -signal.SIGKILL,
             MOCK_SUDO_UNLOCK_PATH=str(aged), KILL_BEFORE_COMPACTION="no" if privileged else "yes")
     finally:
         aged.chmod(0o700)
         py_mv.unlink()
+        mv_mv.unlink()
     session, = base.iterdir()
     metadata = (session / "quarantine.meta").read_text()
     assert f"|{str(privileged).lower()}|" in metadata and metadata.endswith("|manual\n") == privileged
@@ -885,8 +946,21 @@ if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "$HOME/second" ]
 fi
 exec "{sys.executable}" "$@"
 """)
+mv_mv = stub("mv", """
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == "$HOME/second" ]]; then
+  for mode in native fallback; do
+    [[ "$mode" == fallback ]] || unset BASH_ENV
+    [[ "$mode" == native ]] || export BASH_ENV="$TEST_ENV_DIR/hide-flock"
+    rc=0
+    "$TEST_CLEANER" --restore latest --only-exact "$HOME/interrupted" > "$TEST_ENV_DIR/$mode.log" 2>&1 || rc=$?
+    [[ $rc == 1 ]] && grep -q 'another linux-cleaner run' "$TEST_ENV_DIR/$mode.log" || exit 1
+  done
+fi
+exec /usr/bin/mv "$@"
+""")
 run("--config", cfg, "--trash", "--force", BASH_ENV=str(missing_flock), TEST_CLEANER=cleaner)
 py_mv.unlink()
+mv_mv.unlink()
 session, = base.iterdir()
 run("--restore", "latest", "--only-exact", source, BASH_ENV=str(missing_flock))
 assert source.read_text() == "recover me" and (session / "1_Second").read_text() == "second copy"
@@ -911,7 +985,9 @@ fi
 mv = stub("mv", """
 /usr/bin/mv "$@"
 meta="$HOME/.cache/linux-cleaner/quarantine/checkpoint/quarantine.meta"
-if [[ "${!#}" == "$meta" ]] && grep -q '^aged-restored|' "$meta"; then
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */checkpoint/payload/file ]]; then
+  printf '%s\\n' "$ROW_B" >> "$meta"
+elif [[ "${!#}" == "$meta" ]] && grep -q '^aged-restored|' "$meta"; then
   cp -- "$meta" "$TEST_ENV_DIR/checkpoint"
   printf '%s\n' "$ROW_C" >> "$meta"
 fi
@@ -3314,7 +3390,9 @@ fi
 mv_stub = stub("mv", f"""
 /usr/bin/mv "$@"
 meta="{s_rec}/quarantine.meta"
-if [[ "${{!#}}" == "$meta" ]] && grep -q '^aged-restored|' "$meta"; then
+if [[ "$*" == *"--no-copy"* && "${{@: -2:1}}" == "{s_rec}/payload/leaf" ]]; then
+  printf '%s\\n%s\\n' "$ROW_B" "$ROW_C" >> "$meta"
+elif [[ "${{!#}}" == "$meta" ]] && grep -q '^aged-restored|' "$meta"; then
   cp -- "$meta" "$TEST_ENV_DIR/rec_checkpoint"
 fi
 """)
@@ -3347,11 +3425,19 @@ if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{s_frec}/payloa
   printf '%s\\n%s\\n' "$ROW_B" "$ROW_A" >> "$meta"
 fi
 """)
+mv_stub = stub("mv", f"""
+/usr/bin/mv "$@"
+meta="{s_frec}/quarantine.meta"
+if [[ "$*" == *"--no-copy"* && "${{@: -2:1}}" == "{s_frec}/payload" ]]; then
+  printf '%s\\n%s\\n' "$ROW_B" "$ROW_A" >> "$meta"
+fi
+""")
 try:
     run("--restore", s_frec.name, "--only-exact", str(frec_a),
         extra_env={"ROW_A": row_frec_a.rstrip("\n"), "ROW_B": row_frec_b.rstrip("\n")})
 finally:
     py_stub.unlink()
+    mv_stub.unlink()
 assert frec_a.read_text(encoding="utf-8") == "full data\n"
 assert (s_frec / "quarantine.meta").read_text(encoding="utf-8") == row_frec_b + row_frec_a
 
@@ -3487,6 +3573,12 @@ if [[ "$*" == *"# payload-move-noreplace"* && "$src" == "{match_src}" ]]; then
 fi
 exec "{real_py}" "$@"
 """)
+    mv_stub = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* && "${{@: -2:1}}" == "{match_src}" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_mv}" "$@"
+fi
+exec "{real_mv}" "$@"
+""")
     if rival_symlink is not None:
         plant_cmd = f'ln -s -- {shlex.quote(rival_symlink)} "$dest"'
     else:
@@ -3515,6 +3607,7 @@ exec "{real_cp}" "$@"
         res = run_cmd(*args, rc=expected_rc, extra_env=extra_env)
     finally:
         py_stub.unlink(missing_ok=True)
+        mv_stub.unlink(missing_ok=True)
         cp_stub.unlink(missing_ok=True)
     assert dest_file.exists(), ("mover was not invoked", res)
     assert stage_log.exists(), ("expected exclusive staging directory during EXDEV cp", res)
@@ -3655,6 +3748,12 @@ if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{sess_dir}/0_Di
 fi
 exec "{real_py}" "$@"
 """)
+mv_dir_stub = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* && "${{@: -2:1}}" == "{sess_dir}/0_Dir" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_mv}" "$@"
+fi
+exec "{real_mv}" "$@"
+""")
 cp_dir_stub = stub("cp", f"""
 src_arg="${{@: -2:1}}" stage_p="${{!#}}"
 src="$src_arg"
@@ -3672,6 +3771,7 @@ try:
     run_cmd("--restore", sess_dir.name, rc=1)
 finally:
     py_dir_stub.unlink(missing_ok=True)
+    mv_dir_stub.unlink(missing_ok=True)
     cp_dir_stub.unlink(missing_ok=True)
 assert orig_dir.is_file() and orig_dir.read_text(encoding="utf-8") == "precious-dir-rival\n"
 assert (sess_dir / "0_Dir" / "sub" / "item.txt").read_text(encoding="utf-8") == "dir-payload\n"
@@ -3752,6 +3852,16 @@ if [[ "$*" == *"# payload-move-noreplace"* ]]; then
 fi
 exec "{real_py}" "$@"
 """)
+mv_pos_stub = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* ]]; then
+  case "${{@: -2:1}}" in
+    "{pos_dir}"|"{pos_file}"|"{sparse_file}"|*/0_Pos_Dir|*/1_Pos_File|*/2_Pos_Sparse)
+      exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_mv}" "$@"
+      ;;
+  esac
+fi
+exec "{real_mv}" "$@"
+""")
 try:
     run_cmd("--config", str(cfg_pos), "--clean", "--trash", "--force")
     sess_pos, = base.iterdir()
@@ -3768,6 +3878,7 @@ try:
     run_cmd("--restore", sess_pos.name)
 finally:
     py_pos_stub.unlink(missing_ok=True)
+    mv_pos_stub.unlink(missing_ok=True)
 assert not base.exists()
 assert pos_file.read_text(encoding="utf-8") == "single-ro-file\n" and stat.S_IMODE(pos_file.stat().st_mode) == 0o444
 assert (pos_dir / "ro_sub" / "keep.txt").read_text(encoding="utf-8") == "ro-sub-data\n"
@@ -3824,10 +3935,19 @@ if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{unavail_src}" 
 fi
 exec "{real_py}" "$@"
 """)
+    # Report an unlisted filesystem magic (FUSE) so the fast path yields 23 to Python.
+    stat_unavail = stub("stat", f"""
+if [[ "${{1:-}}" == -f && "${{2:-}}" == -c && "${{3:-}}" == %t ]]; then
+  echo 65735546
+  exit 0
+fi
+exec "{real_stat}" "$@"
+""")
     try:
         r_unavail = run_cmd("--config", str(unavail_cfg), "--clean", "--trash", "--force", rc=1)
     finally:
         py_unavail.unlink(missing_ok=True)
+        stat_unavail.unlink(missing_ok=True)
     assert "Safe no-replace rename" in r_unavail.stderr, (err_name, r_unavail.stderr)
     assert "Pending mapping needs manual inspection" not in r_unavail.stderr, r_unavail.stderr
     assert unavail_src.read_text(encoding="utf-8") == "must-stay\n"
@@ -3859,10 +3979,18 @@ if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{ua_file}" ]]; 
 fi
 exec "{real_py}" "$@"
 """)
+stat_ua = stub("stat", f"""
+if [[ "${{1:-}}" == -f && "${{2:-}}" == -c && "${{3:-}}" == %t ]]; then
+  echo 65735546
+  exit 0
+fi
+exec "{real_stat}" "$@"
+""")
 try:
     r_ua = run_cmd("--config", str(ua_cfg), "--clean", "--trash", "--force", "--no-sudo", rc=1)
 finally:
     py_ua.unlink(missing_ok=True)
+    stat_ua.unlink(missing_ok=True)
 assert "Safe no-replace rename" in r_ua.stderr and "manual inspection" not in r_ua.stderr, r_ua.stderr
 assert ua_file.read_text(encoding="utf-8") == "aged-must-stay\n"
 sess_ua, = base.iterdir()
@@ -3973,10 +4101,18 @@ if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{sess_u_res}/0_
 fi
 exec "{real_py}" "$@"
 """)
+stat_u_res = stub("stat", f"""
+if [[ "${{1:-}}" == -f && "${{2:-}}" == -c && "${{3:-}}" == %t ]]; then
+  echo 65735546
+  exit 0
+fi
+exec "{real_stat}" "$@"
+""")
 try:
     r_u_res = run_cmd("--restore", sess_u_res.name, rc=1)
 finally:
     py_u_res.unlink(missing_ok=True)
+    stat_u_res.unlink(missing_ok=True)
 assert "Safe no-replace rename" in r_u_res.stderr, r_u_res.stderr
 assert not u_orig.exists() and (sess_u_res / "0_U").read_text(encoding="utf-8") == "keep-in-quarantine\n"
 assert (sess_u_res / "quarantine.meta").read_text(encoding="utf-8") == u_rec
@@ -4075,7 +4211,7 @@ def extract_bash_funcs(src_text, names):
 fb_funcs = extract_bash_funcs(
     helper_script,
     ["_mv_lacks_no_copy", "_mv_noreplace_rename_only", "_payload_stage_cleanup_local",
-     "_payload_root_dir_chain_safe", "_payload_move_shell_fallback"],
+     "_payload_root_dir_chain_safe", "_payload_rename_same_fs", "_payload_move_shell_fallback"],
 )
 mover_funcs = extract_bash_funcs(helper_script, ["_move_payload_noreplace"])
 direct_dir = work / "fb_direct"
@@ -4808,6 +4944,78 @@ exec "{real_rm}" "$@"
     assert no_stage_left(fb_post_dir), list(fb_post_dir.iterdir())
     assert (fpost_dst / "f").read_text(encoding="utf-8") == "fb-post-pub\n"
 
+# 13g (perf). Unprivileged same-filesystem moves rename with mv --no-copy without starting the
+#     Python mover; on EXDEV or unlisted filesystem magic (exit 23) the Python mover still runs
+#     and completes the move.
+fast_dir = work / "fast_same_fs"
+fast_dir.mkdir(exist_ok=True)
+py_log = fast_dir / "python-calls.log"
+py_stub = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+  echo mover >> "{py_log}"
+fi
+exec "{real_py}" "$@"
+""")
+fast_cmd = (fb_funcs + "\n" + mover_funcs
+            + '\n_MV_LACKS_NO_COPY=""\n_PAYLOAD_MOVE_PY_ONELINE="$MOVER_ONELINE"'
+            + '\nrc=0\n_move_payload_noreplace false "$1" "$2" || rc=$?\nexit "$rc"')
+fast_env = dict(env, MOVER_ONELINE='exec("# payload-move-noreplace\\n" + ' + repr(mover_src) + ')')
+try:
+    f_src = fast_dir / "src"
+    f_dst = fast_dir / "dst"
+    f_src.write_text("fast\n", encoding="utf-8")
+    p_fast = subprocess.run(["bash", "-euo", "pipefail", "-c", fast_cmd, "_", str(f_src), str(f_dst)],
+                            env=fast_env, capture_output=True, text=True, timeout=15, check=False)
+    assert p_fast.returncode == 0, (p_fast.returncode, p_fast.stderr)
+    assert f_dst.read_text(encoding="utf-8") == "fast\n" and not f_src.exists()
+    assert not py_log.exists(), py_log.read_text(encoding="utf-8")
+    # A rival destination still wins on the fast path (exit 2, both kept).
+    f_src.write_text("fast2\n", encoding="utf-8")
+    p_rival = subprocess.run(["bash", "-euo", "pipefail", "-c", fast_cmd, "_", str(f_src), str(f_dst)],
+                             env=fast_env, capture_output=True, text=True, timeout=15, check=False)
+    assert p_rival.returncode == 2, (p_rival.returncode, p_rival.stderr)
+    assert f_dst.read_text(encoding="utf-8") == "fast\n" and f_src.read_text(encoding="utf-8") == "fast2\n"
+    assert not py_log.exists(), py_log.read_text(encoding="utf-8")
+    # EXDEV from mv: the Python mover runs and finishes the cross-filesystem move.
+    x_src = fast_dir / "xsrc"
+    x_dst = fast_dir / "xdst"
+    x_src.write_text("cross\n", encoding="utf-8")
+    mv_fast_x = stub("mv", f"""
+if [[ "${{@: -2:1}}" == "{x_src}" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_mv}" "$@"
+fi
+exec "{real_mv}" "$@"
+""")
+    try:
+        p_x = subprocess.run(["bash", "-euo", "pipefail", "-c", fast_cmd, "_", str(x_src), str(x_dst)],
+                             env=fast_env, capture_output=True, text=True, timeout=15, check=False)
+    finally:
+        mv_fast_x.unlink(missing_ok=True)
+    assert p_x.returncode == 0, (p_x.returncode, p_x.stderr)
+    assert x_dst.read_text(encoding="utf-8") == "cross\n" and not x_src.exists()
+    assert py_log.read_text(encoding="utf-8") == "mover\n"
+    # Unlisted filesystem magic (exit 23 from _payload_rename_same_fs): quiet fallback to Python.
+    u_src = fast_dir / "usrc"
+    u_dst = fast_dir / "udst"
+    u_src.write_text("unlisted\n", encoding="utf-8")
+    stat_fast_u = stub("stat", f"""
+if [[ "${{1:-}}" == -f && "${{2:-}}" == -c && "${{3:-}}" == %t ]]; then
+  echo 65735546
+  exit 0
+fi
+exec "{real_stat}" "$@"
+""")
+    try:
+        p_u = subprocess.run(["bash", "-euo", "pipefail", "-c", fast_cmd, "_", str(u_src), str(u_dst)],
+                             env=fast_env, capture_output=True, text=True, timeout=15, check=False)
+    finally:
+        stat_fast_u.unlink(missing_ok=True)
+    assert p_u.returncode == 0 and p_u.stderr == "", (p_u.returncode, p_u.stderr)
+    assert u_dst.read_text(encoding="utf-8") == "unlisted\n" and not u_src.exists()
+    assert py_log.read_text(encoding="utf-8") == "mover\nmover\n"
+finally:
+    py_stub.unlink(missing_ok=True)
+
 # 13f (T2, guards R2). Replacing the source after cp copies must exit 3 leaving the replacement
 #     intact (Python mover file & directory, and shell fallback). Also verify swapped source
 #     ancestor during cp does not redirect removal, and symlinked non-final destination/staging
@@ -4976,10 +5184,17 @@ if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{e3_file}" ]]; 
 fi
 exec "{real_py}" "$@"
 """)
+    mv_e3 = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* && "${{@: -2:1}}" == "{e3_file}" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_mv}" "$@"
+fi
+exec "{real_mv}" "$@"
+""")
     try:
         r_e3 = run_cmd("--config", str(e3_cfg), "--clean", "--trash", "--force", "--no-sudo", rc=1)
     finally:
         py_e3.unlink(missing_ok=True)
+        mv_e3.unlink(missing_ok=True)
         (e3_root / "ro_sub").chmod(0o700)
     assert "manual inspection" in r_e3.stderr, r_e3.stderr
     sess_e3, = base.iterdir()
@@ -5009,10 +5224,17 @@ if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{sym3_src}" ]];
 fi
 exec "{real_py}" "$@"
 """)
+mv_sym3 = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* && "${{@: -2:1}}" == "{sym3_src}" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_mv}" "$@"
+fi
+exec "{real_mv}" "$@"
+""")
 try:
     r_sym3 = run_cmd("--restore", sess_sym3.name, "--backup-conflicts", rc=1)
 finally:
     py_sym3.unlink(missing_ok=True)
+    mv_sym3.unlink(missing_ok=True)
 assert "kept partial restore copy" not in r_sym3.stderr, r_sym3.stderr
 assert "skipping cleanup of partial restore copy" not in r_sym3.stderr, r_sym3.stderr
 assert not sym3_dest.is_symlink() and sym3_dest.read_text(encoding="utf-8") == "orig-before-rollback\n"

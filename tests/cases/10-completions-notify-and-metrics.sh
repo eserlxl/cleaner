@@ -1027,11 +1027,25 @@ for ff_kind in delete move action; do
         ff_bin="rm"
         ff_match=""
         if [[ "$ff_kind" == move ]]; then
-          # Payload moves run through the no-replace Python mover, not mv.
+          # Same-filesystem unprivileged moves use mv --no-copy; EXDEV/fallback uses Python.
           ff_bin="python3"
           # shellcheck disable=SC2016
           ff_match='[[ "$*" == *"# payload-move-noreplace"* ]] || exec "$real_bin" "$@"'
           ff_args+=(--trash)
+          cat > "$TEST_ENV_DIR/bin/mv" <<EOF
+#!/usr/bin/env bash
+real_mv=\$(PATH="\${PATH#"\$TEST_ENV_DIR/bin:"}" command -v mv)
+if [[ "\$*" == *"--no-copy"* ]]; then
+  for arg in "\$@"; do
+    if [[ "\$arg" == "$ff_first" ]]; then
+      echo "mv: cannot move '\${@: -2:1}' to '\${!#}': Permission denied" >&2
+      exit 1
+    fi
+  done
+fi
+exec "\$real_mv" "\$@"
+EOF
+          chmod +x "$TEST_ENV_DIR/bin/mv"
         fi
         # Fail only this target, leaving report writes and retention functional.
         cat > "$TEST_ENV_DIR/bin/$ff_bin" <<EOF

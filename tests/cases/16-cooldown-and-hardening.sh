@@ -1399,11 +1399,20 @@ fi
 real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
 exec "$real_py" "$@"
 XFS_Q_PY
-chmod +x "$TEST_ENV_DIR/bin/python3"
+cat > "$TEST_ENV_DIR/bin/mv" <<'XFS_Q_MV'
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */ro_sub/old_link ]]; then
+  echo "mv: cannot move '${@: -2:1}' to '${!#}': Invalid cross-device link" >&2
+  exit 1
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+XFS_Q_MV
+chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 xfs_q_ok=true
 run_test_case "Unprivileged Aged Quarantine Keeps Copied Partial Symlink" 1 "xfs_link_q.log" \
   --config "$TEST_ENV_DIR/xfs_link_q.conf" --clean --trash --force --no-sudo || xfs_q_ok=false
-rm -f "$TEST_ENV_DIR/bin/python3"
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 chmod 700 "$xfs_q_src/ro_sub" 2>/dev/null || true
 xfs_q_sess=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
 xfs_q_ls_ok=true
@@ -1447,11 +1456,20 @@ fi
 real_py=\$(PATH="\${PATH#"\$TEST_ENV_DIR/bin:"}" command -v python3)
 exec "\$real_py" "\$@"
 EOF
-chmod +x "$TEST_ENV_DIR/bin/python3"
+cat > "$TEST_ENV_DIR/bin/mv" <<'XFS_NEG_MV'
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */sub/reg.txt ]]; then
+  echo "mv: cannot move '${@: -2:1}' to '${!#}': Invalid cross-device link" >&2
+  exit 1
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+XFS_NEG_MV
+chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 xfs_neg_ok=true
 run_test_case "Unprivileged Aged Quarantine Keeps Unexpected Dest Symlink For Regular Source" 1 "xfs_neg_q.log" \
   --config "$TEST_ENV_DIR/xfs_neg_q.conf" --clean --trash --force --no-sudo || xfs_neg_ok=false
-rm -f "$TEST_ENV_DIR/bin/python3"
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 xfs_neg_sess=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
 if [[ "$xfs_neg_ok" != true || -z "$xfs_neg_sess" ]] \
    || [[ ! -L "$xfs_neg_sess/0_Xfs_Neg_Q/sub/reg.txt" ]] \
@@ -1483,11 +1501,20 @@ fi
 real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
 exec "$real_py" "$@"
 XFS_UR_PY
-chmod +x "$TEST_ENV_DIR/bin/python3"
+cat > "$TEST_ENV_DIR/bin/mv" <<'XFS_UR_MV'
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */0_UrLink/sub/old_link ]]; then
+  echo "mv: cannot move '${@: -2:1}' to '${!#}': Invalid cross-device link" >&2
+  exit 1
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+XFS_UR_MV
+chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 xfs_ur_ok=true
 run_test_case "Unprivileged Aged Restore Removes Copied Partial Symlink And Rolls Back" 1 "xfs_ur.log" \
   --restore 2026-02-01_00-00-01 --backup-conflicts || xfs_ur_ok=false
-rm -f "$TEST_ENV_DIR/bin/python3"
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 if [[ "$xfs_ur_ok" != true ]] \
    || grep -qF 'Warning: skipping cleanup of partial restore copy' "$TEST_ENV_DIR/xfs_ur.log" \
    || [[ -L "$xfs_ur_orig/sub/old_link" ]] \
@@ -1514,11 +1541,20 @@ fi
 real_py=\$(PATH="\${PATH#"\$TEST_ENV_DIR/bin:"}" command -v python3)
 exec "\$real_py" "\$@"
 EOF
-chmod +x "$TEST_ENV_DIR/bin/python3"
+cat > "$TEST_ENV_DIR/bin/mv" <<'XFS_UR_NEG_MV'
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */0_UrReg/sub/reg.txt ]]; then
+  echo "mv: cannot move '${@: -2:1}' to '${!#}': Invalid cross-device link" >&2
+  exit 1
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+XFS_UR_NEG_MV
+chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 xfs_ur_neg_ok=true
 run_test_case "Unprivileged Aged Restore Refuses Unexpected Dest Symlink For Regular Source" 1 "xfs_ur_neg.log" \
   --restore 2026-02-01_00-00-02 || xfs_ur_neg_ok=false
-rm -f "$TEST_ENV_DIR/bin/python3"
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
 if [[ "$xfs_ur_neg_ok" != true ]] \
    || ! grep -qF 'Warning: skipping cleanup of partial restore copy' "$TEST_ENV_DIR/xfs_ur_neg.log" \
    || [[ ! -L "$xfs_ur_neg_orig/sub/reg.txt" ]] \

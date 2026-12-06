@@ -59,11 +59,14 @@ cleaner re-verifies as root and refuses on any mismatch, keeping the data:
   hard link for each non-directory entry.
 
 Residual risk: Bash has no `openat`/`O_NOFOLLOW`, and the link-count check and
-`chown` are separate operations. Without Python 3, the GNU `mv --no-copy` shell
-fallback checks destination filesystem magic numbers (`stat -f -c %t`) and refuses
-cross-filesystem moves as `EUID 0` unless source, staging, and destination ancestors up to
-`/` are root-owned and not group- or other-writable; it cannot detect a seccomp
-profile that blocks `renameat2`. A rename or a new hard link can occur between
+`chown` are separate operations. Unprivileged same-filesystem payload moves (on
+filesystems allow-listed by destination magic number via `stat -f -c %t`) and the
+no-Python shell fallback both rename via GNU `mv --no-copy -vnT`; neither can detect
+a seccomp profile that blocks `renameat2` (where GNU `mv -n` silently falls back to
+racy `lstat` + `renameat`). Privileged moves keep the Python 3 mover when available;
+without Python 3, the shell fallback refuses cross-filesystem moves as `EUID 0` unless
+source, staging, and destination ancestors up to `/` are root-owned and not group- or
+other-writable. A rename or a new hard link can occur between
 the final check and the command it guards. Malware running as the user can
 also replace `sudo` itself (through `PATH` or a shell alias); that is outside what the
 cleaner can defend.
