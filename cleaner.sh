@@ -4837,11 +4837,11 @@ quarantine_session_problem_count() {
     trim_to uid "${uid:-}"
     trim_to gid "${gid:-}"
     valid=true
-    validate_restore_record "$rel_path" "$original_path" "$use_sudo" "$uid" "$gid" || valid=false
+    validate_restore_record "$rel_path" "$original_path" "$use_sudo" "$uid" "$gid" "$type" "$meta_line" || valid=false
     root=${rel_path%%/*}
     if [[ "$type" == pending-full || "$type" == pending-aged ]]; then
       pending_rc=0
-      if [[ "$valid" == true ]] || validate_restore_record "$rel_path" "$original_path" false "" ""; then
+      if [[ "$valid" == true ]] || validate_restore_record "$rel_path" "$original_path" false "" "" "$type" "$meta_line"; then
         pending_restore_state false "$canon_session" "$type" "$rel_path" "$original_path" "$use_sudo" "$identity" || pending_rc=$?
       else
         pending_rc=2 # The mapping cannot name two safe paths to inventory.
@@ -6365,8 +6365,20 @@ set_session_hold() {
 # Sets RESTORE_RECORD_ERROR to the failed rule description when returning non-zero.
 validate_restore_record() {
   local rel_path="$1" original_path="$2" use_sudo="$3" uid="$4" gid="$5"
-  local top_rel="${rel_path%%/*}"
+  local type="${6:-}" raw_line="${7:-}"
+  local top_rel="${rel_path%%/*}" pipes sep_count
   RESTORE_RECORD_ERROR=""
+  pipes="${raw_line//[^|]/}"
+  sep_count=${#pipes}
+  if [[ "$type" == pending-full || "$type" == pending-aged ]]; then
+    if (( sep_count > 7 )) || { (( sep_count == 7 )) && [[ "${raw_line##*|}" != "manual" ]]; }; then
+      RESTORE_RECORD_ERROR="surplus fields ($((sep_count + 1)) fields)"
+      return 1
+    fi
+  elif (( sep_count > 5 )); then
+    RESTORE_RECORD_ERROR="surplus fields ($((sep_count + 1)) fields)"
+    return 1
+  fi
   if [[ -z "$rel_path" || "$rel_path" == /* \
         || "$top_rel" == "quarantine.meta" || "$top_rel" == ".hold" \
         || "$rel_path" == "." || "$rel_path" == ./* || "$rel_path" == */. || "$rel_path" == */./* \
@@ -6601,7 +6613,7 @@ restore_quarantine() {
     trim_to uid "${uid:-}"
     trim_to gid "${gid:-}"
 
-    if ! validate_restore_record "$rel_path" "$original_path" "$use_sudo" "$uid" "$gid"; then
+    if ! validate_restore_record "$rel_path" "$original_path" "$use_sudo" "$uid" "$gid" "$type" "$meta_line"; then
       if [[ "$type" == pending-full || "$type" == pending-aged ]]; then
         echo "Error: Recovery mapping for '$original_path' needs manual inspection." >&2
       fi

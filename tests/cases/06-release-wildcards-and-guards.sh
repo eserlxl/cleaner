@@ -1940,7 +1940,8 @@ PARTIAL_FIND
   # An incomplete scan left this target pending. Simulate a completed aged
   # record for the independent selective restore traversal failure below.
   grep -q '^pending-aged|' "$traversal_meta" || exit 1
-  sed -i 's/^pending-aged|/aged|/' "$traversal_meta"
+  sed -i -E 's/^pending-aged\|(([^|]*\|){4}[^|]*)\|.*$/aged|\1/' "$traversal_meta"
+  grep -q '^aged|' "$traversal_meta" || exit 1
   mv "$traversal_target/second" "$traversal_session/0_Traversal/second"
   printf 'sibling\n' > "$traversal_session/1_Sibling"
   printf 'full|1_Sibling|%s|false|%s|%s\n' \

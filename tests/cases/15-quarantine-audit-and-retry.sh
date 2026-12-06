@@ -1462,7 +1462,7 @@ sess_a = q_base / "20260101-000000-1"
 sess_a.mkdir(parents=True)
 gone = home / "gone"
 gone.symlink_to("/nonexistent")
-(sess_a / "quarantine.meta").write_text(f"full|gone|{gone}|false|||\n", encoding="utf-8")
+(sess_a / "quarantine.meta").write_text(f"full|gone|{gone}|false||\n", encoding="utf-8")
 
 r = run("--list-sessions", "--json")
 assert r.returncode == 0, r
@@ -1483,7 +1483,7 @@ sym_anc = home / "sym_anc"
 sym_anc.symlink_to(real_anc)
 sess_anc = q_base / "20260101-000000-2"
 sess_anc.mkdir(parents=True)
-(sess_anc / "quarantine.meta").write_text(f"full|item|{sym_anc}/item|false|||\n", encoding="utf-8")
+(sess_anc / "quarantine.meta").write_text(f"full|item|{sym_anc}/item|false||\n", encoding="utf-8")
 
 r = run("--list-sessions", "--json")
 assert r.returncode == 0, r
@@ -1593,7 +1593,7 @@ setup_mock_env
 dang_q="$MOCK_HOME/.cache/linux-cleaner/quarantine/20260101-000000-1"
 mkdir -p "$dang_q"
 ln -s /nonexistent "$dang_q/0_dangling"
-printf 'full|0_dangling|%s/dangling_orig|false|||\n' "$MOCK_HOME" > "$dang_q/quarantine.meta"
+printf 'full|0_dangling|%s/dangling_orig|false||\n' "$MOCK_HOME" > "$dang_q/quarantine.meta"
 dang_json=$(HOME="$MOCK_HOME" "$CLEANER_SH" --list-sessions --json </dev/null 2>/dev/null) || true
 dang_restore_ec=0
 HOME="$MOCK_HOME" "$CLEANER_SH" --restore latest --force </dev/null >/dev/null 2>&1 || dang_restore_ec=$?
@@ -1608,7 +1608,7 @@ fi
 setup_mock_env
 miss_q="$MOCK_HOME/.cache/linux-cleaner/quarantine/20260101-000000-2"
 mkdir -p "$miss_q"
-printf 'full|0_missing|%s/missing_orig|false|||\n' "$MOCK_HOME" > "$miss_q/quarantine.meta"
+printf 'full|0_missing|%s/missing_orig|false||\n' "$MOCK_HOME" > "$miss_q/quarantine.meta"
 miss_list_json=$(HOME="$MOCK_HOME" "$CLEANER_SH" --list-sessions --json </dev/null 2>/dev/null) || true
 miss_prev_json=$(HOME="$MOCK_HOME" "$CLEANER_SH" --restore latest --dry-run --json </dev/null 2>/dev/null) || true
 miss_restore_ec=0
@@ -1633,7 +1633,7 @@ agedl_q="$MOCK_HOME/.cache/linux-cleaner/quarantine/20260101-000000-1"
 mkdir -p "$agedl_q" "$MOCK_HOME/agedl_real" "$MOCK_HOME/agedl_orig"
 printf 'x\n' > "$MOCK_HOME/agedl_real/f"
 ln -s "$MOCK_HOME/agedl_real" "$agedl_q/0_aged"
-printf 'aged|0_aged|%s/agedl_orig|false|||\n' "$MOCK_HOME" > "$agedl_q/quarantine.meta"
+printf 'aged|0_aged|%s/agedl_orig|false||\n' "$MOCK_HOME" > "$agedl_q/quarantine.meta"
 agedl_json=$(HOME="$MOCK_HOME" "$CLEANER_SH" --list-sessions --json </dev/null 2>/dev/null) || true
 agedl_restore_ec=0
 HOME="$MOCK_HOME" "$CLEANER_SH" --restore latest --force </dev/null >/dev/null 2>&1 || agedl_restore_ec=$?

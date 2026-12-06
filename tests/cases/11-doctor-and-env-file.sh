@@ -1045,6 +1045,290 @@ if ! run_test_case "Restore Preview Additional Malformed Variants" 0 "mal2_previ
 fi
 echo -e "${GREEN}PASS: restore and restore preview refuse structurally malformed quarantine.meta records across rules (a)-(d) while restoring valid siblings.${NC}"
 
+# Surplus '|' separators on completed records (legacy pipe-containing paths or a
+# trailing pipe creating an empty 7th field) and malformed pending-* rows must be
+# rejected before path probes across preview, audit, and restore, while valid
+# 4-/5-/6-field completed records and valid pending-* rows still work.
+echo -e "\n${BOLD}Test Case: Restore Rejects Surplus Legacy Fields${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" "$MOCK_HOME" <<'SURPLUS_PY'
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+cleaner, work, home = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+q_base = home / ".cache/linux-cleaner/quarantine"
+cache = home / ".cache"
+cache.mkdir(parents=True, exist_ok=True)
+cfg = work / "test_cleaner.conf"
+uid, gid = os.getuid(), os.getgid()
+
+real_stat = shutil.which("stat")
+assert real_stat, "stat binary not found"
+
+sudo_log = work / "surplus_sudo.calls"
+stat_log = work / "surplus_stat.calls"
+sudo_stub = work / "bin/sudo"
+sudo_stub.write_text(
+    "#!/usr/bin/env bash\n"
+    f'printf "%s\\n" "$*" >> "{sudo_log}"\n'
+    "exit 1\n",
+    encoding="utf-8",
+)
+sudo_stub.chmod(0o755)
+stat_stub = work / "bin/stat"
+stat_stub.write_text(
+    "#!/usr/bin/env bash\n"
+    'for arg in "$@"; do\n'
+    '  case "$arg" in\n'
+    f'    *trunc_*|*trail_*|*pend_bad_*) printf "%s\\n" "$*" >> "{stat_log}"; break ;;\n'
+    "  esac\n"
+    "done\n"
+    f'exec "{real_stat}" "$@"\n',
+    encoding="utf-8",
+)
+stat_stub.chmod(0o755)
+
+base_env = {k: v for k, v in os.environ.items() if not k.startswith(("LINUX_CLEANER_", "XDG_"))}
+base_env.update(
+    HOME=str(home),
+    XDG_STATE_HOME=str(work / "xdg-state"),
+    PATH=f"{work}/bin:{base_env.get('PATH', '')}",
+    NO_COLOR="1",
+)
+
+def run(*args, rc=0):
+    p = subprocess.run(
+        ["bash", cleaner, *args],
+        env=base_env,
+        input="",
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert p.returncode == rc, (args, p.returncode, p.stdout, p.stderr)
+    return p
+
+def file_id(path):
+    return subprocess.check_output(
+        [real_stat, "-c", "%d:%i:%.9W", "--", str(path)],
+        env=base_env | {"LC_ALL": "C"},
+        text=True,
+    ).strip()
+
+def leaf_id(root):
+    p = subprocess.run(
+        [
+            "bash", "-c",
+            'root=$1; cd -- "$root" || exit 1; '
+            f'find -P . -xdev -mindepth 1 ! -type d -exec env LC_ALL=C "{real_stat}" '
+            '--printf="%d:%i:%.9W:%f:%s:%.9Y:%n\\0" -- {} + '
+            "| LC_ALL=C sort -z | sha256sum",
+            "_", str(root),
+        ],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return p.stdout.split()[0]
+
+# 1. Completed records with pipe-containing legacy paths or trailing-pipe 7th fields.
+s_comp = q_base / "2020-05-07_00-00-00"
+for rel in ("0_pipe_priv", "1_pipe_user", "3_trail_full", "4_trail_empty", "5_trail_aged"):
+    (s_comp / rel).mkdir(parents=True)
+    (s_comp / rel / "f").write_text(f"{rel}\n", encoding="utf-8")
+(s_comp / "6_trail_restored").mkdir(parents=True)
+trunc_existing = cache / "trunc_existing"
+trunc_existing.write_text("do-not-touch\n", encoding="utf-8")
+
+comp_dests = [
+    cache / "trunc_priv",
+    cache / "trunc_user",
+    trunc_existing,
+    cache / "trail_full",
+    cache / "trail_empty",
+    cache / "trail_aged",
+    cache / "trail_restored",
+]
+comp_meta = "\n".join([
+    f"full|0_pipe_priv|{cache}/trunc_priv|true|0|0|false|{uid}|{gid}",
+    f"full|1_pipe_user|{cache}/trunc_user|false|{uid}|{gid}|false|{uid}|{gid}",
+    f"full|2_pipe_absent|{trunc_existing}|false|{uid}|{gid}|extra",
+    f"full|3_trail_full|{cache}/trail_full|false|{uid}|{gid}|",
+    f"full|4_trail_empty|{cache}/trail_empty|false|||",
+    f"aged|5_trail_aged|{cache}/trail_aged|false|{uid}|{gid}|",
+    f"aged-restored|6_trail_restored|{cache}/trail_restored|false|{uid}|{gid}|",
+]) + "\n"
+(s_comp / "quarantine.meta").write_text(comp_meta, encoding="utf-8")
+
+prev_json = json.loads(run("--restore", s_comp.name, "--dry-run", "--json").stdout)
+assert prev_json["healthy"] is False and prev_json["problem_record_count"] == 7, prev_json
+assert prev_json["counts"]["invalid_record"] == 7, prev_json["counts"]
+assert all(r["status"] == "invalid_record" for r in prev_json["records"]), prev_json["records"]
+
+prev_text = run("--restore", s_comp.name, "--dry-run").stdout
+for dest in comp_dests:
+    assert f"invalid record  {dest}\n" in prev_text, (dest, prev_text)
+assert "Dry-run: nothing restored." in prev_text, prev_text
+
+listed = json.loads(run("--list-sessions", "--json").stdout)
+assert listed["corrupted_count"] == 1, listed
+assert listed["sessions"][0]["problem_record_count"] == 7 and listed["sessions"][0]["healthy"] is False, listed
+
+ops_log = home / ".cache/linux-cleaner/operations.log"
+ops_log.unlink(missing_ok=True)
+rest = run("--restore", s_comp.name, "--backup-conflicts", "--log", rc=1)
+assert rest.stderr.count("surplus fields") == 7, rest.stderr
+assert (s_comp / "quarantine.meta").read_text(encoding="utf-8") == comp_meta
+for rel in ("0_pipe_priv", "1_pipe_user", "3_trail_full", "4_trail_empty", "5_trail_aged"):
+    assert (s_comp / rel / "f").read_text(encoding="utf-8") == f"{rel}\n"
+assert (s_comp / "6_trail_restored").is_dir()
+for dest in comp_dests:
+    if dest != trunc_existing:
+        assert not dest.exists() and not dest.is_symlink(), dest
+assert trunc_existing.read_text(encoding="utf-8") == "do-not-touch\n"
+assert not list(cache.glob("trunc_existing.pre-restore-*"))
+assert ops_log.read_text(encoding="utf-8").count("outcome=failed") == 7
+assert not sudo_log.exists(), sudo_log.read_text(encoding="utf-8")
+assert not stat_log.exists(), stat_log.read_text(encoding="utf-8")
+
+doc = json.loads(run("--doctor", "--strict", "--json", "--config", str(cfg), rc=1).stdout)
+assert doc["quarantine"]["corrupted_count"] == 1, doc["quarantine"]
+assert not stat_log.exists(), stat_log.read_text(encoding="utf-8")
+sudo_log.unlink(missing_ok=True)
+shutil.rmtree(s_comp)
+trunc_existing.unlink()
+
+# 2. Pending rows with >7 separators or a 7-separator row whose 8th field is not exact "manual".
+s_pend_bad = q_base / "2020-05-08_00-00-00"
+for rel in ("0_pend_trail", "1_pend_bad8", "2_pend_ws8", "3_pend_8sep", "4_pend_aged_pipe"):
+    (s_pend_bad / rel).mkdir(parents=True)
+    (s_pend_bad / rel / "f").write_text(f"{rel}\n", encoding="utf-8")
+pend_bad_meta = "\n".join([
+    f"pending-full|0_pend_trail|{cache}/pend_bad_trail|false|{uid}|{gid}|1:2:3|",
+    f"pending-full|1_pend_bad8|{cache}/pend_bad_other|false|{uid}|{gid}|1:2:3|other",
+    f"pending-full|2_pend_ws8|{cache}/pend_bad_ws|false|{uid}|{gid}|1:2:3|manual ",
+    f"pending-full|3_pend_8sep|{cache}/pend_bad_8sep|false|{uid}|{gid}|1:2:3|manual|extra",
+    f"pending-aged|4_pend_aged_pipe|{cache}/pend_bad_aged_trunc|true|0|0|false|{uid}|{gid}|1:2:3/abcd",
+]) + "\n"
+(s_pend_bad / "quarantine.meta").write_text(pend_bad_meta, encoding="utf-8")
+
+pb_prev = json.loads(run("--restore", s_pend_bad.name, "--dry-run", "--json").stdout)
+assert pb_prev["healthy"] is False and pb_prev["problem_record_count"] == 5, pb_prev
+assert pb_prev["counts"]["invalid_record"] == 5, pb_prev["counts"]
+assert all(r["status"] == "invalid_record" for r in pb_prev["records"]), pb_prev["records"]
+
+pb_list = json.loads(run("--list-sessions", "--json").stdout)
+assert pb_list["corrupted_count"] == 1 and pb_list["sessions"][0]["problem_record_count"] == 5, pb_list
+
+pb_purge = run("--purge-sessions", s_pend_bad.name, "--dry-run", "--json", rc=1)
+assert "incomplete" in pb_purge.stderr and pb_purge.stdout == "", pb_purge
+
+pb_rest = run("--restore", s_pend_bad.name, "--backup-conflicts", rc=1)
+assert pb_rest.stderr.count("surplus fields") == 5, pb_rest.stderr
+assert (s_pend_bad / "quarantine.meta").read_text(encoding="utf-8") == pend_bad_meta
+for name in ("pend_bad_trail", "pend_bad_other", "pend_bad_ws", "pend_bad_8sep", "pend_bad_aged_trunc"):
+    assert not (cache / name).exists()
+assert not sudo_log.exists(), sudo_log.read_text(encoding="utf-8")
+assert not stat_log.exists(), stat_log.read_text(encoding="utf-8")
+shutil.rmtree(s_pend_bad)
+
+# 3. Valid 4-, 5-, and 6-field completed records still audit healthy and restore.
+s_valid = q_base / "2020-05-09_00-00-00"
+valid_files = {
+    "0_four": ("valid_four", "four\n"),
+    "1_five": ("valid_five", "five\n"),
+    "2_six": ("valid_six", "six\n"),
+    "3_six_empty": ("valid_six_empty", "six-empty\n"),
+    "4_aged_four": ("valid_aged_four", "aged-four\n"),
+}
+for rel, (_, body) in valid_files.items():
+    (s_valid / rel).mkdir(parents=True)
+    (s_valid / rel / "f").write_text(body, encoding="utf-8")
+(s_valid / "5_aged_restored").mkdir(parents=True)
+(s_valid / "quarantine.meta").write_text("\n".join([
+    f"full|0_four|{cache}/valid_four|false",
+    f"full|1_five|{cache}/valid_five|false|{uid}",
+    f"full|2_six|{cache}/valid_six|false|{uid}|{gid}",
+    f"full|3_six_empty|{cache}/valid_six_empty|false||",
+    f"aged|4_aged_four|{cache}/valid_aged_four|false",
+    f"aged-restored|5_aged_restored|{cache}/valid_aged_restored|false|{uid}|{gid}",
+]) + "\n", encoding="utf-8")
+
+v_list = json.loads(run("--list-sessions", "--json").stdout)
+assert v_list["corrupted_count"] == 0 and v_list["sessions"][0]["problem_record_count"] == 0 and v_list["sessions"][0]["healthy"] is True, v_list
+v_prev = json.loads(run("--restore", s_valid.name, "--dry-run", "--json").stdout)
+assert v_prev["healthy"] is True and v_prev["problem_record_count"] == 0, v_prev
+assert v_prev["counts"]["invalid_record"] == 0 and v_prev["counts"]["would_restore"] == 5 and v_prev["counts"]["already_restored"] == 1, v_prev["counts"]
+run("--restore", s_valid.name)
+assert not s_valid.exists()
+for _, (dest_name, body) in valid_files.items():
+    assert (cache / dest_name / "f").read_text(encoding="utf-8") == body
+
+# 4. Valid 6-separator pending-full / pending-aged rows restore, and a 7-separator
+# pending row with exact "manual" 8th field remains structurally valid (conflict, not invalid_record).
+s_pf = q_base / "2020-05-10_00-00-00"
+s_pf.mkdir(parents=True)
+pf_src = s_pf / "0_pfull"
+pf_src.write_text("pfull\n", encoding="utf-8")
+(s_pf / "quarantine.meta").write_text(
+    f"pending-full|0_pfull|{cache}/valid_pfull|false|{uid}|{gid}|{file_id(pf_src)}\n",
+    encoding="utf-8",
+)
+pf_list = json.loads(run("--list-sessions", "--json").stdout)
+assert pf_list["corrupted_count"] == 0 and pf_list["sessions"][0]["healthy"] is True, pf_list
+pf_prev = json.loads(run("--restore", s_pf.name, "--dry-run", "--json").stdout)
+assert pf_prev["healthy"] is True and pf_prev["records"][0]["status"] == "would_restore", pf_prev
+run("--restore", s_pf.name)
+assert not s_pf.exists() and (cache / "valid_pfull").read_text(encoding="utf-8") == "pfull\n"
+
+s_pa = q_base / "2020-05-11_00-00-00"
+pa_dir = s_pa / "0_paged"
+(pa_dir / "sub").mkdir(parents=True)
+(pa_dir / "sub/leaf").write_text("paged\n", encoding="utf-8")
+(s_pa / "quarantine.meta").write_text(
+    f"pending-aged|0_paged|{cache}/valid_paged|false|{uid}|{gid}|{file_id(pa_dir)}/{leaf_id(pa_dir)}\n",
+    encoding="utf-8",
+)
+pa_list = json.loads(run("--list-sessions", "--json").stdout)
+assert pa_list["corrupted_count"] == 0 and pa_list["sessions"][0]["healthy"] is True, pa_list
+pa_prev = json.loads(run("--restore", s_pa.name, "--dry-run", "--json").stdout)
+assert pa_prev["healthy"] is True and pa_prev["records"][0]["status"] == "would_restore", pa_prev
+run("--restore", s_pa.name)
+assert not s_pa.exists() and (cache / "valid_paged/sub/leaf").read_text(encoding="utf-8") == "paged\n"
+
+s_pm = q_base / "2020-05-12_00-00-00"
+s_pm.mkdir(parents=True)
+pm_src = s_pm / "0_pmanual"
+pm_src.write_text("pmanual\n", encoding="utf-8")
+pam_dir = s_pm / "1_pamanual"
+pam_dir.mkdir(parents=True)
+(pam_dir / "f").write_text("pamanual\n", encoding="utf-8")
+(s_pm / "quarantine.meta").write_text("\n".join([
+    f"pending-full|0_pmanual|{cache}/valid_pmanual|false|{uid}|{gid}|{file_id(pm_src)}|manual",
+    f"pending-aged|1_pamanual|{cache}/valid_pamanual|false|{uid}|{gid}|{file_id(pam_dir)}/{leaf_id(pam_dir)}|manual",
+]) + "\n", encoding="utf-8")
+pm_prev = json.loads(run("--restore", s_pm.name, "--dry-run", "--json").stdout)
+assert pm_prev["healthy"] is False and pm_prev["problem_record_count"] == 2, pm_prev
+assert pm_prev["counts"]["invalid_record"] == 0 and pm_prev["counts"]["conflict"] == 2, pm_prev["counts"]
+assert [r["status"] for r in pm_prev["records"]] == ["conflict", "conflict"], pm_prev["records"]
+pm_purge = json.loads(run("--purge-sessions", s_pm.name, "--dry-run", "--json").stdout)
+assert pm_purge["sessions"][0]["problem_record_count"] == 2 and pm_purge["sessions"][0]["healthy"] is False, pm_purge
+pm_rest = run("--restore", s_pm.name, rc=1)
+assert pm_rest.stderr.count("manual inspection") == 2 and "surplus fields" not in pm_rest.stderr, pm_rest.stderr
+assert pm_src.read_text(encoding="utf-8") == "pmanual\n" and not (cache / "valid_pmanual").exists()
+assert (pam_dir / "f").read_text(encoding="utf-8") == "pamanual\n" and not (cache / "valid_pamanual").exists()
+SURPLUS_PY
+then
+  echo -e "${RED}FAIL: Restore Rejects Surplus Legacy Fields failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: surplus fields in completed and pending quarantine records are rejected before path probes while valid 4-/5-/6-field and pending rows still work.${NC}"
+
 # A failed before-probe must not credit the later free-space reading as reclaimed bytes.
 setup_mock_env
 mkdir -p "$MOCK_HOME/.cache/uv"

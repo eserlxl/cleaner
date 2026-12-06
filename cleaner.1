@@ -2288,7 +2288,11 @@ Restore rejects a record whose relative payload path has
 .B quarantine.meta
 or
 .B .hold
-as its first component. Session inventory counts each such record as a problem.
+as its first component, or that carries surplus
+.B |
+separators (more than five on non-pending records, including a trailing separator creating an empty seventh field, or more than six on pending rows unless a seventh separator introduces an exact
+.B manual
+eighth field). Session inventory counts each such record as a problem.
 Add an explicit
 .B \-\-dry\-run
 to print one outcome per selected original path:
