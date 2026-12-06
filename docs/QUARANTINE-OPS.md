@@ -15,9 +15,12 @@ remaining files, FIFOs, symlinks, or other payload keep the record for recovery.
 Human and JSON inventories still show this layout as `aged`. Older cleaner versions
 do not understand the checkpoint; finish recovery with the version that created it.
 Metadata rewrites use private scratch files beside the session, outside its payload
-directory. Process interruption preserves a complete old or new metadata file;
-this is not a power-loss durability guarantee. An interrupted rewrite can leave a
-`.restore-meta.*` scratch file in the quarantine base; it is not session payload,
+directory, and publish with a rename-only replacement (`mv --no-copy -fT`, or Python 3
+`os.replace` on GNU coreutils older than 9.2) so cross-device `EXDEV` never falls back
+to copying over `quarantine.meta` (failing closed while removing the scratch file and
+keeping the existing map intact). Process interruption preserves a complete old or new
+metadata file; this is not a power-loss durability guarantee. An interrupted rewrite can
+leave a `.restore-meta.*` scratch file in the quarantine base; it is not session payload,
 and the [session integrity audit](#session-integrity-audit) does not count it.
 
 ## Session inventory workflow

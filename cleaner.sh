@@ -246,6 +246,7 @@ CLEANUP_METRICS_WRITTEN=false
 CLEANUP_METRICS_ARMED=false
 CLEANUP_EXIT_OK=false
 _QU_META_TMP=""
+_MV_LACKS_NO_COPY=""
 
 # Operation log (opt-in, OFF by default). Enable via --log or by setting the
 # LINUX_CLEANER_LOG environment variable. The log lives under $HOME (see the
@@ -6256,6 +6257,43 @@ log_restore_outcome() {
   log_operation_event --mode restore --session "$(basename "$1")" --path "$2" --outcome "$3"
 }
 
+# True when the installed GNU mv predates coreutils 9.2 and lacks --no-copy.
+_mv_lacks_no_copy() {
+  if [[ -z "${_MV_LACKS_NO_COPY:-}" ]]; then
+    local mv_help=""
+    if mv_help=$(LC_ALL=C mv --help 2>/dev/null) \
+       && [[ "$mv_help" == *"--no-target-directory"* && "$mv_help" != *"--no-copy"* ]]; then
+      _MV_LACKS_NO_COPY=true
+    else
+      _MV_LACKS_NO_COPY=false
+    fi
+  fi
+  [[ "$_MV_LACKS_NO_COPY" == true ]]
+}
+
+# Replace DEST with SRC via rename(2) only, never falling back to copy+unlink.
+_rename_only_replace() {
+  local src="$1" dest="$2"
+  if ! _mv_lacks_no_copy; then
+    mv --no-copy -fT -- "$src" "$dest"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -IBS -c 'import os, sys
+try:
+    os.replace(sys.argv[1], sys.argv[2])
+except OSError as exc:
+    q = bytes([39])
+    sys.stderr.buffer.write(
+        b"mv: cannot move " + q + os.fsencode(sys.argv[1]) + q
+        + b" to " + q + os.fsencode(sys.argv[2]) + q + b": "
+        + os.fsencode(exc.strerror or str(exc)) + b"\n"
+    )
+    sys.exit(1)' "$src" "$dest" 9>&- 8>&-
+  else
+    echo "Error: Rename-only metadata replacement requires GNU mv --no-copy or Python 3." >&2
+    return 1
+  fi
+}
+
 # Scratch stays beside the session so an interrupted rewrite is not payload.
 write_quarantine_metadata() {
   require_quarantine_lock
@@ -6265,7 +6303,7 @@ write_quarantine_metadata() {
   _QU_META_TMP="$tmp"
   if { if [[ $# -gt 0 ]]; then printf '%s\n' "$@"; fi; } > "$tmp" \
      && { [[ "$durable" == false ]] || sync -- "$tmp"; } \
-     && mv -fT -- "$tmp" "$meta"; then
+     && _rename_only_replace "$tmp" "$meta"; then
     _QU_META_TMP=""
     [[ "$durable" == false ]] || sync -- "${meta%/*}"
     return

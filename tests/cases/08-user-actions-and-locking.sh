@@ -2642,6 +2642,354 @@ done
 unset MOCK_RESTORE_SESSION MOCK_RESTORE_HOOK
 echo -e "${GREEN}PASS: completed aged checkpoints survive interruptions and metadata failures without discarding pending payload.${NC}"
 
+# Metadata publication must use a rename-only replacement so a cross-device EXDEV
+# never falls back to unlinking/copying quarantine.meta. On EXDEV, selective restore,
+# aged checkpointing, and cleanup compaction all fail closed, clean up the scratch
+# file, and leave the existing map (byte-for-byte and same inode) and sibling
+# payloads intact. Same-filesystem publication installs the complete replacement map.
+setup_xdev_publish_stubs() {
+  local mode="$1"
+  cat > "$TEST_ENV_DIR/bin/mv" <<'XDEV_MV'
+#!/usr/bin/env bash
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+dest="${@: -1}"
+if [[ "$dest" == */quarantine.meta ]]; then
+  if [[ "${MOCK_XDEV_USE_STRACE:-false}" == true ]]; then
+    exec strace -qq -o /dev/null -e inject=rename,renameat,renameat2:error=EXDEV "$real_mv" "$@"
+  fi
+  src="${@: -2:1}"
+  has_no_copy=false
+  for arg in "$@"; do
+    [[ "$arg" == -- ]] && break
+    [[ "$arg" == --no-copy ]] && has_no_copy=true
+  done
+  if [[ "$has_no_copy" == true ]]; then
+    printf "mv: cannot move '%s' to '%s': Invalid cross-device link\n" "$src" "$dest" >&2
+    exit 1
+  fi
+  # Without --no-copy, GNU mv -fT falls back to unlinking and copying dest on EXDEV.
+  rm -f -- "$dest" && cp -- "$src" "$dest" && rm -f -- "$src"
+  exit $?
+fi
+exec "$real_mv" "$@"
+XDEV_MV
+  cat > "$TEST_ENV_DIR/bin/python3" <<'XDEV_PY'
+#!/usr/bin/env bash
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+if [[ "${@: -1}" == */quarantine.meta ]]; then
+  if [[ "${MOCK_XDEV_USE_STRACE:-false}" == true ]]; then
+    exec strace -qq -o /dev/null -e inject=rename,renameat,renameat2:error=EXDEV "$real_py" "$@"
+  fi
+  printf "mv: cannot move '%s' to '%s': Invalid cross-device link\n" "${@: -2:1}" "${@: -1}" >&2
+  exit 1
+fi
+exec "$real_py" "$@"
+XDEV_PY
+  chmod +x "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/python3"
+  export MOCK_XDEV_USE_STRACE="$mode"
+}
+
+clear_xdev_publish_stubs() {
+  rm -f "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/python3"
+  unset MOCK_XDEV_USE_STRACE
+}
+
+setup_mock_env
+xdev_use_strace=false
+if command -v strace >/dev/null 2>&1; then
+  xdev_probe_src="$TEST_ENV_DIR/xdev_probe_src"
+  xdev_probe_dst="$TEST_ENV_DIR/xdev_probe_dst"
+  printf 'old\n' > "$xdev_probe_dst"
+  printf 'new\n' > "$xdev_probe_src"
+  if ! strace -qq -o /dev/null -e inject=rename,renameat,renameat2:error=EXDEV \
+         python3 -IBS -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' \
+         "$xdev_probe_src" "$xdev_probe_dst" 2>/dev/null \
+     && [[ -f "$xdev_probe_src" ]] && grep -qx 'old' "$xdev_probe_dst"; then
+    xdev_use_strace=true
+  fi
+  rm -f "$xdev_probe_src" "$xdev_probe_dst"
+fi
+
+# 1. Selective --restore --only refuses cross-device metadata publication and
+# preserves the old map byte-for-byte along with unselected sibling payloads.
+xdev_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+xdev_sess="$xdev_qbase/2026-03-02_01-00-00"
+xdev_sel="$MOCK_HOME/.cache/xdev_selected"
+xdev_sib="$MOCK_HOME/.cache/xdev_sibling"
+mkdir -p "$xdev_sess/0_Selected" "$xdev_sess/1_Sibling"
+printf 'selected-payload\n' > "$xdev_sess/0_Selected/item.txt"
+printf 'sibling-payload\n' > "$xdev_sess/1_Sibling/item.txt"
+printf 'full|0_Selected|%s|false|%s|%s\nfull|1_Sibling|%s|false|%s|%s\n' \
+  "$xdev_sel" "$(id -u)" "$(id -g)" "$xdev_sib" "$(id -u)" "$(id -g)" > "$xdev_sess/quarantine.meta"
+cp -- "$xdev_sess/quarantine.meta" "$TEST_ENV_DIR/xdev_sel_meta.before"
+xdev_sel_ino=$(stat -c '%i' -- "$xdev_sess/quarantine.meta")
+setup_xdev_publish_stubs "$xdev_use_strace"
+if ! run_test_case "Selective Restore Refuses Cross-Device Metadata Publication" 1 "xdev_selective.log" \
+       --restore latest --only xdev_selected \
+   || ! grep -qx 'selected-payload' "$xdev_sel/item.txt" \
+   || ! cmp -s "$xdev_sess/quarantine.meta" "$TEST_ENV_DIR/xdev_sel_meta.before" \
+   || [[ "$(stat -c '%i' -- "$xdev_sess/quarantine.meta")" != "$xdev_sel_ino" ]] \
+   || ! grep -qx 'sibling-payload' "$xdev_sess/1_Sibling/item.txt" \
+   || [[ -e "$xdev_sib" ]] \
+   || [[ -n "$(find "$xdev_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit)" ]] \
+   || ! grep -qF 'Failed to reconcile restore metadata' "$TEST_ENV_DIR/xdev_selective.log" \
+   || ! grep -qF 'Invalid cross-device link' "$TEST_ENV_DIR/xdev_selective.log"; then
+  clear_xdev_publish_stubs
+  echo -e "${RED}FAIL: selective restore did not refuse cross-device metadata publication cleanly.${NC}"
+  cat "$TEST_ENV_DIR/xdev_selective.log" "$xdev_sess/quarantine.meta" 2>/dev/null || true
+  exit 1
+fi
+clear_xdev_publish_stubs
+
+# Same-filesystem selective restore installs the complete replacement map and
+# keeps unselected sibling payload intact for a follow-up full restore.
+setup_mock_env
+xdev_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+xdev_sess="$xdev_qbase/2026-03-02_01-00-01"
+xdev_sel="$MOCK_HOME/.cache/xdev_selected"
+xdev_sib="$MOCK_HOME/.cache/xdev_sibling"
+mkdir -p "$xdev_sess/0_Selected" "$xdev_sess/1_Sibling"
+printf 'selected-payload\n' > "$xdev_sess/0_Selected/item.txt"
+printf 'sibling-payload\n' > "$xdev_sess/1_Sibling/item.txt"
+printf 'full|0_Selected|%s|false|%s|%s\nfull|1_Sibling|%s|false|%s|%s\n' \
+  "$xdev_sel" "$(id -u)" "$(id -g)" "$xdev_sib" "$(id -u)" "$(id -g)" > "$xdev_sess/quarantine.meta"
+if ! run_test_case "Selective Restore Same-Filesystem Metadata Publication" 0 "xdev_samefs_sel.log" \
+       --restore latest --only xdev_selected \
+   || ! grep -qx 'selected-payload' "$xdev_sel/item.txt" \
+   || [[ "$(cat "$xdev_sess/quarantine.meta")" != "full|1_Sibling|${xdev_sib}|false|$(id -u)|$(id -g)" ]] \
+   || ! grep -qx 'sibling-payload' "$xdev_sess/1_Sibling/item.txt" \
+   || [[ -n "$(find "$xdev_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit)" ]] \
+   || ! run_test_case "Selective Restore Same-Filesystem Sibling Followup" 0 "xdev_samefs_rest.log" \
+        --restore latest \
+   || ! grep -qx 'sibling-payload' "$xdev_sib/item.txt" \
+   || [[ -e "$xdev_sess" ]]; then
+  echo -e "${RED}FAIL: same-filesystem selective restore did not install the replacement map or complete follow-up restore.${NC}"
+  cat "$TEST_ENV_DIR/xdev_samefs_sel.log" "$TEST_ENV_DIR/xdev_samefs_rest.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 2. Aged restore checkpoint refuses EXDEV without retiring staging or altering the map.
+setup_mock_env
+xdev_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+xdev_sess="$xdev_qbase/2026-03-02_01-00-02"
+xdev_aged="$MOCK_HOME/.cache/xdev_aged"
+xdev_sib="$MOCK_HOME/.cache/xdev_sibling"
+mkdir -p "$xdev_sess/0_Aged" "$xdev_sess/1_Sibling" "$xdev_aged"
+printf 'aged-payload\n' > "$xdev_sess/0_Aged/item.txt"
+printf 'sibling-payload\n' > "$xdev_sess/1_Sibling/item.txt"
+printf 'aged|0_Aged|%s|false|%s|%s\nfull|1_Sibling|%s|false|%s|%s\n' \
+  "$xdev_aged" "$(id -u)" "$(id -g)" "$xdev_sib" "$(id -u)" "$(id -g)" > "$xdev_sess/quarantine.meta"
+cp -- "$xdev_sess/quarantine.meta" "$TEST_ENV_DIR/xdev_aged_meta.before"
+xdev_aged_ino=$(stat -c '%i' -- "$xdev_sess/quarantine.meta")
+setup_xdev_publish_stubs "$xdev_use_strace"
+if ! run_test_case "Aged Checkpoint Refuses Cross-Device Metadata Publication" 1 "xdev_aged.log" \
+       --restore latest --only xdev_aged \
+   || ! grep -qx 'aged-payload' "$xdev_aged/item.txt" \
+   || [[ ! -d "$xdev_sess/0_Aged" ]] \
+   || ! cmp -s "$xdev_sess/quarantine.meta" "$TEST_ENV_DIR/xdev_aged_meta.before" \
+   || [[ "$(stat -c '%i' -- "$xdev_sess/quarantine.meta")" != "$xdev_aged_ino" ]] \
+   || ! grep -qx 'sibling-payload' "$xdev_sess/1_Sibling/item.txt" \
+   || [[ -n "$(find "$xdev_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit)" ]] \
+   || ! grep -qF 'Invalid cross-device link' "$TEST_ENV_DIR/xdev_aged.log"; then
+  clear_xdev_publish_stubs
+  echo -e "${RED}FAIL: aged restore checkpoint did not refuse cross-device metadata publication cleanly.${NC}"
+  cat "$TEST_ENV_DIR/xdev_aged.log" "$xdev_sess/quarantine.meta" 2>/dev/null || true
+  exit 1
+fi
+clear_xdev_publish_stubs
+
+# 3. Cleanup compaction refuses EXDEV while keeping durable sync steps and preserving
+# the synced pending rows intact; same-fs compaction syncs temp and session dir.
+setup_mock_env
+xdev_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+xdev_comp_a="$MOCK_HOME/.cache/xdev_comp_a"
+xdev_comp_b="$MOCK_HOME/.cache/xdev_comp_b"
+mkdir -p "$xdev_comp_a" "$xdev_comp_b"
+printf 'comp-a\n' > "$xdev_comp_a/a.txt"
+printf 'comp-b\n' > "$xdev_comp_b/b.txt"
+printf 'safe|Xdev Comp A|%s|Compaction target A|0||\nsafe|Xdev Comp B|%s|Compaction target B|0||\n' \
+  "$xdev_comp_a" "$xdev_comp_b" > "$TEST_ENV_DIR/xdev_comp.conf"
+xdev_sync_log="$TEST_ENV_DIR/xdev_sync.calls"
+: > "$xdev_sync_log"
+cat > "$TEST_ENV_DIR/bin/sync" <<'XDEV_SYNC'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${MOCK_XDEV_SYNC_LOG:?}"
+real_sync=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v sync)
+exec "$real_sync" "$@"
+XDEV_SYNC
+chmod +x "$TEST_ENV_DIR/bin/sync"
+export MOCK_XDEV_SYNC_LOG="$xdev_sync_log"
+setup_xdev_publish_stubs "$xdev_use_strace"
+if ! run_test_case "Cleanup Compaction Refuses Cross-Device Metadata Publication" 1 "xdev_comp.log" \
+       --config "$TEST_ENV_DIR/xdev_comp.conf" --clean --trash --force; then
+  clear_xdev_publish_stubs
+  rm -f "$TEST_ENV_DIR/bin/sync"
+  unset MOCK_XDEV_SYNC_LOG
+  exit 1
+fi
+clear_xdev_publish_stubs
+rm -f "$TEST_ENV_DIR/bin/sync"
+unset MOCK_XDEV_SYNC_LOG
+xdev_comp_sess=$(find "$xdev_qbase" -mindepth 1 -maxdepth 1 -type d -print -quit)
+if [[ -z "$xdev_comp_sess" ]] \
+   || [[ "$(grep -c '^pending-full|' "$xdev_comp_sess/quarantine.meta")" -ne 2 ]] \
+   || grep -q '^full|' "$xdev_comp_sess/quarantine.meta" \
+   || [[ -n "$(find "$xdev_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit)" ]] \
+   || ! grep -q -- '-- .*/\.restore-meta\.' "$xdev_sync_log" \
+   || grep -qxF -- "-- $xdev_comp_sess" "$xdev_sync_log" \
+   || ! grep -qF 'Could not finalize recovery mappings' "$TEST_ENV_DIR/xdev_comp.log" \
+   || ! grep -qF 'Invalid cross-device link' "$TEST_ENV_DIR/xdev_comp.log" \
+   || ! run_test_case "Cleanup Compaction Recovery After EXDEV" 0 "xdev_comp_recover.log" --restore latest \
+   || ! grep -qx 'comp-a' "$xdev_comp_a/a.txt" \
+   || ! grep -qx 'comp-b' "$xdev_comp_b/b.txt" \
+   || [[ -e "$xdev_comp_sess" ]]; then
+  echo -e "${RED}FAIL: cleanup compaction did not preserve synced pending rows or durable sync ordering on EXDEV.${NC}"
+  cat "$TEST_ENV_DIR/xdev_comp.log" "$xdev_sync_log" "$TEST_ENV_DIR/xdev_comp_recover.log" 2>/dev/null || true
+  exit 1
+fi
+
+# Verify same-fs compaction keeps both durable sync steps (temp file before rename, session dir after).
+: > "$xdev_sync_log"
+cat > "$TEST_ENV_DIR/bin/sync" <<'XDEV_SYNC2'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${MOCK_XDEV_SYNC_LOG:?}"
+real_sync=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v sync)
+exec "$real_sync" "$@"
+XDEV_SYNC2
+chmod +x "$TEST_ENV_DIR/bin/sync"
+export MOCK_XDEV_SYNC_LOG="$xdev_sync_log"
+if ! run_test_case "Cleanup Compaction Same-Filesystem Durable Sync" 0 "xdev_comp_ok.log" \
+       --config "$TEST_ENV_DIR/xdev_comp.conf" --clean --trash --force; then
+  rm -f "$TEST_ENV_DIR/bin/sync"
+  unset MOCK_XDEV_SYNC_LOG
+  exit 1
+fi
+rm -f "$TEST_ENV_DIR/bin/sync"
+unset MOCK_XDEV_SYNC_LOG
+xdev_comp_sess2=$(find "$xdev_qbase" -mindepth 1 -maxdepth 1 -type d -print -quit)
+if [[ -z "$xdev_comp_sess2" ]] \
+   || [[ "$(grep -c '^full|' "$xdev_comp_sess2/quarantine.meta")" -ne 2 ]] \
+   || grep -q '^pending-' "$xdev_comp_sess2/quarantine.meta" \
+   || [[ -n "$(find "$xdev_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit)" ]] \
+   || ! grep -q -- '-- .*/\.restore-meta\.' "$xdev_sync_log" \
+   || ! grep -qxF -- "-- $xdev_comp_sess2" "$xdev_sync_log"; then
+  echo -e "${RED}FAIL: same-filesystem compaction did not sync temp file and session directory or publish complete map.${NC}"
+  cat "$TEST_ENV_DIR/xdev_comp_ok.log" "$xdev_sync_log" 2>/dev/null || true
+  exit 1
+fi
+
+# 4. Older GNU coreutils (mv without --no-copy) falls back to Python 3 os.replace
+# (still refusing EXDEV), and fails closed when Python 3 is also unavailable.
+setup_mock_env
+xdev_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+xdev_sess="$xdev_qbase/2026-03-02_01-00-03"
+xdev_sel="$MOCK_HOME/.cache/xdev_legacy_sel"
+xdev_sib="$MOCK_HOME/.cache/xdev_legacy_sib"
+mkdir -p "$xdev_sess/0_Selected" "$xdev_sess/1_Sibling"
+printf 'legacy-selected\n' > "$xdev_sess/0_Selected/item.txt"
+printf 'legacy-sibling\n' > "$xdev_sess/1_Sibling/item.txt"
+printf 'full|0_Selected|%s|false|%s|%s\nfull|1_Sibling|%s|false|%s|%s\n' \
+  "$xdev_sel" "$(id -u)" "$(id -g)" "$xdev_sib" "$(id -u)" "$(id -g)" > "$xdev_sess/quarantine.meta"
+cat > "$TEST_ENV_DIR/bin/mv" <<'LEGACY_MV'
+#!/usr/bin/env bash
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+if [[ "${1:-}" == --help ]]; then
+  "$real_mv" --help | grep -v -- '--no-copy'
+  exit 0
+fi
+for arg in "$@"; do
+  [[ "$arg" == -- ]] && break
+  if [[ "$arg" == --no-copy ]]; then
+    echo "mv: unrecognized option '--no-copy'" >&2
+    exit 1
+  fi
+done
+exec "$real_mv" "$@"
+LEGACY_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+if ! run_test_case "Selective Restore Legacy mv Falls Back To Python Rename" 0 "xdev_legacy_ok.log" \
+       --restore latest --only xdev_legacy_sel \
+   || ! grep -qx 'legacy-selected' "$xdev_sel/item.txt" \
+   || [[ "$(cat "$xdev_sess/quarantine.meta")" != "full|1_Sibling|${xdev_sib}|false|$(id -u)|$(id -g)" ]] \
+   || ! grep -qx 'legacy-sibling' "$xdev_sess/1_Sibling/item.txt" \
+   || [[ -n "$(find "$xdev_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit)" ]]; then
+  rm -f "$TEST_ENV_DIR/bin/mv"
+  echo -e "${RED}FAIL: legacy GNU mv without --no-copy did not publish via Python 3 rename.${NC}"
+  cat "$TEST_ENV_DIR/xdev_legacy_ok.log" 2>/dev/null || true
+  exit 1
+fi
+
+# Legacy mv + Python 3 still refuses EXDEV.
+rm -rf "$xdev_sel" "$xdev_sess"
+mkdir -p "$xdev_sess/0_Selected" "$xdev_sess/1_Sibling"
+printf 'legacy-selected\n' > "$xdev_sess/0_Selected/item.txt"
+printf 'legacy-sibling\n' > "$xdev_sess/1_Sibling/item.txt"
+printf 'full|0_Selected|%s|false|%s|%s\nfull|1_Sibling|%s|false|%s|%s\n' \
+  "$xdev_sel" "$(id -u)" "$(id -g)" "$xdev_sib" "$(id -u)" "$(id -g)" > "$xdev_sess/quarantine.meta"
+cp -- "$xdev_sess/quarantine.meta" "$TEST_ENV_DIR/xdev_legacy_meta.before"
+xdev_legacy_ino=$(stat -c '%i' -- "$xdev_sess/quarantine.meta")
+cat > "$TEST_ENV_DIR/bin/python3" <<'LEGACY_PY_XDEV'
+#!/usr/bin/env bash
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+if [[ "${@: -1}" == */quarantine.meta ]]; then
+  if [[ "${MOCK_XDEV_USE_STRACE:-false}" == true ]]; then
+    exec strace -qq -o /dev/null -e inject=rename,renameat,renameat2:error=EXDEV "$real_py" "$@"
+  fi
+  printf "mv: cannot move '%s' to '%s': Invalid cross-device link\n" "${@: -2:1}" "${@: -1}" >&2
+  exit 1
+fi
+exec "$real_py" "$@"
+LEGACY_PY_XDEV
+chmod +x "$TEST_ENV_DIR/bin/python3"
+export MOCK_XDEV_USE_STRACE="$xdev_use_strace"
+if ! run_test_case "Selective Restore Legacy mv Python Rename Refuses EXDEV" 1 "xdev_legacy_exdev.log" \
+       --restore latest --only xdev_legacy_sel \
+   || ! cmp -s "$xdev_sess/quarantine.meta" "$TEST_ENV_DIR/xdev_legacy_meta.before" \
+   || [[ "$(stat -c '%i' -- "$xdev_sess/quarantine.meta")" != "$xdev_legacy_ino" ]] \
+   || ! grep -qx 'legacy-sibling' "$xdev_sess/1_Sibling/item.txt" \
+   || [[ -n "$(find "$xdev_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit)" ]] \
+   || ! grep -qF 'Invalid cross-device link' "$TEST_ENV_DIR/xdev_legacy_exdev.log"; then
+  rm -f "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/python3"
+  unset MOCK_XDEV_USE_STRACE
+  echo -e "${RED}FAIL: legacy GNU mv Python fallback did not refuse EXDEV cleanly.${NC}"
+  cat "$TEST_ENV_DIR/xdev_legacy_exdev.log" 2>/dev/null || true
+  exit 1
+fi
+rm -f "$TEST_ENV_DIR/bin/python3"
+unset MOCK_XDEV_USE_STRACE
+
+# Legacy mv without Python 3 fails closed rather than falling back to copy-capable mv -fT.
+rm -rf "$xdev_sel" "$xdev_sess"
+mkdir -p "$xdev_sess/0_Selected" "$xdev_sess/1_Sibling"
+printf 'legacy-selected\n' > "$xdev_sess/0_Selected/item.txt"
+printf 'legacy-sibling\n' > "$xdev_sess/1_Sibling/item.txt"
+printf 'full|0_Selected|%s|false|%s|%s\nfull|1_Sibling|%s|false|%s|%s\n' \
+  "$xdev_sel" "$(id -u)" "$(id -g)" "$xdev_sib" "$(id -u)" "$(id -g)" > "$xdev_sess/quarantine.meta"
+cp -- "$xdev_sess/quarantine.meta" "$TEST_ENV_DIR/xdev_nopy_meta.before"
+xdev_nopy_ino=$(stat -c '%i' -- "$xdev_sess/quarantine.meta")
+cat > "$TEST_ENV_DIR/xdev_hide_python.env" <<'HIDE_PY_ENV'
+command() {
+  if [[ "$*" == "-v python3" ]]; then return 1; fi
+  builtin command "$@"
+}
+python3() { return 127; }
+HIDE_PY_ENV
+if ! BASH_ENV="$TEST_ENV_DIR/xdev_hide_python.env" \
+       run_test_case "Selective Restore Legacy mv Without Python Fails Closed" 1 "xdev_legacy_nopy.log" \
+       --restore latest --only xdev_legacy_sel \
+   || ! cmp -s "$xdev_sess/quarantine.meta" "$TEST_ENV_DIR/xdev_nopy_meta.before" \
+   || [[ "$(stat -c '%i' -- "$xdev_sess/quarantine.meta")" != "$xdev_nopy_ino" ]] \
+   || ! grep -qx 'legacy-sibling' "$xdev_sess/1_Sibling/item.txt" \
+   || [[ -n "$(find "$xdev_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit)" ]] \
+   || ! grep -qF 'Rename-only metadata replacement requires GNU mv --no-copy or Python 3' "$TEST_ENV_DIR/xdev_legacy_nopy.log"; then
+  rm -f "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/xdev_hide_python.env"
+  echo -e "${RED}FAIL: legacy GNU mv without Python 3 did not fail closed.${NC}"
+  cat "$TEST_ENV_DIR/xdev_legacy_nopy.log" 2>/dev/null || true
+  exit 1
+fi
+rm -f "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/xdev_hide_python.env"
+echo -e "${GREEN}PASS: quarantine metadata publication is rename-only across selective restore, aged checkpointing, cleanup compaction, and legacy coreutils fallback.${NC}"
+
 # A retried --restore after an interrupted restore treats a missing payload
 # whose original path is already present as already restored, drops its stale
 # record, restores remaining targets, and retires the session; a missing payload
