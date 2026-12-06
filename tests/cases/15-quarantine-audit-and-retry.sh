@@ -5319,3 +5319,628 @@ XFS_RIVAL_PY
 fi
 echo -e "${GREEN}PASS: cross-filesystem payload moves stage exclusively, publish via renameat2(RENAME_NOREPLACE), preserve late rivals, and fail closed when safe publication is unavailable.${NC}"
 
+echo -e "\n${BOLD}Test Case: Aged Quarantine Syncs Before Unlink${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$MOCK_HOME" "$TEST_ENV_DIR" <<'AGED_SYNC_PY'; then
+import os
+import re
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+cleaner, home, work = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+base = home / ".cache" / "linux-cleaner" / "quarantine"
+real_py = sys.executable
+real_mv = shutil.which("mv")
+real_sync = shutil.which("sync")
+strace_bin = shutil.which("strace")
+assert strace_bin, "strace is required to verify EXDEV fsync ordering and error handling"
+
+env = {
+    "HOME": str(home),
+    "XDG_STATE_HOME": str(work / "state"),
+    "PATH": f"{work}/bin:{os.environ['PATH']}",
+    "NO_COLOR": "1",
+    "TEST_ENV_DIR": str(work),
+}
+
+def run_cmd(*args, rc=0, extra_env=None):
+    run_env = dict(env)
+    if extra_env:
+        run_env.update(extra_env)
+    p = subprocess.run([cleaner, *args], env=run_env, stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True, timeout=30, check=False)
+    assert p.returncode == rc, (args, p.returncode, p.stdout, p.stderr)
+    return p
+
+def stub(name, script):
+    path = work / "bin" / name
+    path.write_text("#!/usr/bin/env bash\nset -eu\n" + script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+def reset_quarantine():
+    if base.exists():
+        for p in sorted(base.rglob("*"), reverse=True):
+            if p.is_dir() and not p.is_symlink():
+                try:
+                    p.chmod(0o700)
+                except OSError:
+                    pass
+                p.rmdir()
+            else:
+                p.unlink()
+        base.rmdir()
+
+def no_stage_left(directory):
+    return not list(directory.glob(".cleaner-stage.*"))
+
+def parse_trace(trace_path):
+    events = []
+    for line in trace_path.read_text(encoding="utf-8").splitlines():
+        m = re.match(r"^(?:\[pid\s+\d+\]\s+)?(fsync|fdatasync|syncfs|renameat2|unlinkat)\((.*)\)\s+=\s+(-?\d+)(.*)$", line)
+        if m:
+            events.append((m.group(1), m.group(2), int(m.group(3)), m.group(4)))
+    return events
+
+def fsync_target(arg_str):
+    m = re.search(r"<([^>]+)>", arg_str)
+    return m.group(1) if m else arg_str
+
+helper_script = Path(cleaner).read_text(encoding="utf-8")
+m_py = re.search(r"readonly _PAYLOAD_MOVE_PY='(.*?)'\n", helper_script, re.S)
+assert m_py, "could not locate _PAYLOAD_MOVE_PY in cleaner.sh"
+mover_src = m_py.group(1)
+
+def extract_bash_funcs(src_text, names):
+    out = []
+    lines = src_text.splitlines()
+    for name in names:
+        start = next(i for i, l in enumerate(lines) if l.startswith(f"{name}() {{"))
+        end = next(i for i in range(start + 1, len(lines)) if lines[i] == "}")
+        out.append("\n".join(lines[start:end + 1]))
+    return "\n".join(out)
+
+fb_funcs = extract_bash_funcs(
+    helper_script,
+    ["_mv_lacks_no_copy", "_mv_noreplace_rename_only", "_payload_stage_cleanup_local",
+     "_payload_root_dir_chain_safe", "_payload_rename_same_fs", "_payload_move_shell_fallback"],
+)
+mover_funcs = extract_bash_funcs(helper_script, ["_move_payload_noreplace"])
+
+# 1. Unprivileged aged EXDEV move (Python mover): verify fsync order and injected fsync failures
+#    at staged regular file (pre-publish -> exit 1), nested staging ancestor (pre-publish -> exit 1),
+#    and destination parent dir (post-publish -> exit 3, source kept alongside published copy).
+def make_aged_target(dirname, payload):
+    tdir = home / dirname
+    if tdir.exists():
+        shutil.rmtree(tdir)
+    (tdir / "deep" / "sub").mkdir(parents=True)
+    f = tdir / "deep" / "sub" / "old.txt"
+    f.write_text(payload, encoding="utf-8")
+    os.utime(f, (1, 1))
+    return tdir, f
+
+reset_quarantine()
+u_dir, u_file = make_aged_target("aged_sync_unpriv_ok", "aged-unpriv-bytes\n")
+u_cfg = work / "aged_sync_unpriv.conf"
+u_cfg.write_text(f"safe|Aged Sync Unpriv|{u_dir}|aged unpriv sync order|5||\n", encoding="utf-8")
+u_trace = work / "aged_sync_unpriv.strace"
+u_trace.unlink(missing_ok=True)
+py_u_ok = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{u_file}" ]]; then
+  exec "{strace_bin}" -qq -y -o "{u_trace}" -e trace=fsync,renameat2,unlinkat -e inject=renameat2:error=EXDEV:when=1 "{real_py}" "$@"
+fi
+exec "{real_py}" "$@"
+""")
+mv_u_ok = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* && "${{@: -2:1}}" == "{u_file}" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_mv}" "$@"
+fi
+exec "{real_mv}" "$@"
+""")
+try:
+    run_cmd("--config", str(u_cfg), "--clean", "--trash", "--force", "--no-sudo")
+finally:
+    py_u_ok.unlink(missing_ok=True)
+    mv_u_ok.unlink(missing_ok=True)
+
+sess_u, = base.iterdir()
+u_dest = sess_u / "0_Aged_Sync_Unpriv" / "deep" / "sub" / "old.txt"
+assert not u_file.exists() and u_dest.read_text(encoding="utf-8") == "aged-unpriv-bytes\n"
+assert no_stage_left(base) and no_stage_left(sess_u) and no_stage_left(u_dest.parent)
+u_events = parse_trace(u_trace)
+pub_idx = next(i for i, e in enumerate(u_events) if e[0] == "renameat2" and e[2] == 0)
+src_unlink_idx = next(i for i, e in enumerate(u_events)
+                      if e[0] == "unlinkat" and '"old.txt"' in e[1] and "AT_REMOVEDIR" not in e[1])
+pre_fsyncs = [fsync_target(e[1]) for e in u_events[:pub_idx] if e[0] == "fsync" and e[2] == 0]
+post_fsyncs = [fsync_target(e[1]) for e in u_events[pub_idx + 1:src_unlink_idx] if e[0] == "fsync" and e[2] == 0]
+assert any("/.cleaner-stage." in p and p.endswith("/p") for p in pre_fsyncs), pre_fsyncs
+assert any("/.cleaner-stage." in p and not p.endswith("/p") for p in pre_fsyncs), pre_fsyncs
+assert any(p.endswith("/0_Aged_Sync_Unpriv") for p in pre_fsyncs), pre_fsyncs
+assert any(p.endswith("/0_Aged_Sync_Unpriv/deep") for p in pre_fsyncs), pre_fsyncs
+assert any(p.endswith("/0_Aged_Sync_Unpriv/deep/sub") for p in post_fsyncs), post_fsyncs
+assert pub_idx < src_unlink_idx, u_events
+pre_count = len(pre_fsyncs)
+post_when = pre_count + 1
+
+for label, fail_when, expect_published in (
+    ("pre_file", 1, False),
+    ("pre_ancestor", pre_count, False),
+    ("post_dest_dir", post_when, True),
+):
+    reset_quarantine()
+    f_dir, f_file = make_aged_target(f"aged_sync_u_{label}", f"u-{label}-bytes\n")
+    f_cfg = work / f"aged_sync_u_{label}.conf"
+    f_cfg.write_text(f"safe|Aged Sync U {label}|{f_dir}|aged unpriv fsync err|5||\n", encoding="utf-8")
+    py_f = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{f_file}" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 -e inject=fsync:error=EIO:when={fail_when} "{real_py}" "$@"
+fi
+exec "{real_py}" "$@"
+""")
+    mv_f = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* && "${{@: -2:1}}" == "{f_file}" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_mv}" "$@"
+fi
+exec "{real_mv}" "$@"
+""")
+    try:
+        r_f = run_cmd("--config", str(f_cfg), "--clean", "--trash", "--force", "--no-sudo", rc=1)
+    finally:
+        py_f.unlink(missing_ok=True)
+        mv_f.unlink(missing_ok=True)
+    assert "manual inspection" in r_f.stderr, (label, r_f.stderr)
+    assert f_file.read_text(encoding="utf-8") == f"u-{label}-bytes\n", (label, "source lost!")
+    sess_f, = base.iterdir()
+    f_dest = sess_f / f"0_Aged_Sync_U_{label}" / "deep" / "sub" / "old.txt"
+    if expect_published:
+        assert f_dest.read_text(encoding="utf-8") == f"u-{label}-bytes\n", (label, "dest missing after post-publish fsync error")
+    else:
+        assert not f_dest.exists() and not f_dest.is_symlink(), (label, "dest published despite pre-publish fsync error")
+    assert no_stage_left(base) and no_stage_left(sess_f) and no_stage_left(f_dest.parent)
+    meta_f = (sess_f / "quarantine.meta").read_text(encoding="utf-8")
+    assert meta_f.startswith(f"pending-aged|0_Aged_Sync_U_{label}|") and meta_f.endswith("|manual\n"), meta_f
+
+# 2. Privileged aged EXDEV move (quarantine_privileged_aged_move): verify fsync order and
+#    pre-publish / post-publish injected fsync failures.
+if os.geteuid() != 0:
+    reset_quarantine()
+    p_dir, p_file = make_aged_target("aged_sync_priv_ok", "aged-priv-bytes\n")
+    p_dir.chmod(0)
+    p_cfg = work / "aged_sync_priv_ok.conf"
+    p_cfg.write_text(f"safe|Aged Sync Priv|{p_dir}|aged priv sync order|5||\n", encoding="utf-8")
+    p_trace = work / "aged_sync_priv.strace"
+    p_trace.unlink(missing_ok=True)
+    py_p_ok = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{p_file}" ]]; then
+  exec "{strace_bin}" -qq -y -o "{p_trace}" -e trace=fsync,renameat2,unlinkat -e inject=renameat2:error=EXDEV:when=1 "{real_py}" "$@"
+fi
+exec "{real_py}" "$@"
+""")
+    try:
+        run_cmd("--config", str(p_cfg), "--clean", "--trash", "--force",
+                extra_env={"MOCK_SUDO_UNLOCK_PATH": str(p_dir)})
+    finally:
+        py_p_ok.unlink(missing_ok=True)
+        p_dir.chmod(0o700)
+    sess_p, = base.iterdir()
+    p_dest = sess_p / "0_Aged_Sync_Priv" / "deep" / "sub" / "old.txt"
+    assert not p_file.exists() and p_dest.read_text(encoding="utf-8") == "aged-priv-bytes\n"
+    p_events = parse_trace(p_trace)
+    p_pub_idx = next(i for i, e in enumerate(p_events) if e[0] == "renameat2" and e[2] == 0)
+    p_unlink_idx = next(i for i, e in enumerate(p_events)
+                        if e[0] == "unlinkat" and '"old.txt"' in e[1] and "AT_REMOVEDIR" not in e[1])
+    p_pre = [fsync_target(e[1]) for e in p_events[:p_pub_idx] if e[0] == "fsync" and e[2] == 0]
+    p_post = [fsync_target(e[1]) for e in p_events[p_pub_idx + 1:p_unlink_idx] if e[0] == "fsync" and e[2] == 0]
+    assert any("/.cleaner-stage." in x and x.endswith("/p") for x in p_pre), p_pre
+    assert any(x.endswith("/0_Aged_Sync_Priv/deep") for x in p_pre), p_pre
+    assert any(x.endswith("/0_Aged_Sync_Priv/deep/sub") for x in p_post), p_post
+    p_post_when = len(p_pre) + 1
+
+    for label, fail_when, expect_published in (
+        ("pre_file", 1, False),
+        ("post_dest_dir", p_post_when, True),
+    ):
+        reset_quarantine()
+        pf_dir, pf_file = make_aged_target(f"aged_sync_p_{label}", f"p-{label}-bytes\n")
+        pf_dir.chmod(0)
+        pf_cfg = work / f"aged_sync_p_{label}.conf"
+        pf_cfg.write_text(f"safe|Aged Sync P {label}|{pf_dir}|aged priv fsync err|5||\n", encoding="utf-8")
+        py_pf = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{pf_file}" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 -e inject=fsync:error=EIO:when={fail_when} "{real_py}" "$@"
+fi
+exec "{real_py}" "$@"
+""")
+        try:
+            r_pf = run_cmd("--config", str(pf_cfg), "--clean", "--trash", "--force",
+                           rc=1, extra_env={"MOCK_SUDO_UNLOCK_PATH": str(pf_dir)})
+        finally:
+            py_pf.unlink(missing_ok=True)
+            pf_dir.chmod(0o700)
+        assert "manual inspection" in r_pf.stderr, (label, r_pf.stderr)
+        assert pf_file.read_text(encoding="utf-8") == f"p-{label}-bytes\n"
+        sess_pf, = base.iterdir()
+        pf_dest = sess_pf / f"0_Aged_Sync_P_{label}" / "deep" / "sub" / "old.txt"
+        if expect_published:
+            assert pf_dest.read_text(encoding="utf-8") == f"p-{label}-bytes\n"
+        else:
+            assert not pf_dest.exists() and not pf_dest.is_symlink()
+        assert no_stage_left(base) and no_stage_left(sess_pf) and no_stage_left(pf_dest.parent)
+        meta_pf = (sess_pf / "quarantine.meta").read_text(encoding="utf-8")
+        assert meta_pf.startswith(f"pending-aged|0_Aged_Sync_P_{label}|") and "|true|" in meta_pf and meta_pf.endswith("|manual\n"), meta_pf
+
+# 3. Direct Python mover: directory tree (0444 file, hard link, 0555 subdir, dangling symlink,
+#    FIFO, socket), leaf dangling symlink, signals during fsync, and no fsync on same-fs fast path.
+dir_case = work / "sync_dir_case"
+dir_case.mkdir(exist_ok=True)
+def build_complex_tree(root):
+    if root.exists():
+        for p in sorted(root.rglob("*"), reverse=True):
+            if p.is_dir() and not p.is_symlink():
+                p.chmod(0o700)
+                p.rmdir()
+            else:
+                p.unlink()
+        root.rmdir()
+    (root / "sub").mkdir(parents=True)
+    (root / "ro_sub").mkdir(parents=True)
+    (root / "sub" / "a.txt").write_text("alpha\n", encoding="utf-8")
+    (root / "ro_sub" / "b.txt").write_text("beta\n", encoding="utf-8")
+    (root / "ro.txt").write_text("readonly\n", encoding="utf-8")
+    os.link(root / "ro.txt", root / "ro_link.txt")
+    (root / "dang").symlink_to("/nonexistent-sync-target")
+    os.mkfifo(root / "pipe")
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    prev = os.getcwd()
+    try:
+        os.chdir(root)
+        sock.bind("sock")
+    finally:
+        os.chdir(prev)
+        sock.close()
+    (root / "ro.txt").chmod(0o444)
+    if os.geteuid() == 0:
+        (root / "ro_sub").chmod(0o555)
+
+d_src = dir_case / "src_tree"
+d_dst = dir_case / "dst_tree"
+build_complex_tree(d_src)
+d_trace = work / "sync_dir_case.strace"
+p_dir_ok = subprocess.run(
+    [strace_bin, "-qq", "-y", "-o", str(d_trace),
+     "-e", "trace=fsync,renameat2,unlinkat",
+     "-e", "inject=renameat2:error=EXDEV:when=1",
+     real_py, "-IBS", "-c", mover_src, "--", str(d_src), str(d_dst)],
+    env=env, capture_output=True, text=True, timeout=15, check=False,
+)
+assert p_dir_ok.returncode == 0, (p_dir_ok.returncode, p_dir_ok.stderr)
+assert not d_src.exists() and (d_dst / "sub" / "a.txt").read_text(encoding="utf-8") == "alpha\n"
+assert (d_dst / "ro_sub" / "b.txt").read_text(encoding="utf-8") == "beta\n"
+assert (d_dst / "ro.txt").stat().st_ino == (d_dst / "ro_link.txt").stat().st_ino
+assert os.readlink(d_dst / "dang") == "/nonexistent-sync-target"
+assert stat.S_ISFIFO((d_dst / "pipe").lstat().st_mode)
+assert stat.S_ISSOCK((d_dst / "sock").lstat().st_mode)
+assert no_stage_left(dir_case)
+d_events = parse_trace(d_trace)
+d_pub_idx = next(i for i, e in enumerate(d_events) if e[0] == "renameat2" and e[2] == 0)
+d_first_src_rm = next(i for i, e in enumerate(d_events)
+                      if i > d_pub_idx and e[0] == "unlinkat" and ".cleaner-stage." not in e[1])
+d_pre = [fsync_target(e[1]) for e in d_events[:d_pub_idx] if e[0] == "fsync" and e[2] == 0]
+d_post = [fsync_target(e[1]) for e in d_events[d_pub_idx + 1:d_first_src_rm] if e[0] == "fsync" and e[2] == 0]
+assert any(p.endswith("/p/sub/a.txt") for p in d_pre), d_pre
+assert any(p.endswith("/p/ro_sub/b.txt") for p in d_pre), d_pre
+assert any(p.endswith("/p/ro.txt") or p.endswith("/p/ro_link.txt") for p in d_pre), d_pre
+# Hard-linked regular file synced once, not twice.
+assert sum(1 for p in d_pre if p.endswith("/p/ro.txt") or p.endswith("/p/ro_link.txt")) == 1, d_pre
+assert any(p.endswith("/p/sub") for p in d_pre), d_pre
+assert any(p.endswith("/p/ro_sub") for p in d_pre), d_pre
+assert any(p.endswith("/p") for p in d_pre), d_pre
+assert any("/.cleaner-stage." in p and not p.endswith("/p") and "/p/" not in p for p in d_pre), d_pre
+assert any(Path(p).resolve() == dir_case.resolve() for p in d_post), d_post
+d_post_when = len(d_pre) + 1
+
+# Pre-publish fsync error on directory payload -> exit 1, stage cleaned up (even with 0555 subdir).
+d_src2 = dir_case / "src_tree_pre"
+d_dst2 = dir_case / "dst_tree_pre"
+build_complex_tree(d_src2)
+(d_src2 / "ro_sub").chmod(0o555)
+try:
+    p_dir_pre = subprocess.run(
+        [strace_bin, "-qq", "-o", "/dev/null",
+         "-e", "inject=renameat2:error=EXDEV:when=1",
+         "-e", "inject=fsync:error=EIO:when=1",
+         real_py, "-IBS", "-c", mover_src, "--", str(d_src2), str(d_dst2)],
+        env=env, capture_output=True, text=True, timeout=15, check=False,
+    )
+finally:
+    (d_src2 / "ro_sub").chmod(0o700)
+assert p_dir_pre.returncode == 1, (p_dir_pre.returncode, p_dir_pre.stderr)
+assert not d_dst2.exists() and (d_src2 / "sub" / "a.txt").read_text(encoding="utf-8") == "alpha\n"
+assert no_stage_left(dir_case)
+
+# Unreadable (0300) destination parent on EXDEV fails closed before publish (exit 1, source intact).
+if os.geteuid() != 0:
+    ro_dest_parent = dir_case / "unreadable_dest_parent"
+    ro_dest_parent.mkdir(exist_ok=True)
+    u300_src = dir_case / "src_300"
+    u300_src.write_text("keep-300\n", encoding="utf-8")
+    ro_dest_parent.chmod(0o300)
+    try:
+        p_300 = subprocess.run(
+            [strace_bin, "-qq", "-o", "/dev/null",
+             "-e", "inject=renameat2:error=EXDEV:when=1",
+             real_py, "-IBS", "-c", mover_src, "--", str(u300_src), str(ro_dest_parent / "dst")],
+            env=env, capture_output=True, text=True, timeout=15, check=False,
+        )
+    finally:
+        ro_dest_parent.chmod(0o700)
+    assert p_300.returncode == 1, (p_300.returncode, p_300.stderr)
+    assert u300_src.read_text(encoding="utf-8") == "keep-300\n"
+    assert not (ro_dest_parent / "dst").exists()
+    assert no_stage_left(ro_dest_parent)
+
+# Post-publish fsync error on directory payload -> exit 3, both copies kept, stage removed.
+d_src3 = dir_case / "src_tree_post"
+d_dst3 = dir_case / "dst_tree_post"
+build_complex_tree(d_src3)
+p_dir_post = subprocess.run(
+    [strace_bin, "-qq", "-o", "/dev/null",
+     "-e", "inject=renameat2:error=EXDEV:when=1",
+     "-e", f"inject=fsync:error=EIO:when={d_post_when}",
+     real_py, "-IBS", "-c", mover_src, "--", str(d_src3), str(d_dst3)],
+    env=env, capture_output=True, text=True, timeout=15, check=False,
+)
+assert p_dir_post.returncode == 3, (p_dir_post.returncode, p_dir_post.stderr)
+assert (d_dst3 / "sub" / "a.txt").read_text(encoding="utf-8") == "alpha\n"
+assert (d_src3 / "sub" / "a.txt").read_text(encoding="utf-8") == "alpha\n"
+assert no_stage_left(dir_case)
+
+# Leaf dangling symlink on EXDEV: never follows symlink, syncs stage_fd before publish and dest_dir_fd after.
+sym_dir = work / "sync_sym_case"
+sym_dir.mkdir(exist_ok=True)
+sym_src = sym_dir / "src_link"
+sym_dst = sym_dir / "dst_link"
+sym_src.symlink_to("/nonexistent-aged-symlink-target")
+sym_trace = work / "sync_sym_case.strace"
+p_sym = subprocess.run(
+    [strace_bin, "-qq", "-y", "-o", str(sym_trace),
+     "-e", "trace=fsync,renameat2,unlinkat",
+     "-e", "inject=renameat2:error=EXDEV:when=1",
+     real_py, "-IBS", "-c", mover_src, "--", str(sym_src), str(sym_dst)],
+    env=env, capture_output=True, text=True, timeout=15, check=False,
+)
+assert p_sym.returncode == 0, (p_sym.returncode, p_sym.stderr)
+assert not sym_src.is_symlink() and os.readlink(sym_dst) == "/nonexistent-aged-symlink-target"
+sym_events = parse_trace(sym_trace)
+sym_pub = next(i for i, e in enumerate(sym_events) if e[0] == "renameat2" and e[2] == 0)
+sym_rm = next(i for i, e in enumerate(sym_events)
+              if e[0] == "unlinkat" and '"src_link"' in e[1] and "AT_REMOVEDIR" not in e[1])
+assert any(e[0] == "fsync" and e[2] == 0 and "/.cleaner-stage." in fsync_target(e[1]) for e in sym_events[:sym_pub]), sym_events
+assert any(e[0] == "fsync" and e[2] == 0 and Path(fsync_target(e[1])).resolve() == sym_dir.resolve()
+           for e in sym_events[sym_pub + 1:sym_rm]), sym_events
+# Pre-publish fsync error on symlink -> exit 1, source intact, dest absent.
+sym_src2 = sym_dir / "src_link2"
+sym_dst2 = sym_dir / "dst_link2"
+sym_src2.symlink_to("/nonexistent-aged-symlink-target")
+p_sym_err = subprocess.run(
+    [strace_bin, "-qq", "-o", "/dev/null",
+     "-e", "inject=renameat2:error=EXDEV:when=1",
+     "-e", "inject=fsync:error=EIO:when=1",
+     real_py, "-IBS", "-c", mover_src, "--", str(sym_src2), str(sym_dst2)],
+    env=env, capture_output=True, text=True, timeout=15, check=False,
+)
+assert p_sym_err.returncode == 1, (p_sym_err.returncode, p_sym_err.stderr)
+assert sym_src2.is_symlink() and not sym_dst2.is_symlink() and not sym_dst2.exists()
+assert no_stage_left(sym_dir)
+
+# Signals during Python mover fsync: pre-publish -> 130/143 (stage cleaned, source intact);
+# post-publish -> 3 (empty stage cleaned, both dest and source intact).
+for sig_name, pre_rc in (("SIGINT", 130), ("SIGTERM", 143)):
+    fsig_dir = work / f"fsync_sig_{sig_name}"
+    fsig_dir.mkdir(exist_ok=True)
+    fs_src = fsig_dir / "src_pre"
+    fs_dst = fsig_dir / "dst_pre"
+    fs_src.write_text("fsig-pre\n", encoding="utf-8")
+    p_fs_pre = subprocess.run(
+        [strace_bin, "-qq", "-o", "/dev/null",
+         "-e", "inject=renameat2:error=EXDEV:when=1",
+         "-e", f"inject=fsync:signal={sig_name}:when=1",
+         real_py, "-IBS", "-c", mover_src, "--", str(fs_src), str(fs_dst)],
+        env=env, capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert p_fs_pre.returncode == pre_rc, (sig_name, p_fs_pre.returncode, p_fs_pre.stderr)
+    assert "Traceback" not in p_fs_pre.stderr and "KeyboardInterrupt" not in p_fs_pre.stderr
+    assert fs_src.read_text(encoding="utf-8") == "fsig-pre\n" and not fs_dst.exists()
+    assert no_stage_left(fsig_dir)
+
+    fs_src2 = fsig_dir / "src_post"
+    fs_dst2 = fsig_dir / "dst_post"
+    fs_src2.write_text("fsig-post\n", encoding="utf-8")
+    # Without --stage-dir: fsync #1 = stage/p, fsync #2 = stage_fd, fsync #3 = dest_dir_fd (post-publish).
+    p_fs_post = subprocess.run(
+        [strace_bin, "-qq", "-o", "/dev/null",
+         "-e", "inject=renameat2:error=EXDEV:when=1",
+         "-e", f"inject=fsync:signal={sig_name}:when=3",
+         real_py, "-IBS", "-c", mover_src, "--", str(fs_src2), str(fs_dst2)],
+        env=env, capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert p_fs_post.returncode == 3, (sig_name, p_fs_post.returncode, p_fs_post.stderr)
+    assert "Traceback" not in p_fs_post.stderr and "KeyboardInterrupt" not in p_fs_post.stderr
+    assert fs_dst2.read_text(encoding="utf-8") == "fsig-post\n"
+    assert fs_src2.read_text(encoding="utf-8") == "fsig-post\n"
+    assert no_stage_left(fsig_dir)
+
+# Same-filesystem fast path must NOT call fsync, fdatasync, or syncfs.
+samefs_dir = work / "sync_samefs_fast"
+samefs_dir.mkdir(exist_ok=True)
+sf_src = samefs_dir / "src"
+sf_dst = samefs_dir / "dst"
+sf_src.write_text("samefs-fast\n", encoding="utf-8")
+sf_trace = work / "sync_samefs_fast.strace"
+fast_cmd = (fb_funcs + "\n" + mover_funcs
+            + '\n_MV_LACKS_NO_COPY=""\n_PAYLOAD_MOVE_PY_ONELINE="$MOVER_ONELINE"'
+            + '\nrc=0\n_move_payload_noreplace false "$1" "$2" || rc=$?\nexit "$rc"')
+fast_env = dict(env, MOVER_ONELINE='exec("# payload-move-noreplace\\n" + ' + repr(mover_src) + ')')
+p_sf = subprocess.run(
+    [strace_bin, "-qq", "-f", "-o", str(sf_trace),
+     "-e", "trace=fsync,fdatasync,syncfs",
+     "bash", "-euo", "pipefail", "-c", fast_cmd, "_", str(sf_src), str(sf_dst)],
+    env=fast_env, capture_output=True, text=True, timeout=15, check=False,
+)
+assert p_sf.returncode == 0, (p_sf.returncode, p_sf.stderr)
+assert not sf_src.exists() and sf_dst.read_text(encoding="utf-8") == "samefs-fast\n"
+assert parse_trace(sf_trace) == [], sf_trace.read_text(encoding="utf-8")
+
+# 4. Shell fallback (no python3): aged EXDEV sync order, pre-publish sync -f error (-> exit 1),
+#    post-publish sync error (-> exit 3, source kept), and pre/post-publish signal handling.
+hide_py = work / "sync_hide_py.env"
+hide_py.write_text(
+    'command() {\n'
+    '  if [[ "$*" == "-v python3" ]]; then return 1; fi\n'
+    '  builtin command "$@"\n'
+    '}\n'
+    'python3() { return 127; }\n',
+    encoding="utf-8",
+)
+
+# 4a. Successful aged EXDEV via shell fallback: verify sync -f before publish and sync after publish before unlink.
+reset_quarantine()
+fb_dir, fb_file = make_aged_target("aged_sync_fb_ok", "fb-ok-bytes\n")
+fb_cfg = work / "aged_sync_fb_ok.conf"
+fb_cfg.write_text(f"safe|Aged Sync Fb Ok|{fb_dir}|shell fallback sync order|5||\n", encoding="utf-8")
+fb_sync_log = work / "aged_sync_fb_ok.log"
+fb_sync_log.unlink(missing_ok=True)
+mv_fb_ok = stub("mv", f"""
+if [[ "${{@: -2:1}}" == "{fb_file}" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_mv}" "$@"
+fi
+exec "{real_mv}" "$@"
+""")
+sync_fb_ok = stub("sync", f"""
+target="${{!#}}"
+src_exists=0; [[ -e "{fb_file}" ]] && src_exists=1
+dest_exists=0
+if [[ "$target" == */0_Aged_Sync_Fb_Ok/deep/sub && -e "$target/old.txt" ]]; then
+  dest_exists=1
+elif [[ "$target" == */.cleaner-stage.* ]]; then
+  for d in "{base}"/*/0_Aged_Sync_Fb_Ok/deep/sub/old.txt; do
+    [[ -e "$d" ]] && dest_exists=1
+  done
+fi
+printf '%s|src=%s|dest=%s\\n' "$*" "$src_exists" "$dest_exists" >> "{fb_sync_log}"
+exec "{real_sync}" "$@"
+""")
+try:
+    run_cmd("--config", str(fb_cfg), "--clean", "--trash", "--force", "--no-sudo",
+            extra_env={"BASH_ENV": str(hide_py)})
+finally:
+    mv_fb_ok.unlink(missing_ok=True)
+    sync_fb_ok.unlink(missing_ok=True)
+
+sess_fb, = base.iterdir()
+fb_dest = sess_fb / "0_Aged_Sync_Fb_Ok" / "deep" / "sub" / "old.txt"
+assert not fb_file.exists() and fb_dest.read_text(encoding="utf-8") == "fb-ok-bytes\n"
+assert no_stage_left(base) and no_stage_left(sess_fb) and no_stage_left(fb_dest.parent)
+fb_log_lines = fb_sync_log.read_text(encoding="utf-8").splitlines()
+stage_sync_lines = [i for i, l in enumerate(fb_log_lines) if l.startswith("-f -- ") and "/.cleaner-stage." in l]
+dest_sync_lines = [i for i, l in enumerate(fb_log_lines) if l.startswith("-- ") and "/0_Aged_Sync_Fb_Ok/deep/sub|" in l]
+assert len(stage_sync_lines) == 1 and len(dest_sync_lines) == 1, fb_log_lines
+assert stage_sync_lines[0] < dest_sync_lines[0], fb_log_lines
+assert fb_log_lines[stage_sync_lines[0]].endswith("|src=1|dest=0"), fb_log_lines
+assert fb_log_lines[dest_sync_lines[0]].endswith("|src=1|dest=1"), fb_log_lines
+
+# 4b. Shell fallback pre-publish sync -f failure (exit 1, source intact, dest absent, stage cleaned)
+#     and post-publish sync failure (exit 3, source intact, dest present, empty stage cleaned).
+for label, match_cond, expect_published in (
+    ("pre", '[[ "${1:-}" == -f && "${!#}" == */.cleaner-stage.* ]]', False),
+    ("post", '[[ "${1:-}" == -- && "${!#}" == */0_Aged_Sync_Fb_post/deep/sub ]]', True),
+):
+    reset_quarantine()
+    fe_dir, fe_file = make_aged_target(f"aged_sync_fb_{label}", f"fb-{label}-bytes\n")
+    fe_cfg = work / f"aged_sync_fb_{label}.conf"
+    fe_cfg.write_text(f"safe|Aged Sync Fb {label}|{fe_dir}|shell fallback sync err|5||\n", encoding="utf-8")
+    mv_fe = stub("mv", f"""
+if [[ "${{@: -2:1}}" == "{fe_file}" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_mv}" "$@"
+fi
+exec "{real_mv}" "$@"
+""")
+    sync_fe = stub("sync", f"""
+if {match_cond}; then
+  exit 1
+fi
+exec "{real_sync}" "$@"
+""")
+    try:
+        r_fe = run_cmd("--config", str(fe_cfg), "--clean", "--trash", "--force", "--no-sudo",
+                       rc=1, extra_env={"BASH_ENV": str(hide_py)})
+    finally:
+        mv_fe.unlink(missing_ok=True)
+        sync_fe.unlink(missing_ok=True)
+    assert "manual inspection" in r_fe.stderr, (label, r_fe.stderr)
+    assert fe_file.read_text(encoding="utf-8") == f"fb-{label}-bytes\n"
+    sess_fe, = base.iterdir()
+    fe_dest = sess_fe / f"0_Aged_Sync_Fb_{label}" / "deep" / "sub" / "old.txt"
+    if expect_published:
+        assert fe_dest.read_text(encoding="utf-8") == f"fb-{label}-bytes\n"
+    else:
+        assert not fe_dest.exists() and not fe_dest.is_symlink()
+    assert no_stage_left(base) and no_stage_left(sess_fe) and no_stage_left(fe_dest.parent)
+    meta_fe = (sess_fe / "quarantine.meta").read_text(encoding="utf-8")
+    assert meta_fe.startswith(f"pending-aged|0_Aged_Sync_Fb_{label}|") and meta_fe.endswith("|manual\n"), meta_fe
+
+# 4c. Direct shell fallback signal during pre-publish sync -f (-> 130/143) and post-publish sync (-> 3).
+for sig_num, pre_rc in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
+    fbs_dir = work / f"fb_sync_sig_{int(sig_num)}"
+    fbs_dir.mkdir(exist_ok=True)
+    for phase in ("pre", "post"):
+        s_src = fbs_dir / f"src_{phase}"
+        s_dst = fbs_dir / f"dst_{phase}"
+        s_src.write_text(f"fb-sig-{phase}\n", encoding="utf-8")
+        mv_s = stub("mv", f"""
+if [[ "${{@: -2:1}}" == "{s_src}" ]]; then
+  exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_mv}" "$@"
+fi
+exec "{real_mv}" "$@"
+""")
+        if phase == "pre":
+            cond = f'[[ "${{1:-}}" == -f && "${{!#}}" == "{fbs_dir}/.cleaner-stage."* ]]'
+        else:
+            cond = f'[[ "${{1:-}}" == -- && "${{!#}}" == "{fbs_dir}" ]]'
+        sync_s = stub("sync", f"""
+if {cond}; then
+  kill -{int(sig_num)} "$PPID"
+  exec sleep 5
+fi
+exec "{real_sync}" "$@"
+""")
+        try:
+            p_s = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c",
+                 fb_funcs + '\n_MV_LACKS_NO_COPY=""\n_payload_move_shell_fallback "$1" "$2"',
+                 "_", str(s_src), str(s_dst)],
+                env=env, capture_output=True, text=True, timeout=15, check=False,
+            )
+        finally:
+            mv_s.unlink(missing_ok=True)
+            sync_s.unlink(missing_ok=True)
+        want_rc = pre_rc if phase == "pre" else 3
+        assert p_s.returncode == want_rc, (sig_num, phase, p_s.returncode, p_s.stderr)
+        assert no_stage_left(fbs_dir), list(fbs_dir.iterdir())
+        assert s_src.read_text(encoding="utf-8") == f"fb-sig-{phase}\n"
+        if phase == "post":
+            assert s_dst.read_text(encoding="utf-8") == f"fb-sig-{phase}\n"
+        else:
+            assert not s_dst.exists()
+AGED_SYNC_PY
+  echo -e "${RED}FAIL: Aged Quarantine Syncs Before Unlink failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: cross-filesystem aged and payload moves sync staged data and destination directories before source unlink and handle sync errors and signals safely.${NC}"
+

@@ -6150,10 +6150,10 @@ restore_chown_leaf() {
 # environment values can never override it.
 # Args: [--stage-dir DIR] [--] SRC DEST
 # Exit codes:
-#   0   moved (same-fs renameat2 or cross-fs exclusive stage + publish + rm src)
+#   0   moved (same-fs renameat2 or cross-fs exclusive stage + sync + publish + sync + rm src)
 #   1   move failed before publishing DEST (DEST and SRC untouched)
 #   2   EEXIST: DEST already exists (same-fs or late rival after EXDEV)
-#   3   DEST was published after EXDEV, but removing SRC failed or was signaled
+#   3   DEST was published after EXDEV, but syncing DEST parent or removing SRC failed or was signaled
 #   23  safe no-replace publication (renameat2 RENAME_NOREPLACE) unavailable
 #   130/143 SIGINT/SIGTERM before publish (STAGEDIR removed, SRC/DEST untouched)
 # shellcheck disable=SC2016,SC2089
@@ -6250,16 +6250,20 @@ def _main():
         if comp == b"..":
           raise OSError(errno.EINVAL, "path contains parent directory reference")
         parts.append(comp)
+      is_ro = True
       try:
         cur = os.open(b"/", flags_ro)
       except PermissionError:
         cur = os.open(b"/", flags_path)
+        is_ro = False
       try:
         for comp in parts:
           try:
             nxt = os.open(comp, flags_ro, dir_fd=cur)
+            is_ro = True
           except PermissionError:
             nxt = os.open(comp, flags_path, dir_fd=cur)
+            is_ro = False
           old, cur = cur, nxt
           os.close(old)
       except BaseException:
@@ -6268,7 +6272,76 @@ def _main():
         except OSError:
           pass
         raise
-      return cur
+      return cur, parts, is_ro
+    def sync_staged_fd(root_fd, root_dev):
+      reg_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
+      synced_inos = set()
+      def sync_reg(dfd, name, exp_ino):
+        if exp_ino in synced_inos:
+          return
+        ffd = os.open(name, reg_flags, dir_fd=dfd)
+        try:
+          fst = os.fstat(ffd)
+          if fst.st_dev != root_dev:
+            raise OSError(errno.EXDEV, "refusing to cross filesystem boundary")
+          if not stat.S_ISREG(fst.st_mode):
+            raise OSError(errno.EPERM, "staged regular file changed type")
+          os.fsync(ffd)
+          synced_inos.add(fst.st_ino)
+        finally:
+          os.close(ffd)
+      pst = os.lstat(b"p", dir_fd=root_fd)
+      if pst.st_dev != root_dev:
+        raise OSError(errno.EXDEV, "refusing to cross filesystem boundary")
+      if stat.S_ISREG(pst.st_mode):
+        sync_reg(root_fd, b"p", pst.st_ino)
+      elif stat.S_ISDIR(pst.st_mode):
+        pfd = os.open(b"p", flags_ro, dir_fd=root_fd)
+        try:
+          pfst = os.fstat(pfd)
+          if pfst.st_dev != root_dev:
+            raise OSError(errno.EXDEV, "refusing to cross filesystem boundary")
+          pnames = [os.fsencode(n) for n in os.listdir(pfd)]
+        except BaseException:
+          os.close(pfd)
+          raise
+        stack = [[pfd, pnames, 0]]
+        try:
+          while stack:
+            frame = stack[-1]
+            dfd, names, idx = frame
+            if idx >= len(names):
+              stack.pop()
+              try:
+                os.fsync(dfd)
+              finally:
+                os.close(dfd)
+              continue
+            entry = names[idx]
+            frame[2] = idx + 1
+            est = os.lstat(entry, dir_fd=dfd)
+            if est.st_dev != root_dev:
+              raise OSError(errno.EXDEV, "refusing to cross filesystem boundary")
+            if stat.S_ISREG(est.st_mode):
+              sync_reg(dfd, entry, est.st_ino)
+            elif stat.S_ISDIR(est.st_mode):
+              cfd = os.open(entry, flags_ro, dir_fd=dfd)
+              try:
+                cst = os.fstat(cfd)
+                if cst.st_dev != root_dev:
+                  raise OSError(errno.EXDEV, "refusing to cross filesystem boundary")
+                cnames = [os.fsencode(n) for n in os.listdir(cfd)]
+              except BaseException:
+                os.close(cfd)
+                raise
+              stack.append([cfd, cnames, 0])
+        finally:
+          for frame in stack:
+            try:
+              os.close(frame[0])
+            except OSError:
+              pass
+      os.fsync(root_fd)
     def empty_dir_fd(root_fd, root_dev, unlock=False):
       if unlock:
         rst = os.fstat(root_fd)
@@ -6362,8 +6435,8 @@ def _main():
       rmdir_pinned_stage()
     try:
       try:
-        src_parent_fd = open_dir_walk(src_parent)
-        dest_dir_fd = open_dir_walk(dest_parent)
+        src_parent_fd, _, _ = open_dir_walk(src_parent)
+        dest_dir_fd, dest_parts, dest_dir_ro = open_dir_walk(dest_parent)
       except OSError as exc:
         sys.stderr.write(f"Error: Failed to open payload parent directory: {exc.strerror or exc}\n")
         sys.exit(1)
@@ -6389,19 +6462,23 @@ def _main():
       import secrets, subprocess
       # 2. EXDEV: create an exclusive 0700 staging directory on the destination
       #    filesystem, copy via pinned fds with GNU cp -axT --sparse=auto,
-      #    publish atomically with renameat2(RENAME_NOREPLACE), remove STAGEDIR
-      #    only if it still matches its pinned identity, then verify and remove
-      #    SRC through its pinned parent fd.
+      #    fsync staged files/dirs and any nested staging ancestors, publish
+      #    atomically with renameat2(RENAME_NOREPLACE), fsync dest_dir_fd,
+      #    remove STAGEDIR only if it still matches its pinned identity, then
+      #    verify and remove SRC through its pinned parent fd.
       try:
         src_st = os.lstat(src_base, dir_fd=src_parent_fd)
       except OSError as exc:
         sys.stderr.write(f"Error: Cannot stat source payload: {exc.strerror or exc}\n")
         sys.exit(1)
       try:
+        if not dest_dir_ro:
+          raise OSError(errno.EACCES, "destination directory is not readable for sync")
         if stage_parent is None:
           stage_dir_fd = dest_dir_fd
+          stage_parts = dest_parts
         else:
-          stage_dir_fd = open_dir_walk(stage_parent)
+          stage_dir_fd, stage_parts, _ = open_dir_walk(stage_parent)
           if os.fstat(stage_dir_fd).st_dev != os.fstat(dest_dir_fd).st_dev:
             raise OSError(errno.EXDEV, "staging directory is on a different filesystem from destination")
         try:
@@ -6443,6 +6520,38 @@ def _main():
         )
         if cp_res.returncode != 0:
           raise OSError(errno.EIO, f"cp exited with status {cp_res.returncode}")
+        # Sync staged payload tree through pinned stage_fd before publication,
+        # plus any intermediate staging directories between stage_dir_fd and
+        # dest_dir_fd (e.g. newly created aged staging subdirectories).
+        sync_staged_fd(stage_fd, stage_st.st_dev)
+        if stage_parent is not None and len(dest_parts) > len(stage_parts) + 1 and dest_parts[:len(stage_parts)] == stage_parts:
+          dest_st = os.fstat(dest_dir_fd)
+          cur = stage_dir_fd
+          owned = False
+          try:
+            for comp in dest_parts[len(stage_parts):-1]:
+              nxt = os.open(comp, flags_ro, dir_fd=cur)
+              try:
+                nst = os.fstat(nxt)
+                if nst.st_dev != dest_st.st_dev:
+                  raise OSError(errno.EXDEV, "destination ancestor crossed filesystem boundary")
+                os.fsync(nxt)
+              except BaseException:
+                os.close(nxt)
+                raise
+              old, was_owned = cur, owned
+              cur, owned = nxt, True
+              if was_owned:
+                os.close(old)
+            lst = os.lstat(dest_parts[-1], dir_fd=cur)
+            if lst.st_dev != dest_st.st_dev or lst.st_ino != dest_st.st_ino:
+              raise OSError(errno.EPERM, "destination ancestor changed during move")
+          finally:
+            if owned:
+              try:
+                os.close(cur)
+              except OSError:
+                pass
         # 3. Publish staged copy atomically without replacement; block INT/TERM
         #    across publish + state update so a signal after publish exits 3.
         pub_err = -1
@@ -6464,6 +6573,8 @@ def _main():
             sys.exit(23)
           sys.stderr.write(f"Error: Failed to publish staged copy: {os.strerror(pub_err)}\n")
           sys.exit(1)
+        # Make the published entry in dest_dir_fd durable before unlinking SRC.
+        os.fsync(dest_dir_fd)
         rmdir_pinned_stage()
         stage_name = None
         stage_st = None
@@ -6477,6 +6588,7 @@ def _main():
       except OSError as exc:
         if _state[0]:
           cleanup_empty_stage()
+          sys.stderr.write(f"Error: Cross-filesystem move post-publish sync failed: {exc.strerror or exc}\n")
           sys.exit(3)
         if stage_fd >= 0 and stage_st is not None:
           cleanup_stage()
@@ -6654,12 +6766,14 @@ _payload_rename_same_fs() {
 # (otherwise GNU mv --no-copy -n silently falls back to racy lstat + renameat;
 # note that a seccomp profile blocking renameat2 cannot be detected without
 # Python 3). Stages cross-filesystem (EXDEV) copies in an exclusive 0700
-# directory via GNU cp -axT --sparse=auto, publishes without replacement, then
-# checks source (st_dev, st_ino) before removing it.
+# directory via GNU cp -axT --sparse=auto, syncs the staging filesystem via
+# sync -f (flushing staged files/dirs and newly created staging subdirs without
+# path-walking symlinks or FIFOs), publishes without replacement, syncs
+# DEST_PARENT, then checks source (st_dev, st_ino) before removing it.
 _payload_move_shell_fallback() {
   local src="$1" dest="$2" stage_parent="${3:-}" rc=0 dest_parent="" dest_base=""
   local dp_dev="" sp_dev="" src_id="" src_is_dir=false
-  local stage="" published=false child_pid="" cp_rc=0 pub_rc=0 cur_id="" rm_rc=0 fb_sig_rc=0
+  local stage="" published=false child_pid="" cp_rc=0 sync_rc=0 pub_rc=0 cur_id="" rm_rc=0 fb_sig_rc=0
   while [[ ${#src} -gt 1 && "$src" == */ ]]; do src=${src%/}; done
   while [[ ${#dest} -gt 1 && "$dest" == */ ]]; do dest=${dest%/}; done
   [[ -n "$src" && -n "$dest" && "$dest" != "/" ]] || return 1
@@ -6736,6 +6850,22 @@ _payload_move_shell_fallback() {
       _payload_stage_cleanup_local "$stage"
       exit 1
     fi
+    # Flush the destination filesystem (staged files, staged directories, and
+    # any newly created staging ancestors) via syncfs before publication without
+    # path-walking symlinks, FIFOs, sockets, or devices inside $stage/p.
+    if [[ -L "$stage" || ! -d "$stage" ]]; then
+      _payload_stage_cleanup_local "$stage"
+      exit 1
+    fi
+    sync_rc=0
+    sync -f -- "$stage" &
+    child_pid=$!
+    wait "$child_pid" || sync_rc=$?
+    child_pid=""
+    if [[ "$sync_rc" -ne 0 ]]; then
+      _payload_stage_cleanup_local "$stage"
+      exit 1
+    fi
     fb_sig_rc=0
     trap 'fb_sig_rc=130' INT
     trap 'fb_sig_rc=143' TERM
@@ -6758,6 +6888,20 @@ _payload_move_shell_fallback() {
       _payload_stage_cleanup_local "$stage"
       [[ "$pub_rc" -eq 2 ]] && exit 2
       exit 1
+    fi
+    # Sync the destination parent directory before unlinking the source.
+    if [[ -L "$dest_parent" || ! -d "$dest_parent" ]]; then
+      rmdir -- "$stage" 2>/dev/null || true
+      exit 3
+    fi
+    sync_rc=0
+    sync -- "$dest_parent" &
+    child_pid=$!
+    wait "$child_pid" || sync_rc=$?
+    child_pid=""
+    if [[ "$sync_rc" -ne 0 ]]; then
+      rmdir -- "$stage" 2>/dev/null || true
+      exit 3
     fi
     rmdir -- "$stage" 2>/dev/null || true
     stage=""
