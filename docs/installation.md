@@ -68,6 +68,6 @@ Run `cleaner --init-config --overlay` to create a thin `include|` user overlay o
 | `notify-send` (`libnotify`) | `aur/aurgen.install.yaml` optdepends | Required for `--notify` / `LINUX_CLEANER_NOTIFY`; without it the cleanup runs and prints one warning |
 | `sudo` | conditional runtime | Used by non-root users for paths that require elevated privileges and predefined system package-cache actions. See the [privilege matrix](safety.md#privilege-matrix) |
 | `git` | `aur/aurgen.install.yaml` optdepends | Enables the git-tracked target guard; without it that guard is skipped and targets inside a Git work tree are cleaned like any other |
-| `flock` (`util-linux`) | optional runtime | Takes the run lock for mutating runs; without it they proceed unlocked, and a positive `--lock-wait` exits `1` |
+| `flock` (`util-linux`) | optional runtime | Takes the run lock. When unavailable, runs that can modify quarantine require Python 3 to acquire the same lock. A positive `--lock-wait` requires `flock`. |
 
 The full test suite exercises Git, process detection, and locking with the real `git`, `pgrep`, and `flock` commands. For the complete contributor tool list, see [Development gates](../CONTRIBUTING.md#development-gates).

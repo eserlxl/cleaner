@@ -1487,9 +1487,8 @@ echo -e "${GREEN}PASS: purge_quarantine_sessions cleans 0555 dirs in manual and 
 
 # --- Cross-filesystem read-only directory partial-copy cleanup and pre-move guard ---
 # 1. quarantine_move_full: a failed unprivileged cross-mount move of a tree holding a
-# nested 0555 directory must unlock the redundant partial copy before rm -rf (without
-# following symlinks), leaving no unrecorded payload in the quarantine session.
-echo -e "\n${BOLD}Test Case: Failed Quarantine Move Removes 0555 Partial Copy${NC}"
+# nested 0555 directory must keep both trees, their modes and the recovery mapping.
+echo -e "\n${BOLD}Test Case: Failed Quarantine Move Preserves 0555 Partial Copy${NC}"
 setup_mock_env
 ro_q_src="$MOCK_HOME/.cache/ro_partial_q_src"
 ro_q_ext="$OUTSIDE_DIR/ro_q_ext_link_target"
@@ -1504,10 +1503,10 @@ safe|RO Partial Q|$HOME/.cache/ro_partial_q_src|Whole target with 0555 subdir wh
 RO_Q_CONF
 cat << 'RO_Q_MV' > "$TEST_ENV_DIR/bin/mv"
 #!/usr/bin/env bash
-if [[ $# -eq 2 && "$1" != -* && "$2" == *"/.cache/linux-cleaner/quarantine/"*/* ]]; then
-  case "$1" in
+if [[ $# -eq 4 && "$1" == -vnT && "$4" == *"/.cache/linux-cleaner/quarantine/"*/* ]]; then
+  case "$3" in
     */.cache/ro_partial_q_src)
-      cp -a -- "$1" "$2"
+      cp -a -- "$3" "$4"
       exit 1
       ;;
   esac
@@ -1516,7 +1515,7 @@ exec /usr/bin/mv "$@"
 RO_Q_MV
 chmod +x "$TEST_ENV_DIR/bin/mv"
 ro_q_ok=true
-run_test_case "Failed Quarantine Move Removes 0555 Partial Copy" 1 "ro_partial_q.log" \
+run_test_case "Failed Quarantine Move Preserves 0555 Partial Copy" 1 "ro_partial_q.log" \
   --config "$TEST_ENV_DIR/ro_partial_q.conf" --clean --force --trash || ro_q_ok=false
 rm -f "$TEST_ENV_DIR/bin/mv"
 ro_q_base="$MOCK_HOME/.cache/linux-cleaner/quarantine"
@@ -1533,20 +1532,23 @@ if [[ -n "$ro_q_sess" ]]; then
   fi
 fi
 ro_q_ext_mode=$(stat -c '%a' "$ro_q_ext")
+ro_q_copy_mode=$(stat -c '%a' "$ro_q_left/ro_sub/deep" 2>/dev/null || true)
+[[ -z "$ro_q_left" ]] || chmod u+rwx "$ro_q_left/ro_sub" "$ro_q_left/ro_sub/deep"
 chmod u+rwx "$ro_q_src/ro_sub" "$ro_q_src/ro_sub/deep" "$ro_q_ext" 2>/dev/null || true
 if [[ "$ro_q_ok" != true ]] \
    || [[ ! -f "$ro_q_src/top.txt" || ! -f "$ro_q_src/ro_sub/deep/item.txt" ]] \
    || ! grep -qx 'top-keep' "$ro_q_src/top.txt" \
    || ! grep -qx 'deep-keep' "$ro_q_src/ro_sub/deep/item.txt" \
-   || [[ -z "$ro_q_sess" || -n "$ro_q_left" || -n "$ro_q_meta" ]] \
+   || [[ -z "$ro_q_sess" || "$ro_q_copy_mode" != 555 || "$ro_q_meta" != pending-full\|* ]] \
+   || ! grep -qx deep-keep "$ro_q_left/ro_sub/deep/item.txt" \
    || grep -qF "could not remove partial quarantine copy" "$TEST_ENV_DIR/ro_partial_q.log" \
    || [[ "$ro_q_ext_mode" != "555" ]]; then
   chmod -R u+rwx "$ro_q_base" 2>/dev/null || true
-  echo -e "${RED}FAIL: failed quarantine move left 0555 partial copy, modified source, or followed symlink (ext_mode=$ro_q_ext_mode).${NC}"
+  echo -e "${RED}FAIL: failed quarantine move lost 0555 partial copy, modified source, or followed symlink (ext_mode=$ro_q_ext_mode).${NC}"
   cat "$TEST_ENV_DIR/ro_partial_q.log" 2>/dev/null || true
   exit 1
 fi
-echo -e "${GREEN}PASS: quarantine_move_full unlocks and removes a 0555 partial copy without following symlinks.${NC}"
+echo -e "${GREEN}PASS: quarantine_move_full preserves a 0555 partial copy and its mapping without following symlinks.${NC}"
 
 # 2. restore_quarantine: a failed unprivileged cross-mount full restore under
 # --backup-conflicts must unlock the redundant 0555 partial restore copy before rm -rf

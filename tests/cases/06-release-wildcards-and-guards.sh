@@ -1937,7 +1937,10 @@ PARTIAL_FIND
   [[ -f "$traversal_session/0_Traversal/first" && -f "$traversal_target/second" ]] \
     && grep -q "Failed to move some files" "$TEST_ENV_DIR/traversal_trash.log" || exit 1
 
-  # Simulate a complete aged payload and an unmatched sibling for selective retry.
+  # An incomplete scan left this target pending. Simulate a completed aged
+  # record for the independent selective restore traversal failure below.
+  grep -q '^pending-aged|' "$traversal_meta" || exit 1
+  sed -i 's/^pending-aged|/aged|/' "$traversal_meta"
   mv "$traversal_target/second" "$traversal_session/0_Traversal/second"
   printf 'sibling\n' > "$traversal_session/1_Sibling"
   printf 'full|1_Sibling|%s|false|%s|%s\n' \

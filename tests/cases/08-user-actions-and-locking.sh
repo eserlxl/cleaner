@@ -1876,9 +1876,8 @@ else
 fi
 
 # An aged quarantine run killed mid-loop (after the first moved file) must
-# already carry its quarantine.meta record so --restore can return the moved
-# files, while an uninterrupted aged quarantine still writes exactly one record
-# per target.
+# retain its pending mapping and both trees. An uninterrupted run completes
+# the single record after verifying the moves.
 setup_mock_env
 aged_int_target="$MOCK_HOME/.cache/aged_interrupted"
 mkdir -p "$aged_int_target"
@@ -1891,10 +1890,10 @@ EOF
 cat > "$TEST_ENV_DIR/bin/mv" <<'KILL_MV'
 #!/usr/bin/env bash
 real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
-case "${1:-}" in
+case "${@: -2:1}" in
   *aged_interrupted*)
     if [[ -f "$TEST_ENV_DIR/aged_mv_once" ]]; then
-      kill -9 "$PPID"
+      kill -9 "$AGED_CLEANER_PID"
       exit 1
     fi
     : > "$TEST_ENV_DIR/aged_mv_once"
@@ -1909,29 +1908,35 @@ chmod +x "$TEST_ENV_DIR/bin/mv"
 
 echo -e "\n${BOLD}Test Case: Trash Aged Interrupted Keeps Metadata${NC}"
 aged_int_ec=0
-PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" \
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" bash -c 'export AGED_CLEANER_PID=$$; exec "$@"' _ "$CLEANER_SH" \
   --config "$TEST_ENV_DIR/aged_interrupted.conf" --clean --trash --force \
   < /dev/null > "$TEST_ENV_DIR/aged_interrupted.log" 2>&1 || aged_int_ec=$?
 rm -f "$TEST_ENV_DIR/bin/mv"
 aged_int_meta=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -name quarantine.meta -print -quit 2>/dev/null)
-if [[ "$aged_int_ec" -eq 0 ]] \
+if [[ "$aged_int_ec" -ne 137 ]] \
    || [[ ! -f "$aged_int_meta" ]] \
-   || [[ "$(grep -c '^aged|0_Aged_Interrupted|' "$aged_int_meta")" -ne 1 ]] \
+   || [[ "$(grep -c '^pending-aged|0_Aged_Interrupted|' "$aged_int_meta")" -ne 1 ]] \
    || [[ -f "$aged_int_target/first.txt" && -f "$aged_int_target/second.txt" ]] \
    || [[ ! -f "$aged_int_target/first.txt" && ! -f "$aged_int_target/second.txt" ]]; then
   echo -e "${RED}FAIL: interrupted aged quarantine did not leave exactly one moved file and one quarantine.meta record (ec=$aged_int_ec).${NC}"
   cat "$aged_int_meta" "$TEST_ENV_DIR/aged_interrupted.log" 2>/dev/null || true
   exit 1
 fi
-if ! run_test_case "Restore Interrupted Aged Quarantine" 0 "aged_interrupted_restore.log" --restore latest \
-   || ! grep -qx 'first-aged' "$aged_int_target/first.txt" \
-   || ! grep -qx 'second-aged' "$aged_int_target/second.txt" \
-   || [[ -d "$(dirname "$aged_int_meta")" ]]; then
-  echo -e "${RED}FAIL: --restore latest did not restore the file moved before SIGKILL.${NC}"
-  cat "$TEST_ENV_DIR/aged_interrupted_restore.log" 2>/dev/null || true
+aged_int_stage="${aged_int_meta%/*}/0_Aged_Interrupted"
+aged_int_name=$(find "$aged_int_stage" -type f -printf '%f')
+cp -- "$aged_int_meta" "$TEST_ENV_DIR/aged_int.before"
+if ! run_test_case "Restore Interrupted Aged Quarantine" 1 aged_interrupted_restore.log --restore latest \
+   || ! cmp -s "$aged_int_meta" "$TEST_ENV_DIR/aged_int.before" \
+   || ! grep -qx "${aged_int_name%.txt}-aged" "$aged_int_stage/$aged_int_name" \
+   || [[ -e "$aged_int_target/$aged_int_name" ]] \
+   || ! grep -q 'manual inspection' "$TEST_ENV_DIR/aged_interrupted_restore.log"; then
+  echo "FAIL: restore changed an interrupted aged move requiring inspection."
   exit 1
 fi
-# Uninterrupted aged quarantine with multiple files still writes exactly one record.
+# Manually recover the staged leaf, then exercise a separate uninterrupted run.
+mv -- "$aged_int_stage/$aged_int_name" "$aged_int_target/$aged_int_name"
+grep -qx first-aged "$aged_int_target/first.txt" && grep -qx second-aged "$aged_int_target/second.txt" || exit 1
+run_test_case "Purge Inspected Interrupted Session" 0 aged_int_purge.log --purge-sessions latest --force
 touch -d '10 days ago' "$aged_int_target/first.txt" "$aged_int_target/second.txt"
 if ! run_test_case "Uninterrupted Aged Quarantine Single Record" 0 "aged_uninterrupted.log" \
        --config "$TEST_ENV_DIR/aged_interrupted.conf" --clean --trash --force; then
@@ -1945,10 +1950,9 @@ if [[ ! -f "$aged_unint_meta" ]] \
   cat "$aged_unint_meta" 2>/dev/null || true
   exit 1
 fi
-echo -e "${GREEN}PASS: interrupted aged quarantine records metadata on the first moved file and stays restorable.${NC}"
+echo -e "${GREEN}PASS: interrupted aged quarantine keeps its pending mapping for inspection.${NC}"
 
-# A failed aged quarantine.meta append must stop the loop. The file already
-# moved stays unrecorded; every later file stays at its original path.
+# A failed metadata sync must stop the loop before its first move.
 setup_mock_env
 aged_stop_target="$MOCK_HOME/.cache/aged_meta_stop"
 mkdir -p "$aged_stop_target"
@@ -1959,28 +1963,19 @@ touch -d '10 days ago' "$aged_stop_target/first.txt" "$aged_stop_target/second.t
 cat > "$TEST_ENV_DIR/aged_meta_stop.conf" <<'EOF'
 safe|Aged Meta Stop|$HOME/.cache/aged_meta_stop|Aged target whose metadata append fails|7||
 EOF
-cat > "$TEST_ENV_DIR/bin/mv" <<'META_MV'
+cat > "$TEST_ENV_DIR/bin/sync" <<'META_SYNC'
 #!/usr/bin/env bash
-real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
-if ! "$real_mv" "$@"; then
-  exit 1
-fi
-# Only a move into the quarantine counts: the provisional report publish also uses mv.
-if [[ ! -f "$TEST_ENV_DIR/aged_meta_mv_once" && "${@: -1}" == */linux-cleaner/quarantine/* ]]; then
-  : > "$TEST_ENV_DIR/aged_meta_mv_once"
-  dest="${@: -1}"
-  session=$(dirname "$(dirname "$dest")")
-  mkdir "$session/quarantine.meta"
-fi
-META_MV
-chmod +x "$TEST_ENV_DIR/bin/mv"
+[[ "${!#}" != */quarantine.meta ]] || exit 1
+exec /usr/bin/sync "$@"
+META_SYNC
+chmod +x "$TEST_ENV_DIR/bin/sync"
 
 aged_stop_ok=true
 if ! run_test_case "Trash Aged Metadata Append Failure Stops Moves" 1 "aged_meta_stop.log" \
      --config "$TEST_ENV_DIR/aged_meta_stop.conf" --clean --trash --force; then
   aged_stop_ok=false
 fi
-rm -f "$TEST_ENV_DIR/bin/mv"
+rm -f "$TEST_ENV_DIR/bin/sync"
 aged_stop_session=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
 aged_stop_left=0
 for aged_stop_name in first.txt second.txt third.txt; do
@@ -1990,12 +1985,12 @@ for aged_stop_name in first.txt second.txt third.txt; do
 done
 aged_stop_moved=0
 if [[ -n "$aged_stop_session" ]]; then
-  aged_stop_moved=$(find "$aged_stop_session" -type f | wc -l)
+  aged_stop_moved=$(find "$aged_stop_session" -type f ! -name quarantine.meta | wc -l)
 fi
-if [[ "$aged_stop_ok" == true && "$aged_stop_left" -eq 2 && "$aged_stop_moved" -eq 1 ]]; then
-  echo -e "${GREEN}PASS: a failed aged metadata append stopped further moves and left the other files in place.${NC}"
+if [[ "$aged_stop_ok" == true && "$aged_stop_left" -eq 3 && "$aged_stop_moved" -eq 0 ]]; then
+  echo -e "${GREEN}PASS: a failed metadata sync kept all three aged files in place.${NC}"
 else
-  echo -e "${RED}FAIL: aged metadata append failure did not stop after one moved file (left=$aged_stop_left moved=$aged_stop_moved).${NC}"
+  echo -e "${RED}FAIL: aged metadata append failure did not stop before moving files (left=$aged_stop_left moved=$aged_stop_moved).${NC}"
   cat "$TEST_ENV_DIR/aged_meta_stop.log" 2>/dev/null || true
   find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -print 2>/dev/null || true
   exit 1
@@ -2529,7 +2524,8 @@ for checkpoint_hook in after-root before-marker after-marker before-reconcile; d
     before-marker)
       [[ -d "$checkpoint_session/0_First" ]] && grep -q '^aged|0_First|' "$checkpoint_session/quarantine.meta" || exit 1
       checkpoint_scratch=$(find "$(dirname "$checkpoint_session")" -maxdepth 1 -name '.restore-meta.*' -print -quit)
-      [[ -f "$checkpoint_scratch" && "$(stat -c %a "$checkpoint_scratch")" == 600 ]] || exit 1
+      # The exit path removes the interrupted rewrite's scratch copy; the old map stays authoritative.
+      [[ -z "$checkpoint_scratch" ]] || exit 1
       ;;
     after-marker)
       [[ "$(grep -c '^aged-restored|' "$checkpoint_session/quarantine.meta")" -eq 2 \

@@ -398,7 +398,7 @@ EOF
 fi
 
 if [[ "$EUID" -ne 0 ]]; then
-  echo -e "\n${BOLD}Test Case: Privileged Quarantine Partial Copy Cleanup Rechecks Session${NC}"
+  echo -e "\n${BOLD}Test Case: Privileged Quarantine Keeps Partial Copy In Swapped Session${NC}"
   setup_mock_env
   pqp_canary="$OUTSIDE_DIR/etc_canary_qpartial"
   pqp_src="$MOCK_HOME/.cache/priv_q_partial"
@@ -410,36 +410,28 @@ if [[ "$EUID" -ne 0 ]]; then
   cat > "$TEST_ENV_DIR/priv_q_partial.conf" <<'EOF'
 safe|Priv Quarantine Partial|$HOME/.cache/priv_q_partial|Privileged partial copy cleanup race|0||
 EOF
+  pqp_marker="$TEST_ENV_DIR/q_partial_swapped"
+  pqp_log="$TEST_ENV_DIR/q_partial.sudo"
+  : > "$pqp_log"
   cat > "$TEST_ENV_DIR/bin/mv" <<'PQP_MV'
 #!/usr/bin/env bash
-if [[ $# -eq 4 && "$1" == -T && "$2" == -- && "$3" == */.cache/priv_q_partial && "$4" == */.cache/linux-cleaner/quarantine/*/* ]]; then
-  cp -a -- "$3" "$4"
+if [[ $# -eq 4 && "$1" == -vnT && "$2" == -- && "$3" == */.cache/priv_q_partial ]]; then
+  cp -a -- "$3" "$4" || exit 1
+  sess=${4%/*}
+  /usr/bin/mv -T -- "$sess" "$sess.aside" && ln -s -- "$PQP_CANARY" "$sess" && touch "$PQP_MARKER"
   exit 1
 fi
 exec /usr/bin/mv "$@"
 PQP_MV
   chmod +x "$TEST_ENV_DIR/bin/mv"
-  pqp_marker="$TEST_ENV_DIR/q_partial_swapped"
-  pqp_log="$TEST_ENV_DIR/q_partial.sudo"
-  : > "$pqp_log"
   cat > "$TEST_ENV_DIR/hook_q_partial.sh" <<EOF
 #!/usr/bin/env bash
-if [[ "\${1:-}" == "du" ]]; then
-  chmod 755 "$pqp_src" 2>/dev/null || true
-fi
-if [[ ! -f "$pqp_marker" && "\${1:-}" == "find" && "\${2:-}" == "$MOCK_HOME/.cache/linux-cleaner/quarantine/"* ]]; then
-  sess=\$(dirname "\$2")
-  if [[ -d "\$sess" && ! -L "\$sess" ]]; then
-    : > "$pqp_marker"
-    /usr/bin/mv -T -- "\$sess" "\$sess.aside"
-    ln -s -- "$pqp_canary" "\$sess"
-  fi
-fi
+if [[ "\${1:-}" == "du" ]]; then chmod 755 "$pqp_src"; fi
 EOF
   chmod +x "$TEST_ENV_DIR/hook_q_partial.sh"
   pqp_ok=true
-  MOCK_SUDO_LOG="$pqp_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_q_partial.sh" \
-    run_test_case "Privileged Quarantine Partial Copy Cleanup Rechecks Session" 1 "priv_q_partial.log" \
+  PQP_CANARY="$pqp_canary" PQP_MARKER="$pqp_marker" MOCK_SUDO_LOG="$pqp_log" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_q_partial.sh" \
+    run_test_case "Privileged Quarantine Keeps Partial Copy In Swapped Session" 1 "priv_q_partial.log" \
       --config "$TEST_ENV_DIR/priv_q_partial.conf" --clean --trash --force || pqp_ok=false
   rm -f "$TEST_ENV_DIR/bin/mv"
   chmod 755 "$pqp_src" 2>/dev/null || true
@@ -448,14 +440,16 @@ EOF
      || ! grep -qx 'keep-source' "$pqp_src/payload.txt" \
      || ! grep -qx 'canary-must-survive' "$pqp_canary/0_Priv_Quarantine_Partial/payload.txt" \
      || ! grep -qx 'root-canary' "$pqp_canary/passwd" \
-     || ! grep -qF "Warning: skipping cleanup of partial quarantine copy" "$TEST_ENV_DIR/priv_q_partial.log" \
+     || ! grep -qF "manual inspection" "$TEST_ENV_DIR/priv_q_partial.log" \
+     || ! grep -qx keep-source "$MOCK_HOME"/.cache/linux-cleaner/quarantine/*.aside/0_Priv_Quarantine_Partial/payload.txt \
+     || ! grep -q '^pending-full|' "$MOCK_HOME"/.cache/linux-cleaner/quarantine/*.aside/quarantine.meta \
      || grep -qE '^rm ' "$pqp_log" \
      || grep -qF "$pqp_canary" "$pqp_log"; then
     echo -e "${RED}FAIL: privileged quarantine partial-copy cleanup deleted through a swapped session symlink.${NC}"
     cat "$TEST_ENV_DIR/priv_q_partial.log" "$pqp_log" 2>/dev/null || true
     exit 1
   fi
-  echo -e "${GREEN}PASS: privileged quarantine partial-copy cleanup rechecks the session before rm -rf and leaves canary and source intact.${NC}"
+  echo -e "${GREEN}PASS: privileged quarantine preserves the partial copy, its record, the source and the canary.${NC}"
 fi
 
 if [[ "$EUID" -ne 0 ]]; then

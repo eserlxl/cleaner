@@ -9,6 +9,11 @@ set -euo pipefail
 # Elapsed time for the result report. $SECONDS is seconds since this shell started.
 CLEANER_START_SECONDS=$SECONDS
 
+# Keep the caller's TMOUT for interactive prompts, and unset it for internal
+# reads when writable; a readonly TMOUT must never abort startup.
+CALLER_TMOUT=${TMOUT:-}
+if (unset TMOUT) 2>/dev/null; then unset TMOUT; fi
+
 # Determine script directory to find the default configuration file
 SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Config resolution: an explicit -c/--config wins; otherwise the default is
@@ -207,6 +212,7 @@ LOCK_WAIT="0"
 LOCK_WAIT_CLI=false
 SKIP_IF_LOCKED=false
 SKIP_IF_LOCKED_CLI=false
+CLEANER_LOCK_HELD=false
 PURGE_TARGET=""
 LIST_SESSIONS=false
 LIST_TARGETS=false
@@ -238,6 +244,8 @@ OPERATION_FAILED=false
 RETENTION_FAILED=false
 CLEANUP_METRICS_WRITTEN=false
 CLEANUP_METRICS_ARMED=false
+CLEANUP_EXIT_OK=false
+_QU_META_TMP=""
 
 # Operation log (opt-in, OFF by default). Enable via --log or by setting the
 # LINUX_CLEANER_LOG environment variable. The log lives under $HOME (see the
@@ -326,6 +334,23 @@ trim_to() {
   printf -v "$1" '%s' "$trimmed"
 }
 
+# Read an interactive confirmation reply, honoring a positive caller TMOUT.
+# Any timeout (> 128) clears the reply so partial input counts as "no".
+read_confirmation_reply() {
+  local -n _rcr_reply="$1"
+  local _rcr_rc=0
+  _rcr_reply=""
+  # Bash read -t keeps microseconds only: a positive value below 1us would poll (-t 0).
+  if [[ "$CALLER_TMOUT" =~ ^\+?([0123456789]*[123456789][0123456789]*([.][0123456789]*)?|0*[.][0123456789]{0,5}[123456789][0123456789]*)$ ]]; then
+    read -r -t "$CALLER_TMOUT" _rcr_reply || _rcr_rc=$?
+  else
+    read -r _rcr_reply || _rcr_rc=$?
+  fi
+  if (( _rcr_rc > 128 )); then
+    _rcr_reply=""
+  fi
+}
+
 # Decode one logical EnvironmentFile value. Physical lines include their endings
 # so a quoted newline (even at EOF) survives. Leave the line number at its end.
 unquote_env_value() {
@@ -395,7 +420,7 @@ unquote_env_value() {
 read_systemd_env_file() {
   local LC_ALL=C _rs_file="$1" _rs_line _rs_key _rs_val _rs_start _rs_lineno=0
   local _rs_assignment='^[[:blank:]]*([^[:blank:]#;][^=]*)='
-  local _rs_text _rs_track_unknown=false _rs_track_assigned=false
+  local _rs_text _rs_rc=0 _rs_track_unknown=false _rs_track_assigned=false
   local -a _rs_lines=()
   local -n _rs_out="$2"
   local -A _rs_seen_unknown=()
@@ -413,7 +438,9 @@ read_systemd_env_file() {
   # Read the same bytes we validate. Bash line reads silently drop NULs, and
   # a bare CR could hide another assignment on a single line of the template.
   _rs_text=$(cat -- "$_rs_file" | {
-    if IFS= read -r -d '' _rs_line; then exit 1; fi
+    _rs_rc=0
+    IFS= read -r -d '' _rs_line || _rs_rc=$?
+    (( _rs_rc == 1 )) || exit 1
     printf '%s.' "$_rs_line"
   }) || return 1
   _rs_text=${_rs_text%.}
@@ -733,8 +760,13 @@ emit_cleanup_run_json() {
 
 notify_failed_exit() {
   local status=$?
+  [[ -z "${_QU_META_TMP:-}" ]] || rm -f -- "$_QU_META_TMP" 2>/dev/null || true
   emit_cleanup_run_json
-  [[ "$status" -ne 0 ]] || return 0
+  local unexpected_zero=false
+  if [[ "$status" -eq 0 && "${CLEANUP_METRICS_ARMED:-false}" == true && "${CLEANUP_EXIT_OK:-false}" != true ]]; then
+    unexpected_zero=true
+  fi
+  [[ "$status" -ne 0 || "$unexpected_zero" == true ]] || return 0
   [[ "$status" -eq 2 && "${preview_exit_status:-0}" -eq 2 ]] && return "$status"
   # The retention unit runs purge mode; its early exits (lock timeout, bad selector) count too.
   if [[ -n "${PURGE_TARGET:-}" ]]; then
@@ -753,12 +785,14 @@ notify_failed_exit() {
     OPERATION_FAILED=true
     write_cleanup_metrics || true
   fi
-  journal_error_line "Cleanup stopped with exit status ${status} before finishing."
+  local stop_detail="with exit status ${status}"
+  [[ "$unexpected_zero" != true ]] || stop_detail="by signal"
+  journal_error_line "Cleanup stopped ${stop_detail} before finishing."
   if [[ "${NOTIFY:-false}" != true || "${NOTIFY_SENT:-false}" == true ]]; then
     return "$status"
   fi
   if command -v notify-send >/dev/null 2>&1; then
-    local msg="Cleanup stopped with exit status ${status} before finishing; see journalctl --user -t linux-cleaner."
+    local msg="Cleanup stopped ${stop_detail} before finishing; see journalctl --user -t linux-cleaner."
     _send_desktop_notification --app-name=linux-cleaner --urgency=critical "linux-cleaner" "$msg"
   fi
   exit "$status"
@@ -2860,6 +2894,7 @@ emit_list_targets_json() {
     done
   else
     _CFG_EMITTED_ROWS=()
+    EXPAND_CONFIG_READ_ERROR=false
     while read_expanded_config_row; do
       _CFG_EMITTED_ROWS["${config_src_file}:${config_lineno}"]=1
       # validate_config_file already rejected malformed records before this runs.
@@ -2885,6 +2920,7 @@ emit_list_targets_json() {
       lt_actions+=("$custom_clean_cmd")
       lt_policies+=("${trash_policy:-inherit}")
     done < <(expand_config_globs)
+    [[ "$EXPAND_CONFIG_READ_ERROR" != true ]] || return 1
     record_configured_target_names || return 1
   fi
 
@@ -2945,13 +2981,14 @@ is_cxx_build_dir() {
   # Without a direct marker, every entry must be a marked kit (e.g. Desktop-Debug).
   # Read names byte-for-byte and let pipefail reject an incomplete listing.
   find "$dir" -mindepth 1 -maxdepth 1 -print0 2>/dev/null | {
-    while IFS= LC_ALL=C read -r -d '' kit; do
+    local read_rc=0
+    while read_rc=0; IFS= LC_ALL=C read -r -d '' kit || read_rc=$?; (( read_rc == 0 )); do
       [[ ! -L "$kit" && -d "$kit" ]] || return 1
       [[ ! -e "$kit/CMakeLists.txt" && ! -e "$kit/meson.build" ]] || return 1
       has_direct_cxx_build_marker "$kit" || return 1
       saw_kit=true
     done
-    [[ "$saw_kit" == true ]]
+    (( read_rc <= 128 )) && [[ "$saw_kit" == true ]]
   }
 }
 
@@ -3161,6 +3198,7 @@ CFG_TGT_MIN_AGES=()
 CFG_TGT_PROCS=()
 CFG_TGT_ACTIONS=()
 CFG_TGT_POLICIES=()
+CFG_SELECTED_QUARANTINE=false
 
 _cfg_report_error() {
   local err_file="$1" err_line="$2" use_red="$3" err_msg="$4"
@@ -3225,9 +3263,13 @@ _collect_config_lines_walk() {
   # Read once so mapfile parses the same bytes we checked. With an empty
   # delimiter, read succeeds only at a NUL. Pipefail also catches cat errors.
   config_text=$(cat -- "$src_file" 2>/dev/null | {
-    if IFS= LC_ALL=C read -r -d '' line; then
+    local _c_rc=0
+    IFS= LC_ALL=C read -r -d '' line || _c_rc=$?
+    if (( _c_rc == 0 )); then
       printf '%s\n' "$line" | wc -l
       exit 65
+    elif (( _c_rc != 1 )); then
+      exit 1
     fi
     printf '%s.' "$line"
   }) || read_rc=$?
@@ -3345,8 +3387,8 @@ load_config_lines() {
 
 # Use the same basename match as each shared row, including '?' in the current locale.
 _filter_glob_leaves() {
-  local path basename pattern
-  while IFS= LC_ALL=C read -r -d '' path; do
+  local path basename pattern read_rc=0
+  while read_rc=0; IFS= LC_ALL=C read -r -d '' path || read_rc=$?; (( read_rc == 0 )); do
     basename=${path##*/}
     for pattern in "$@"; do
       # shellcheck disable=SC2053
@@ -3356,6 +3398,7 @@ _filter_glob_leaves() {
       fi
     done
   done
+  (( read_rc <= 128 )) || return "$read_rc"
 }
 
 # sort -z terminates even a partial final input record. Append a slash before
@@ -3375,7 +3418,7 @@ _sorted_glob_paths() {
 }
 
 _expand_glob_walk() {
-  local cache="$1" match detail lookup_error
+  local cache="$1" match detail lookup_error read_rc=0
   shift
   # A failed prefix lookup can also mean EACCES (including through a symlink).
   # Only a genuinely missing path or non-directory ancestor is an empty scan.
@@ -3385,8 +3428,9 @@ _expand_glob_walk() {
     esac
   fi
   scan_error="scan did not finish"
-  while IFS= LC_ALL=C read -r -d '' match; do
+  while read_rc=0; IFS= LC_ALL=C read -r -d '' match || read_rc=$?; (( read_rc == 0 )); do
     case "$match" in
+      timeout=*) read_rc=${match#timeout=}; break ;;
       status=*) scan_error=${match#status=}; break ;;
       */) continue ;;
     esac
@@ -3402,23 +3446,57 @@ _expand_glob_walk() {
     if detail=$(_sorted_glob_paths "$@" 2>&1 >&3 | sed -n '1p'); then
       detail=""
     else
-      detail=${detail:-"find or sort exited with status $?"}
+      walk_rc=$?
+      if (( walk_rc > 128 )); then
+        printf '/\0timeout=%s\0' "$walk_rc"
+        exit "$walk_rc"
+      fi
+      detail=${detail:-"find or sort exited with status $walk_rc"}
     fi
     # Discard any fragment from sort as well. The status record is distinct
     # from every candidate because the scan prefix is absolute.
     printf '/\0status=%s\0' "$detail"
   )
+  if (( read_rc > 128 )); then
+    scan_error="read timed out (TMOUT)"
+    return 1
+  fi
 }
 
-# An empty source field carries a discovery warning, never a cleanup target.
+EXPAND_CONFIG_READ_ERROR=false
+
+# An empty source field carries a discovery warning (empty lineno) or end of
+# stream (lineno=eof), never a cleanup target. A read timeout (> 128) or
+# truncated stream fails closed via EXPAND_CONFIG_READ_ERROR.
 read_expanded_config_row() {
-  while IFS= read -r -d '' config_src_file && IFS= read -r -d '' config_lineno \
-     && IFS= read -r -d '' config_line && IFS= read -r -d '' config_match; do
-    [[ -z "$config_src_file" ]] || return 0
-    incomplete_discovery+=("$config_line")
-    printf 'Warning: wildcard discovery incomplete: %s\n' "$config_line" >&2
+  local read_rc=0
+  while true; do
+    read_rc=0
+    IFS= read -r -d '' config_src_file || read_rc=$?
+    if (( read_rc != 0 )); then
+      EXPAND_CONFIG_READ_ERROR=true
+      if (( read_rc > 128 )); then
+        echo "Error: Timed out reading expanded configuration (TMOUT)." >&2
+      else
+        echo "Error: Configuration expansion ended unexpectedly." >&2
+      fi
+      return 1
+    fi
+    if ! { IFS= read -r -d '' config_lineno && IFS= read -r -d '' config_line && IFS= read -r -d '' config_match; }; then
+      EXPAND_CONFIG_READ_ERROR=true
+      echo "Error: Configuration expansion ended unexpectedly." >&2
+      return 1
+    fi
+    if [[ -z "$config_src_file" ]]; then
+      if [[ "$config_lineno" == eof ]]; then
+        return 1
+      fi
+      incomplete_discovery+=("$config_line")
+      printf 'Warning: wildcard discovery incomplete: %s\n' "$config_line" >&2
+      continue
+    fi
+    return 0
   done
-  return 1
 }
 
 # Stream the configuration file with wildcard PATH_EXPRESSION lines expanded into
@@ -3565,6 +3643,7 @@ expand_config_globs() {
       printf '\0\0%s\0\0' "$issue"
     fi
   done
+  printf '\0eof\0\0\0'
 }
 
 # Resolve a user-supplied log path (--log / LINUX_CLEANER_LOG) with the same
@@ -4013,6 +4092,7 @@ list_config_targets() {
     done
   else
     _CFG_EMITTED_ROWS=()
+    EXPAND_CONFIG_READ_ERROR=false
     while read_expanded_config_row; do
       _CFG_EMITTED_ROWS["${config_src_file}:${config_lineno}"]=1
       # validate_config_file already rejected malformed records before this runs.
@@ -4029,6 +4109,7 @@ list_config_targets() {
       trim_to desc "$desc"
       printf '%s\t%s\t%s\t%s\n' "$name" "$risk" "${config_match:-$raw_path}" "$desc"
     done < <(expand_config_globs)
+    [[ "$EXPAND_CONFIG_READ_ERROR" != true ]] || return 1
     record_configured_target_names || return 1
   fi
   check_target_selection
@@ -4050,10 +4131,11 @@ validate_config_file() {
   local config_line config_src config_lineno=0 config_pipes field_count
   local risk name raw_path desc min_age check_procs custom_clean_cmd trash_policy
   local target_count=0 protect_count=0 exclusion_patterns rec_idx
-  local risk_err="" risk_err_plain=""
+  local risk_err="" risk_err_plain="" risk_int
 
   _CFG_LAST_TARGET_COUNT=0
   _CFG_LAST_PROTECT_COUNT=0
+  CFG_SELECTED_QUARANTINE=false
   load_config_lines || return 1
   for rec_idx in "${!CFG_REC_LINES[@]}"; do
     config_src="${CFG_REC_FILES[$rec_idx]}"
@@ -4061,7 +4143,7 @@ validate_config_file() {
     config_line="${CFG_REC_LINES[$rec_idx]}"
     config_pipes="${config_line//[^|]/}"
     field_count=$(( ${#config_pipes} + 1 ))
-    IFS='|' read -r risk name raw_path desc min_age check_procs custom_clean_cmd trash_policy <<< "$config_line"
+    IFS='|' read -r risk name raw_path desc min_age check_procs custom_clean_cmd trash_policy <<< "$config_line" || return 1
     trim_to risk "$risk"
     # Only a blank line or a comment is skipped: a row with fields but no risk level
     # is a mistake, not a comment, and must fail validation instead of vanishing.
@@ -4155,7 +4237,7 @@ validate_config_file() {
         return 1
       fi
     fi
-    if ! _risk_to_int_to "" "$risk"; then
+    if ! _risk_to_int_to risk_int "$risk"; then
       risk_err=$(risk_to_int "$risk" "${config_src}:${config_lineno}: " 2>&1 >/dev/null) || true
       risk_err_plain=$(printf '%s' "$risk_err" | sed $'s/\033\\[[0-9;]*m//g')
       _CFG_LAST_ERROR_FILE="$config_src"
@@ -4189,6 +4271,13 @@ validate_config_file() {
       CFG_TGT_ACTIONS+=("$custom_clean_cmd")
     fi
     CFG_TGT_POLICIES+=("$trash_policy")
+    # Retry names come from the report under the lock. Explicit name filters
+    # already apply to these physical rows, including wildcard targets.
+    if [[ "$custom_clean_cmd" != action:* && ( "$TRASH_MODE" == true || "$trash_policy" == quarantine ) ]] \
+       && (( risk_int <= MAX_RISK_INT )) && { [[ "$RETRY_FAILED" == true ]] || target_name_included "$name"; } \
+       && ! target_name_excluded "$name"; then
+      CFG_SELECTED_QUARANTINE=true
+    fi
     target_count=$((target_count + 1))
   done
 
@@ -4207,6 +4296,65 @@ validate_config_file() {
   _CFG_LAST_TARGET_COUNT="$target_count"
   _CFG_LAST_PROTECT_COUNT="$protect_count"
   printf 'OK: %s targets in %s\n' "$target_count" "$CONFIG_FILE"
+}
+
+# Re-check CFG_SELECTED_QUARANTINE against --only-path using the same target
+# expansion and canonical path matching that cleanup uses.
+cfg_selected_quarantine_for_only_path() {
+  local src lineno line match risk name raw_path custom_clean_cmd trash_policy risk_int expanded
+  local read_rc found=false proc_pid=""
+  while true; do
+    [[ -n "$proc_pid" ]] || proc_pid=$!
+    read_rc=0
+    IFS= read -r -d '' src || read_rc=$?
+    if (( read_rc != 0 )); then
+      found=true
+      break
+    fi
+    if ! { IFS= read -r -d '' lineno && IFS= read -r -d '' line && IFS= read -r -d '' match; }; then
+      found=true
+      break
+    fi
+    if [[ -z "$src" ]]; then
+      if [[ "$lineno" == eof ]]; then
+        break
+      fi
+      # Incomplete wildcard discovery fails closed: treat quarantine as selected.
+      found=true
+      break
+    fi
+    if ! IFS='|' read -r risk name raw_path _ _ _ custom_clean_cmd trash_policy <<< "$line"; then
+      found=true
+      break
+    fi
+    trim_to risk "$risk"
+    [[ -z "$risk" || "$risk" =~ ^# ]] && continue
+    trim_to name "$name"
+    trim_to raw_path "$raw_path"
+    trim_to custom_clean_cmd "${custom_clean_cmd:-}"
+    trim_to trash_policy "${trash_policy:-}"
+    [[ "$custom_clean_cmd" != action:* && ( "$TRASH_MODE" == true || "$trash_policy" == quarantine ) ]] || continue
+    _risk_to_int_to risk_int "$risk" || continue
+    (( risk_int <= MAX_RISK_INT )) || continue
+    if [[ "$RETRY_FAILED" != true ]] && ! target_name_included "$name"; then continue; fi
+    target_name_excluded "$name" && continue
+    expanded="$match"
+    if [[ -z "$expanded" ]]; then
+      expand_path_safe "$raw_path" expanded || continue
+    fi
+    resolve_existing_path "$expanded" || continue
+    if path_matches_only_canonical "$RESOLVED_PATH"; then
+      found=true
+      break
+    fi
+  done < <(RETRY_FAILED=false; expand_config_globs 2>/dev/null)
+  proc_pid=${proc_pid:-$!}
+  if [[ "$found" == true ]]; then
+    wait "$proc_pid" 2>/dev/null || true
+    return 0
+  fi
+  wait "$proc_pid" || return 0
+  return 1
 }
 
 # Named SESSION arguments for --restore / --purge-sessions must be an immediate
@@ -4233,9 +4381,10 @@ sorted_quarantine_session_paths() {
   # stat reports a zero birth time on filesystems without one. Fall back to
   # the directory mtime in whole seconds, as preserved by hold and restore.
   # The second sort key breaks ties by name, including padded collision suffixes.
-  local record created modified
-  find "${scan[@]}" "$@" -exec stat --printf '%.9W\t%Y\t%n\0' -- {} + |
-    while IFS= read -r -d '' record; do
+  local record created modified read_rc
+  find "${scan[@]}" "$@" -exec stat --printf '%.9W\t%Y\t%n\0' -- {} + | {
+    read_rc=0
+    while read_rc=0; IFS= read -r -d '' record || read_rc=$?; (( read_rc == 0 )); do
       created=${record%%$'\t'*}
       record=${record#*$'\t'}
       modified=${record%%$'\t'*}
@@ -4244,7 +4393,9 @@ sorted_quarantine_session_paths() {
       fi
       [[ "$created" =~ ^-?[0-9]+([.][0-9]+)?$ ]] || return 1
       printf '%s\t%s\0' "$created" "${record#*$'\t'}"
-    done | sort -z -t $'\t' -k1,1nr -k2r | cut -z -f2-
+    done
+    (( read_rc <= 128 ))
+  } | sort -z -t $'\t' -k1,1nr -k2r | cut -z -f2-
 }
 
 # Collect only safe immediate children. The pipeline status covers enumeration,
@@ -4255,10 +4406,10 @@ collect_quarantine_sessions() {
   shift 2
   _cqs_out=()
   local prefix="${quarantine_base%/}/"
-  local entry="" stream_rc="" name
-  while IFS= read -r -d '' entry; do
+  local entry="" stream_rc="" read_rc=0 name
+  while read_rc=0; IFS= read -r -d '' entry || read_rc=$?; (( read_rc == 0 )); do
     if [[ -z "$entry" ]]; then
-      IFS= read -r -d '' stream_rc
+      IFS= read -r -d '' stream_rc || { read_rc=$?; stream_rc=""; }
       break
     fi
     if [[ "$entry" != "$prefix"* ]]; then
@@ -4272,7 +4423,7 @@ collect_quarantine_sessions() {
     fi
     _cqs_out+=("$entry")
   done < <(LC_ALL=C print0_with_status sorted_quarantine_session_paths "$quarantine_base" "$@" 2>/dev/null)
-  if [[ "$stream_rc" != 0 ]]; then
+  if (( read_rc > 128 )) || [[ "$stream_rc" != 0 ]]; then
     _cqs_out=()
     return 1
   fi
@@ -4320,35 +4471,49 @@ session_is_held() {
   [[ -e "$1/.hold" || -L "$1/.hold" ]]
 }
 
+# Check the exact bytes passed to mapfile without bash read, so TMOUT cannot
+# truncate a slow read. Pipefail also catches a read error after a valid prefix.
+read_quarantine_metadata() {
+  local -n _qr_rows="$2"
+  local _qr_nuls
+  if [[ -f "$1" && ! -L "$1" ]] && mapfile -t _qr_rows < <(
+    exec 3>&1
+    _qr_nuls=$({ cat -- "$1" | tee -- /dev/fd/3 | LC_ALL=C tr -dc '\000' | wc -c; } 2>/dev/null) || exit 1
+    [[ "$_qr_nuls" =~ ^[[:space:]]*0[[:space:]]*$ ]]
+  ) && wait "$!"; then
+    return 0
+  fi
+  _qr_rows=()
+  echo "Error: Failed to read quarantine metadata '$1'. The session needs manual inspection." >&2
+  return 1
+}
+
 # Count immediate entries not referenced by active metadata; no integrity claim.
 quarantine_unrecorded_entry_count() {
-  local session="$1" meta="$1/quarantine.meta" records="" entry meta_line trimmed_line="" rel top_rel count=0
+  local session="$1" meta="$1/quarantine.meta" entry meta_line trimmed_line="" rel top_rel count=0
+  local -a records=()
   local -A ref_seen=()
   if [[ ! -L "$meta" && -f "$meta" ]]; then
-    if [[ ! -r "$meta" ]] || ! records=$(cat -- "$meta" 2>/dev/null && printf '.'); then
-      echo "Error: Failed to read quarantine metadata '$meta'." >&2
-      return 1
-    fi
-    records=${records%.}
+    read_quarantine_metadata "$meta" records || return 1
   fi
-  while IFS= read -r meta_line || [[ -n "$meta_line" ]]; do
+  for meta_line in "${records[@]}"; do
     # Decide blank/comment on the whole line so an empty TYPE record still counts as recorded.
     trim_to trimmed_line "$meta_line"
     [[ -z "$trimmed_line" || "$trimmed_line" == \#* ]] && continue
-    IFS='|' read -r _ rel _ <<< "$meta_line"
+    IFS='|' read -r _ rel _ <<< "$meta_line" || return 1
     trim_to rel "${rel:-}"
     top_rel="${rel%%/*}"
     [[ -n "$top_rel" ]] && ref_seen["$top_rel"]=1
-  done <<< "$records"
-  local stream_rc=""
-  while IFS= read -r -d '' entry; do
+  done
+  local stream_rc="" read_rc=0
+  while read_rc=0; IFS= read -r -d '' entry || read_rc=$?; (( read_rc == 0 )); do
     if [[ -z "$entry" ]]; then
-      IFS= read -r -d '' stream_rc
+      IFS= read -r -d '' stream_rc || { read_rc=$?; stream_rc=""; }
       break
     fi
     [[ -n "${ref_seen[$entry]+set}" ]] || count=$((count + 1))
   done < <(print0_with_status find "$session" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) -printf '%f\0' 2>/dev/null)
-  if [[ "$stream_rc" != 0 ]]; then
+  if (( read_rc > 128 )) || [[ "$stream_rc" != 0 ]]; then
     echo "Error: Failed to enumerate quarantine entries in '$session'." >&2
     return 1
   fi
@@ -4481,6 +4646,134 @@ aged_staging_unretirable() {
   [[ -d "$1" ]] && payload=$(find "$1" ! -type d -print -quit 2>/dev/null) && [[ -n "$payload" ]]
 }
 
+metadata_has_pending() {
+  local -n _mp_rows="$1"
+  local row
+  for row in "${_mp_rows[@]}"; do
+    [[ "$row" =~ ^[[:space:]]*pending-(full|aged)[[:space:]]*\| ]] && return 0
+  done
+  return 1
+}
+
+# Used when a size check failed before the ordinary inventory.
+# Return 2 when the metadata cannot be inspected, 1 when no pending row exists.
+session_has_pending() {
+  local meta="$1/quarantine.meta"
+  local -a records=()
+  path_lookup_status false "$meta" || return "$?"
+  [[ ! -L "$meta" && -f "$meta" ]] || return 1
+  read_quarantine_metadata "$meta" records || return 2
+  metadata_has_pending records
+}
+
+# Pending mappings own a whole staging name. A second record claiming the
+# same entry (including a descendant) must not move or reconcile either row.
+index_pending_collisions() {
+  local -n _pc_rows="$1"
+  local line type rel root
+  local -A seen=() repeated=() pending=()
+  metadata_has_pending "$1" || return 0
+  for line in "${_pc_rows[@]}"; do
+    IFS='|' read -r type rel _ <<< "$line" || return 1
+    trim_to type "$type"
+    [[ "$type" == \#* ]] && continue
+    trim_to rel "$rel"
+    root=${rel%%/*}
+    [[ -n "$root" ]] || continue
+    [[ -z "${seen[$root]+set}" ]] || repeated["$root"]=1
+    seen["$root"]=1
+    case "$type" in pending-full|pending-aged) pending["$root"]=1 ;; esac
+  done
+  for root in "${!pending[@]}"; do
+    [[ -z "${repeated[$root]+set}" ]] || pending_collisions["$root"]=1
+  done
+}
+
+# A successful walk must cover every directory, including bind mounts checked
+# separately via mountinfo. Never follow leaf links to test readability.
+pending_tree_readable() {
+  local hit
+  hit=$(with_sudo "$1" find -P "$2" -xdev ! -type l \( ! -readable -o \( -type d ! -executable \) \) -printf x -quit) && [[ -z "$hit" ]]
+}
+
+# An aged move creates new directories. Fingerprint the selected leaves by
+# relative name and original file identity, independent of traversal order.
+aged_leaf_identity() {
+  local access="$1" root="$2" digest stat_leaves
+  shift 2
+  # Batch lstat, using relative names so the same leaves match after rename.
+  # shellcheck disable=SC2016
+  stat_leaves='root=$1; shift; cd -- "$root" || exit 1; LC_ALL=C stat --printf="%d:%i:%.9W:%f:%s:%.9Y:%n\0" -- "${@/#"$root"/.}"'
+  digest=$(with_sudo "$access" find -P "$root" -xdev -mindepth 1 "$@" -exec bash -c "$stat_leaves" _ "$root" {} + \
+    | LC_ALL=C sort -z | sha256sum) || return 1
+  digest=${digest%% *}
+  [[ "$digest" =~ ^[0123456789abcdef]{64}$ ]] && printf '%s' "$digest"
+}
+
+pending_file_identity() {
+  with_sudo "$1" env LC_ALL=C stat -c '%d:%i:%.9W' -- "$2"
+}
+
+# 0 restorable, 1 known conflict/missing payload, 2 incomplete inventory.
+# Both existing roots of an aged move are ambiguous even if some leaves moved.
+pending_restore_state() {
+  local access="$1" session="$2" type="$3" rel="$4" orig="$5" privileged="$6"
+  local identity="$7" src="$session/$rel" src_rc=0 orig_rc=0 kinds actual leaves parent
+  [[ "$rel" != */* && "$orig" != / && "$orig" != */ && "$orig" != *//* && "$orig" != */./* && "$orig" != */. \
+     && "$orig" != "$session" && "$orig" != "$session/"* ]] || return 2
+  check_tree_mounts "$access" "$session" >/dev/null || return 2
+  path_lookup_status "$access" "$orig" || orig_rc=$?
+  path_lookup_status "$access" "$src" || src_rc=$?
+  [[ "$orig_rc" != 2 && "$src_rc" != 2 ]] || return 2
+  if restore_source_conflict "$access" "$session" "$src" false || restore_ancestor_conflict "$access" "$orig"; then
+    return 1
+  fi
+  [[ "$src_rc" == 0 ]] || return 1
+  pending_tree_readable "$access" "$src" || return 2
+  [[ "$orig_rc" == 1 ]] || return 1
+  check_tree_mounts "$access" "$orig" >/dev/null || return 2
+  parent=${orig%/*}
+  while [[ -n "$parent" ]]; do
+    path_lookup_status "$access" "$parent" && break
+    [[ $? == 1 ]] || return 2
+    parent=${parent%/*}
+  done
+  if [[ "$privileged" == false ]]; then
+    [[ -w "${parent:-/}" && -x "${parent:-/}" && -w "$session" && -x "$session" ]] || return 1
+  else
+    # Both the mount and its superblock must allow writes, even for root,
+    # for both the destination parent and the staging session directory.
+    # An open directory identifies the visible mount even on stacked bind mounts.
+    local dir options
+    for dir in "${parent:-/}" "$session"; do
+      # shellcheck disable=SC2016
+      options=$(with_sudo "$access" sh -c 'exec awk "$2" /proc/self/fdinfo/0 /proc/self/mountinfo < "${1%/}/."' _ "$dir" \
+        '$1 == "mnt_id:" {id=$2} NF >= 10 && $1 == id {split($6,m,","); split($NF,s,","); print m[1],s[1]}') || return 2
+      case "$options" in
+        "rw rw") ;;
+        "ro rw"|"rw ro"|"ro ro") return 1 ;;
+        *) return 2 ;;
+      esac
+    done
+  fi
+  # A legacy row without identity, or a move known to have failed, cannot
+  # authenticate a staging entry just because the original later disappeared.
+  [[ -n "$identity" && "$identity" != *'|manual' ]] || return 1
+  actual=$(pending_file_identity "$access" "$src") || return 2
+  [[ "$actual" =~ ^[0-9]+:[0-9]+:-?[0-9]+([.][0-9]+)?$ ]] || return 2
+  [[ "${identity%%/*}" == "$actual" && "$actual" != *:0 && "$actual" != *:0.000000000 ]] || return 1
+  if [[ "$type" == pending-aged ]]; then
+    path_is_real_dir "$access" "$src" || return 1
+    kinds=$(with_sudo "$access" find -P "$src" -xdev \( ! -type d -o -empty \) -printf '%y\n' | LC_ALL=C sort -u) || return 2
+    case "$kinds" in f|l|$'f\nl') ;; *) return 1 ;; esac
+    leaves=$(aged_leaf_identity "$access" "$src" ! -type d) || return 2
+    [[ "$identity" == "$actual/$leaves" ]] || return 1
+  else
+    [[ "$identity" == "$actual" ]] || return 1
+  fi
+  [[ "$privileged" != true ]] || check_payload_hard_links "$access" "$src" >/dev/null 2>&1
+}
+
 # Count the recoverability defects of one quarantine session, read-only and
 # without sudo, using the same record rules as --restore: symlinked,
 # non-regular, or unreadable metadata,
@@ -4494,14 +4787,20 @@ aged_staging_unretirable() {
 # aged-restored checkpoint whose staging is absent or empty inside the session
 # has no payload, so neither counts. A session holding nothing at all (an aged
 # target with nothing old) has nothing to recover and counts zero. Always prints
-# a count: an unreadable session counts as a defect, never as an error.
+# a count. Purge additionally requires a complete inventory of pending sessions.
 quarantine_session_problem_count() {
-  local session="$1" meta="$1/quarantine.meta" records="" meta_line trimmed_line="" payload=""
-  local canon_session="" allow_leaf=false
-  local type rel_path original_path use_sudo uid gid src clean_orig count=0 active=0
+  local session="$1" meta="$1/quarantine.meta" meta_line trimmed_line="" payload=""
+  local -a records=()
+  local canon_session="" allow_leaf=false root pending_rc incomplete=false valid
+  local -A pending_collisions=()
+  local type rel_path original_path use_sudo uid gid identity src clean_orig count=0 active=0
   local RESTORE_RECORD_ERROR="" RESTORE_ANCESTOR_CONFLICT="" RESTORE_SRC_CONFLICT=""
   if ! canon_session=$(canonicalize_physical "$session" 2>/dev/null); then
     printf '1\n'
+    if [[ "${2:-}" == purge ]]; then
+      echo "Error: Cannot verify quarantine session '$session'." >&2
+      return 1
+    fi
     return 0
   fi
   if [[ -L "$meta" || ( -e "$meta" && ! -f "$meta" ) ]]; then
@@ -4509,23 +4808,51 @@ quarantine_session_problem_count() {
     return 0
   fi
   if [[ -f "$meta" ]]; then
-    if ! records=$(cat -- "$meta" 2>/dev/null && printf '.'); then
+    if ! read_quarantine_metadata "$meta" records 2>/dev/null || ! index_pending_collisions records; then
       printf '1\n'
+      if [[ "${2:-}" == purge ]]; then
+        echo "Error: Failed to read quarantine metadata '$meta'." >&2
+        return 1
+      fi
       return 0
     fi
-    records=${records%.}
   fi
-  while IFS= read -r meta_line || [[ -n "$meta_line" ]]; do
+  if [[ "${2:-}" == purge ]] && metadata_has_pending records; then
+    if ! check_tree_mounts false "$canon_session" >&2 || ! pending_tree_readable false "$canon_session"; then
+      incomplete=true
+    fi
+  fi
+  for meta_line in "${records[@]}"; do
     trim_to trimmed_line "$meta_line"
     [[ -z "$trimmed_line" || "$trimmed_line" == \#* ]] && continue
-    IFS='|' read -r type rel_path original_path use_sudo uid gid _ <<< "$meta_line"
-    trim_to type "$type"
     active=$((active + 1))
+    if ! IFS='|' read -r type rel_path original_path use_sudo uid gid identity <<< "$meta_line"; then
+      count=$((count + 1))
+      incomplete=true
+      continue
+    fi
+    trim_to type "$type"
     trim_to rel_path "$rel_path"
     trim_to use_sudo "$use_sudo"
     trim_to uid "${uid:-}"
     trim_to gid "${gid:-}"
-    if ! validate_restore_record "$rel_path" "$original_path" "$use_sudo" "$uid" "$gid"; then
+    valid=true
+    validate_restore_record "$rel_path" "$original_path" "$use_sudo" "$uid" "$gid" || valid=false
+    root=${rel_path%%/*}
+    if [[ "$type" == pending-full || "$type" == pending-aged ]]; then
+      pending_rc=0
+      if [[ "$valid" == true ]] || validate_restore_record "$rel_path" "$original_path" false "" ""; then
+        pending_restore_state false "$canon_session" "$type" "$rel_path" "$original_path" "$use_sudo" "$identity" || pending_rc=$?
+      else
+        pending_rc=2 # The mapping cannot name two safe paths to inventory.
+      fi
+      [[ "$pending_rc" != 2 ]] || incomplete=true
+      if [[ "$valid" != true || "$pending_rc" != 0 || -n "${pending_collisions[$root]+set}" ]]; then
+        count=$((count + 1))
+      fi
+      continue
+    fi
+    if [[ "$valid" != true || -n "${pending_collisions[$root]+set}" ]]; then
       count=$((count + 1))
       continue
     fi
@@ -4567,7 +4894,7 @@ quarantine_session_problem_count() {
       fi
     fi
     count=$((count + 1))
-  done <<< "$records"
+  done
   if (( active == 0 )) && ! cleaner_lock_held_by_other; then
     if ! payload=$(find "$session" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) -print -quit 2>/dev/null) \
        || [[ -n "$payload" ]]; then
@@ -4575,6 +4902,10 @@ quarantine_session_problem_count() {
     fi
   fi
   printf '%s\n' "$count"
+  if [[ "${2:-}" == purge && "$incomplete" == true ]]; then
+    echo "Error: Quarantine inventory is incomplete in '$session'. Manual inspection required." >&2
+    return 1
+  fi
 }
 
 # Print what one quarantine session holds -- the type (full/aged) and original
@@ -4602,15 +4933,17 @@ print_session_contents() {
     echo -e "      ${YELLOW}(no metadata)${NC}"
     return 0
   fi
-  while IFS= read -r meta_line || [[ -n "$meta_line" ]]; do
+  local -a records=()
+  read_quarantine_metadata "$meta" records || return 1
+  for meta_line in "${records[@]}"; do
     trim_to trimmed_line "$meta_line"
     [[ -z "$trimmed_line" || "$trimmed_line" == \#* ]] && continue
-    IFS='|' read -r mtype _ morig _ <<< "$meta_line"
+    IFS='|' read -r mtype _ morig _ <<< "$meta_line" || return 1
     trim_to mtype "$mtype"
     [[ "$mtype" == aged-restored ]] && mtype=aged
     # printf, not echo -e: a recorded path may hold backslashes such as \c.
     printf '      %s  %s\n' "$mtype" "$morig"
-  done < "$meta"
+  done
 }
 
 # Exact session sizes are required for JSON inventory and purge budgets.
@@ -4630,10 +4963,12 @@ quarantine_size_bytes() {
 _emit_session_targets_json() {
   local meta="$1" meta_line trimmed_line="" mtype morig jmtype jmorig tgt_first=true
   [[ ! -L "$meta" && -f "$meta" ]] || return 0
-  while IFS= read -r meta_line || [[ -n "$meta_line" ]]; do
+  local -a records=()
+  read_quarantine_metadata "$meta" records || return 1
+  for meta_line in "${records[@]}"; do
     trim_to trimmed_line "$meta_line"
     [[ -z "$trimmed_line" || "$trimmed_line" == \#* ]] && continue
-    IFS='|' read -r mtype _ morig _ <<< "$meta_line"
+    IFS='|' read -r mtype _ morig _ <<< "$meta_line" || return 1
     trim_to mtype "$mtype"
     [[ "$mtype" == aged-restored ]] && mtype=aged
     json_escape "$mtype" jmtype
@@ -4644,13 +4979,13 @@ _emit_session_targets_json() {
       printf ','
     fi
     printf '{"type":"%s","path":"%s"}' "$jmtype" "$jmorig"
-  done < "$meta"
+  done
 }
 
 _emit_purge_preview_json() {
   local selector="$1" target_cnt="$2"
   shift 2
-  local -a sessions=() held_list=() sess_sizes=() sess_unrec=() sess_problems=()
+  local -a sessions=() held_list=() sess_sizes=() sess_unrec=() sess_problems=() sess_targets=()
   local i=0 s ts sb sh mdate ur pr healthy="" corrupted_count=0 total_bytes=0 total_human="" first=true esc=""
   while (( i < target_cnt )); do
     sessions+=("$1")
@@ -4663,13 +4998,14 @@ _emit_purge_preview_json() {
     cleaner_lock_held_by_other || true
   fi
   for s in "${sessions[@]}"; do
+    pr=$(quarantine_session_problem_count "$s" purge) || return 1
     sb=$(quarantine_size_bytes "$s") || return 1
     sess_sizes+=("$sb")
     total_bytes=$((total_bytes + sb))
     ur=$(quarantine_unrecorded_entry_count "$s") || return 1
     sess_unrec+=("$ur")
-    pr=$(quarantine_session_problem_count "$s")
     sess_problems+=("$pr")
+    sess_targets+=("$(_emit_session_targets_json "$s/quarantine.meta")") || return 1
     (( pr == 0 )) || corrupted_count=$((corrupted_count + 1))
   done
   total_human=$(format_bytes "$total_bytes")
@@ -4686,8 +5022,7 @@ _emit_purge_preview_json() {
     [[ "$i" -eq 0 ]] || printf ','
     printf '{"timestamp":"%s","size_bytes":%s,"size_human":"%s","date":"%s","unrecorded_entry_count":%s,"problem_record_count":%s,"healthy":%s,"targets":[' \
       "$(json_escape "$ts")" "$sb" "$(json_escape "$sh")" "$(json_escape "${mdate:-}")" "${sess_unrec[$i]}" "${sess_problems[$i]}" "$healthy"
-    _emit_session_targets_json "$s/quarantine.meta"
-    printf ']}'
+    printf '%s]}' "${sess_targets[i]}"
   done
   printf '],"held_skipped":['
   first=true
@@ -4707,7 +5042,7 @@ _emit_purge_preview_json() {
 # With --json, emit a machine-readable inventory instead of human banners.
 emit_list_sessions_json() {
   local quarantine_base="$HOME/.cache/linux-cleaner/quarantine"
-  local -a sessions=() session_sizes=() session_unrecorded=() session_problems=()
+  local -a sessions=() session_sizes=() session_unrecorded=() session_problems=() session_targets=()
   local session idx ts size_bytes size_human mdate unrecorded held problems healthy
   local sess_first=true corrupted_count=0
 
@@ -4722,12 +5057,18 @@ emit_list_sessions_json() {
     cleaner_lock_held_by_other || true
   fi
   for session in "${sessions[@]}"; do
-    size_bytes=$(quarantine_size_bytes "$session") || return 1
+    if ! size_bytes=$(quarantine_size_bytes "$session"); then
+      if session_has_pending "$session"; then
+        echo "Error: Pending quarantine inventory is incomplete in '$session'. Manual inspection required." >&2
+      fi
+      return 1
+    fi
     session_sizes+=("$size_bytes")
     unrecorded=$(quarantine_unrecorded_entry_count "$session") || return 1
     session_unrecorded+=("$unrecorded")
     problems=$(quarantine_session_problem_count "$session")
     session_problems+=("$problems")
+    session_targets+=("$(_emit_session_targets_json "$session/quarantine.meta")") || return 1
     (( problems == 0 )) || corrupted_count=$((corrupted_count + 1))
   done
 
@@ -4750,8 +5091,7 @@ emit_list_sessions_json() {
     (( session_problems[idx] == 0 )) || healthy=false
     printf '{"timestamp":"%s","size_bytes":%s,"size_human":"%s","date":"%s","unrecorded_entry_count":%s,"held":%s,"problem_record_count":%s,"healthy":%s,"targets":[' \
       "$(json_escape "$ts")" "$size_bytes" "$(json_escape "$size_human")" "$(json_escape "${mdate:-}")" "${session_unrecorded[idx]}" "$held" "${session_problems[idx]}" "$healthy"
-    _emit_session_targets_json "$session/quarantine.meta"
-    printf ']}'
+    printf '%s]}' "${session_targets[idx]}"
   done
   printf '],"corrupted_count":%d}\n' "$corrupted_count"
 }
@@ -4844,18 +5184,20 @@ list_quarantine_sessions() {
 # a mount point, but removing or moving the root must refuse that mount as well.
 # Print the refusal reason for the caller's diagnostic or JSON preview.
 check_tree_mounts() {
-  local use_sudo="$1" target="$2" scope="${3:-tree}" physical="" mounts="" mount point
+  local use_sudo="$1" target="$2" scope="${3:-tree}" physical="" mount point
+  local -a mounts=()
   # Field 5 uses octal escapes, so one line always represents one mount point.
   # shellcheck disable=SC2016
   if ! physical=$(with_sudo "$use_sudo" realpath -m -- "$target" && printf '.') \
      || [[ "$physical" != /?*$'\n.' ]] \
-     || ! mounts=$(with_sudo "$use_sudo" awk 'NF < 10 || $5 !~ /^\// {exit 1} {print $5}' /proc/self/mountinfo) \
-     || [[ -z "$mounts" ]]; then
+     || ! mapfile -t mounts < <(with_sudo "$use_sudo" awk 'NF < 10 || $5 !~ /^\// {exit 1} {print $5}' /proc/self/mountinfo && printf 'end\n') \
+     || (( ${#mounts[@]} < 2 )) || [[ "${mounts[-1]}" != end ]]; then
     printf "cannot verify mount points for '%s'\n" "$target"
     return 1
   fi
   physical=${physical%$'\n.'}
-  while IFS= read -r mount; do
+  unset 'mounts[-1]'
+  for mount in "${mounts[@]}"; do
     printf -v point '%b' "$mount"
     if [[ "$point" == "$physical" && "$scope" == contents ]] && path_is_real_dir "$use_sudo" "$target"; then
       continue
@@ -4864,7 +5206,7 @@ check_tree_mounts() {
       printf "mount point '%s' at or below '%s'\n" "$mount" "$target"
       return 1
     fi
-  done <<< "$mounts"
+  done
   return 0
 }
 
@@ -4888,7 +5230,7 @@ prepare_tree_removal() {
     return 1
   fi
   find -P "$dir" -xdev -type d -user "$(id -u)" ! -perm -u+rwx \
-    -exec chmod u+rwx -- {} \; 2>/dev/null || true
+    -exec chmod u+rwx -- {} \; 2>/dev/null || [[ "${4:-}" != purge ]]
 }
 
 # Make user-owned directories inside a session writable without following symlinks
@@ -4896,20 +5238,21 @@ prepare_tree_removal() {
 # quarantine.meta so a failed purge keeps its metadata instead of corrupting the session.
 _purge_quarantine_session_dir() {
   local session_dir="$1"
-  [[ ! -L "$session_dir" && -d "$session_dir" ]] || return 1
+  # Status 2 stops the entire purge on a failed mount or enumeration recheck.
+  [[ ! -L "$session_dir" && -d "$session_dir" ]] || return 2
 
-  prepare_tree_removal false "$session_dir" || return 1
+  prepare_tree_removal false "$session_dir" "" purge || return 2
 
-  local entry="" stream_rc="" payload_failed=false
+  local entry="" stream_rc="" read_rc=0 payload_failed=false
   local -a payload_entries=()
-  while IFS= read -r -d '' entry; do
+  while read_rc=0; IFS= read -r -d '' entry || read_rc=$?; (( read_rc == 0 )); do
     if [[ -z "$entry" ]]; then
-      IFS= read -r -d '' stream_rc || true
+      IFS= read -r -d '' stream_rc || { read_rc=$?; stream_rc=""; }
       break
     fi
     payload_entries+=("$entry")
   done < <(print0_with_status find -P "$session_dir" -mindepth 1 -maxdepth 1 ! -name quarantine.meta -print0 2>/dev/null)
-  [[ "$stream_rc" == 0 ]] || return 1
+  [[ "$read_rc" -le 128 && "$stream_rc" == 0 ]] || return 2
 
   for entry in "${payload_entries[@]}"; do
     if ! rm -rf --one-file-system -- "$entry"; then
@@ -4931,6 +5274,7 @@ _purge_quarantine_session_dir() {
 purge_quarantine_sessions() {
   local target="$1"
   local quarantine_base="$HOME/.cache/linux-cleaner/quarantine"
+  [[ "$DRY_RUN_EXPLICIT" == true ]] || require_quarantine_lock
   # Return, not exit: inline retention must still record its failure.
   refuse_symlinked_quarantine "$quarantine_base" || return 1
 
@@ -5114,11 +5458,12 @@ purge_quarantine_sessions() {
         unheld+=("$d")
       else
         printf 'Error: Refusing to purge: %s.\n' "$mount_reason" >&2
-        purge_status=1
         if [[ "$DRY_RUN_EXPLICIT" != true ]]; then
           OPERATION_FAILED=true
           log_operation_event --mode purge --session "${d##*/}" --outcome failed
         fi
+        echo "Error: Quarantine inventory is incomplete in '$d'. Manual inspection required." >&2
+        return 1
       fi
       continue
     fi
@@ -5157,12 +5502,19 @@ purge_quarantine_sessions() {
     echo "${BOLD}${BLUE}=== Purge Quarantine Sessions ===${NC}"
   fi
   local ts size mdate problems corrupted
+  local -A purge_bytes=()
   cleaner_lock_held_by_other || true
   for d in "${targets[@]}"; do
     ts=$(basename "$d")
-    size=$({ du -sh "$d" 2>/dev/null || true; } | awk '{print $1}')
+    if ! size=$(du -sh -- "$d" | awk '{print $1}'); then
+      echo "Error: Quarantine inventory is incomplete in '$d'. Manual inspection required." >&2
+      return 1
+    fi
+    if [[ "$LOG_ENABLED" == true && "$DRY_RUN_EXPLICIT" != true ]]; then
+      purge_bytes["$d"]=$(quarantine_size_bytes "$d") || return 1
+    fi
     mdate=$({ stat -c '%y' "$d" 2>/dev/null || true; } | cut -d'.' -f1)
-    problems=$(quarantine_session_problem_count "$d")
+    problems=$(quarantine_session_problem_count "$d" purge) || return 1
     corrupted=""
     (( problems == 0 )) || corrupted="  corrupted"
     echo "  ${ts}  size=${size:-?}  date=${mdate:-?}${corrupted}"
@@ -5175,28 +5527,26 @@ purge_quarantine_sessions() {
   if [[ "$FORCE" != true ]]; then
     echo -n "${RED}Permanently delete the above quarantine session(s)? This cannot be undone. [y/N]: ${NC}"
     local reply
-    read -r reply || true
+    read_confirmation_reply reply
     if [[ ! "$reply" =~ ^[yY](es)?$ ]]; then
       echo "${YELLOW}Aborted. No sessions were purged.${NC}"
       return "$purge_status"
     fi
   fi
 
-  local purged=0 purge_bytes=""
+  local purged=0 purge_rc
   for d in "${targets[@]}"; do
-    purge_bytes=""
-    if [[ "${LOG_ENABLED:-false}" == true ]]; then
-      purge_bytes=$(quarantine_size_bytes "$d" 2>/dev/null || true)
-    fi
     if _purge_quarantine_session_dir "$d"; then
       echo "${GREEN}Purged $(basename "$d")${NC}"
       purged=$((purged + 1))
-      log_operation_event --mode purge --session "$(basename "$d")" --bytes "$purge_bytes" --outcome success
+      log_operation_event --mode purge --session "$(basename "$d")" --bytes "${purge_bytes[$d]:-}" --outcome success
     else
+      purge_rc=$?
       echo "${RED}Error: Failed to purge '$d'.${NC}" >&2
       OPERATION_FAILED=true
       purge_status=1
       log_operation_event --mode purge --session "$(basename "$d")" --outcome failed
+      [[ "$purge_rc" != 2 ]] || return 1
     fi
   done
 
@@ -5480,22 +5830,22 @@ _restore_mkdir_components() {
 #   17 source link count is not verifiably one
 _aged_restore_prepare_privileged() {
   local restore_dir="$1" src_path="$2" file="$3" clean_aged_orig="$4" file_rel="$5" dest_file="$6"
-  local prep_tag="" prep_val="" prep_rc=""
+  local prep_tag="" prep_val="" prep_rc="" read_rc=0
   RESTORE_PREP_CONFLICT=""
   AGED_PREP_CREATED=()
   # shellcheck disable=SC2016
-  while IFS= read -r -d '' prep_tag; do
+  while read_rc=0; IFS= read -r -d '' prep_tag || read_rc=$?; (( read_rc == 0 )); do
     if [[ -z "$prep_tag" ]]; then
-      IFS= read -r -d '' prep_rc
+      IFS= read -r -d '' prep_rc || { read_rc=$?; prep_rc=""; }
       break
     fi
-    IFS= read -r -d '' prep_val || break
+    IFS= read -r -d '' prep_val || { read_rc=$?; break; }
     case "$prep_tag" in
       C) AGED_PREP_CREATED+=("$prep_val") ;;
       E) RESTORE_PREP_CONFLICT="$prep_val" ;;
     esac
   done < <(print0_with_status with_sudo true bash -c 'clean_dir=$1; clean_src_root=$2; file=$3; aged_root=$4; file_rel=$5; dest_file=$6; clean_src=$file; while [[ "$clean_src" == */ || "$clean_src" == */. ]]; do clean_src=${clean_src%/}; clean_src=${clean_src%/.}; done; if [[ -z "$clean_dir" || "$clean_dir" == "/" || "$clean_src" != "$clean_dir/"?* || "$clean_src" != "$clean_src_root/"?* ]] || [[ "$clean_src" == */. || "$clean_src" == */./* || "$clean_src" == */.. || "$clean_src" == */../* ]]; then printf "E\0%s\0" "$file"; exit 10; fi; cur=$clean_src; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 10; fi; done; links=$(stat -c %h -- "$file") && [[ "$links" == 1 ]] || exit 17; cur=$aged_root; if [[ -L "$cur" ]] || [[ ! -d "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 11; fi; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 11; fi; done; umask 077; if [[ "$file_rel" == */* ]]; then rel_dir=${file_rel%/*}; cur=$aged_root; while [[ -n "$rel_dir" ]]; do if [[ "$rel_dir" == */* ]]; then part=${rel_dir%%/*}; rel_dir=${rel_dir#*/}; else part=$rel_dir; rel_dir=""; fi; [[ -n "$part" && "$part" != "." ]] || continue; if [[ "$part" == ".." ]]; then printf "E\0%s\0" "$cur/$part"; exit 11; fi; cur="$cur/$part"; if [[ -L "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 12; elif [[ -d "$cur" ]]; then continue; elif [[ -e "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 13; else if ! mkdir -- "$cur"; then if [[ -L "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 12; elif [[ -e "$cur" && ! -d "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 13; fi; printf "E\0%s\0" "$cur"; exit 16; fi; printf "C\0%s\0" "$cur"; fi; done; fi; if [[ -L "$dest_file" ]]; then printf "E\0%s\0" "$dest_file"; exit 14; elif [[ -e "$dest_file" ]]; then printf "E\0%s\0" "$dest_file"; exit 15; fi; exit 0' _ "$restore_dir" "$src_path" "$file" "$clean_aged_orig" "$file_rel" "$dest_file")
-  [[ "$prep_rc" =~ ^[[:digit:]]+$ ]] || return 1
+  [[ "$read_rc" -le 128 && "$prep_rc" =~ ^[[:digit:]]+$ ]] || return 1
   return "$prep_rc"
 }
 
@@ -5503,17 +5853,17 @@ _aged_restore_prepare_privileged() {
 # under SRC (arg 3), so DEST is a redundant partial copy. Fails closed: an
 # unreadable listing or symlinked destination/ancestor counts as not redundant.
 partial_copy_still_in_source() {
-  local use_sudo="$1" dest="$2" src="$3" entry="" stream_rc="" rel
+  local use_sudo="$1" dest="$2" src="$3" entry="" stream_rc="" read_rc=0 rel
   _restore_cleanup_path_safe "$use_sudo" "$dest" || return 1
-  while IFS= read -r -d '' entry; do
+  while read_rc=0; IFS= read -r -d '' entry || read_rc=$?; (( read_rc == 0 )); do
     if [[ -z "$entry" ]]; then
-      IFS= read -r -d '' stream_rc
+      IFS= read -r -d '' stream_rc || { read_rc=$?; stream_rc=""; }
       break
     fi
     rel="${entry#"$dest"/}"
     path_present "$use_sudo" "$src/$rel" || return 1
   done < <(print0_with_status with_sudo "$use_sudo" find "$dest" -mindepth 1 -print0 2>/dev/null)
-  [[ "$stream_rc" == 0 ]]
+  [[ "$read_rc" -le 128 && "$stream_rc" == 0 ]]
 }
 
 # True when DIR is an existing real directory with no symlinked or
@@ -5620,7 +5970,7 @@ cleanup_target_identity() {
     script+='resolved=${resolved%.}; resolved=${resolved%"$nl"}; [[ "$resolved" == "$p" ]] || exit 1; exit 2; fi; '
     script+='resolved=$(realpath -e -- "$p" 2>/dev/null && printf ".") || exit 1; '
     script+='resolved=${resolved%.}; resolved=${resolved%"$nl"}; [[ "$resolved" == "$p" ]] || exit 1; '
-    script+='stat -c "%d:%i:%w|%z" -- "$p" 2>/dev/null || exit 1'
+    script+='LC_ALL=C stat -c "%d:%i:%.9W|%z" -- "$p" 2>/dev/null || exit 1'
   }
   with_sudo "$1" bash -c "$script" _ "$clean_path"
 }
@@ -5630,7 +5980,7 @@ cleanup_target_path_unchanged() {
   identity=$(cleanup_target_identity "$1" "$2") || return "$?"
   # With no birth time, compare ctime across confirmation to catch inode reuse.
   # Once cleanup starts, our own chmod and file removals may change ctime.
-  if [[ "${4:-}" != after_confirmation || "${expected%|*}" != *:- ]]; then
+  if [[ "${4:-}" != after_confirmation || ( "${expected%|*}" != *:0 && "${expected%|*}" != *:0.000000000 ) ]]; then
     identity=${identity%|*}
     expected=${expected%|*}
   fi
@@ -5643,7 +5993,7 @@ check_payload_hard_links() {
   local use_sudo="$1" path="$2" linked
   if ! linked=$(with_sudo "$use_sudo" find -P "$path" -xdev ! -type d ! -links 1 -printf '%p.' -quit); then
     echo "${RED}Error: Could not verify hard link counts for '$path'.${NC}" >&2
-    return 1
+    return 2
   fi
   if [[ -n "$linked" ]]; then
     echo "${RED}Error: '${linked%.}' has multiple hard links. Leaving '$path' in place.${NC}" >&2
@@ -5679,11 +6029,11 @@ restore_chown_leaf() {
 }
 
 # Move one aged/filtered file into quarantine, checking the file and both
-# paths in the same sudo call as mv -T. Args after DEST_FILE are find predicates.
+# paths in the same sudo call as mv -vnT. Args after DEST_FILE are find predicates.
 # Exit codes: 0 moved, 10 staging dir unsafe/mkdir failed, 11 target root
 # changed, 12 source ancestor chain unsafe, 13 destination exists,
-# 14 mv failed (partial copy absent or removed), 15 mv failed and partial copy
-# removal failed, 16 source link count is not verifiably one, 17 no longer matches.
+# 14 move failed or could not be verified, 16 source link count is not
+# verifiably one, 17 no longer matches.
 quarantine_privileged_aged_move() {
   local clean_path="" file="$2" clean_q_target="" dest_file="$4" script=""
   strip_trailing_slashes_to clean_path "$1"
@@ -5712,13 +6062,10 @@ quarantine_privileged_aged_move() {
     script+='if [[ -e "$dest_file" || -L "$dest_file" ]]; then exit 13; fi; '
     script+='links=$(find -P "$file" -maxdepth 0 "${@:5}" -printf %n) || exit 16; '
     script+='[[ -n "$links" ]] || exit 17; [[ "$links" == 1 ]] || exit 16; '
-    script+='if mv -T -- "$file" "$dest_file"; then exit 0; fi; '
-    # A failed cross-fs mv of a symlink leaves a copied leaf link; rm -f never follows it.
-    script+='if [[ ( -e "$file" || -L "$file" ) && ( -e "$dest_file" || -L "$dest_file" ) && ( ! -L "$dest_file" || -L "$file" ) ]]; then '
-    script+='p=${dest_file%/*}; ok_rm=true; if [[ -L "$p" || ! -d "$p" ]]; then ok_rm=false; else '
-    script+='cur=$p; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
-    script+='if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then ok_rm=false; break; fi; done; fi; '
-    script+='if [[ "$ok_rm" == true ]]; then rm -f -- "$dest_file" || exit 15; fi; fi; exit 14'
+    script+='moved=$(mv -vnT -- "$file" "$dest_file") && [[ -n "$moved" ]] || exit 14; '
+    script+='stat -- "$dest_file" >/dev/null || exit 14; '
+    script+='rc=0; error=$(LC_ALL=C stat -- "$file" 2>&1 >/dev/null) || rc=$?; '
+    script+='[[ "$rc" == 1 && "$error" == "stat: cannot stat"*": No such file or directory" ]] || exit 14'
   }
   with_sudo true bash -c "$script" _ "$clean_path" "$file" "$clean_q_target" "$dest_file" "${@:5}"
 }
@@ -5740,21 +6087,61 @@ _cross_fs_has_unwritable_dir() {
   [[ -n "$hit" || "$find_rc" -ne 0 ]]
 }
 
-# Move a whole target into quarantine and record it in quarantine.meta. The
-# record is written ONLY after the move actually succeeded: a record for a file
-# that never moved makes every later --restore of the session fail on a missing
-# source (and keep the session forever), even though nothing was lost.
-# A cross-filesystem mv copies the whole tree, then removes the source. A copy
-# that stops mid-way leaves a partial tree at the destination and no
-# quarantine.meta line while the source is still in place; that partial tree is
-# removed only when it is an immediate child of this session and every entry in
-# it still exists in the source. A failure while removing the source can leave
-# the destination as the only copy of some files, so it is then kept. The source
-# is never touched.
-# Returns non-zero if the move (or the sudo chown that follows it) failed.
+# Enforce the fail-closed lock invariant before any quarantine mutation.
+require_quarantine_lock() {
+  if [[ "${CLEANER_LOCK_HELD:-false}" != true ]]; then
+    echo "Error: Quarantine mutations require flock or Python 3 to lock recovery metadata." >&2
+    exit 1
+  fi
+}
+
+# A failed append may have written only part of a line. Never append another
+# mapping to that session afterwards. syncfs includes the new directory entries.
+stage_quarantine_mapping() {
+  require_quarantine_lock
+  local meta="$QUARANTINE_DIR/quarantine.meta"
+  if [[ "$quarantine_write_failed" == false ]] && quarantine_dir_safe false "$QUARANTINE_DIR" \
+     && [[ ! -L "$meta" && ( ! -e "$meta" || -f "$meta" ) ]] \
+     && printf 'pending-%s|%s\n' "$1" "$2" >> "$meta" && sync -f -- "$meta"; then
+    # If this attempt returns a failure, publish its manual status at compaction.
+    quarantine_row_updates["pending-$1|$2"]="pending-$1|$2|manual"
+    return 0
+  fi
+  quarantine_write_failed=true
+  echo "Error: Could not persist recovery mapping in '$meta'. Leaving source in place." >&2
+  return 1
+}
+
+complete_quarantine_mapping() {
+  quarantine_row_updates["pending-$1|$2"]="$1"
+  quarantine_moved=true
+}
+
+# 0 present (including dangling symlinks), 1 ENOENT, 2 inconclusive.
+path_lookup_status() {
+  local error rc=0
+  error=$(with_sudo "$1" env LC_ALL=C stat -- "$2" 2>&1 >/dev/null) || rc=$?
+  [[ "$rc" != 0 ]] || return 0
+  [[ "$rc" == 1 && "$error" == 'stat: cannot stat'*': No such file or directory' ]] && return 1
+  return 2
+}
+
+# GNU mv -v reports an actual move on stdout and stays silent on a -n skip.
+# Drain the whole stream (cross-device directory moves can report many files).
+move_pending_payload() {
+  local bytes rc=0
+  bytes=$(
+    exec 9>&- 8>&-
+    with_sudo "$1" mv -vnT -- "$2" "$3" | wc -c
+  ) && (( bytes > 0 )) || return 1
+  path_lookup_status "$1" "$3" || return 1
+  path_lookup_status "$1" "$2" || rc=$?
+  [[ "$rc" == 1 ]] && ! restore_ancestor_conflict "$1" "$2"
+}
+
 quarantine_move_full() {
   local src="$1" dest="$2" rel="$3" use_sudo="$4" owner_info="$5" planned_identity="$6"
-  local moved=false ok=true session_dir="" dest_leaf="" mv_rc=0
+  local record="full|$rel|$src|$use_sudo|$owner_info" identity=${planned_identity%|*}
 
   check_tree_mounts "$use_sudo" "$src" >&2 || return 1
   if [[ "$use_sudo" = true ]]; then
@@ -5768,64 +6155,26 @@ quarantine_move_full() {
     echo "  ${RED}Error: Target path '$src' changed since analysis; refusing to move to quarantine.${NC}" >&2
     return 1
   fi
-  if [[ "$use_sudo" = true ]]; then
-    if ! quarantine_new_dest_safe true "$dest"; then
-      echo "  ${RED}Error: Quarantine destination '$dest' already exists or has a symlinked/non-directory ancestor; refusing to move '$src'.${NC}" >&2
-      return 1
-    fi
-    with_sudo true mv -T -- "$src" "$dest" || mv_rc=$?
-  else
-    with_sudo false mv "$src" "$dest" || mv_rc=$?
+  if ! quarantine_new_dest_safe "$use_sudo" "$dest"; then
+    echo "  ${RED}Error: Quarantine destination '$dest' already exists or has a symlinked/non-directory ancestor; refusing to move '$src'.${NC}" >&2
+    return 1
   fi
-
-  if [[ "$mv_rc" -eq 0 ]]; then
-    moved=true
-    if [[ "$use_sudo" = true ]]; then
-      if ! check_tree_mounts true "$QUARANTINE_DIR" >&2; then
-        ok=false
-      elif restore_ancestor_conflict true "$dest" || with_sudo true test -L "$dest"; then
-        echo "  ${RED}Error: Quarantine destination '$dest' or an ancestor became a symlink; refusing to chown.${NC}" >&2
-        ok=false
-      else
-        chown_unshared_tree true "$(id -u):$(id -g)" "$dest" || ok=false
-      fi
-    fi
-  else
-    ok=false
-    # Drop the unrecorded partial copy. Never remove dest outside the session,
-    # and never touch the source (it may be the only complete copy).
-    if path_present "$use_sudo" "$src"; then
-      session_dir="${QUARANTINE_DIR%/}"
-      dest_leaf=""
-      if [[ -n "$session_dir" ]]; then
-        case "$dest" in
-          "$session_dir"/*)
-            dest_leaf="${dest:$((${#session_dir} + 1))}"
-            ;;
-        esac
-      fi
-      if [[ -n "$dest_leaf" && "$dest_leaf" != */* && "$dest_leaf" != "." \
-            && "$dest_leaf" != ".." && "$dest_leaf" != *$'\n'* ]] \
-         && path_present "$use_sudo" "$dest" \
-         && ! with_sudo "$use_sudo" test -L "$dest" \
-         && { [[ "$use_sudo" != true ]] || ! restore_ancestor_conflict true "$dest"; }; then
-        if ! partial_copy_still_in_source "$use_sudo" "$dest" "$src"; then
-          echo "${YELLOW}Warning: kept partial quarantine copy '$dest': it holds files no longer present in '$src'.${NC}" >&2
-        elif prepare_tree_removal "$use_sudo" "$dest"; then
-          if [[ "$use_sudo" == true ]] && ! _restore_cleanup_path_safe true "$dest"; then
-            echo "${YELLOW}Warning: skipping cleanup of partial quarantine copy '$dest': destination or an ancestor is a symlink or not a directory; keeping data.${NC}" >&2
-          elif ! with_sudo "$use_sudo" rm -rf --one-file-system -- "$dest"; then
-            echo "${YELLOW}Warning: could not remove partial quarantine copy '$dest'.${NC}" >&2
-          fi
-        fi
-      fi
-    fi
+  stage_quarantine_mapping "$record" "$identity" || return 1
+  if ! cleanup_target_path_unchanged "$use_sudo" "$src" "$planned_identity" \
+     || ! quarantine_new_dest_safe "$use_sudo" "$dest" \
+     || ! move_pending_payload "$use_sudo" "$src" "$dest"; then
+    echo "Warning: kept partial quarantine copy if present at '$dest'. Pending mapping needs manual inspection." >&2
+    return 1
   fi
-
-  if [[ "$moved" = true ]]; then
-    printf '%s\n' "full|$rel|$src|$use_sudo|$owner_info" >> "$QUARANTINE_DIR/quarantine.meta" || ok=false
+  if restore_source_conflict "$use_sudo" "$QUARANTINE_DIR" "$dest" false; then
+    echo "Error: Quarantine destination '$dest' or an ancestor became a symlink; refusing to chown." >&2
+    return 1
   fi
-  [[ "$ok" = true ]]
+  if [[ "$use_sudo" == true ]]; then
+    check_tree_mounts true "$QUARANTINE_DIR" >&2 || return 1
+    chown_unshared_tree true "$(id -u):$(id -g)" "$dest" || return 1
+  fi
+  complete_quarantine_mapping "$record" "$identity"
 }
 
 # True unless SRC sits on another filesystem or mount point than DEST and is
@@ -5858,6 +6207,7 @@ move_has_room() {
 
 # move_has_room for a target about to be quarantined under $HOME.
 quarantine_has_room() {
+  require_quarantine_lock
   local target="$1" use_sudo="$2" bytes="$3" base
   base="$HOME/.cache/linux-cleaner/quarantine"
   refuse_symlinked_quarantine "$base" || exit 1
@@ -5908,15 +6258,40 @@ log_restore_outcome() {
 
 # Scratch stays beside the session so an interrupted rewrite is not payload.
 write_quarantine_metadata() {
-  local meta="$1" tmp
-  shift
+  require_quarantine_lock
+  local meta="$1" tmp durable="$2"
+  shift 2
   tmp=$(mktemp "$(dirname "$(dirname "$meta")")/.restore-meta.XXXXXX") || return 1
+  _QU_META_TMP="$tmp"
   if { if [[ $# -gt 0 ]]; then printf '%s\n' "$@"; fi; } > "$tmp" \
+     && { [[ "$durable" == false ]] || sync -- "$tmp"; } \
      && mv -fT -- "$tmp" "$meta"; then
-    return 0
+    _QU_META_TMP=""
+    [[ "$durable" == false ]] || sync -- "${meta%/*}"
+    return
   fi
   rm -f -- "$tmp"
+  _QU_META_TMP=""
   return 1
+}
+
+# Publish once, only if the snapshot contains every synced row exactly once.
+compact_quarantine_metadata() {
+  local meta="$QUARANTINE_DIR/quarantine.meta" line i
+  local -a rows=()
+  local -A seen=()
+  quarantine_dir_safe false "$QUARANTINE_DIR" && [[ -f "$meta" && ! -L "$meta" ]] || return 1
+  read_quarantine_metadata "$meta" rows || return 1
+  for i in "${!rows[@]}"; do
+    line=${rows[i]}
+    if [[ -n "$line" && -n "${quarantine_row_updates[$line]+set}" ]]; then
+      [[ -z "${seen[$line]+set}" ]] || return 1
+      seen["$line"]=1
+      rows[i]=${quarantine_row_updates[$line]}
+    fi
+  done
+  (( ${#seen[@]} == ${#quarantine_row_updates[@]} )) || return 1
+  write_quarantine_metadata "$meta" true "${rows[@]}"
 }
 
 # A completed checkpoint authorizes only empty-directory removal, never payload.
@@ -5942,6 +6317,7 @@ reset_session_mtime() {
 # --trash-keep-latest retention honor. The session's mtime is put back, so a hold
 # never changes its age.
 set_session_hold() {
+  require_quarantine_lock
   local action="$1" target="$2" dir="" session_mtime
   local quarantine_base="$HOME/.cache/linux-cleaner/quarantine"
   refuse_symlinked_quarantine "$quarantine_base" || exit 1
@@ -6141,6 +6517,7 @@ _rollback_aged_backups() {
 
 # Restore files and folders from a quarantine session
 restore_quarantine() {
+  [[ "$DRY_RUN_EXPLICIT" == true ]] || require_quarantine_lock
   local target="$1" stream_rc=""
   local quarantine_base="$HOME/.cache/linux-cleaner/quarantine"
   refuse_symlinked_quarantine "$quarantine_base" || exit 1
@@ -6184,26 +6561,29 @@ restore_quarantine() {
     echo "${BOLD}${BLUE}=== Restoring from Quarantine Session: ${session_name} ===${NC}"
   fi
   
-  # Read metadata line by line
+  # Pending rows append IDENTITY and, on a failed move, the manual marker.
   # Format: TYPE|RELATIVE_PATH|ORIGINAL_PATH|USE_SUDO|UID|GID
   local type rel_path original_path use_sudo uid gid meta_line trimmed_line=""
   local RESTORE_RECORD_ERROR="" RESTORE_SRC_CONFLICT="" RESTORE_ANCESTOR_CONFLICT=""
+  local pending_status root access identity durable=false
+  local -a records=()
+  local -A pending_collisions=()
+  read_quarantine_metadata "$meta_file" records || return 1
+  index_pending_collisions records || return 1
+  if metadata_has_pending records; then durable=true; fi
   local overall_success=true
   local matched_any=false
   local cnt_would_restore=0 cnt_already_restored=0 cnt_missing=0
   local cnt_unknown_type=0 cnt_conflict=0 cnt_invalid_record=0
   local cnt_would_backup_and_restore=0 cnt_requires_root=0
   local -a json_rec_types=() json_rec_origs=() json_rec_rels=() json_rec_sudos=() json_rec_statuses=()
-  # rel_paths actually moved back out of quarantine. Under --only, the metadata is
-  # rewritten from this so every remaining record still points at a file that is
-  # present in quarantine -- the same invariant the failed-move fix established.
-  local -a restored_rels=()
-  # Checkpoints atomically replace the pathname; this loop keeps its old inode.
-  # shellcheck disable=SC2094
-  while IFS= read -r meta_line || [[ -n "$meta_line" ]]; do
+  # Only resolved records enter reconciliation. An absent pending payload
+  # still needs its mapping, including when a sibling restores successfully.
+  local -A restored=()
+  for meta_line in "${records[@]}"; do
     trim_to trimmed_line "$meta_line"
     [[ -z "$trimmed_line" || "$trimmed_line" == \#* ]] && continue
-    IFS='|' read -r type rel_path original_path use_sudo uid gid _ <<< "$meta_line"
+    IFS='|' read -r type rel_path original_path use_sudo uid gid identity <<< "$meta_line" || return 1
     trim_to type "$type"
 
     # Whitespace in the recorded original path is part of the filename.
@@ -6222,6 +6602,9 @@ restore_quarantine() {
     trim_to gid "${gid:-}"
 
     if ! validate_restore_record "$rel_path" "$original_path" "$use_sudo" "$uid" "$gid"; then
+      if [[ "$type" == pending-full || "$type" == pending-aged ]]; then
+        echo "Error: Recovery mapping for '$original_path' needs manual inspection." >&2
+      fi
       if [[ "$DRY_RUN_EXPLICIT" == true ]]; then
         if [[ "$JSON_OUTPUT" == true ]]; then
           local rec_sudo="null"
@@ -6260,12 +6643,50 @@ restore_quarantine() {
       src_path="${src_path%/}"
       src_path="${src_path%/.}"
     done
+    root=${rel_path%%/*}
+    pending_status=""
+    if [[ "$type" == pending-full || "$type" == pending-aged || -n "${pending_collisions[$root]+set}" ]]; then
+      pending_status=conflict
+      access=false
+      if [[ -z "${pending_collisions[$root]+set}" ]]; then
+        if [[ "$DRY_RUN_EXPLICIT" != true && "$use_sudo" == true ]] && ensure_sudo; then access=true; fi
+        if pending_restore_state "$access" "$restore_dir" "$type" "$rel_path" "$original_path" "$use_sudo" "$identity"; then
+          pending_status="would restore"
+          if [[ "$use_sudo" == true && "$access" == false && ( "$DRY_RUN_EXPLICIT" != true || "$NO_SUDO" == true ) ]]; then
+            pending_status="requires root"
+          fi
+        fi
+      fi
+      if [[ "$DRY_RUN_EXPLICIT" != true ]]; then
+        local parent=${original_path%/*}
+        if [[ "$pending_status" == "would restore" ]] && _restore_mkdir_components "$access" "${parent:-/}" \
+           && move_has_room "$src_path" "$access" "${parent:-/}" "$access" "" \
+           && pending_restore_state "$access" "$restore_dir" "$type" "$rel_path" "$original_path" "$use_sudo" "$identity" \
+           && move_pending_payload "$access" "$src_path" "$original_path" \
+           && _restore_cleanup_path_safe "$access" "$original_path" \
+           && check_tree_mounts "$access" "$original_path" >&2; then
+          chown_unshared_tree "$access" "$uid:$gid" "$original_path" 2>/dev/null || true
+          restored["pending:$meta_line"]=1
+          log_restore_outcome "$restore_dir" "$original_path" success
+        else
+          echo "Error: Recovery mapping for '$original_path' needs manual inspection. Keeping the record." >&2
+          overall_success=false
+          log_restore_outcome "$restore_dir" "$original_path" conflict
+        fi
+        continue
+      fi
+    fi
     if [[ "$DRY_RUN_EXPLICIT" == true ]]; then
       # Preview probes never elevate privileges or enter the mutating restore path.
       local preview_status="would restore" preview_file preview_dest preview_parent
       local clean_prev_orig
       strip_trailing_slashes_to clean_prev_orig "$original_path"
-      if [[ "$type" == aged-restored ]]; then
+      if [[ -n "$pending_status" ]]; then
+        preview_status="$pending_status"
+        if [[ "$preview_status" == conflict && "$JSON_OUTPUT" != true ]]; then
+          echo "Warning: Recovery mapping for '$original_path' needs manual inspection." >&2
+        fi
+      elif [[ "$type" == aged-restored ]]; then
         # The real restore fails a checkpoint whose staging it cannot retire.
         preview_status="already restored"
         if restore_source_conflict false "$restore_dir" "$src_path" false \
@@ -6320,12 +6741,13 @@ restore_quarantine() {
           preview_status="conflict"
         else
           stream_rc=""
-          while IFS= read -r -d '' preview_file; do
+          local read_rc=0
+          while read_rc=0; IFS= read -r -d '' preview_file || read_rc=$?; (( read_rc == 0 )); do
             if [[ -z "$preview_file" ]]; then
-              IFS= read -r -d '' stream_rc
+              IFS= read -r -d '' stream_rc || { read_rc=$?; stream_rc=""; }
               break
             fi
-            IFS= read -r -d '' preview_links || break
+            IFS= read -r -d '' preview_links || { read_rc=$?; break; }
             if [[ "$use_sudo" == true && "$preview_links" != 1 ]]; then
               preview_hard_conflict=true
               continue
@@ -6354,7 +6776,10 @@ restore_quarantine() {
               preview_parent="${preview_parent%/*}"
             done
           done < <(print0_with_status find "$src_path" -mindepth 1 \( -type f -o -type l \) -print0 -printf '%n\0')
-          if [[ "$stream_rc" != 0 ]]; then
+          if (( read_rc > 128 )); then
+            echo "${RED}Error: Timed out enumerating quarantined files in '$src_path' (TMOUT).${NC}" >&2
+            exit 1
+          elif [[ "$stream_rc" != 0 ]]; then
             preview_status="missing"
           elif [[ "$preview_hard_conflict" == true ]]; then
             preview_status="conflict"
@@ -6408,7 +6833,7 @@ restore_quarantine() {
     if [[ "$type" == aged-restored ]]; then
       if ! restore_source_conflict false "$restore_dir" "$src_path" false \
          && retire_aged_staging "$src_path"; then
-        restored_rels+=("$rel_path")
+        restored["rel:$rel_path"]=1
         log_restore_outcome "$restore_dir" "$original_path" success
       else
         echo "${RED}Error: Completed restore staging '$src_path' still contains payload or could not be removed. Keeping its recovery record.${NC}" >&2
@@ -6455,7 +6880,7 @@ restore_quarantine() {
             continue
           fi
           echo "Note: '$original_path' is already restored; dropping its stale record."
-          restored_rels+=("$rel_path")
+          restored["rel:$rel_path"]=1
           log_restore_outcome "$restore_dir" "$original_path" success
           continue
         fi
@@ -6678,11 +7103,12 @@ restore_quarantine() {
           fi
         else
           stream_rc=""
+          local read_rc=0
           local RESTORE_PREP_CONFLICT=""
           local -a AGED_PREP_CREATED=()
-          while IFS= read -r -d '' file; do
+          while read_rc=0; IFS= read -r -d '' file || read_rc=$?; (( read_rc == 0 )); do
             if [[ -z "$file" ]]; then
-              IFS= read -r -d '' stream_rc
+              IFS= read -r -d '' stream_rc || { read_rc=$?; stream_rc=""; }
               break
             fi
             local file_rel="${file#"$src_path"/}"
@@ -6932,7 +7358,7 @@ restore_quarantine() {
               fi
             fi
           done < <(print0_with_status find "$src_path" -mindepth 1 \( -type f -o -type l \) -print0)
-          [[ "$stream_rc" == 0 ]] || success=false
+          [[ "$read_rc" -le 128 && "$stream_rc" == 0 ]] || success=false
           if [[ "$success" == false && -n "$aged_root_backup" ]]; then
             if ! _restore_cleanup_path_safe "$use_sudo" "$clean_aged_orig" \
                || with_sudo "$use_sudo" test -L "$aged_root_backup"; then
@@ -6969,21 +7395,23 @@ restore_quarantine() {
     
     if [[ "$success" == true && "$type" == aged ]]; then
       local -a checkpoint=()
-      local checkpoint_line checkpoint_trimmed="" checkpoint_rel
-      # Earlier checkpoints replaced the inode still read by the outer loop.
-      while IFS= read -r checkpoint_line || [[ -n "$checkpoint_line" ]]; do
+      local checkpoint_line checkpoint_trimmed="" checkpoint_rel idx
+      read_quarantine_metadata "$meta_file" checkpoint || return 1
+      metadata_has_pending checkpoint && durable=true
+      for idx in "${!checkpoint[@]}"; do
+        checkpoint_line=${checkpoint[idx]}
         trim_to checkpoint_trimmed "$checkpoint_line"
         if [[ -n "$checkpoint_trimmed" && "$checkpoint_trimmed" != \#* ]]; then
-          IFS='|' read -r _ checkpoint_rel _ <<< "$checkpoint_line"
+          IFS='|' read -r _ checkpoint_rel _ <<< "$checkpoint_line" || return 1
           trim_to checkpoint_rel "$checkpoint_rel"
-          if [[ "$checkpoint_rel" == "$rel_path" ]]; then
-            checkpoint_line="aged-restored|${checkpoint_line#*|}"
+          if [[ "$checkpoint_rel" == "$rel_path" && ! "$checkpoint_trimmed" =~ ^pending-(full|aged)[[:space:]]*\| ]]; then
+            checkpoint[idx]="aged-restored|${checkpoint_line#*|}"
           fi
         fi
-        checkpoint+=("$checkpoint_line")
-      done < "$meta_file"
-      if ! write_quarantine_metadata "$meta_file" "${checkpoint[@]}" \
-         || ! retire_aged_staging "$src_path"; then
+      done
+      if write_quarantine_metadata "$meta_file" "$durable" "${checkpoint[@]}"; then
+        retire_aged_staging "$src_path" || success=false
+      else
         success=false
       fi
     fi
@@ -6997,10 +7425,10 @@ restore_quarantine() {
         log_restore_outcome "$restore_dir" "$original_path" failed
       fi
     else
-      restored_rels+=("$rel_path")
+      restored["rel:$rel_path"]=1
       log_restore_outcome "$restore_dir" "$original_path" success
     fi
-  done < "$meta_file"
+  done
 
   # A selector that matched nothing restored nothing: fail instead of succeeding silently.
   if [[ -n "${RESTORE_ONLY:-}" && "$matched_any" != true ]]; then
@@ -7074,28 +7502,24 @@ restore_quarantine() {
   # after a partial failure as well as --only: successful sibling restores have
   # already moved out and must not poison a later retry as missing sources.
   local -a retained=()
-  if [[ ( "$overall_success" != true || -n "${RESTORE_ONLY:-}" ) && ${#restored_rels[@]} -gt 0 ]]; then
-    local -A restored_seen=()
-    local restored_empty=false line reconcile_trimmed="" rp r
-    for r in "${restored_rels[@]}"; do
-      if [[ -z "$r" ]]; then
-        restored_empty=true
-      else
-        restored_seen["$r"]=1
-      fi
-    done
-    while IFS= read -r line || [[ -n "$line" ]]; do
+  if [[ ( "$overall_success" != true || -n "${RESTORE_ONLY:-}" ) && ${#restored[@]} -gt 0 ]]; then
+    local line reconcile_trimmed="" rp key
+    read_quarantine_metadata "$meta_file" records || return 1
+    metadata_has_pending records && durable=true
+    for line in "${records[@]}"; do
       trim_to reconcile_trimmed "$line"
       [[ -z "$reconcile_trimmed" || "$reconcile_trimmed" == \#* ]] && continue
-      IFS='|' read -r _ rp _ <<< "$line"
-      trim_to rp "$rp"
-      if [[ ( -z "$rp" && "$restored_empty" == true ) || ( -n "$rp" && -n "${restored_seen[$rp]+set}" ) ]]; then
-        continue
+      if [[ "$reconcile_trimmed" =~ ^pending-(full|aged)[[:space:]]*\| ]]; then
+        key="pending:$line"
+      else
+        IFS='|' read -r _ rp _ <<< "$line" || return 1
+        trim_to rp "$rp"
+        key="rel:$rp"
       fi
-      retained+=("$line")
-    done < "$meta_file"
+      [[ -n "${restored[$key]+set}" ]] || retained+=("$line")
+    done
 
-    if ! write_quarantine_metadata "$meta_file" "${retained[@]}"; then
+    if ! write_quarantine_metadata "$meta_file" "$durable" "${retained[@]}"; then
       echo "${RED}Error: Failed to reconcile restore metadata; recovery records have been kept.${NC}" >&2
       overall_success=false
     fi
@@ -7108,8 +7532,7 @@ restore_quarantine() {
   fi
 
   # A complete restore may retire the session only when every payload entry was
-  # represented by metadata. This catches a move whose post-move metadata write
-  # failed, including hidden entries and empty top-level target directories.
+  # represented by metadata, including hidden entries and empty top-level directories.
   if [[ -z "${RESTORE_ONLY:-}" || ${#retained[@]} -eq 0 ]]; then
     local remaining_path=""
     if ! remaining_path=$(find "$restore_dir" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) -print -quit 2>/dev/null); then
@@ -7262,13 +7685,13 @@ git_isolated() {
 _git_isolated_capture() {
   local -n _gic_out="$1" _gic_err="$2"
   shift 2
-  local _gic_rc=""
+  local _gic_rc="" _gic_r1=0 _gic_r2=0 _gic_r3=0
   _gic_out=""
   _gic_err=""
   {
-    IFS= read -r -d '' _gic_out || true
-    IFS= read -r -d '' _gic_rc || true
-    IFS= read -r -d '' _gic_err || true
+    IFS= read -r -d '' _gic_out || _gic_r1=$?
+    IFS= read -r -d '' _gic_rc || _gic_r2=$?
+    IFS= read -r -d '' _gic_err || _gic_r3=$?
   } < <(
     exec 3>&1
     _e=$(
@@ -7279,6 +7702,7 @@ _git_isolated_capture() {
     ) || true
     printf '%s\0' "$_e" >&3
   )
+  (( _gic_r1 == 0 && _gic_r2 == 0 && _gic_r3 == 0 )) || return 1
   [[ "$_gic_rc" =~ ^[0123456789]+$ ]] || return 1
   return "$_gic_rc"
 }
@@ -7480,15 +7904,19 @@ print_matching_paths() {
     else
       printf '%s\0' "$target_path"
     fi
-  } | while IFS= read -r -d '' match_path; do
-    # Cache file names are not trusted: a control character (escape, newline)
-    # could drive the terminal or forge a match line, so show those quoted.
-    if [[ "$match_path" == *[[:cntrl:]]* ]]; then
-      printf '    %q\n' "$match_path"
-    else
-      printf '    %s\n' "$match_path"
-    fi
-  done
+  } | {
+    local read_rc=0
+    while read_rc=0; IFS= read -r -d '' match_path || read_rc=$?; (( read_rc == 0 )); do
+      # Cache file names are not trusted: a control character (escape, newline)
+      # could drive the terminal or forge a match line, so show those quoted.
+      if [[ "$match_path" == *[[:cntrl:]]* ]]; then
+        printf '    %q\n' "$match_path"
+      else
+        printf '    %s\n' "$match_path"
+      fi
+    done
+    (( read_rc <= 128 ))
+  }
 }
 
 # True when PATH itself is still older than AGE days. A whole-target rm or
@@ -8346,10 +8774,10 @@ write_cleanup_metrics() {
         echo "Warning: could not measure quarantine size at '$quarantine_base'; omitting linux_cleaner_quarantine_bytes." >&2
         quarantine_bytes=""
       fi
-      local q_session="" q_stream_rc="" q_sessions_cnt=0 q_held_cnt=0 q_corrupted_cnt=0 q_problems=0
-      while IFS= read -r -d '' q_session; do
+      local q_session="" q_stream_rc="" q_read_rc=0 q_sessions_cnt=0 q_held_cnt=0 q_corrupted_cnt=0 q_problems=0
+      while q_read_rc=0; IFS= read -r -d '' q_session || q_read_rc=$?; (( q_read_rc == 0 )); do
         if [[ -z "$q_session" ]]; then
-          IFS= read -r -d '' q_stream_rc
+          IFS= read -r -d '' q_stream_rc || { q_read_rc=$?; q_stream_rc=""; }
           break
         fi
         q_sessions_cnt=$((q_sessions_cnt + 1))
@@ -8357,7 +8785,7 @@ write_cleanup_metrics() {
         q_problems=$(quarantine_session_problem_count "$q_session")
         (( q_problems == 0 )) || q_corrupted_cnt=$((q_corrupted_cnt + 1))
       done < <(print0_with_status find "$quarantine_base" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null)
-      if [[ "$q_stream_rc" != 0 ]]; then
+      if (( q_read_rc > 128 )) || [[ "$q_stream_rc" != 0 ]]; then
         echo "Warning: could not enumerate quarantine sessions at '$quarantine_base'; omitting linux_cleaner_quarantine_sessions, linux_cleaner_quarantine_held_sessions, and linux_cleaner_quarantine_corrupted_sessions." >&2
         q_sessions=""
         q_held=""
@@ -8714,10 +9142,11 @@ is_process_running() {
 # Sum the sizes of NUL-terminated `du -0` records on stdin. Bash, not awk: only
 # gawk honours a NUL record separator; mawk takes the NUL string as an empty RS.
 sum_du0_records() {
-  local size _rest total=0
-  while IFS=$'\t' read -r -d '' size _rest; do
+  local size _rest total=0 read_rc=0
+  while read_rc=0; IFS=$'\t' read -r -d '' size _rest || read_rc=$?; (( read_rc == 0 )); do
     [[ "$size" =~ ^[0123456789]+$ ]] && total=$(( total + 10#$size ))
   done
+  (( read_rc <= 128 )) || return 1
   printf '%s\n' "$total"
 }
 
@@ -8993,8 +9422,8 @@ _trash_measure_paths_to() {
   shift
   _tmp_sizes=()
   [[ $# -eq 0 ]] && return 0
-  local record size path
-  while IFS= read -r -d '' record; do
+  local record size path read_rc=0
+  while read_rc=0; IFS= read -r -d '' record || read_rc=$?; (( read_rc == 0 )); do
     [[ -n "$record" ]] || return 0 # End marker from a successful du.
     size=${record%%$'\t'*}
     path=${record#*$'\t'}
@@ -9544,8 +9973,8 @@ run_doctor() {
     flock_path="$bin_path"
     [[ "$JSON_OUTPUT" == true ]] || printf 'OK: flock: %s\n' "$bin_path"
   else
-    doc_warnings+=("flock: not found (mutating runs will not be serialized)")
-    [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: flock: not found (mutating runs will not be serialized)\n'
+    doc_warnings+=("flock: not found (quarantine mutations require Python 3 for locking)")
+    [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: flock: not found (quarantine mutations require Python 3 for locking)\n'
   fi
 
   if bin_path=$(command -v git 2>/dev/null); then
@@ -10061,7 +10490,24 @@ fi
 # runs before any target, session, report, metrics, or log effect, so last-report.txt
 # keeps aging and --check-health still catches contention that persists.
 if [[ ( ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" ) && "$DRY_RUN_EXPLICIT" != true ) || -n "$HOLD_TARGET" || -n "$RELEASE_TARGET" || "$DRY_RUN" != true ]]; then
-  if command -v flock >/dev/null 2>&1; then
+  lock_backend=flock
+  if ! command -v flock >/dev/null 2>&1; then
+    lock_backend=""
+    if [[ "$LOCK_WAIT" != 0 ]]; then
+      echo "Error: --lock-wait requires flock for mutating runs." >&2
+      exit 1
+    fi
+    if [[ "$CFG_SELECTED_QUARANTINE" == true || -n "$RESTORE_TARGET$PURGE_TARGET$HOLD_TARGET$RELEASE_TARGET$TRASH_KEEP_DAYS$TRASH_MAX_SIZE$TRASH_KEEP_LATEST" ]]; then
+      if command -v python3 >/dev/null 2>&1; then
+        lock_backend=python3
+      elif [[ -n "$RESTORE_TARGET$PURGE_TARGET$HOLD_TARGET$RELEASE_TARGET$TRASH_KEEP_DAYS$TRASH_MAX_SIZE$TRASH_KEEP_LATEST" || -z "$ONLY_PATH" ]] \
+           || cfg_selected_quarantine_for_only_path; then
+        echo "Error: Quarantine mutations require flock or Python 3 to lock recovery metadata." >&2
+        exit 1
+      fi
+    fi
+  fi
+  if [[ -n "$lock_backend" ]]; then
     lock_dir="$HOME/.cache/linux-cleaner"
     lock_file="$lock_dir/cleaner.lock"
     if [[ -L "$lock_dir" || -L "$lock_file" ]]; then
@@ -10087,7 +10533,16 @@ if [[ ( ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" ) && "$DRY_RUN_EXPL
     [[ "$LOCK_WAIT" == 0 ]] || lock_args=(-w "$LOCK_WAIT")
     flock_conflict_rc=3 # Outside flock's sysexits.h error range.
     flock_rc=0
-    flock -E "$flock_conflict_rc" "${lock_args[@]}" 9 || flock_rc=$?
+    if [[ "$lock_backend" == flock ]]; then
+      flock -E "$flock_conflict_rc" "${lock_args[@]}" 9 || flock_rc=$?
+    else
+      # Lock the same open file description, including against flock(1) users.
+      python3 -IBS -c 'import fcntl, sys
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(3)' || flock_rc=$?
+    fi
     if [[ "$flock_rc" -eq "$flock_conflict_rc" ]]; then
       if [[ "$SKIP_IF_LOCKED" == true ]]; then
         echo "Skipped: another linux-cleaner run holds the lock (${lock_file})." >&2
@@ -10100,13 +10555,11 @@ if [[ ( ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" ) && "$DRY_RUN_EXPL
       fi
       exit 1
     elif [[ "$flock_rc" -ne 0 ]]; then
-      echo "Error: Failed to lock '$lock_file' (flock exited with status ${flock_rc})." >&2
+      echo "Error: Failed to lock '$lock_file' ($lock_backend exited with status ${flock_rc})." >&2
       exit 1
     fi
+    CLEANER_LOCK_HELD=true
     warn_private_state_location "$lock_dir"
-  elif [[ "$LOCK_WAIT" != 0 ]]; then
-    echo "Error: --lock-wait requires flock for mutating runs." >&2
-    exit 1
   fi
 fi
 
@@ -10264,6 +10717,7 @@ status_echo "${BOLD}Analyzing targets...${NC}"
 
 # Read configuration file line by line
 _CFG_EMITTED_ROWS=()
+EXPAND_CONFIG_READ_ERROR=false
 config_src_file="$CONFIG_FILE"
 config_lineno=0
 while read_expanded_config_row; do
@@ -10710,6 +11164,7 @@ while read_expanded_config_row; do
     disposition=permanent
     if [[ "$custom_clean_cmd" != action:* ]] && target_uses_trash "$trash_policy"; then
       disposition=quarantine
+      [[ "$DRY_RUN" == true ]] || require_quarantine_lock
     fi
     # Config fields cannot contain '|'. Compare decimal ages without leading zeroes.
     operation="$target_risk_int|${min_age#"${min_age%%[!0]*}"}|$check_procs|$custom_clean_cmd|$disposition|$use_sudo"
@@ -10773,6 +11228,7 @@ while read_expanded_config_row; do
   parsed_reasons+=("${target_reason:-}")
 
 done < <(expand_config_globs)
+[[ "$EXPAND_CONFIG_READ_ERROR" != true ]] || exit 1
 
 record_configured_target_names || exit 1
 check_target_selection || exit 1
@@ -10950,13 +11406,27 @@ if [[ "$GNU_USERLAND_OK" != true ]]; then
   exit 1
 fi
 
+format_cleanup_result_report() {
+  RESULT_REPORT_TEXT=$(print_result_report)
+  if (( ${compaction_rc:-0} != 0 )); then
+    RESULT_REPORT_TEXT=$'Result: incomplete (quarantine metadata)\nTarget result: '"${RESULT_REPORT_TEXT#Result: }"
+  fi
+  if [[ -n "${fail_fast_stopped:-}" ]]; then
+    RESULT_REPORT_TEXT+=$'\n'"Stopped early: --fail-fast after ${fail_fast_stopped}; $((${#parsed_names[@]} - i - 1)) targets not attempted"
+  elif [[ "${budget_stopped:-false}" == true ]]; then
+    RESULT_REPORT_TEXT+=$'\n'"Stopped early: --max-duration ${MAX_DURATION}s reached; ${budget_not_attempted} targets not attempted"
+    RESULT_REPORT_TEXT+=$'\n'"Budget stopped: true"
+  fi
+}
+
 handle_cleanup_signal() {
   local sig="$1" code="$2" context="${3:-before all targets finished}"
   trap - INT TERM
-  # During retention the report was already printed; add only the interruption line.
-  if (( $# < 3 )); then
-    RESULT_REPORT_TEXT=$(print_result_report)
+  # During retention (or once already printed), the report was printed; add only the interruption line.
+  if [[ "$context" != "during quarantine retention" && "${result_report_printed:-false}" != true ]]; then
+    format_cleanup_result_report
     printf '%s\n' "$RESULT_REPORT_TEXT"
+    result_report_printed=true
   fi
   RESULT_REPORT_TEXT+=$'\n'"Interrupted: ${sig} ${context}"
   printf '%s\n' "Interrupted: ${sig} ${context}"
@@ -10985,6 +11455,7 @@ if [[ -n "$MIN_RECLAIM" && "$total_reclaimable_bytes" -lt "$MIN_RECLAIM_BYTES" ]
     journal_error_line "Retention purge failed after the cleanup was skipped."
     exit 1
   fi
+  CLEANUP_EXIT_OK=true
   exit 0
 fi
 
@@ -10998,6 +11469,7 @@ if [[ -n "$MAX_RECLAIM" && "$total_reclaimable_bytes" -gt "$MAX_RECLAIM_BYTES" ]
     journal_error_line "Retention purge failed after the cleanup was skipped."
     exit 1
   fi
+  CLEANUP_EXIT_OK=true
   exit 0
 fi
 
@@ -11011,6 +11483,7 @@ if [[ "$MIN_FREE_BYTES" -gt 0 && "$home_free_bytes" -ge "$MIN_FREE_BYTES" ]]; th
     journal_error_line "Retention purge failed after the cleanup was skipped."
     exit 1
   fi
+  CLEANUP_EXIT_OK=true
   exit 0
 fi
 
@@ -11031,6 +11504,7 @@ if [[ "$total_reclaimable_bytes" -eq 0 && "$has_cleanable_target" != true ]]; th
     journal_error_line "Retention purge failed after the cleanup was skipped."
     exit 1
   fi
+  CLEANUP_EXIT_OK=true
   exit 0
 fi
 
@@ -11046,11 +11520,12 @@ if [[ "$FORCE" = true ]]; then
 elif [[ "$INTERACTIVE" = false ]]; then
   # Default mode: ask for confirmation once for everything
   echo -n -e "${BOLD}Do you want to clean all the found items? [y/N]: ${NC}"
-  read -r reply || true
+  read_confirmation_reply reply
   if [[ "$reply" =~ ^[yY](es)?$ ]]; then
     proceed_all=true
   else
     echo -e "${YELLOW}Cleanup aborted.${NC}"
+    CLEANUP_EXIT_OK=true
     exit 0
   fi
 fi
@@ -11081,6 +11556,10 @@ budget_stopped=false
 budget_not_attempted=0
 
 QUARANTINE_DIR=""
+declare -A quarantine_row_updates=()
+compaction_rc=0
+quarantine_moved=false
+quarantine_write_failed=false
 
 trap 'handle_cleanup_signal SIGINT 130' INT
 trap 'handle_cleanup_signal SIGTERM 143' TERM
@@ -11135,7 +11614,7 @@ for i in "${!parsed_names[@]}"; do
   if [[ "$_danger_risk" -eq 3 && "$YES_DANGER" != true ]]; then
     # printf %s: a backslash in NAME or path must not rewrite or cut the prompt.
     printf "%bDanger target '%s' (%s) requires explicit confirmation. Clean anyway? [y/N]: %b" "$RED" "$name" "$path" "$NC"
-    read -r reply || true
+    read_confirmation_reply reply
     if [[ ! "$reply" =~ ^[yY](es)?$ ]]; then
       status_echo "  Skipping $name..."
       result_skipped=$((result_skipped + 1))
@@ -11156,7 +11635,7 @@ for i in "${!parsed_names[@]}"; do
     else
       printf "Clean target '%s' (%s) at '%s'? [y/N]: " "$name" "$readable_size" "$path"
     fi
-    read -r reply || true
+    read_confirmation_reply reply
     if [[ ! "$reply" =~ ^[yY](es)?$ ]]; then
       status_echo "  Skipping $name..."
       result_skipped=$((result_skipped + 1))
@@ -11400,6 +11879,7 @@ for i in "${!parsed_names[@]}"; do
     OPERATION_FAILED=true
     target_failed=true
   elif [[ "$row_uses_trash" = true ]]; then
+    require_quarantine_lock
     # Allocate one session lazily, after confirmation and only for a target
     # that will actually be moved to quarantine.
     if [[ -z "$QUARANTINE_DIR" ]]; then
@@ -11449,13 +11929,9 @@ for i in "${!parsed_names[@]}"; do
     # command would otherwise end the whole run and skip every later target.
     if ! check_tree_mounts "$use_sudo" "$QUARANTINE_DIR" >&2; then
       success=false
-    elif [[ "$use_sudo" = true ]]; then
-      if ! quarantine_dir_safe true "$QUARANTINE_DIR"; then
-        echo "  ${RED}Error: Quarantine session directory '$QUARANTINE_DIR' is not a safe real directory; leaving '$name' in place.${NC}" >&2
-        success=false
-      fi
-    else
-      with_sudo false mkdir -p "$(dirname "$q_target")" || success=false
+    elif ! quarantine_dir_safe false "$QUARANTINE_DIR"; then
+      echo "Error: Quarantine session directory '$QUARANTINE_DIR' is unsafe; leaving '$name' in place." >&2
+      success=false
     fi
 
     if [[ "$success" = true ]]; then
@@ -11472,31 +11948,55 @@ for i in "${!parsed_names[@]}"; do
             file_match_args+=(-mtime "+$age")
           fi
           
+          aged_record="aged|$q_rel|$path|$use_sudo|$owner_info"
+          aged_pending=false
           aged_moved=false
+          aged_link_refused=false
           aged_match_changed=false
-          if [[ "$use_sudo" = true ]]; then
-            if ! quarantine_new_dest_safe true "$q_target"; then
-              echo "  ${RED}Error: Quarantine staging path '$q_target' already exists or has a symlinked/non-directory ancestor; leaving '$name' in place.${NC}" >&2
-              success=false
-            elif ! with_sudo true mkdir -- "$q_target"; then
-              success=false
-            fi
-          else
-            with_sudo false mkdir -p "$q_target" || success=false
-          fi
           if [[ "$success" = true ]] && ! cleanup_target_path_unchanged "$use_sudo" "$path" "$planned_identity"; then
             echo "  ${RED}Error: Target path '$path' changed since analysis; refusing to move to quarantine.${NC}" >&2
             success=false
           fi
           if [[ "$success" = true ]]; then
             stream_rc=""
-            while IFS= read -r -d '' file; do
+            read_rc=0
+            while read_rc=0; IFS= read -r -d '' file || read_rc=$?; (( read_rc == 0 )); do
               if [[ -z "$file" ]]; then
-                IFS= read -r -d '' stream_rc
+                IFS= read -r -d '' stream_rc || { read_rc=$?; stream_rc=""; }
                 break
               fi
               rel_path="${file#"$path"/}"
               dest_file="$q_target/$rel_path"
+              if [[ "$aged_pending" == false ]]; then
+                if restore_source_conflict "$use_sudo" "$path" "$file" true; then
+                  echo "Error: Source path '$file' has a symlinked or non-directory ancestor." >&2
+                  success=false
+                  break
+                fi
+                if ! match=$(with_sudo "$use_sudo" find -P "$file" -maxdepth 0 "${file_match_args[@]}" -printf 1); then
+                  success=false
+                  break
+                elif [[ "$match" != 1 ]]; then
+                  aged_match_changed=true
+                  continue
+                fi
+                if ! quarantine_new_dest_safe "$use_sudo" "$q_target"; then
+                  echo "Error: Quarantine staging path '$q_target' already exists or has a symlinked/non-directory ancestor." >&2
+                  success=false
+                  break
+                fi
+                if ! mkdir -m 700 -- "$q_target" || ! root_id=$(pending_file_identity false "$q_target") \
+                   || ! leaf_id=$(aged_leaf_identity "$use_sudo" "$path" "${EXCLUDE_FIND_ARGS[@]}" "${file_match_args[@]}"); then
+                  success=false
+                  break
+                fi
+                aged_identity="$root_id/$leaf_id"
+                if ! stage_quarantine_mapping "$aged_record" "$aged_identity"; then
+                  success=false
+                  break
+                fi
+                aged_pending=true
+              fi
               # ${dest_file%/*}, not $(dirname): keep a trailing line feed in a directory name.
               if [[ "$use_sudo" = true ]]; then
                 mv_rc=0
@@ -11523,14 +12023,9 @@ for i in "${!parsed_names[@]}"; do
                     success=false
                     break
                     ;;
-                  15)
-                    echo "${YELLOW}Warning: could not remove partial quarantine copy '$dest_file'.${NC}" >&2
-                    success=false
-                    continue
-                    ;;
                   16)
                     echo "  ${RED}Error: Could not verify a single hard link for '$file'. Leaving it in place.${NC}" >&2
-                    success=false
+                    aged_link_refused=true
                     continue
                     ;;
                   17)
@@ -11538,69 +12033,53 @@ for i in "${!parsed_names[@]}"; do
                     continue
                     ;;
                   *)
+                    echo "Error: Move of '$file' could not be verified. Pending mapping needs manual inspection." >&2
                     success=false
-                    continue
+                    break
                     ;;
                 esac
               else
-                if ! with_sudo false mkdir -p "${dest_file%/*}"; then
+                if restore_source_conflict false "$path" "$file" true || ! _restore_mkdir_components false "${dest_file%/*}"; then
                   success=false
-                  continue
+                  break
                 fi
                 if ! match=$(with_sudo false find -P "$file" -maxdepth 0 "${file_match_args[@]}" -printf 1); then
                   success=false
-                  continue
+                  break
                 elif [[ "$match" != 1 ]]; then
                   aged_match_changed=true
                   continue
                 fi
-                mv_rc=0
-                with_sudo false mv "$file" "$dest_file" || mv_rc=$?
-              fi
-              if [[ "$mv_rc" -eq 0 ]]; then
-                if [[ "$aged_moved" = false ]]; then
-                  aged_moved=true
-                  # A missed record would leave every later file unrestorable.
-                  printf '%s\n' "aged|$q_rel|$path|$use_sudo|$owner_info" >> "$QUARANTINE_DIR/quarantine.meta" || { success=false; break; }
-                fi
-              else
-                success=false
-                if path_present false "$file" && path_present false "$dest_file"; then
-                  allow_leaf_link=false
-                  if with_sudo false test -L "$file"; then
-                    allow_leaf_link=true
-                  fi
-                  if _restore_cleanup_path_safe false "$dest_file" "$allow_leaf_link"; then
-                    if ! with_sudo false rm -f -- "$dest_file"; then
-                      echo "${YELLOW}Warning: could not remove partial quarantine copy '$dest_file'.${NC}" >&2
-                    fi
-                  fi
-                fi
-              fi
-            done < <(print0_with_status with_sudo "$use_sudo" find "$path" -xdev -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" "${file_match_args[@]}" -print0)
-            [[ "$stream_rc" == 0 ]] || success=false
-            # Only prune staging. The aged record cannot restore empty source directories.
-            if check_tree_mounts "$use_sudo" "$QUARANTINE_DIR" >&2; then
-              if [[ "$use_sudo" != true ]] || quarantine_dir_safe true "$q_target"; then
-                with_sudo "$use_sudo" find "$q_target" -xdev -depth -type d -empty -delete 2>/dev/null || true
-              fi
-              if [[ "$aged_moved" = true && "$use_sudo" = true ]]; then
-                if quarantine_dir_safe true "$q_target"; then
-                  chown_unshared_tree true "$(id -u):$(id -g)" "$q_target" || success=false
-                else
-                  echo "  ${RED}Error: Quarantine staging directory '$q_target' or an ancestor became a symlink; refusing to chown.${NC}" >&2
+                if ! quarantine_new_dest_safe false "$dest_file" || ! move_pending_payload false "$file" "$dest_file"; then
+                  echo "Error: Move of '$file' could not be verified. Pending mapping needs manual inspection." >&2
                   success=false
+                  break
                 fi
               fi
-            else
-              success=false
+              aged_moved=true
+            done < <(print0_with_status with_sudo "$use_sudo" find "$path" -xdev -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" "${file_match_args[@]}" -print0)
+            [[ "$read_rc" -le 128 && "$stream_rc" == 0 ]] || success=false
+            if [[ "$success" == true && "$aged_moved" == true ]]; then
+              if ! check_tree_mounts "$use_sudo" "$QUARANTINE_DIR" >&2; then
+                success=false
+              elif ! quarantine_dir_safe "$use_sudo" "$q_target"; then
+                echo "Error: Quarantine staging directory '$q_target' or an ancestor became unsafe; refusing to chown." >&2
+                success=false
+              elif [[ "$use_sudo" == true ]]; then
+                chown_unshared_tree true "$(id -u):$(id -g)" "$q_target" || success=false
+              fi
             fi
             check_tree_mounts "$use_sudo" "$path" contents >&2 || success=false
-            if [[ "$success" = true && "$aged_match_changed" = true && "$aged_moved" = false ]]; then
+            if [[ "$success" == true && "$aged_moved" == true ]]; then
+              complete_quarantine_mapping "$aged_record" "$aged_identity"
+            fi
+            [[ "$aged_link_refused" == false ]] || success=false
+            if [[ "$success" = true && "$aged_match_changed" = true && "$aged_moved" = false && "$aged_pending" = false ]]; then
               status_echo "  [${YELLOW}SKIP${NC}] $name: no queued files still match."
               result_skipped=$((result_skipped + 1))
               continue
             fi
+            [[ "$aged_pending" == false || "$aged_moved" == true ]] || success=false
           fi
         else
           # Single file or symlink
@@ -11693,19 +12172,32 @@ for i in "${!parsed_names[@]}"; do
     result_cleaned=$((result_cleaned + 1))
   fi
 done
-trap - INT TERM
-
-RESULT_REPORT_TEXT=$(print_result_report)
-if [[ -n "$fail_fast_stopped" ]]; then
-  RESULT_REPORT_TEXT+=$'\n'"Stopped early: --fail-fast after ${fail_fast_stopped}; $((${#parsed_names[@]} - i - 1)) targets not attempted"
-elif [[ "$budget_stopped" == true ]]; then
-  RESULT_REPORT_TEXT+=$'\n'"Stopped early: --max-duration ${MAX_DURATION}s reached; ${budget_not_attempted} targets not attempted"
-  RESULT_REPORT_TEXT+=$'\n'"Budget stopped: true"
+deferred_sig=""
+deferred_code=0
+result_report_printed=false
+# Defer INT/TERM until compaction has published and the report is on stdout, so no
+# window ends the run untrapped or prints the report twice; then handle it normally.
+trap 'deferred_sig=SIGINT; deferred_code=130' INT
+trap 'deferred_sig=SIGTERM; deferred_code=143' TERM
+if (( ${#quarantine_row_updates[@]} )); then
+  compact_quarantine_metadata || compaction_rc=$?
+  if (( compaction_rc != 0 )); then
+    echo "Error: Could not finalize recovery mappings in '$QUARANTINE_DIR'." >&2
+    OPERATION_FAILED=true
+  fi
 fi
+format_cleanup_result_report
 printf '%s\n' "$RESULT_REPORT_TEXT"
+result_report_printed=true
+trap 'handle_cleanup_signal SIGINT 130 "after all targets finished"' INT
+trap 'handle_cleanup_signal SIGTERM 143 "after all targets finished"' TERM
+if [[ -n "$deferred_sig" ]]; then
+  handle_cleanup_signal "$deferred_sig" "$deferred_code" "after all targets finished"
+fi
 if [[ -z "$fail_fast_stopped" ]]; then
   finish_cleanup_with_retention
 else
+  trap - INT TERM
   save_last_cleanup_report
 fi
 if [[ "$OPERATION_FAILED" == true ]] || (( result_failed > 0 )); then
@@ -11721,14 +12213,14 @@ if [[ "$TRASH_MODE" = true ]]; then
   else
     echo -e "${BOLD}${GREEN}Cleanup finished! Total space quarantined: $(format_bytes "$total_deleted_bytes")${NC}"
   fi
-  # A session without metadata (e.g. an aged target with nothing old) has nothing to restore.
-  if [[ -n "$QUARANTINE_DIR" && -s "$QUARANTINE_DIR/quarantine.meta" ]]; then
+  # Failed attempts can have pending rows. Print the undo hint for verified moves.
+  if [[ "$quarantine_moved" == true ]]; then
     status_echo "Undo: cleaner --restore ${QUARANTINE_DIR##*/}"
   fi
 elif [[ -n "$QUARANTINE_DIR" ]]; then
   # Without --trash only TRASH_POLICY=quarantine rows open a session.
   echo -e "${BOLD}${GREEN}Cleanup finished! Total space quarantined: $(format_bytes "$total_quarantined_bytes"); permanently reclaimed: $(format_bytes "$((total_deleted_bytes - total_quarantined_bytes))")${NC}"
-  if [[ -s "$QUARANTINE_DIR/quarantine.meta" ]]; then
+  if [[ "$quarantine_moved" == true ]]; then
     status_echo "Undo: cleaner --restore ${QUARANTINE_DIR##*/}"
   fi
 else
@@ -11743,3 +12235,4 @@ if [[ "$OPERATION_FAILED" = true ]]; then
   echo -e "${RED}One or more targets failed to clean; see the errors above.${NC}" >&2
   exit 1
 fi
+CLEANUP_EXIT_OK=true

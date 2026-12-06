@@ -23,6 +23,8 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ### Fixed
 
+- Quarantine syncs each target's recovery mapping before moving files. After an interruption, restore checks the staged payload's identity and confirms the original path is absent. A staging collision or damaged mapping requires manual inspection. Selective restore preserves later mappings across slow reads. Purge stops on an incomplete session inventory or a failed mount recheck.
+- With `--lock-wait 0`, selecting only permanent cleanup targets works without `flock` or Python when retention is off, while Python 3 still takes the lock before `--only-path` narrowing whenever quarantine rows are configured. A signal after the final target finishes metadata compaction, reports that it arrived after all targets finished, and records the run as failed. Writable `TMOUT` is applied only to interactive confirmation prompts, and slow internal reads fail closed under a readonly `TMOUT`.
 - `--list-sessions`, `--doctor`, and purge and restore previews no longer report a session awaiting its first metadata record as corrupted when `/proc/locks` omits the active cleaner's lock.
 - The three `paccache` keep actions now prune the configured cache directory. Previously, they could delete packages from pacman's default cache while reporting bytes from the configured directory.
 - Cleanup reports stay incomplete until inline quarantine retention finishes. A run killed during purge keeps its target counts or skip reason, fails `--report --check-health`, and publishes no success metrics.

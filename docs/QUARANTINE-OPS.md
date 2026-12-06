@@ -147,7 +147,13 @@ There is no environment mirror for `--only-exact`.
 
 ### Conflict and partial failure
 
-A full record skips when the destination exists (`Restore with Conflict`). An aged record merges into an existing directory, skipping conflicting files. If the original path (full or aged) or any existing intermediate directory component up to the destination file's parent (aged) is a symlink, restore treats it as a conflict without following the link (`Restore Aged Subdir Symlink Conflict`, `Restore Aged Original Path Symlink Conflict`, `Restore Full Original Path Symlink Conflict`). Partial failures preserve session (`Restore with Partial Failure`). Re-run `--list-sessions` before retry. A retry after an interrupted restore finishes the job: a whole-target record whose payload is gone while its original path is back is treated as already restored and dropped (`Restore Retry After Interrupted Restore`); a payload missing with the original also absent still fails (`Restore Missing Source Still Fails`). A cleanup killed during an aged quarantine already wrote that target's record, so its moved files restore normally (`Trash Aged Interrupted Keeps Metadata`).
+A full record skips when the destination exists (`Restore with Conflict`). An aged record merges into an existing directory, skipping conflicting files. If the original path (full or aged) or any existing intermediate directory component up to the destination file's parent (aged) is a symlink, restore treats it as a conflict without following the link (`Restore Aged Subdir Symlink Conflict`, `Restore Aged Original Path Symlink Conflict`, `Restore Full Original Path Symlink Conflict`). Partial failures preserve session (`Restore with Partial Failure`). Re-run `--list-sessions` before retry. A retry after an interrupted restore finishes the job: a whole-target record whose payload is gone while its original path is back is treated as already restored and dropped (`Restore Retry After Interrupted Restore`); a payload missing with the original also absent still fails (`Restore Missing Source Still Fails`).
+
+Cleanup appends and syncs one `pending-full` or `pending-aged` mapping before moving a target into staging. Verified targets become ordinary `full` or `aged` rows when cleanup publishes the session metadata at the end of the run.
+
+Restore checks the staged object's identity, its unique staging name, and the absence of the recorded original path. The staging tree must be accessible and free of mount points. The destination mount must permit writes even for privileged moves. An unprivileged restore also needs write and search access to the staging parent and the nearest existing destination directory. For an aged target, restore verifies the names and identities of the selected leaves and requires the original directory to be absent.
+
+A collision, an interrupted cross-filesystem copy whose identity has changed, or a pending row without identity information requires manual inspection. Restore keeps the row and all copies and exits `1`, including with `--backup-conflicts`. Metadata containing a NUL byte also requires manual inspection.
 
 If restore reports `Unrecorded quarantine payload`, the session contains data not accounted for by its metadata. Inspect the preserved session directly and recover that data manually before purging it; inventory (`--list-sessions`), purge previews, and restore previews (`--restore SESSION --dry-run [--json]`) report `unrecorded_entry_count` (a positive count also produces a human warning).
 
@@ -159,7 +165,7 @@ still account for their staging root. Referenced-root descendants and aliases ar
 not inspected or normalized. A zero count is not proof of metadata integrity,
 recoverability or safe purge. A positive count does not prevent a confirmed or
 forced purge. Failed metadata reads or entry enumeration fail inventory and stop
-purge before confirmation/deletion, including inline retention.
+purge before confirmation/deletion, including inline retention. Purge must finish the size and inventory checks for every selected unheld session first. A failed mount or directory recheck stops the remaining deletions. For a session with pending rows, an inconclusive path lookup also stops purge. A confirmed or forced purge can still delete a fully inventoried unhealthy session.
 
 ### Session integrity audit
 
@@ -174,7 +180,8 @@ one problem:
 - `quarantine.meta` is missing or holds no active record while the session still
   holds payload (any entry other than `quarantine.meta` and `.hold`);
 - a record fails the structural record check (relative path, original path,
-  `use_sudo`, uid/gid) or has a type other than `full`, `aged`, or `aged-restored`;
+  `use_sudo`, uid/gid) or has an unknown type;
+- a pending mapping requires manual inspection, or another record shares its staging name;
 - a record's source path escapes the session, traverses a symlink or non-directory,
   or is itself a symlink;
 - a `full` or `aged` record whose payload is missing from the session;
@@ -220,7 +227,8 @@ and its purge confirmation shows the same `Corrupted:` line.
 Mutating restore and purge share the cleanup lock. `--lock-wait SECONDS` or
 `LINUX_CLEANER_LOCK_WAIT` may opt in to bounded waiting (`0..2147483647` literal
 decimal seconds, leading zeros allowed; last CLI overrides; unset/empty env is
-zero). Zero keeps fail-fast behavior and optional `flock`; a positive wait requires
+zero). At zero, quarantine mutations use Python 3 to acquire the same kernel lock
+when `flock` is unavailable. A positive wait requires
 `flock` and exits `1` on acquisition failure before session/report/log effects.
 Restore/purge previews and read-only inventory never lock or wait. Lock-file opening can precede timeout.
 
@@ -254,7 +262,7 @@ doctor reports corrupted session(s)? → list-sessions; hold the session if its 
 
 ## Test contract appendix
 
-Purge Older-Than Retention, Purge Older-Than No Match, Purge Older-Than Invalid Days, Restore Only One Target, Full Restore After Selective Restore, Restore with Conflict, Restore with Partial Failure, Failed Quarantine Move Not Recorded, Trash Action Warning, Purge Missing Session, Only Target With Restore Rejected, Only Without Restore Rejected, Only Target With List Targets, Only Target With List Sessions Rejected, Only Target With Purge Rejected, Restore Retry After Interrupted Restore, Restore Missing Source Still Fails, Trash Aged Interrupted Keeps Metadata, Concurrent Run Lock Restore, Concurrent Run Lock Purge, Purge Sessions Max Size Keeps Newest, Trash Keep Days Purges Old Sessions, Trash Cross Filesystem Space Guard, Quarantine Session Integrity Audit.
+Purge Older-Than Retention, Purge Older-Than No Match, Purge Older-Than Invalid Days, Restore Only One Target, Full Restore After Selective Restore, Restore with Conflict, Restore with Partial Failure, Failed Quarantine Move Keeps Pending Mapping, Trash Action Warning, Purge Missing Session, Only Target With Restore Rejected, Only Without Restore Rejected, Only Target With List Targets, Only Target With List Sessions Rejected, Only Target With Purge Rejected, Restore Retry After Interrupted Restore, Restore Missing Source Still Fails, Trash Aged Interrupted Keeps Metadata, Concurrent Run Lock Restore, Concurrent Run Lock Purge, Purge Sessions Max Size Keeps Newest, Trash Keep Days Purges Old Sessions, Trash Cross Filesystem Space Guard, Quarantine Session Integrity Audit.
 
 ## Maintainer sign-off
 

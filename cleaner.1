@@ -861,7 +861,8 @@ or
 record whose payload is missing, and an
 .B aged-restored
 checkpoint whose staging cannot be retired (symlink, non-directory, or still
-holding files) each count as one problem. A payload-less
+holding files) each count as one problem. A pending recovery mapping that requires
+manual inspection and any record sharing its staging name also count. A payload-less
 .B full
 record whose original path exists again (and is neither a symlink nor under a
 symlinked or non-directory ancestor) is already restored, an
@@ -1778,7 +1779,8 @@ or
 .B \-\-lock\-wait \fISECONDS\fR
 Wait up to a literal decimal 0..2147483647 seconds for the existing mutation lock
 (default 0; leading zeros normalized). Zero retains immediate contention failure
-and allows missing flock. Positive waits require flock and exit 1 on acquisition
+and allows missing flock. In that case, runs that can modify quarantine require
+Python 3 to acquire the same kernel lock. Positive waits require flock and exit 1 on acquisition
 failure before target, session, report or log effects; lock-file opening may occur.
 Valid values are ignored by dry-run, inventories, report, check-config, init-config
 and doctor. With
@@ -1808,10 +1810,9 @@ metrics, log, or notification effect. The saved last cleanup report is left
 untouched (no provisional report is written), so
 .B \-\-report \-\-check\-health
 keeps aging the previous report and still fails once contention outlasts its
-window. A run that finds the lock free is unchanged. Dry-run previews, read-only
-modes, and runs without
+window. Dry-run previews, read-only modes, and permanent cleanup runs without
 .BR flock (1)
-take no lock and ignore it. With
+or quarantine policies take no lock and ignore it. With
 .BR \-\-init\-env ,
 writes
 .B LINUX_CLEANER_SKIP_IF_LOCKED=1
@@ -2272,6 +2273,17 @@ or
 .TP
 .B \-\-restore \fISESSION\fR
 Restore files from a quarantine session (latest or a timestamp).
+Cleanup writes and syncs a pending mapping before moving a whole or aged target.
+After an interruption, restore returns a pending payload only when its staging
+name is unique, its identity matches the mapping, the tree can be inspected
+safely and lookup confirms that the recorded original path is absent.
+The destination mount must be writable even for privileged moves.
+Unprivileged restore also requires write and search access to the staging parent
+and the nearest existing destination directory. For an aged target, restore checks the staged
+leaves against the selection recorded before the move.
+When a check fails or an older pending row lacks identity information,
+restore keeps the mapping and all copies for manual inspection and exits 1, including with
+.BR \-\-backup\-conflicts .
 Restore rejects a record whose relative payload path has
 .B quarantine.meta
 or
@@ -2395,6 +2407,9 @@ prints selected session names, sizes, dates, and corruption status under a \(lqW
 including notes for held sessions skipped by bulk selectors, and exits 0 without
 confirmation, deletion, a lock, or log/report writes, even with inherited
 .BR LINUX_CLEANER_FORCE .
+Purge verifies the inventory of every selected unheld session before deleting any
+of them, including during forced purge and inline retention. A failed mount or
+directory recheck during deletion stops the purge immediately.
 Held sessions still count toward size/count limits; a held named or latest
 session is refused as in a real purge. A later
 .BR \-\-clean ,

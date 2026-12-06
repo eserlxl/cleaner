@@ -250,6 +250,971 @@ PY
 fi
 echo -e "${GREEN}PASS: --doctor reports held quarantine session count in text and JSON, leaving --strict unaffected.${NC}"
 
+echo -e "\n${BOLD}Test Case: Pending Quarantine Recovery And Inventory${NC}"
+setup_mock_env
+python3 - "$CLEANER_SH" "$MOCK_HOME" "$TEST_ENV_DIR" <<'PENDING'
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+cleaner, home, work = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+base = home / ".cache/linux-cleaner/quarantine"
+env = dict(os.environ, HOME=str(home), PATH=f"{work}/bin:{os.environ['PATH']}", NO_COLOR="1")
+owner = f"false|{os.getuid()}|{os.getgid()}"
+source = home / "interrupted"
+source.write_text("recover me")
+cfg = work / "pending.conf"
+cfg.write_text(f"safe|Interrupted|{source}|pending mapping|0||\n")
+
+def run(*args, rc=0, **settings):
+    cmd = ["bash", "-c", 'export CLEANER_TEST_PID=$$; exec "$@"', "_", cleaner, *args]
+    p = subprocess.run(cmd, env=env | settings, capture_output=True, text=True, timeout=30)
+    assert p.returncode == rc, (args, p)
+    return p
+
+def stub(name, script):
+    path = work / "bin" / name
+    path.write_text("#!/usr/bin/env bash\nset -eu\n" + script)
+    path.chmod(0o755)
+    return path
+
+def file_id(path):
+    return subprocess.check_output(["stat", "-c", "%d:%i:%.9W", "--", path],
+                                   env=env | {"LC_ALL": "C"}, text=True).strip()
+
+def full_row(rel, orig, identity):
+    return f"pending-full|{rel}|{orig}|{owner}|{identity}\n"
+
+row = full_row("0_Interrupted", source, file_id(source))
+sync = stub("sync", """
+/usr/bin/sync "$@"
+if [[ "${!#}" == */quarantine.meta ]]; then cp -- "${!#}" "$TEST_ENV_DIR/synced"; fi
+""")
+mv = stub("mv", """
+if [[ "${@: -2:1}" == "$HOME/interrupted" ]]; then
+  dst=${!#}
+  if cmp -s -- "$TEST_ENV_DIR/synced" "${dst%/*}/quarantine.meta"; then touch "$TEST_ENV_DIR/synced-before-mv"; fi
+  /usr/bin/mv "$@"
+  kill -KILL "$CLEANER_TEST_PID"
+  if flock -w 2 "$HOME/.cache/linux-cleaner/cleaner.lock" true; then touch "$TEST_ENV_DIR/released"; fi
+  exit
+fi
+exec /usr/bin/mv "$@"
+""")
+run("--config", cfg, "--trash", "--force", rc=-signal.SIGKILL)
+mv.unlink()
+sync.unlink()
+session, = base.iterdir()
+assert (work / "synced-before-mv").exists() and (session / "quarantine.meta").read_text() == row
+assert (work / "released").exists()
+assert (session / "0_Interrupted").read_text() == "recover me" and not source.exists()
+assert json.loads(run("--list-sessions", "--json").stdout)["sessions"][0]["healthy"]
+run("--restore", session.name)
+assert source.read_text() == "recover me" and not session.exists()
+
+# Kill after the aged leaves move. Restore can identify them if their root is rotated.
+aged = home / "aged"
+(aged / "sub").mkdir(parents=True)
+(aged / "sub/file").write_text("aged")
+(aged / "link").symlink_to("missing")
+for leaf in (aged / "sub/file", aged / "link"):
+    os.utime(leaf, (1, 1), follow_symlinks=False)
+aged_cfg = work / "aged.conf"
+aged_cfg.write_text(f"safe|Aged|{aged}|aged target|5||\n")
+mv = stub("mv", """
+/usr/bin/mv "$@"
+if [[ "${@: -2:1}" == "$HOME/aged/"* && ! -f "$HOME/aged/sub/file" && ! -L "$HOME/aged/link" ]]; then
+  kill -KILL "$CLEANER_TEST_PID"
+fi
+""")
+run("--config", aged_cfg, "--trash", "--force", rc=-signal.SIGKILL)
+mv.unlink()
+aged.rename(home / "rotated-aged")
+run("--restore", "latest")
+assert (aged / "sub/file").read_text() == "aged" and (aged / "link").is_symlink()
+
+# Simulate a full metadata disk at final publication. Both targets must
+# already have synced rows, and the failed compaction must preserve them.
+second = home / "second"
+second.write_text("second copy")
+cfg.write_text(cfg.read_text() + f"safe|Second|{second}|second target|0||\n")
+mv = stub("mv", """
+if [[ "${!#}" == */quarantine.meta ]]; then
+  echo attempt >> "$TEST_ENV_DIR/compactions"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+""")
+second_row = full_row("1_Second", second, file_id(second))
+assert "Result: incomplete (quarantine metadata)" in run("--config", cfg, "--trash", "--force", rc=1).stdout
+mv.unlink()
+session, = base.iterdir()
+assert (work / "compactions").read_text() == "attempt\n"
+assert (session / "quarantine.meta").read_text() == row + second_row
+run("--restore", session.name)
+assert source.read_text() == "recover me" and second.read_text() == "second copy"
+second.unlink()
+
+# Publish a competing destination inside mv, after the cleaner's last check.
+mv = stub("mv", """
+if [[ "${@: -2:1}" == "$HOME/interrupted" ]]; then
+  printf rival > "${!#}"
+  /usr/bin/mv "$@" || :
+  /usr/bin/mv "$HOME/interrupted" "$HOME/rotated"
+  exit 0
+fi
+exec /usr/bin/mv "$@"
+""")
+run("--config", cfg, "--trash", "--force", rc=1)
+mv.unlink()
+raced, = base.iterdir()
+assert (raced / "quarantine.meta").read_text() == row.rstrip() + "|manual\n"
+assert (raced / "0_Interrupted").read_text() == "rival" and not source.exists()
+assert "manual inspection" in run("--restore", raced.name, rc=1).stderr
+assert not source.exists() and (raced / "0_Interrupted").read_text() == "rival"
+(home / "rotated").rename(source)
+
+# Save every byte before trying ambiguous rows, including a selected completed
+# sibling which claims the same staging name as a pending row.
+def fixture(name, staged=True, live=False, duplicate=False, orig=None):
+    d = base / name
+    d.mkdir()
+    orig = orig or home / name
+    if live:
+        orig.write_text("live")
+    if staged:
+        (d / "payload").mkdir()
+        (d / "payload/data").write_text("staged")
+    meta = full_row("payload", orig, file_id(d / "payload") if staged else "manual")
+    if duplicate:
+        meta = f"full|payload/|{home}/other|{owner}\n" + meta
+    (d / "quarantine.meta").write_text(meta)
+    return d
+
+def snapshot(d):
+    return {p.relative_to(d): (None if p.is_dir() else p.read_bytes()) for p in d.rglob("*")}
+
+sessions = [raced, fixture("untouched", False, True), fixture("missing", False),
+            fixture("duplicate", duplicate=True), fixture("lookup"), fixture("unreadable")]
+legacy = fixture("legacy")
+(legacy / "quarantine.meta").write_text(f"pending-full|payload|{home}/legacy|{owner}\n")
+sessions.append(legacy)
+before = {d: snapshot(d) for d in sessions}
+stat = stub("stat", """
+if [[ "${!#}" == "$HOME/lookup" ]]; then echo 'stat: Input/output error' >&2; exit 1; fi
+exec /usr/bin/stat "$@"
+""")
+find = stub("find", """
+if [[ "${2:-}" == */unreadable/payload && "$*" == *-readable* ]]; then exit 1; fi
+exec /usr/bin/find "$@"
+""")
+inventory = json.loads(run("--list-sessions", "--json").stdout)
+assert inventory["corrupted_count"] == len(sessions), inventory
+assert all(s["problem_record_count"] == (2 if s["timestamp"] == "duplicate" else 1)
+           and not s["healthy"] for s in inventory["sessions"]), inventory
+assert json.loads(run("--doctor", "--json").stdout)["quarantine"]["corrupted_count"] == len(sessions)
+preview = json.loads(run("--purge-sessions", "untouched", "--dry-run", "--json").stdout)
+assert preview["corrupted_count"] == 1 and not preview["sessions"][0]["healthy"], preview
+preview = run("--purge-sessions", "all", "--dry-run", "--json", rc=1)
+assert "incomplete" in preview.stderr and not preview.stdout
+run("--restore", "duplicate", "--only-exact", home / "other", "--backup-conflicts", rc=1)
+for d in sessions:
+    assert "manual inspection" in run("--restore", d.name, "--backup-conflicts", rc=1).stderr
+assert not (home / "other").exists()
+assert "incomplete" in run("--purge-sessions", "all", "--force", rc=1).stderr
+assert before == {d: snapshot(d) for d in sessions}
+stat.unlink()
+assert "incomplete" in run("--purge-sessions", "all", "--force", rc=1).stderr
+assert before == {d: snapshot(d) for d in sessions}
+find.unlink()
+
+# An incomplete cross-filesystem restore must leave the new partial destination
+# beside the staged original, including when retry requests backups.
+partial = fixture("partial")
+mv = stub("mv", """
+if [[ "${@: -2:1}" == */partial/payload ]]; then
+  mkdir -- "${!#}"
+  printf part > "${!#}/data"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+""")
+partial_before = snapshot(partial)
+for _ in range(2):
+    assert "manual inspection" in run("--restore", "partial", "--backup-conflicts", rc=1).stderr
+    assert snapshot(partial) == partial_before and (home / "partial/data").read_text() == "part"
+mv.unlink()
+if os.geteuid() != 0:
+    blocked = partial / "payload"
+    blocked.chmod(0)
+    try:
+        assert "manual inspection" in run("--restore", "partial", rc=1).stderr
+        assert "incomplete" in run("--purge-sessions", "all", "--force", rc=1).stderr
+        assert not os.access(blocked, os.X_OK)
+    finally:
+        blocked.chmod(0o700)
+    assert snapshot(partial) == partial_before and before == {d: snapshot(d) for d in sessions}
+
+# A bind mount can have the same device number as its parent.
+mount = stub("awk", """
+if [[ "${!#}" == /proc/self/mountinfo ]]; then
+  /usr/bin/awk "$@"
+  printf '%s\\n' "$HOME/.cache/linux-cleaner/quarantine/unreadable/payload/data"
+  exit
+fi
+exec /usr/bin/awk "$@"
+""")
+assert "manual inspection" in run("--restore", "unreadable", rc=1).stderr
+assert "corrupted" in run("--list-sessions").stdout
+assert "incomplete" in run("--purge-sessions", "all", "--force", rc=1).stderr
+assert before == {d: snapshot(d) for d in sessions}
+if os.geteuid() != 0:
+    mounted = base / "unreadable"
+    mounted.chmod(0)
+    try:
+        run("--purge-sessions", "all", "--force", rc=1)
+    finally:
+        mounted.chmod(0o700)
+    assert before == {d: snapshot(d) for d in sessions}
+mount.unlink()
+run("--purge-sessions", "all", "--force")
+assert not base.exists() and source.read_text() == "recover me"
+assert (home / "untouched").read_text() == "live" and not list(home.glob("*.pre-restore-*"))
+
+# A large checked mapping must survive compaction and completed-only restore
+# when Bash cannot create its temporary here-string file.
+cfg.write_text(f"safe|Interrupted|{source}|pending mapping|0||\n")
+sync = stub("sync", """
+if [[ "${!#}" == */quarantine.meta ]]; then
+  for ((i=0; i<4000; i++)); do echo '# padding'; done >> "${!#}"
+fi
+exec /usr/bin/sync "$@"
+""")
+mktemp = stub("mktemp", """
+if [[ "$*" == -d ]]; then exec /usr/bin/mktemp -d -- "$TEST_ENV_DIR/probe.XXXXXXXX"; fi
+exec /usr/bin/mktemp "$@"
+""")
+run("--config", cfg, "--trash", "--force", TMPDIR="/proc/self/fd")
+session, = base.iterdir()
+assert (session / "quarantine.meta").read_text() == f"full|0_Interrupted|{source}|{owner}\n" + "# padding\n" * 4000
+run("--restore", session.name, TMPDIR="/proc/self/fd")
+assert source.read_text() == "recover me"
+mktemp.unlink()
+sync.unlink()
+
+# A selective restore must read past a delayed comment to retain the next row,
+# without unsetting a readonly TMOUT inherited from BASH_ENV.
+d = base / "timed-read"
+d.mkdir(parents=True)
+for rel in ("selected", "later"):
+    (d / rel).write_text(rel)
+meta = d / "quarantine.meta"
+later = f"full|later|{home}/later|{owner}\n"
+meta.write_text(f"full|selected|{home}/selected|{owner}\n#" + "x" * 9700 + "\n" + later)
+cat = stub("cat", """
+if [[ "${!#}" == */timed-read/quarantine.meta ]]; then
+  head -n 2 -- "${!#}"
+  if [[ "${FAIL_METADATA_READ:-}" == yes ]]; then exit 1; fi
+  sleep 0.1
+  exec tail -n +3 -- "${!#}"
+fi
+exec /usr/bin/cat "$@"
+""")
+before = snapshot(d)
+assert "manual inspection" in run("--restore", d.name, rc=1, FAIL_METADATA_READ="yes").stderr
+assert snapshot(d) == before and not (home / "selected").exists()
+run("--restore", d.name, "--only-exact", home / "selected", TMOUT="0.02")
+assert (home / "selected").read_text() == "selected" and (d / "later").read_text() == "later"
+assert meta.read_text() == later
+cat.unlink()
+run("--restore", d.name)
+ro_tmout = work / "readonly-tmout"
+ro_tmout.write_text("readonly TMOUT=900\n")
+run("--list-sessions", BASH_ENV=str(ro_tmout))
+run("--config", cfg, "--dry-run", BASH_ENV=str(ro_tmout))
+
+# A NUL in the original field must never turn two path fragments into one.
+sync = stub("sync", r"""
+if [[ "${!#}" == */quarantine.meta ]]; then
+  printf 'pending-full|other|%s/a\0b|false|0|0\n' "$HOME" >> "${!#}"
+  cp -- "${!#}" "$TEST_ENV_DIR/binary-meta"
+fi
+exec /usr/bin/sync "$@"
+""")
+assert "incomplete (quarantine metadata)" in run("--config", cfg, "--trash", "--force", rc=1).stdout
+sync.unlink()
+session, = base.iterdir()
+(session / "other").write_text("wrong destination")
+binary = (work / "binary-meta").read_bytes()
+assert b"\x00" in binary and (session / "quarantine.meta").read_bytes() == binary
+assert "manual inspection" in run("--restore", session.name, rc=1).stderr
+run("--list-sessions", "--json", rc=1)
+assert json.loads(run("--doctor", "--json").stdout)["quarantine"]["corrupted_count"] == 1
+run("--purge-sessions", "all", "--force", rc=1)
+assert (session / "quarantine.meta").read_bytes() == binary and not (home / "ab").exists()
+assert not source.exists() and (session / "other").read_text() == "wrong destination"
+(session / "other").unlink()
+(session / "quarantine.meta").write_bytes(binary.split(b"\n", 1)[0] + b"\n")
+run("--restore", session.name)
+
+# A competing entry and a rotated original still have different identities
+# if SIGKILL prevents cleanup from marking the collision manual.
+mv = stub("mv", """
+if [[ "${@: -2:1}" == "$HOME/interrupted" ]]; then
+  printf rival > "${!#}"
+  /usr/bin/mv "$@" || :
+  /usr/bin/mv "$HOME/interrupted" "$HOME/rotated"
+  kill -KILL "$CLEANER_TEST_PID"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
+""")
+run("--config", cfg, "--trash", "--force", rc=-signal.SIGKILL)
+mv.unlink()
+session, = base.iterdir()
+before = snapshot(session)
+assert "manual inspection" in run("--restore", session.name, rc=1).stderr
+assert snapshot(session) == before and not source.exists() and (home / "rotated").read_text() == "recover me"
+run("--purge-sessions", session.name, "--force")
+(home / "rotated").rename(source)
+
+# The privileged aged helper must also distinguish a silent skip from a move.
+# Rotate the whole original after cleanup so presence alone would accept the rival.
+for privileged in (False, True) if os.geteuid() else (False,):
+    (aged / "sub/file").unlink()
+    (aged / "link").unlink(missing_ok=True)
+    (aged / "sub/file").write_text("aged original")
+    os.utime(aged / "sub/file", (1, 1))
+    if privileged:
+        aged.chmod(0)
+    mv = stub("mv", """
+if [[ "${@: -2:1}" == "$HOME/aged/sub/file" ]]; then
+  printf rival > "${!#}"
+  /usr/bin/mv "$@" || :
+  /usr/bin/mv "$HOME/aged/sub/file" "$HOME/aged/save"
+  if [[ "$KILL_BEFORE_COMPACTION" == yes ]]; then kill -KILL "$CLEANER_TEST_PID"; fi
+  exit 0
+fi
+exec /usr/bin/mv "$@"
+""")
+    try:
+        run("--config", aged_cfg, "--trash", "--force", rc=1 if privileged else -signal.SIGKILL,
+            MOCK_SUDO_UNLOCK_PATH=str(aged), KILL_BEFORE_COMPACTION="no" if privileged else "yes")
+    finally:
+        aged.chmod(0o700)
+        mv.unlink()
+    session, = base.iterdir()
+    metadata = (session / "quarantine.meta").read_text()
+    assert f"|{str(privileged).lower()}|" in metadata and metadata.endswith("|manual\n") == privileged
+    assert (session / "0_Aged/sub/file").read_text() == "rival"
+    saved = home / "saved-aged"
+    aged.rename(saved)
+    assert "manual inspection" in run("--restore", session.name, rc=1).stderr and not aged.exists()
+    assert (saved / "save").read_text() == "aged original"
+    run("--purge-sessions", session.name, "--force")
+    saved.rename(aged)
+    (aged / "save").rename(aged / "sub/file")
+
+# Mount discovery for a selected completed-only session fails before its
+# healthy sibling is touched, including when the healthy sibling sorts first.
+base.mkdir(parents=True)
+for name in ("first", "second"):
+    d = base / name
+    d.mkdir()
+    (d / "payload").write_text(name)
+    (d / "quarantine.meta").write_text(f"full|payload|{home}/{name}|{owner}\n")
+mount = stub("realpath", """
+if [[ "$1" == -m && "${!#}" == */quarantine/second ]]; then exit 1; fi
+exec /usr/bin/realpath "$@"
+""")
+before = snapshot(base)
+assert "cannot verify mount points" in run("--purge-sessions", "all", "--force", rc=1).stderr
+assert snapshot(base) == before
+mount.unlink()
+
+# Fail the first session's mount or entry recheck after both passed preflight,
+# or return a partial size for the second completed-only session in preflight.
+for tool, failure in (
+    ("realpath", '''if [[ "$1" == -m && "${!#}" == */quarantine/first ]]; then
+  [[ ! -e "$TEST_ENV_DIR/checked-first" ]] || exit 1
+  touch "$TEST_ENV_DIR/checked-first"
+fi'''),
+    ("find", '''if [[ "${2:-}" == */quarantine/first && "${!#}" == -print0 ]]; then exit 1; fi'''),
+    ("du", '''if [[ "${!#}" == */quarantine/second ]]; then echo "4K partial"; exit 1; fi'''),
+):
+    probe = stub(tool, failure + f'\nexec /usr/bin/{tool} "$@"\n')
+    run("--purge-sessions", "all", "--force", rc=1)
+    assert snapshot(base) == before, tool
+    probe.unlink()
+
+# Force a real here-string redirection failure only in the indicated reader.
+# A previous completed row supplies stale field values if the failed read is ignored.
+meta = base / "second/quarantine.meta"
+completed = meta.read_text()
+(base / "second/partial").write_text("keep staged")
+split_hook = work / "split-tmpdir"
+split_hook.write_text('''set -T
+trap 'if [[ ${FUNCNAME[0]:-} == "$FAIL_SPLIT_IN" ]]; then TMPDIR=/proc/self/fd; else TMPDIR=$TEST_ENV_DIR; fi' DEBUG
+''')
+for reader, flags in (
+    ("index_pending_collisions", ("--force",)),
+    ("quarantine_session_problem_count", ("--force",)),
+    ("quarantine_unrecorded_entry_count", ("--force",)),
+    ("print_session_contents", ("--force",)),
+    ("_emit_session_targets_json", ("--dry-run", "--json")),
+):
+    # Even without the split failure, the counter must refuse ENAMETOOLONG.
+    original = home / ("x" * 5000 if reader == "quarantine_session_problem_count" else "unprobed")
+    meta.write_text(completed + full_row("partial", original, "x" * (96 * 1024)))
+    before = snapshot(base)
+    p = run("--purge-sessions", "all", *flags, rc=1, BASH_ENV=str(split_hook), FAIL_SPLIT_IN=reader)
+    assert snapshot(base) == before, reader
+    if "--json" in flags:
+        assert not p.stdout
+meta.write_text(completed)
+(base / "second/partial").unlink()
+
+blocked = home / "blocked-parent"
+blocked.mkdir()
+d = base / "staging-conflict"
+d.mkdir()
+(d / "payload").symlink_to(source)
+(d / "quarantine.meta").write_text(full_row("payload", blocked / "original", "manual"))
+stat = stub("stat", """
+if [[ "${!#}" == "$HOME/blocked-parent/original" ]]; then echo 'stat: Permission denied' >&2; exit 1; fi
+exec /usr/bin/stat "$@"
+""")
+assert "incomplete" in run("--purge-sessions", "all", "--force", rc=1).stderr
+assert (d / "payload").is_symlink() and (base / "first/payload").read_text() == "first"
+stat.unlink()
+if os.geteuid() != 0:
+    readonly = fixture("readonly", orig=blocked / "new/leaf")
+    blocked.chmod(0o555)
+    try:
+        preview = json.loads(run("--purge-sessions", "readonly", "--dry-run", "--json").stdout)
+        assert not preview["sessions"][0]["healthy"] and preview["corrupted_count"] == 1
+        listing = json.loads(run("--list-sessions", "--json").stdout)
+        assert next(s for s in listing["sessions"] if s["timestamp"] == "readonly")["problem_record_count"] == 1
+        assert json.loads(run("--doctor", "--json").stdout)["quarantine"]["corrupted_count"] == 2
+        assert "manual inspection" in run("--restore", "readonly", rc=1).stderr
+        assert (readonly / "payload/data").read_text() == "staged" and not (blocked / "new").exists()
+    finally:
+        blocked.chmod(0o700)
+    before = snapshot(readonly)
+    readonly.chmod(0o555)
+    try:
+        listing = json.loads(run("--purge-sessions", readonly.name, "--dry-run", "--json").stdout)
+        assert listing["sessions"][0]["problem_record_count"] == 1 and not listing["sessions"][0]["healthy"]
+        assert "manual inspection" in run("--restore", readonly.name, rc=1).stderr
+        assert snapshot(readonly) == before and not (blocked / "new").exists()
+    finally:
+        readonly.chmod(0o700)
+
+# Root can bypass directory permissions, but both mount option sets must allow writes
+# for both the destination parent and the staging session directory.
+priv = fixture("privileged-mount", orig=blocked / "absent/leaf")
+meta = priv / "quarantine.meta"
+meta.write_text(meta.read_text().replace(f"|{owner}|", "|true|0|0|"))
+before = snapshot(priv)
+mountinfo = work / "mountinfo"
+mountinfo_ro = work / "mountinfo-ro"
+mount = stub("awk", """
+if [[ "${!#}" == /proc/self/mountinfo ]]; then
+  if [[ -n "${RO_MOUNT_DIR:-}" && "$(readlink /proc/self/fd/0 2>/dev/null || true)" == "$RO_MOUNT_DIR" ]]; then
+    set -- "${@:1:$#-1}" "$TEST_ENV_DIR/mountinfo-ro"
+  else
+    set -- "${@:1:$#-1}" "$TEST_ENV_DIR/mountinfo"
+  fi
+fi
+exec /usr/bin/awk "$@"
+""")
+def write_mountinfo(path, vfs, fs):
+    rows = []
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        fields = line.split()
+        fields[5], fields[-1] = vfs, fs
+        rows.append(" ".join(fields))
+    path.write_text("\n".join(rows) + "\n")
+for vfs, fs in (("ro", "rw"), ("rw", "ro"), ("rw", "rw")):
+    write_mountinfo(mountinfo, vfs, fs)
+    inventory = json.loads(run("--purge-sessions", priv.name, "--dry-run", "--json").stdout)
+    assert inventory["sessions"][0]["healthy"] == (vfs == fs == "rw"), inventory
+    if vfs != fs:
+        assert "manual inspection" in run("--restore", priv.name, rc=1).stderr
+        assert snapshot(priv) == before and not (blocked / "absent").exists()
+for vfs, fs in (("ro", "rw"), ("rw", "ro")):
+    write_mountinfo(mountinfo_ro, vfs, fs)
+    inventory = json.loads(run("--purge-sessions", priv.name, "--dry-run", "--json",
+                               RO_MOUNT_DIR=str(priv)).stdout)
+    assert not inventory["sessions"][0]["healthy"] and inventory["sessions"][0]["problem_record_count"] == 1, inventory
+    listing = json.loads(run("--list-sessions", "--json", RO_MOUNT_DIR=str(priv)).stdout)
+    assert next(s for s in listing["sessions"] if s["timestamp"] == priv.name)["problem_record_count"] == 1
+    assert "manual inspection" in run("--restore", priv.name, rc=1, RO_MOUNT_DIR=str(priv)).stderr
+    assert snapshot(priv) == before and not (blocked / "absent").exists()
+mount.unlink()
+run("--purge-sessions", "all", "--force")
+
+# Try a selective restore while cleanup holds the lock using its zero-wait
+# fallback. Both backends must contend for the very same kernel lock.
+missing_flock = work / "hide-flock"
+missing_flock.write_text('''command() {
+  if [[ ( "$*" == "-v flock" && ${HIDE_FLOCK:-yes} == yes ) || ( "$*" == "-v python3" && ${HIDE_PYTHON:-} == yes ) ]]; then return 1; fi
+  builtin command "$@"
+}
+if [[ ${HIDE_PYTHON:-} == yes ]]; then python3() { return 127; }; fi
+''')
+policy_cfg = work / "policy.conf"
+policy_cfg.write_text(f"safe|Interrupted|{source}|quarantine policy|0|||quarantine\n")
+assert "require flock or Python" in run("--config", policy_cfg, "--force", rc=1,
+                                        BASH_ENV=str(missing_flock), HIDE_PYTHON="yes").stderr
+assert not base.exists() and source.read_text() == "recover me"
+policy_cfg.write_text(policy_cfg.read_text() + f"safe|Permanent|{home}/perm*|ordinary|0||\n")
+permanent = home / "permanent"
+permanent.mkdir()
+(permanent / "leaf").write_text("remove selected")
+run("--config", policy_cfg, "--force", "--only-target", "Perm", BASH_ENV=str(missing_flock), HIDE_PYTHON="yes")
+assert not permanent.exists() and not base.exists() and source.read_text() == "recover me"
+permanent.mkdir()
+(permanent / "leaf").write_text("remove by path")
+assert "require flock or Python" in run("--config", policy_cfg, "--force", "--only-path", source, rc=1,
+                                        BASH_ENV=str(missing_flock), HIDE_PYTHON="yes").stderr
+assert "require flock or Python" in run("--config", policy_cfg, "--trash", "--force", "--only-path", permanent, rc=1,
+                                        BASH_ENV=str(missing_flock), HIDE_PYTHON="yes").stderr
+assert not base.exists() and source.read_text() == "recover me" and permanent.exists()
+run("--config", policy_cfg, "--force", "--only-path", permanent, BASH_ENV=str(missing_flock), HIDE_PYTHON="yes")
+assert not permanent.exists() and not base.exists() and source.read_text() == "recover me"
+
+# B.1: When flock is missing and python3 IS available, take the Python lock
+# whenever CFG_SELECTED_QUARANTINE is true, before any --only-path narrowing.
+permanent.mkdir()
+(permanent / "leaf").write_text("keep under busy lock")
+lock_file = home / ".cache/linux-cleaner/cleaner.lock"
+lock_file.parent.mkdir(parents=True, exist_ok=True)
+with lock_file.open("a") as lock_fh:
+    fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    p_b1 = run("--config", policy_cfg, "--force", "--only-path", permanent, rc=1,
+               BASH_ENV=str(missing_flock), HIDE_PYTHON="")
+    assert "another linux-cleaner run" in p_b1.stderr and permanent.exists(), p_b1
+
+# B.2: Incomplete wildcard discovery (empty src record) in cfg_selected_quarantine_for_only_path
+# fails closed and treats quarantine as selected when both flock and python3 are missing.
+inc_root = home / "inc-wild"
+(inc_root / "sub").mkdir(parents=True)
+inc_cfg = work / "inc-wild.conf"
+inc_cfg.write_text(
+    f"safe|HiddenQ|{inc_root}/*/cache|wildcard quarantine|0|||quarantine\n"
+    f"safe|Permanent|{permanent}|ordinary|0||\n"
+)
+find_fail = stub("find", f"""
+if [[ "${{1:-}}" == "{inc_root}" ]]; then exit 1; fi
+exec /usr/bin/find "$@"
+""")
+try:
+    p_b2 = run("--config", inc_cfg, "--force", "--only-path", permanent, rc=1,
+               BASH_ENV=str(missing_flock), HIDE_PYTHON="yes")
+    assert "require flock or Python" in p_b2.stderr and permanent.exists(), p_b2
+finally:
+    find_fail.unlink()
+
+# B.3: Fail-closed lock invariant before planning a quarantine disposition,
+# creating a quarantine session, or writing quarantine.meta.
+only_dir = home / "b3-only"
+only_dir.mkdir()
+late_q = only_dir / "late_q"
+b3_perm = only_dir / "perm"
+b3_perm.mkdir()
+(b3_perm / "f").write_text("keep")
+b3_cfg = work / "b3.conf"
+b3_cfg.write_text(
+    f"safe|LateQ|{late_q}|appears after pre-lock narrowing|0|||quarantine\n"
+    f"safe|B3Perm|{b3_perm}|ordinary|0||\n"
+)
+late_hook = work / "late-q-hook"
+late_hook.write_text(missing_flock.read_text() + f'''
+set -T
+trap 'if [[ ${{FUNCNAME[0]:-}} == collect_protected_paths && ! -e "{late_q}" ]]; then
+  mkdir -p "{late_q}" && printf late > "{late_q}/data"; fi' DEBUG
+''')
+p_b3_plan = run("--config", b3_cfg, "--force", "--only-path", only_dir, rc=1,
+                BASH_ENV=str(late_hook), HIDE_PYTHON="yes")
+assert "require flock or Python" in p_b3_plan.stderr and not base.exists(), p_b3_plan
+assert (late_q / "data").read_text() == "late" and (b3_perm / "f").read_text() == "keep"
+
+# Even if lock state were bypassed before session creation or stage/write metadata, fail closed.
+for fn_name in ("quarantine_has_room", "stage_quarantine_mapping", "write_quarantine_metadata"):
+    drop_lock_hook = work / f"drop-lock-{fn_name}"
+    drop_lock_hook.write_text(f'''set -T
+trap 'if [[ ${{FUNCNAME[0]:-}} == {fn_name} ]]; then CLEANER_LOCK_HELD=false; fi' DEBUG
+''')
+    p_b3_fn = run("--config", policy_cfg, "--force", "--only-target-exact", "Interrupted", rc=1,
+                  BASH_ENV=str(drop_lock_hook))
+    assert "require flock or Python" in p_b3_fn.stderr, (fn_name, p_b3_fn)
+    if fn_name == "quarantine_has_room":
+        assert not base.exists() and source.read_text() == "recover me"
+    elif fn_name == "stage_quarantine_mapping":
+        assert source.read_text() == "recover me"
+        for s in list(base.iterdir()) if base.exists() else []:
+            assert not (s / "quarantine.meta").exists()
+            s.rmdir()
+        if base.exists():
+            base.rmdir()
+    else:
+        # write_quarantine_metadata failed at compaction; pending row stayed synced and restorable.
+        run("--restore", "latest")
+        assert source.read_text() == "recover me" and not base.exists()
+run("--config", policy_cfg, "--force", "--only-path", permanent, BASH_ENV=str(missing_flock), HIDE_PYTHON="yes")
+assert not permanent.exists() and not base.exists() and source.read_text() == "recover me"
+second.write_text("second copy")
+cfg.write_text(cfg.read_text() + f"safe|Second|{second}|second target|0||\n")
+mv = stub("mv", """
+if [[ "${@: -2:1}" == "$HOME/second" ]]; then
+  for mode in native fallback; do
+    [[ "$mode" == fallback ]] || unset BASH_ENV
+    [[ "$mode" == native ]] || export BASH_ENV="$TEST_ENV_DIR/hide-flock"
+    rc=0
+    "$TEST_CLEANER" --restore latest --only-exact "$HOME/interrupted" > "$TEST_ENV_DIR/$mode.log" 2>&1 || rc=$?
+    [[ $rc == 1 ]] && grep -q 'another linux-cleaner run' "$TEST_ENV_DIR/$mode.log" || exit 1
+  done
+fi
+exec /usr/bin/mv "$@"
+""")
+run("--config", cfg, "--trash", "--force", BASH_ENV=str(missing_flock), TEST_CLEANER=cleaner)
+mv.unlink()
+session, = base.iterdir()
+run("--restore", "latest", "--only-exact", source, BASH_ENV=str(missing_flock))
+assert source.read_text() == "recover me" and (session / "1_Second").read_text() == "second copy"
+assert (session / "quarantine.meta").read_text() == f"full|1_Second|{second}|{owner}\n"
+run("--restore", "latest", BASH_ENV=str(missing_flock), HIDE_FLOCK="no", HIDE_PYTHON="yes")
+assert second.read_text() == "second copy"
+
+# Append siblings after the initial snapshot and again after the aged
+# checkpoint. Each publication must retain the rows already on disk.
+d = base / "checkpoint"
+(d / "payload").mkdir(parents=True)
+(d / "payload/file").write_text("aged leaf")
+dest = home / "checkpoint-dest"
+(d / "quarantine.meta").write_text(f"aged|payload|{dest}|{owner}\n")
+mv = stub("mv", """
+/usr/bin/mv "$@"
+meta="$HOME/.cache/linux-cleaner/quarantine/checkpoint/quarantine.meta"
+if [[ "${@: -2:1}" == */checkpoint/payload/file ]]; then
+  printf '%s\n' "$ROW_B" >> "$meta"
+elif [[ "${!#}" == "$meta" ]] && grep -q '^aged-restored|' "$meta"; then
+  cp -- "$meta" "$TEST_ENV_DIR/checkpoint"
+  printf '%s\n' "$ROW_C" >> "$meta"
+fi
+""")
+b = full_row("payload", home / "b", "manual")
+c = full_row("c", home / "c", "manual")
+run("--restore", "checkpoint", "--only-exact", dest, ROW_B=b.rstrip(), ROW_C=c.rstrip())
+mv.unlink()
+assert (work / "checkpoint").read_text() == f"aged-restored|payload|{dest}|{owner}\n" + b
+assert (d / "quarantine.meta").read_text() == b + c and (dest / "file").read_text() == "aged leaf"
+
+# C.1 & C.2: Signals during compaction or print_result_report after the final target.
+signal_hook = work / "report-signal"
+signal_hook.write_text('''set -T
+trap 'if [[ ( ${FUNCNAME[0]:-} == compact_quarantine_metadata || ${FUNCNAME[0]:-} == print_result_report ) && ! -e "$TEST_ENV_DIR/report-entered" ]]; then
+  echo "${FUNCNAME[0]}" > "$TEST_ENV_DIR/report-entered"; kill -s "${TEST_SIGNAL:-TERM}" "$$"; fi' DEBUG
+''')
+notify_log = work / "sig-notify.log"
+notify_stub = stub("notify-send", f"""
+printf '%s\\n---\\n' "$*" >> "{notify_log}"
+""")
+metrics_file = work / "sig-metrics.prom"
+op_log = home / "sig-op.log"
+report = Path(env["XDG_STATE_HOME"]) / "linux-cleaner/last-report.txt"
+
+def run_with_journal(*args, rc=0, **settings):
+    err_path = work / "journal-stderr.log"
+    err_path.write_text("")
+    st = os.stat(err_path)
+    jstream = f"{st.st_dev}:{st.st_ino}"
+    cmd = ["bash", "-c", 'export CLEANER_TEST_PID=$$; exec "$@"', "_", cleaner, *args]
+    with err_path.open("wb") as ef:
+        p = subprocess.run(cmd, env=env | {"JOURNAL_STREAM": jstream} | settings,
+                           stdout=subprocess.PIPE, stderr=ef, text=True, timeout=30)
+    err_text = err_path.read_text()
+    assert p.returncode == rc, (args, p.returncode, p.stdout, err_text)
+    return p.stdout, err_text
+
+# C.1a: SIGTERM during compact_quarantine_metadata is deferred until compaction publishes,
+# then runs full interruption handling with "after all targets finished".
+notify_log.write_text("")
+op_log.unlink(missing_ok=True)
+metrics_file.unlink(missing_ok=True)
+out_c1, err_c1 = run_with_journal(
+    "--config", cfg, "--trash", "--force", "--notify", "--log", op_log,
+    rc=143, BASH_ENV=str(signal_hook), LINUX_CLEANER_METRICS_FILE=str(metrics_file),
+)
+assert (work / "report-entered").read_text().strip() == "compact_quarantine_metadata"
+assert "Interrupted: SIGTERM after all targets finished" in out_c1 and "before all targets finished" not in out_c1, out_c1
+assert "Interrupted: SIGTERM after all targets finished" in report.read_text(), report.read_text()
+assert "linux_cleaner_last_run_success 0" in metrics_file.read_text(), metrics_file.read_text()
+assert "<3>linux-cleaner: Cleanup interrupted: SIGTERM after all targets finished." in err_c1, err_c1
+assert "--urgency=critical" in notify_log.read_text() and "Interrupted: SIGTERM after all targets finished" in notify_log.read_text()
+assert "outcome=interrupted" in op_log.read_text() and "signal=SIGTERM" in op_log.read_text(), op_log.read_text()
+compacted, = [s for s in base.iterdir() if s.name != "checkpoint"]
+assert not list(base.glob(".restore-meta.*")), list(base.glob(".restore-meta.*"))
+meta_text = (compacted / "quarantine.meta").read_text()
+assert "pending-" not in meta_text and f"full|0_Interrupted|{source}|{owner}\n" in meta_text, meta_text
+run("--restore", compacted.name)
+assert source.read_text() == "recover me" and second.read_text() == "second copy"
+
+# C.1b: Signal interrupting sync during compaction removes temporary file, preserves synced
+# pending rows, and records failure across report/metrics/journal/notify/log.
+notify_log.write_text("")
+op_log.unlink(missing_ok=True)
+metrics_file.unlink(missing_ok=True)
+sync_int = stub("sync", """
+if [[ "${!#}" == */.restore-meta.* ]]; then
+  kill -TERM "$CLEANER_TEST_PID"
+  exit 143
+fi
+exec /usr/bin/sync "$@"
+""")
+try:
+    out_c1b, err_c1b = run_with_journal(
+        "--config", cfg, "--trash", "--force", "--notify", "--log", op_log,
+        rc=143, LINUX_CLEANER_METRICS_FILE=str(metrics_file),
+    )
+finally:
+    sync_int.unlink()
+assert "Interrupted: SIGTERM after all targets finished" in out_c1b and "before all targets finished" not in out_c1b, out_c1b
+assert "Result: incomplete (quarantine metadata)" in report.read_text() and "Interrupted: SIGTERM after all targets finished" in report.read_text()
+assert "linux_cleaner_last_run_success 0" in metrics_file.read_text()
+assert "<3>linux-cleaner: Cleanup interrupted: SIGTERM after all targets finished." in err_c1b, err_c1b
+assert "--urgency=critical" in notify_log.read_text()
+assert "outcome=interrupted" in op_log.read_text() and "signal=SIGTERM" in op_log.read_text()
+assert not list(base.glob(".restore-meta.*")), list(base.glob(".restore-meta.*"))
+compacted_b, = [s for s in base.iterdir() if s.name != "checkpoint"]
+assert "pending-full|0_Interrupted|" in (compacted_b / "quarantine.meta").read_text()
+run("--restore", compacted_b.name)
+assert source.read_text() == "recover me" and second.read_text() == "second copy"
+
+# C.2a: SIGTERM during print_result_report records failure across report/metrics/journal/notify/log.
+(work / "report-entered").unlink()
+notify_log.write_text("")
+op_log.unlink(missing_ok=True)
+metrics_file.unlink(missing_ok=True)
+out_c2, err_c2 = run_with_journal(
+    "--config", cfg, "--force", "--notify", "--log", op_log,
+    rc=143, BASH_ENV=str(signal_hook), LINUX_CLEANER_METRICS_FILE=str(metrics_file),
+)
+assert (work / "report-entered").read_text().strip() == "print_result_report" and not source.exists() and not second.exists()
+assert "Interrupted: SIGTERM after all targets finished" in out_c2 and "before all targets finished" not in out_c2, out_c2
+assert "Interrupted: SIGTERM after all targets finished" in report.read_text()
+assert "linux_cleaner_last_run_success 0" in metrics_file.read_text()
+assert "<3>linux-cleaner: Cleanup interrupted: SIGTERM after all targets finished." in err_c2, err_c2
+assert "--urgency=critical" in notify_log.read_text() and "Interrupted: SIGTERM after all targets finished" in notify_log.read_text()
+assert "outcome=interrupted" in op_log.read_text() and "signal=SIGTERM" in op_log.read_text()
+
+# C.2b: Even an untrapped signal (SIGUSR1) during print_result_report (where Bash invokes EXIT
+# with $? == 0) must make notify_failed_exit record failure metrics, journal error line, and --notify.
+source.write_text("recover me")
+second.write_text("second copy")
+(work / "report-entered").unlink()
+notify_log.write_text("")
+metrics_file.unlink(missing_ok=True)
+out_c2u, err_c2u = run_with_journal(
+    "--config", cfg, "--force", "--notify",
+    rc=-signal.SIGUSR1, BASH_ENV=str(signal_hook), TEST_SIGNAL="USR1",
+    LINUX_CLEANER_METRICS_FILE=str(metrics_file),
+)
+assert (work / "report-entered").read_text().strip() == "print_result_report"
+assert "linux_cleaner_last_run_success 0" in metrics_file.read_text(), metrics_file.read_text()
+assert "<3>linux-cleaner: Cleanup stopped by signal before finishing." in err_c2u, err_c2u
+assert "--urgency=critical" in notify_log.read_text() and "stopped by signal" in notify_log.read_text(), notify_log.read_text()
+notify_stub.unlink()
+
+# A.1, A.2, A.3: TMOUT startup unsetting, interactive prompt timeout, and fail-closed slow reads.
+# A.1: Writable TMOUT is unset at startup so slow internal reads succeed.
+tm_sess = base / "2026-01-01_00-00-01"
+tm_sess.mkdir(parents=True)
+(tm_sess / "p").write_text("ok")
+(tm_sess / "quarantine.meta").write_text(f"full|p|{home}/tm-orig|{owner}\n")
+tm_sess2 = base / "2026-01-01_00-00-02"
+tm_sess2.mkdir(parents=True)
+(tm_sess2 / "p").write_text("ok2")
+(tm_sess2 / "quarantine.meta").write_text(f"full|p|{home}/tm-orig2|{owner}\n")
+slow_stat = stub("stat", """
+if [[ "${1:-}" == "--printf" ]]; then sleep 0.15; fi
+exec /usr/bin/stat "$@"
+""")
+try:
+    p_a1 = run("--purge-sessions", "keep-latest:1", "--dry-run", TMOUT="0.05")
+    assert tm_sess.name in p_a1.stdout, p_a1.stdout
+finally:
+    slow_stat.unlink()
+
+# A.2: Interactive confirmation prompts honor positive CALLER_TMOUT and count timeout as "no".
+# The "y" arrives only after the timeout: earlier typeahead is discarded before each prompt,
+# so it could not tell a timed-out prompt from an empty reply. TMOUT=0 does not pass -t 0.
+import time
+def run_slow_stdin(args, reply, tmout, delay, rc=0):
+    # Send the reply only after the y/N prompt is on screen, plus `delay` seconds.
+    p = subprocess.Popen([cleaner, *args], env=env | {"TMOUT": tmout}, stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    seen = b""
+    while b"[y/N]: " not in seen:
+        chunk = os.read(p.stdout.fileno(), 4096)
+        assert chunk, (args, seen)
+        seen += chunk
+    time.sleep(delay)
+    try:
+        p.stdin.write(reply.encode())
+        p.stdin.close()
+    except BrokenPipeError:
+        pass
+    rest, err = p.communicate(timeout=30)
+    out = (seen + rest).decode()
+    assert p.returncode == rc, (args, tmout, p.returncode, out, err)
+    return subprocess.CompletedProcess(args, p.returncode, out, err.decode())
+
+a2_file = home / "a2-target"
+a2_file.write_text("keep me")
+a2_danger = home / "a2-danger"
+a2_danger.write_text("keep danger")
+a2_cfg = work / "a2.conf"
+a2_cfg.write_text(
+    f"safe|A2 Safe|{a2_file}|safe target|0||\n"
+    f"danger|A2 Danger|{a2_danger}|danger target|0||\n"
+)
+# Permanent cleanup y/N prompt times out and leaves target intact (even with partial "y").
+p_a2_clean = run_slow_stdin(["--config", str(a2_cfg), "--clean"], "y\n", "0.05", 0.4)
+assert "Cleanup aborted." in p_a2_clean.stdout and a2_file.exists(), p_a2_clean
+# Danger prompt times out and skips danger target.
+p_a2_danger = run_slow_stdin(["--config", str(a2_cfg), "--clean", "--force", "--risk", "danger", "--only-target-exact", "A2 Danger"],
+                             "y\n", "0.05", 0.4)
+assert "Skipping A2 Danger" in p_a2_danger.stdout and a2_danger.exists(), p_a2_danger
+# Interactive -i prompt times out and skips target.
+p_a2_int = run_slow_stdin(["--config", str(a2_cfg), "--interactive", "--only-target-exact", "A2 Safe"],
+                          "y\n", "0.05", 0.4)
+assert "Skipping A2 Safe" in p_a2_int.stdout and a2_file.exists(), p_a2_int
+# Purge confirmation prompt times out and leaves session intact.
+p_a2_purge = run_slow_stdin(["--purge-sessions", tm_sess2.name], "y\n", "0.05", 0.4)
+assert "Aborted. No sessions were purged." in p_a2_purge.stdout and tm_sess2.exists(), p_a2_purge
+# TMOUT=0 is not positive -> waits for delayed "y\n" and proceeds.
+p_a2_zero = run_slow_stdin(["--config", str(a2_cfg), "--clean", "--only-target-exact", "A2 Safe"],
+                           "y\n", "0", 0.2)
+assert not a2_file.exists(), p_a2_zero
+# A positive TMOUT below one microsecond must not turn the prompt into a poll (read -t 0).
+a2_file.write_text("keep me")
+p_a2_tiny = run_slow_stdin(["--config", str(a2_cfg), "--clean", "--only-target-exact", "A2 Safe"],
+                           "y\n", "0.0000001", 0.2)
+assert not a2_file.exists(), p_a2_tiny
+
+# A.3: Readonly TMOUT read timeout (> 128) fails closed in every internal pipe/process-substitution loop.
+ro_short_tmout = work / "ro-short-tmout"
+ro_short_tmout.write_text("readonly TMOUT=0.05\n")
+
+# A.3a: read_expanded_config_row / _expand_glob_walk (both single and shared ** prefix)
+a3_wild = home / "a3-wild"
+(a3_wild / "d1/cache").mkdir(parents=True)
+(a3_wild / "d1/cache/f").write_text("x")
+a3_wcfg = work / "a3-wild.conf"
+a3_wcfg.write_text(
+    f"safe|A3 Wild|{a3_wild}/*/cache|wildcard|0||\n"
+    f"safe|A3 Deep1|{a3_wild}/**/cache|deep1|0||\n"
+    f"safe|A3 Deep2|{a3_wild}/**/other|deep2|0||\n"
+)
+slow_find = stub("find", f"""
+if [[ "${{1:-}}" == "{a3_wild}" ]]; then sleep 0.15; fi
+exec /usr/bin/find "$@"
+""")
+try:
+    p_a3_lt = run("--config", a3_wcfg, "--list-targets", rc=1, BASH_ENV=str(ro_short_tmout))
+    p_a3_dr = run("--config", a3_wcfg, "--dry-run", rc=1, BASH_ENV=str(ro_short_tmout))
+    assert "Error:" in p_a3_lt.stderr and "Error:" in p_a3_dr.stderr
+finally:
+    slow_find.unlink()
+
+# A.3b: sorted_quarantine_session_paths (sleep without writing again so pipefail alone cannot mask timeout)
+slow_stat = stub("stat", """
+if [[ "${1:-}" == "--printf" ]]; then /usr/bin/stat "$1" "$2" "$3" "$4"; sleep 0.15; exit 0; fi
+exec /usr/bin/stat "$@"
+""")
+try:
+    p_a3_sess = run("--purge-sessions", "keep-latest:1", "--dry-run", rc=1, BASH_ENV=str(ro_short_tmout))
+    assert "Failed to enumerate quarantine sessions" in p_a3_sess.stderr, p_a3_sess
+finally:
+    slow_stat.unlink()
+
+# A.3c: aged quarantine find loop
+a3_aged = home / "a3-aged"
+a3_aged.mkdir()
+for fn in ("f1", "f2"):
+    (a3_aged / fn).write_text(fn)
+    os.utime(a3_aged / fn, (1, 1))
+a3_acfg = work / "a3-aged.conf"
+a3_acfg.write_text(f"safe|A3 Aged|{a3_aged}|aged|5||\n")
+slow_find = stub("find", f"""
+if [[ "${{1:-}}" == "{a3_aged}" && "$*" == *-print0* ]]; then
+  printf '%s\\0' "{a3_aged}/f1"
+  sleep 0.15
+  printf '%s\\0' "{a3_aged}/f2"
+  exit 0
+fi
+exec /usr/bin/find "$@"
+""")
+try:
+    p_a3_aq = run("--config", a3_acfg, "--trash", "--force", rc=1, BASH_ENV=str(ro_short_tmout))
+finally:
+    slow_find.unlink()
+aq_sess, = [s for s in base.iterdir() if s.name not in ("checkpoint", tm_sess.name, tm_sess2.name)]
+assert "pending-aged|0_A3_Aged|" in (aq_sess / "quarantine.meta").read_text() and "|manual" in (aq_sess / "quarantine.meta").read_text()
+run("--purge-sessions", aq_sess.name, "--force")
+
+# A.3d: aged restore preview and aged restore find loops
+a3_rsess = base / "2026-01-01_00-00-03"
+(a3_rsess / "0_Aged").mkdir(parents=True)
+(a3_rsess / "0_Aged/f1").write_text("one")
+(a3_rsess / "0_Aged/f2").write_text("two")
+a3_rdest = home / "a3-rdest"
+(a3_rsess / "quarantine.meta").write_text(f"aged|0_Aged|{a3_rdest}|{owner}\n")
+slow_find = stub("find", f"""
+if [[ "${{1:-}}" == "{a3_rsess}/0_Aged" && "$*" == *-print0* ]]; then sleep 0.15; fi
+exec /usr/bin/find "$@"
+""")
+try:
+    p_a3_rprev = run("--restore", a3_rsess.name, "--dry-run", rc=1, BASH_ENV=str(ro_short_tmout))
+    assert "TMOUT" in p_a3_rprev.stderr, p_a3_rprev
+    p_a3_rreal = run("--restore", a3_rsess.name, rc=1, BASH_ENV=str(ro_short_tmout))
+    assert a3_rsess.exists() and (a3_rsess / "0_Aged/f1").exists(), p_a3_rreal
+finally:
+    slow_find.unlink()
+
+# A.3e: sum_du0_records fails closed instead of reporting a partial/zero sum (no SIGPIPE).
+(a3_aged / "f3").write_text("three")
+os.utime(a3_aged / "f3", (1, 1))
+slow_du = stub("du", f"""
+if [[ "$*" == *-0* && "$*" == *"{a3_aged}"* ]]; then printf '5\\t{a3_aged}/f3\\0'; sleep 0.15; exit 0; fi
+exec /usr/bin/du "$@"
+""")
+try:
+    p_a3_du = json.loads(run("--config", a3_acfg, "--dry-run", "--json", BASH_ENV=str(ro_short_tmout)).stdout)
+    assert p_a3_du["targets"][0]["status"] == "skipped" and "incomplete size scan" in p_a3_du["targets"][0]["reason"], p_a3_du
+finally:
+    slow_du.unlink()
+
+# A.3f: _collect_config_lines_walk and read_systemd_env_file fail closed on slow cat (no SIGPIPE).
+a3_env_file = work / "a3.env"
+a3_env_file.write_text("LINUX_CLEANER_QUIET=1\n")
+slow_cat = stub("cat", f"""
+if [[ "${{!#}}" == "{a3_acfg}" || "${{!#}}" == "{a3_env_file}" ]]; then sleep 0.15; exit 0; fi
+exec /usr/bin/cat "$@"
+""")
+try:
+    run("--config", a3_acfg, "--check-config", rc=1, BASH_ENV=str(ro_short_tmout))
+    run("--env-file", a3_env_file, "--config", a3_acfg, "--check-config", rc=1, BASH_ENV=str(ro_short_tmout))
+finally:
+    slow_cat.unlink()
+PENDING
+
 # --list-sessions and --doctor audit session recoverability read-only: a missing
 # payload, a malformed or unknown-type record, or missing metadata beside payload
 # marks a session corrupted, while an already-restored full record, an

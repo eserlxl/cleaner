@@ -1304,9 +1304,7 @@ fi
 rm -rf "$home_probe_dir"
 echo -e "${GREEN}PASS: relative HOME boundaries are refused with exit 1 across cleanup, doctor, init-config, and init-env.${NC}"
 
-# 48. Test Case: a failed quarantine move must not be recorded in quarantine.meta
-# (a record for a file that never moved made every later --restore of that
-# session exit 1 on a missing source, and kept the session forever).
+# 48. An attempted move keeps its durable mapping until it can be recovered.
 setup_mock_env
 mkdir -p "$MOCK_HOME/.cache/qfail_test" "$MOCK_HOME/.cache/qfail_aged/sub" "$MOCK_HOME/.cache/qok_test"
 echo "unmovable" > "$MOCK_HOME/.cache/qfail_test/data.txt"
@@ -1321,7 +1319,7 @@ EOF
 # Stub mv so only the qfail_test and qfail_aged moves fail; every other mv passes through.
 cat << 'EOF' > "$TEST_ENV_DIR/bin/mv"
 #!/usr/bin/env bash
-case "$1" in
+case "${@: -2:1}" in
   *qfail_test*|*qfail_aged*) exit 1 ;;
 esac
 real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
@@ -1329,26 +1327,30 @@ exec "$real_mv" "$@"
 EOF
 chmod +x "$TEST_ENV_DIR/bin/mv"
 # Exit 1: a failed move is a failed operation (cleaner.1 EXIT STATUS contract).
-if run_test_case "Failed Quarantine Move Not Recorded" 1 "qfail.log" \
+if run_test_case "Failed Quarantine Move Keeps Pending Mapping" 1 "qfail.log" \
      --config "$TEST_ENV_DIR/qfail.conf" --trash --force; then
   rm -f "$TEST_ENV_DIR/bin/mv"
   qmeta=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -name quarantine.meta -print -quit 2>/dev/null)
   if [[ -f "$qmeta" ]] \
-     && ! grep -q "qfail_test" "$qmeta" \
-     && ! grep -q "qfail_aged" "$qmeta" \
-     && grep -q "qok_test" "$qmeta" \
+     && grep -q "^pending-full|.*qfail_test|" "$qmeta" \
+     && grep -q "^pending-aged|.*qfail_aged|" "$qmeta" \
+     && grep -q "^full|.*qok_test|" "$qmeta" \
      && [[ -f "$MOCK_HOME/.cache/qfail_test/data.txt" ]] \
      && [[ -f "$MOCK_HOME/.cache/qfail_aged/sub/data.txt" ]]; then
-    echo -e "${GREEN}PASS: the failed full and aged moves left no quarantine.meta records and the files stayed in place.${NC}"
+    echo -e "${GREEN}PASS: the failed full and aged moves kept their pending records and the files stayed in place.${NC}"
   else
-    echo -e "${RED}FAIL: a failed quarantine move was still recorded in quarantine.meta.${NC}"
+    echo -e "${RED}FAIL: a failed quarantine move lost its pending mapping.${NC}"
     cat "$qmeta" 2>/dev/null
     cat "$TEST_ENV_DIR/qfail.log"
     exit 1
   fi
-  if run_test_case "Restore After a Failed Quarantine Move" 0 "qfail_restore.log" --restore latest; then
-    if [[ -f "$MOCK_HOME/.cache/qok_test/data.txt" ]]; then
-      echo -e "${GREEN}PASS: restore succeeded, retired the session, and returned the file that did reach quarantine.${NC}"
+  if run_test_case "Restore After a Failed Quarantine Move" 1 "qfail_restore.log" --restore latest; then
+    if grep -qx movable "$MOCK_HOME/.cache/qok_test/data.txt" \
+       && grep -qx unmovable "$MOCK_HOME/.cache/qfail_test/data.txt" \
+       && grep -qx 'unmovable aged' "$MOCK_HOME/.cache/qfail_aged/sub/data.txt" \
+       && [[ $(grep -c '^pending-' "$qmeta") == 2 ]] && ! grep -q 'qok_test' "$qmeta" \
+       && grep -q 'manual inspection' "$TEST_ENV_DIR/qfail_restore.log"; then
+      echo -e "${GREEN}PASS: restore returned the completed sibling and retained both pending mappings.${NC}"
     else
       echo -e "${RED}FAIL: restore did not return the quarantined file.${NC}"
       cat "$TEST_ENV_DIR/qfail_restore.log"
@@ -1363,8 +1365,7 @@ else
 fi
 
 # A cross-filesystem mv that fails mid-copy leaves a partial tree in the
-# session with no quarantine.meta line. The source is still in place, so that
-# unrecorded copy must be removed and the source left unchanged.
+# session. Both the source and the staged copy must remain under a pending row.
 setup_mock_env
 mkdir -p "$MOCK_HOME/.cache/partial_q_src/nested"
 printf 'keep-me\n' > "$MOCK_HOME/.cache/partial_q_src/keep.txt"
@@ -1376,11 +1377,11 @@ EOF
 # Every other mv is the real /usr/bin/mv. The stub sits first on PATH.
 cat << 'EOF' > "$TEST_ENV_DIR/bin/mv"
 #!/usr/bin/env bash
-if [[ $# -eq 2 && "$1" != -* && "$2" == *"/.cache/linux-cleaner/quarantine/"*/* ]]; then
-  case "$1" in
+if [[ ${1:-} == -vnT && ${2:-} == -- && "$4" == *"/.cache/linux-cleaner/quarantine/"*/* ]]; then
+  case "$3" in
     */.cache/partial_q_src)
-      mkdir -p -- "$2"
-      cp -- "$1/keep.txt" "$2/keep.txt"
+      mkdir -p -- "$4"
+      cp -- "$3/keep.txt" "$4/keep.txt"
       exit 1
       ;;
   esac
@@ -1389,7 +1390,7 @@ exec /usr/bin/mv "$@"
 EOF
 chmod +x "$TEST_ENV_DIR/bin/mv"
 partial_q_ok=true
-if ! run_test_case "Partial Quarantine Copy Removed" 1 "partial_q.log" \
+if ! run_test_case "Partial Quarantine Copy Preserved" 1 "partial_q.log" \
      --config "$TEST_ENV_DIR/partial_q.conf" --clean --force --trash; then
   partial_q_ok=false
 fi
@@ -1412,10 +1413,10 @@ if [[ "$partial_q_ok" == true ]] \
    && [[ -d "$partial_src" && -f "$partial_src/keep.txt" && -f "$partial_src/nested/other.txt" ]] \
    && grep -qx 'keep-me' "$partial_src/keep.txt" \
    && grep -qx 'also-keep' "$partial_src/nested/other.txt" \
-   && [[ -n "$partial_session" && -z "$partial_left" && -z "$partial_meta_hit" ]]; then
-  echo -e "${GREEN}PASS: a failed whole-target quarantine move left the source intact and no unrecorded payload in the session.${NC}"
+   && [[ "$partial_meta_hit" == pending-full\|* ]] && grep -qx keep-me "$partial_left/keep.txt"; then
+  echo -e "${GREEN}PASS: a failed whole-target quarantine move preserved both copies and their mapping.${NC}"
 else
-  echo -e "${RED}FAIL: partial quarantine copy remained or the source was changed.${NC}"
+  echo -e "${RED}FAIL: partial quarantine copy, source, or mapping was lost.${NC}"
   echo "session=${partial_session:-<none>} leftover=${partial_left:-<none>} meta=${partial_meta_hit:-<none>}"
   find "$partial_src" -print 2>/dev/null || true
   if [[ -n "$partial_session" ]]; then
@@ -1438,11 +1439,11 @@ printf 'still-here\n' > "$MOCK_HOME/.cache/lost_q_src/stays.txt"
 printf 'safe|Lost Target|%s/.cache/lost_q_src|Whole target whose source removal fails part-way|0||\n' "$MOCK_HOME" > "$TEST_ENV_DIR/lost_q.conf"
 cat << 'LOST_MV' > "$TEST_ENV_DIR/bin/mv"
 #!/usr/bin/env bash
-if [[ $# -eq 2 && "$1" != -* && "$2" == *"/.cache/linux-cleaner/quarantine/"*/* ]]; then
-  case "$1" in
+if [[ ${1:-} == -vnT && ${2:-} == -- && "$4" == *"/.cache/linux-cleaner/quarantine/"*/* ]]; then
+  case "$3" in
     */.cache/lost_q_src)
-      cp -a -- "$1" "$2"
-      rm -f -- "$1/gone.txt"
+      cp -a -- "$3" "$4"
+      rm -f -- "$3/gone.txt"
       exit 1
       ;;
   esac
@@ -1468,8 +1469,7 @@ fi
 
 # In an aged (file-by-file) quarantine move, a cross-filesystem mv that fails
 # mid-copy leaves a truncated file in the recorded staging directory while the
-# source is intact. That partial staging copy must be dropped so the source
-# stays intact and a later --restore --backup-conflicts does not overwrite it.
+# source is intact. A pending aged row must preserve the entire staging tree.
 setup_mock_env
 aged_partial_src="$MOCK_HOME/.cache/aged_partial_src"
 mkdir -p "$aged_partial_src/nested"
@@ -1481,10 +1481,10 @@ safe|Aged Partial Target|$HOME/.cache/aged_partial_src|Aged target whose file mv
 EOF
 cat << 'AGED_PARTIAL_MV' > "$TEST_ENV_DIR/bin/mv"
 #!/usr/bin/env bash
-if [[ $# -eq 2 && "$1" != -* && "$2" == *"/.cache/linux-cleaner/quarantine/"*/* ]]; then
-  case "$1" in
+if [[ ${1:-} == -vnT && ${2:-} == -- && "$4" == *"/.cache/linux-cleaner/quarantine/"*/* ]]; then
+  case "$3" in
     */.cache/aged_partial_src/nested/partial.txt)
-      printf 'full' > "$2"
+      printf 'full' > "$4"
       exit 1
       ;;
   esac
@@ -1493,7 +1493,7 @@ exec /usr/bin/mv "$@"
 AGED_PARTIAL_MV
 chmod +x "$TEST_ENV_DIR/bin/mv"
 aged_partial_ok=true
-if ! run_test_case "Aged Quarantine Drops Partial Copy" 1 "aged_partial_q.log" \
+if ! run_test_case "Aged Quarantine Keeps Partial Copy" 1 "aged_partial_q.log" \
      --config "$TEST_ENV_DIR/aged_partial_q.conf" --clean --force --trash; then
   aged_partial_ok=false
 fi
@@ -1507,42 +1507,25 @@ fi
 if [[ -n "$aged_partial_session" ]]; then
   aged_partial_left=$(find "$aged_partial_session" -name 'partial.txt' -print -quit)
 fi
-aged_partial_restore_ok=false
-if [[ "$aged_partial_ok" == true && -n "$aged_partial_session" && -z "$aged_partial_left" ]] \
-   && [[ -f "$aged_partial_session/0_Aged_Partial_Target/good.txt" ]] \
-   && grep -qx 'good-old-content' "$aged_partial_session/0_Aged_Partial_Target/good.txt" \
-   && [[ ! -e "$aged_partial_src/good.txt" ]] \
-   && [[ -f "$aged_partial_src/nested/partial.txt" ]] \
-   && grep -qx 'full-intact-content' "$aged_partial_src/nested/partial.txt"; then
-  if run_test_case "Aged Quarantine Restore After Dropped Partial Copy" 0 "aged_partial_restore.log" \
-       --restore "$(basename "$aged_partial_session")" --backup-conflicts; then
-    if [[ -f "$aged_partial_src/good.txt" ]] \
-       && grep -qx 'good-old-content' "$aged_partial_src/good.txt" \
-       && [[ -f "$aged_partial_src/nested/partial.txt" ]] \
-       && grep -qx 'full-intact-content' "$aged_partial_src/nested/partial.txt" \
-       && [[ -z "$(find "$aged_partial_src" -name '*.pre-restore-*' -print -quit)" ]] \
-       && [[ ! -d "$aged_partial_session" ]]; then
-      aged_partial_restore_ok=true
-    fi
-  fi
-fi
-if [[ "$aged_partial_restore_ok" == true ]]; then
-  echo -e "${GREEN}PASS: a failed aged quarantine mv dropped the partial staging copy and left the source intact.${NC}"
-else
-  echo -e "${RED}FAIL: aged quarantine kept a partial staging copy or altered the source.${NC}"
-  echo "session=${aged_partial_session:-<none>} leftover=${aged_partial_left:-<none>}"
-  find "$aged_partial_src" -print 2>/dev/null || true
-  if [[ -n "$aged_partial_session" ]]; then
-    find "$aged_partial_session" -print 2>/dev/null || true
-  fi
-  cat "$TEST_ENV_DIR/aged_partial_q.log" 2>/dev/null || true
-  cat "$TEST_ENV_DIR/aged_partial_restore.log" 2>/dev/null || true
+# Find order can leave good.txt on either side of the failed move. Snapshot
+# its location before restore and require that exact copy to survive.
+aged_good="$aged_partial_src/good.txt"
+[[ -e "$aged_good" ]] || aged_good="$aged_partial_session/0_Aged_Partial_Target/good.txt"
+if [[ "$aged_partial_ok" != true || -z "$aged_partial_left" ]] \
+   || ! grep -q '^pending-aged|' "$aged_partial_session/quarantine.meta" \
+   || ! cp "$aged_partial_session/quarantine.meta" "$TEST_ENV_DIR/aged.before" \
+   || ! run_test_case "Restore Keeps Ambiguous Aged Target" 1 "aged_partial_restore.log" \
+        --restore "${aged_partial_session##*/}" --backup-conflicts \
+   || ! cmp -s "$aged_partial_session/quarantine.meta" "$TEST_ENV_DIR/aged.before" \
+   || ! grep -qx full "$aged_partial_left" || ! grep -qx good-old-content "$aged_good" \
+   || ! grep -qx full-intact-content "$aged_partial_src/nested/partial.txt" \
+   || [[ -n $(find "$aged_partial_src" -name '*.pre-restore-*' -print -quit) ]] \
+   || ! grep -q 'manual inspection' "$TEST_ENV_DIR/aged_partial_restore.log"; then
+  echo "FAIL: ambiguous aged recovery changed a file or lost its mapping."
   exit 1
 fi
 
-# A move can succeed immediately before its quarantine.meta append fails. The
-# cleanup must report that failure, and restoring a recorded sibling must not
-# retire the session around the resulting unrecorded payload.
+# An unwritable recovery file must stop the move before the source changes.
 setup_mock_env
 qmeta_recorded="$MOCK_HOME/.cache/qmeta_recorded"
 qmeta_unrecorded="$MOCK_HOME/.cache/qmeta_unrecorded"
@@ -1553,17 +1536,14 @@ cat << 'EOF' > "$TEST_ENV_DIR/qmeta_fail.conf"
 safe|Recorded Sibling|$HOME/.cache/qmeta_recorded|Target recorded before metadata failure|0||
 safe|Unrecorded Empty|$HOME/.cache/qmeta_unrecorded|Empty target whose metadata append fails|0||
 EOF
-# Pass both moves through, but make metadata unwritable only after the second
-# target has moved. Permissions are restored before the restore probe.
+# After the first payload moves, refuse the second append to the same metadata.
 cat << 'EOF' > "$TEST_ENV_DIR/bin/mv"
 #!/usr/bin/env bash
-real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
-if ! "$real_mv" "$@"; then
-  exit 1
+/usr/bin/mv "$@" || exit 1
+if [[ "${@: -2:1}" == */qmeta_recorded ]]; then
+  dest="${!#}"
+  chmod u-w "${dest%/*}/quarantine.meta"
 fi
-case "${1:-}" in
-  *qmeta_unrecorded*) chmod u-w "$(dirname "$2")/quarantine.meta" ;;
-esac
 EOF
 chmod +x "$TEST_ENV_DIR/bin/mv"
 
@@ -1582,15 +1562,16 @@ qmeta_failure_state=true
 if [[ ! -f "$qmeta_file" ]] \
    || ! grep -qF "|$qmeta_recorded|" "$qmeta_file" \
    || grep -qF "|$qmeta_unrecorded|" "$qmeta_file" \
-   || [[ ! -f "$qmeta_session/1_Unrecorded_Empty/data.txt" ]] \
-   || [[ -e "$qmeta_unrecorded" ]] \
+   || [[ -e "$qmeta_session/1_Unrecorded_Empty" ]] \
+   || ! grep -qx 'unrecorded payload' "$qmeta_unrecorded/data.txt" \
    || ! grep -q "Failed to move some files" "$TEST_ENV_DIR/qmeta_fail.log"; then
   qmeta_failure_state=false
 fi
 
 # Exercise both shell-glob blind spots explicitly: an empty unrecorded target
-# from the failed append and a hidden unrecorded entry in the same session.
-mv "$qmeta_session/1_Unrecorded_Empty/data.txt" "$qmeta_session/.hidden-unrecorded"
+# and a hidden unrecorded entry as found in a legacy session.
+mkdir -- "$qmeta_session/1_Unrecorded_Empty"
+cp -- "$qmeta_unrecorded/data.txt" "$qmeta_session/.hidden-unrecorded"
 if ! run_test_case "Unrecorded Inventory After Metadata Append Failure" 0 "qmeta_inventory.json" --list-sessions --json \
    || ! python3 - "$TEST_ENV_DIR/qmeta_inventory.json" <<'QMETA_INVENTORY'
 import json, sys
