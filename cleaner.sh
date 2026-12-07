@@ -16692,7 +16692,7 @@ for i in "${!parsed_names[@]}"; do
       result_skipped=$((result_skipped + 1))
       continue
     fi
-  elif [[ "$path_rc" -eq 2 && "$row_uses_trash" != true && "$TARGET_EXCLUDE_ACTIVE" != true ]] && ! has_positive_age "$age"; then
+  elif [[ "$path_rc" -eq 2 && "$row_uses_trash" != true ]]; then
     status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: target no longer exists."
     result_skipped=$((result_skipped + 1))
     continue
@@ -17079,7 +17079,12 @@ for i in "${!parsed_names[@]}"; do
         [[ "$use_sudo" = true ]] && via=" with sudo"
 
         status_echo "  Cleaning filtered files in ${YELLOW}$name${NC}${via}..."
-        if ! cleanup_target_path_unchanged "$use_sudo" "$path" "$planned_identity"; then
+        aged_path_rc=0
+        cleanup_target_path_unchanged "$use_sudo" "$path" "$planned_identity" || aged_path_rc=$?
+        if [[ "$aged_path_rc" -eq 2 ]]; then
+          status_echo "  [${YELLOW}SKIP${NC}] $name: skipped: target no longer exists."
+          target_skipped=true
+        elif [[ "$aged_path_rc" -ne 0 ]]; then
           printf "  %sError: Refusing to clean '%s'%s: path changed since analysis.%s\n" "$RED" "$path" "$via" "$NC" >&2
           OPERATION_FAILED=true
           target_failed=true

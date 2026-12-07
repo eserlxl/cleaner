@@ -2192,6 +2192,623 @@ if [[ "$van_dpf_ino_ok" != true ]] \
 fi
 echo -e "${GREEN}PASS: vanished permanent targets skip consistently in delete_path_full and prepare_tree_removal while symlink and inode swaps still refuse.${NC}"
 
+echo -e "\n${BOLD}Test Case: Vanished Aged And Excluded Permanent Directories Skip Consistently At Cleanup Loop Rechecks${NC}"
+setup_mock_env
+van_af_report="$XDG_STATE_HOME/linux-cleaner/last-report.txt"
+van_af_bash=$(command -v bash)
+
+# 1. Unprivileged aged (MIN_AGE_DAYS=5) permanent directory vanishing between path_is_real_dir and inner recheck.
+van_af_aged_in_dir="$MOCK_HOME/.cache/van_aged_inner"
+mkdir -p "$van_af_aged_in_dir"
+printf '%8192s' '' > "$van_af_aged_in_dir/old.bin"
+touch -d "10 days ago" "$van_af_aged_in_dir/old.bin"
+cat > "$TEST_ENV_DIR/van_af_aged_in.conf" <<'EOF'
+safe|Aged Van Inner|$HOME/.cache/van_aged_inner|aged dir vanishes between path_is_real_dir and inner recheck|5||
+EOF
+rm -f "$van_af_report" "$TEST_ENV_DIR/van_af_aged_in.calls"
+cat > "$TEST_ENV_DIR/bin/bash" <<EOF
+#!$van_af_bash
+if [[ "\${1:-}" == "-c" && "\${3:-}" == "_" && "\${4:-}" == "$van_af_aged_in_dir" && -f "$van_af_report" ]]; then
+  printf 'call\n' >> "$TEST_ENV_DIR/van_af_aged_in.calls"
+  if [[ ! -f "$TEST_ENV_DIR/van_af_aged_in.seen_outer" ]]; then
+    : > "$TEST_ENV_DIR/van_af_aged_in.seen_outer"
+  elif [[ ! -f "$TEST_ENV_DIR/van_af_aged_in.fired" ]]; then
+    : > "$TEST_ENV_DIR/van_af_aged_in.fired"
+    rm -rf -- "$van_af_aged_in_dir"
+  fi
+fi
+exec "$van_af_bash" "\$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin/bash"
+if ! run_test_case "Unprivileged Aged Dir Vanish At Inner Recheck" 0 "van_af_aged_in.log" \
+       --config "$TEST_ENV_DIR/van_af_aged_in.conf" --clean --force --no-sudo --log "$MOCK_HOME/van_af_aged_in_op.log" --log-format json \
+   || ! run_test_case "Unprivileged Aged Dir Vanish At Inner Recheck Report JSON" 0 "van_af_aged_in_report.json" \
+       --report --json; then
+  rm -f "$TEST_ENV_DIR/bin/bash"
+  exit 1
+fi
+rm -f "$TEST_ENV_DIR/bin/bash"
+if [[ ! -f "$TEST_ENV_DIR/van_af_aged_in.fired" ]] \
+   || [[ "$(wc -l < "$TEST_ENV_DIR/van_af_aged_in.calls")" -ne 2 ]] \
+   || ! grep -qF 'Cleaning filtered files in Aged Van Inner...' "$TEST_ENV_DIR/van_af_aged_in.log" \
+   || ! grep -qF '[SKIP] Aged Van Inner: skipped: target no longer exists.' "$TEST_ENV_DIR/van_af_aged_in.log" \
+   || grep -qF 'Refusing to clean' "$TEST_ENV_DIR/van_af_aged_in.log" \
+   || ! grep -q '^Result: cleaned=0 skipped=1 failed=0 ' "$TEST_ENV_DIR/van_af_aged_in.log" \
+   || ! grep -qF 'Accounted bytes: quarantined=0 permanent=0' "$TEST_ENV_DIR/van_af_aged_in.log" \
+   || [[ -s "$MOCK_HOME/van_af_aged_in_op.log" ]] \
+   || ! python3 - "$TEST_ENV_DIR/van_af_aged_in_report.json" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1]))
+assert rep["cleaned"] == 0 and rep["skipped"] == 1 and rep["failed"] == 0, rep
+assert rep["permanent_bytes"] == 0 and rep["quarantined_bytes"] == 0, rep
+PY
+then
+  echo -e "${RED}FAIL: unprivileged aged permanent directory vanish at inner recheck did not skip cleanly.${NC}"
+  cat "$TEST_ENV_DIR/van_af_aged_in.log" "$TEST_ENV_DIR/van_af_aged_in_report.json" "$MOCK_HOME/van_af_aged_in_op.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 2. Unprivileged excluded (exclude:keep.txt) permanent directory vanishing between path_is_real_dir and inner recheck.
+van_af_excl_in_dir="$MOCK_HOME/.cache/van_excl_inner"
+mkdir -p "$van_af_excl_in_dir"
+printf 'keep-me\n' > "$van_af_excl_in_dir/keep.txt"
+printf '%8192s' '' > "$van_af_excl_in_dir/drop.bin"
+cat > "$TEST_ENV_DIR/van_af_excl_in.conf" <<'EOF'
+safe|Excl Van Inner|$HOME/.cache/van_excl_inner|excluded dir vanishes between path_is_real_dir and inner recheck|0||exclude:keep.txt
+EOF
+rm -f "$van_af_report" "$TEST_ENV_DIR/van_af_excl_in.calls"
+cat > "$TEST_ENV_DIR/bin/bash" <<EOF
+#!$van_af_bash
+if [[ "\${1:-}" == "-c" && "\${3:-}" == "_" && "\${4:-}" == "$van_af_excl_in_dir" && -f "$van_af_report" ]]; then
+  printf 'call\n' >> "$TEST_ENV_DIR/van_af_excl_in.calls"
+  if [[ ! -f "$TEST_ENV_DIR/van_af_excl_in.seen_outer" ]]; then
+    : > "$TEST_ENV_DIR/van_af_excl_in.seen_outer"
+  elif [[ ! -f "$TEST_ENV_DIR/van_af_excl_in.fired" ]]; then
+    : > "$TEST_ENV_DIR/van_af_excl_in.fired"
+    rm -rf -- "$van_af_excl_in_dir"
+  fi
+fi
+exec "$van_af_bash" "\$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin/bash"
+if ! run_test_case "Unprivileged Excluded Dir Vanish At Inner Recheck" 0 "van_af_excl_in.log" \
+       --config "$TEST_ENV_DIR/van_af_excl_in.conf" --clean --force --no-sudo --log "$MOCK_HOME/van_af_excl_in_op.log" --log-format json \
+   || ! run_test_case "Unprivileged Excluded Dir Vanish At Inner Recheck Report JSON" 0 "van_af_excl_in_report.json" \
+       --report --json; then
+  rm -f "$TEST_ENV_DIR/bin/bash"
+  exit 1
+fi
+rm -f "$TEST_ENV_DIR/bin/bash"
+if [[ ! -f "$TEST_ENV_DIR/van_af_excl_in.fired" ]] \
+   || [[ "$(wc -l < "$TEST_ENV_DIR/van_af_excl_in.calls")" -ne 2 ]] \
+   || ! grep -qF 'Cleaning filtered files in Excl Van Inner...' "$TEST_ENV_DIR/van_af_excl_in.log" \
+   || ! grep -qF '[SKIP] Excl Van Inner: skipped: target no longer exists.' "$TEST_ENV_DIR/van_af_excl_in.log" \
+   || grep -qF 'Refusing to clean' "$TEST_ENV_DIR/van_af_excl_in.log" \
+   || ! grep -q '^Result: cleaned=0 skipped=1 failed=0 ' "$TEST_ENV_DIR/van_af_excl_in.log" \
+   || ! grep -qF 'Accounted bytes: quarantined=0 permanent=0' "$TEST_ENV_DIR/van_af_excl_in.log" \
+   || [[ -s "$MOCK_HOME/van_af_excl_in_op.log" ]] \
+   || ! python3 - "$TEST_ENV_DIR/van_af_excl_in_report.json" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1]))
+assert rep["cleaned"] == 0 and rep["skipped"] == 1 and rep["failed"] == 0, rep
+assert rep["permanent_bytes"] == 0 and rep["quarantined_bytes"] == 0, rep
+PY
+then
+  echo -e "${RED}FAIL: unprivileged excluded permanent directory vanish at inner recheck did not skip cleanly.${NC}"
+  cat "$TEST_ENV_DIR/van_af_excl_in.log" "$TEST_ENV_DIR/van_af_excl_in_report.json" "$MOCK_HOME/van_af_excl_in_op.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 3. Unprivileged aged permanent directory vanishing before the outer post-confirmation recheck.
+van_af_aged_out_dir="$MOCK_HOME/.cache/van_aged_outer"
+mkdir -p "$van_af_aged_out_dir"
+printf '%8192s' '' > "$van_af_aged_out_dir/old.bin"
+touch -d "10 days ago" "$van_af_aged_out_dir/old.bin"
+cat > "$TEST_ENV_DIR/van_af_aged_out.conf" <<'EOF'
+safe|Aged Van Outer|$HOME/.cache/van_aged_outer|aged dir vanishes before outer recheck|5||
+EOF
+rm -f "$van_af_report" "$TEST_ENV_DIR/van_af_aged_out.calls"
+cat > "$TEST_ENV_DIR/bin/bash" <<EOF
+#!$van_af_bash
+if [[ "\${1:-}" == "-c" && "\${3:-}" == "_" && "\${4:-}" == "$van_af_aged_out_dir" && -f "$van_af_report" ]]; then
+  printf 'call\n' >> "$TEST_ENV_DIR/van_af_aged_out.calls"
+  if [[ ! -f "$TEST_ENV_DIR/van_af_aged_out.fired" ]]; then
+    : > "$TEST_ENV_DIR/van_af_aged_out.fired"
+    rm -rf -- "$van_af_aged_out_dir"
+  fi
+fi
+exec "$van_af_bash" "\$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin/bash"
+if ! run_test_case "Unprivileged Aged Dir Vanish Before Outer Recheck" 0 "van_af_aged_out.log" \
+       --config "$TEST_ENV_DIR/van_af_aged_out.conf" --clean --force --no-sudo --log "$MOCK_HOME/van_af_aged_out_op.log" --log-format json \
+   || ! run_test_case "Unprivileged Aged Dir Vanish Before Outer Recheck Report JSON" 0 "van_af_aged_out_report.json" \
+       --report --json; then
+  rm -f "$TEST_ENV_DIR/bin/bash"
+  exit 1
+fi
+rm -f "$TEST_ENV_DIR/bin/bash"
+if [[ ! -f "$TEST_ENV_DIR/van_af_aged_out.fired" ]] \
+   || [[ "$(wc -l < "$TEST_ENV_DIR/van_af_aged_out.calls")" -ne 1 ]] \
+   || ! grep -qF '[SKIP] Aged Van Outer: skipped: target no longer exists.' "$TEST_ENV_DIR/van_af_aged_out.log" \
+   || grep -qF 'skipped: path changed since analysis.' "$TEST_ENV_DIR/van_af_aged_out.log" \
+   || grep -qF 'Cleaning filtered files' "$TEST_ENV_DIR/van_af_aged_out.log" \
+   || ! grep -q '^Result: cleaned=0 skipped=1 failed=0 ' "$TEST_ENV_DIR/van_af_aged_out.log" \
+   || ! grep -qF 'Accounted bytes: quarantined=0 permanent=0' "$TEST_ENV_DIR/van_af_aged_out.log" \
+   || [[ -s "$MOCK_HOME/van_af_aged_out_op.log" ]] \
+   || ! python3 - "$TEST_ENV_DIR/van_af_aged_out_report.json" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1]))
+assert rep["cleaned"] == 0 and rep["skipped"] == 1 and rep["failed"] == 0, rep
+assert rep["permanent_bytes"] == 0 and rep["quarantined_bytes"] == 0, rep
+PY
+then
+  echo -e "${RED}FAIL: unprivileged aged permanent directory vanish before outer recheck did not skip as target no longer exists.${NC}"
+  cat "$TEST_ENV_DIR/van_af_aged_out.log" "$TEST_ENV_DIR/van_af_aged_out_report.json" "$MOCK_HOME/van_af_aged_out_op.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 4. Unprivileged excluded permanent directory vanishing before the outer post-confirmation recheck.
+van_af_excl_out_dir="$MOCK_HOME/.cache/van_excl_outer"
+mkdir -p "$van_af_excl_out_dir"
+printf 'keep-me\n' > "$van_af_excl_out_dir/keep.txt"
+printf '%8192s' '' > "$van_af_excl_out_dir/drop.bin"
+cat > "$TEST_ENV_DIR/van_af_excl_out.conf" <<'EOF'
+safe|Excl Van Outer|$HOME/.cache/van_excl_outer|excluded dir vanishes before outer recheck|0||exclude:keep.txt
+EOF
+rm -f "$van_af_report" "$TEST_ENV_DIR/van_af_excl_out.calls"
+cat > "$TEST_ENV_DIR/bin/bash" <<EOF
+#!$van_af_bash
+if [[ "\${1:-}" == "-c" && "\${3:-}" == "_" && "\${4:-}" == "$van_af_excl_out_dir" && -f "$van_af_report" ]]; then
+  printf 'call\n' >> "$TEST_ENV_DIR/van_af_excl_out.calls"
+  if [[ ! -f "$TEST_ENV_DIR/van_af_excl_out.fired" ]]; then
+    : > "$TEST_ENV_DIR/van_af_excl_out.fired"
+    rm -rf -- "$van_af_excl_out_dir"
+  fi
+fi
+exec "$van_af_bash" "\$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin/bash"
+if ! run_test_case "Unprivileged Excluded Dir Vanish Before Outer Recheck" 0 "van_af_excl_out.log" \
+       --config "$TEST_ENV_DIR/van_af_excl_out.conf" --clean --force --no-sudo --log "$MOCK_HOME/van_af_excl_out_op.log" --log-format json \
+   || ! run_test_case "Unprivileged Excluded Dir Vanish Before Outer Recheck Report JSON" 0 "van_af_excl_out_report.json" \
+       --report --json; then
+  rm -f "$TEST_ENV_DIR/bin/bash"
+  exit 1
+fi
+rm -f "$TEST_ENV_DIR/bin/bash"
+if [[ ! -f "$TEST_ENV_DIR/van_af_excl_out.fired" ]] \
+   || [[ "$(wc -l < "$TEST_ENV_DIR/van_af_excl_out.calls")" -ne 1 ]] \
+   || ! grep -qF '[SKIP] Excl Van Outer: skipped: target no longer exists.' "$TEST_ENV_DIR/van_af_excl_out.log" \
+   || grep -qF 'skipped: path changed since analysis.' "$TEST_ENV_DIR/van_af_excl_out.log" \
+   || grep -qF 'Cleaning filtered files' "$TEST_ENV_DIR/van_af_excl_out.log" \
+   || ! grep -q '^Result: cleaned=0 skipped=1 failed=0 ' "$TEST_ENV_DIR/van_af_excl_out.log" \
+   || ! grep -qF 'Accounted bytes: quarantined=0 permanent=0' "$TEST_ENV_DIR/van_af_excl_out.log" \
+   || [[ -s "$MOCK_HOME/van_af_excl_out_op.log" ]] \
+   || ! python3 - "$TEST_ENV_DIR/van_af_excl_out_report.json" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1]))
+assert rep["cleaned"] == 0 and rep["skipped"] == 1 and rep["failed"] == 0, rep
+assert rep["permanent_bytes"] == 0 and rep["quarantined_bytes"] == 0, rep
+PY
+then
+  echo -e "${RED}FAIL: unprivileged excluded permanent directory vanish before outer recheck did not skip as target no longer exists.${NC}"
+  cat "$TEST_ENV_DIR/van_af_excl_out.log" "$TEST_ENV_DIR/van_af_excl_out_report.json" "$MOCK_HOME/van_af_excl_out_op.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 4b. Negative control: unprivileged quarantine (--trash) aged directory vanishing before the outer recheck keeps 'path changed since analysis'.
+van_af_q_out_dir="$MOCK_HOME/.cache/van_aged_q_outer"
+mkdir -p "$van_af_q_out_dir"
+printf '%8192s' '' > "$van_af_q_out_dir/old.bin"
+touch -d "10 days ago" "$van_af_q_out_dir/old.bin"
+cat > "$TEST_ENV_DIR/van_af_q_out.conf" <<'EOF'
+safe|Aged Q Van Outer|$HOME/.cache/van_aged_q_outer|quarantine aged dir vanishes before outer recheck|5||
+EOF
+rm -f "$van_af_report"
+cat > "$TEST_ENV_DIR/bin/bash" <<EOF
+#!$van_af_bash
+if [[ "\${1:-}" == "-c" && "\${3:-}" == "_" && "\${4:-}" == "$van_af_q_out_dir" && -f "$van_af_report" && ! -f "$TEST_ENV_DIR/van_af_q_out.fired" ]]; then
+  : > "$TEST_ENV_DIR/van_af_q_out.fired"
+  rm -rf -- "$van_af_q_out_dir"
+fi
+exec "$van_af_bash" "\$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin/bash"
+if ! run_test_case "Unprivileged Quarantine Aged Dir Vanish Keeps Outer Label" 0 "van_af_q_out.log" \
+       --config "$TEST_ENV_DIR/van_af_q_out.conf" --trash --clean --force --no-sudo --log "$MOCK_HOME/van_af_q_out_op.log" --log-format json; then
+  rm -f "$TEST_ENV_DIR/bin/bash"
+  exit 1
+fi
+rm -f "$TEST_ENV_DIR/bin/bash"
+if [[ ! -f "$TEST_ENV_DIR/van_af_q_out.fired" ]] \
+   || ! grep -qF '[SKIP] Aged Q Van Outer: skipped: path changed since analysis.' "$TEST_ENV_DIR/van_af_q_out.log" \
+   || grep -qF 'skipped: target no longer exists.' "$TEST_ENV_DIR/van_af_q_out.log" \
+   || ! grep -q '^Result: cleaned=0 skipped=1 failed=0 ' "$TEST_ENV_DIR/van_af_q_out.log" \
+   || [[ -s "$MOCK_HOME/van_af_q_out_op.log" ]]; then
+  echo -e "${RED}FAIL: unprivileged quarantine aged directory vanish changed outer recheck behavior.${NC}"
+  cat "$TEST_ENV_DIR/van_af_q_out.log" "$MOCK_HOME/van_af_q_out_op.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 5. Privileged aged permanent directories vanishing before the outer recheck and at the inner recheck.
+if [[ "$EUID" -ne 0 ]]; then
+  # 5a. Privileged aged permanent directory vanishing before the outer recheck.
+  van_af_priv_out_dir="$MOCK_HOME/.cache/van_priv_aged_outer"
+  mkdir -p "$van_af_priv_out_dir"
+  printf '%8192s' '' > "$van_af_priv_out_dir/old.bin"
+  touch -d "10 days ago" "$van_af_priv_out_dir/old.bin"
+  chmod 000 "$van_af_priv_out_dir"
+  cat > "$TEST_ENV_DIR/van_af_priv_out.conf" <<'EOF'
+safe|Priv Aged Van Outer|$HOME/.cache/van_priv_aged_outer|privileged aged dir vanishes before outer recheck|5||
+EOF
+  van_af_priv_out_sudo="$TEST_ENV_DIR/van_af_priv_out.sudo"
+  : > "$van_af_priv_out_sudo"
+  rm -f "$van_af_report"
+  cat > "$TEST_ENV_DIR/hook_van_af_priv_out.sh" <<EOF
+#!$van_af_bash
+if [[ "\${1:-}" == "bash" && "\${2:-}" == "-c" && "\${4:-}" == "_" && "\${5:-}" == "$van_af_priv_out_dir" && -f "$van_af_report" && ! -f "$TEST_ENV_DIR/van_af_priv_out.fired" ]]; then
+  : > "$TEST_ENV_DIR/van_af_priv_out.fired"
+  chmod 755 "$van_af_priv_out_dir" 2>/dev/null || true
+  rm -rf -- "$van_af_priv_out_dir"
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_van_af_priv_out.sh"
+  van_af_priv_out_ok=true
+  MOCK_SUDO_UNLOCK_PATH="$van_af_priv_out_dir" MOCK_SUDO_LOG="$van_af_priv_out_sudo" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_van_af_priv_out.sh" \
+    run_test_case "Privileged Aged Dir Vanish Before Outer Recheck" 0 "van_af_priv_out.log" \
+      --config "$TEST_ENV_DIR/van_af_priv_out.conf" --clean --force --log "$MOCK_HOME/van_af_priv_out_op.log" --log-format json \
+    && run_test_case "Privileged Aged Dir Vanish Before Outer Recheck Report JSON" 0 "van_af_priv_out_report.json" \
+      --report --json || van_af_priv_out_ok=false
+  chmod 755 "$van_af_priv_out_dir" 2>/dev/null || true
+  if [[ "$van_af_priv_out_ok" != true ]] \
+     || [[ ! -f "$TEST_ENV_DIR/van_af_priv_out.fired" ]] \
+     || ! grep -qF '[SKIP] Priv Aged Van Outer: skipped: target no longer exists.' "$TEST_ENV_DIR/van_af_priv_out.log" \
+     || grep -qF "Error: Skipping 'Priv Aged Van Outer'" "$TEST_ENV_DIR/van_af_priv_out.log" \
+     || grep -qF 'path changed since analysis' "$TEST_ENV_DIR/van_af_priv_out.log" \
+     || grep -qE '^rm | -delete' "$van_af_priv_out_sudo" \
+     || ! grep -q '^Result: cleaned=0 skipped=1 failed=0 ' "$TEST_ENV_DIR/van_af_priv_out.log" \
+     || ! grep -qF 'Accounted bytes: quarantined=0 permanent=0' "$TEST_ENV_DIR/van_af_priv_out.log" \
+     || [[ -s "$MOCK_HOME/van_af_priv_out_op.log" ]] \
+     || ! python3 - "$TEST_ENV_DIR/van_af_priv_out_report.json" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1]))
+assert rep["cleaned"] == 0 and rep["skipped"] == 1 and rep["failed"] == 0, rep
+assert rep["permanent_bytes"] == 0 and rep["quarantined_bytes"] == 0, rep
+PY
+  then
+    echo -e "${RED}FAIL: privileged aged permanent directory vanish before outer recheck did not skip cleanly.${NC}"
+    cat "$TEST_ENV_DIR/van_af_priv_out.log" "$TEST_ENV_DIR/van_af_priv_out_report.json" "$MOCK_HOME/van_af_priv_out_op.log" "$van_af_priv_out_sudo" 2>/dev/null || true
+    exit 1
+  fi
+
+  # 5b. Privileged aged permanent directory vanishing between path_is_real_dir and inner recheck.
+  van_af_priv_in_dir="$MOCK_HOME/.cache/van_priv_aged_inner"
+  mkdir -p "$van_af_priv_in_dir"
+  printf '%8192s' '' > "$van_af_priv_in_dir/old.bin"
+  touch -d "10 days ago" "$van_af_priv_in_dir/old.bin"
+  chmod 000 "$van_af_priv_in_dir"
+  cat > "$TEST_ENV_DIR/van_af_priv_in.conf" <<'EOF'
+safe|Priv Aged Van Inner|$HOME/.cache/van_priv_aged_inner|privileged aged dir vanishes at inner recheck|5||
+EOF
+  van_af_priv_in_sudo="$TEST_ENV_DIR/van_af_priv_in.sudo"
+  : > "$van_af_priv_in_sudo"
+  rm -f "$van_af_report"
+  cat > "$TEST_ENV_DIR/hook_van_af_priv_in.sh" <<EOF
+#!$van_af_bash
+if [[ "\${1:-}" == "bash" && "\${2:-}" == "-c" && "\${4:-}" == "_" && "\${5:-}" == "$van_af_priv_in_dir" && -f "$van_af_report" ]]; then
+  if [[ ! -f "$TEST_ENV_DIR/van_af_priv_in.seen_outer" ]]; then
+    : > "$TEST_ENV_DIR/van_af_priv_in.seen_outer"
+  elif [[ ! -f "$TEST_ENV_DIR/van_af_priv_in.fired" ]]; then
+    : > "$TEST_ENV_DIR/van_af_priv_in.fired"
+    chmod 755 "$van_af_priv_in_dir" 2>/dev/null || true
+    rm -rf -- "$van_af_priv_in_dir"
+  fi
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_van_af_priv_in.sh"
+  van_af_priv_in_ok=true
+  MOCK_SUDO_UNLOCK_PATH="$van_af_priv_in_dir" MOCK_SUDO_LOG="$van_af_priv_in_sudo" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_van_af_priv_in.sh" \
+    run_test_case "Privileged Aged Dir Vanish At Inner Recheck" 0 "van_af_priv_in.log" \
+      --config "$TEST_ENV_DIR/van_af_priv_in.conf" --clean --force --log "$MOCK_HOME/van_af_priv_in_op.log" --log-format json \
+    && run_test_case "Privileged Aged Dir Vanish At Inner Recheck Report JSON" 0 "van_af_priv_in_report.json" \
+      --report --json || van_af_priv_in_ok=false
+  chmod 755 "$van_af_priv_in_dir" 2>/dev/null || true
+  if [[ "$van_af_priv_in_ok" != true ]] \
+     || [[ ! -f "$TEST_ENV_DIR/van_af_priv_in.fired" ]] \
+     || ! grep -qF 'Cleaning filtered files in Priv Aged Van Inner with sudo...' "$TEST_ENV_DIR/van_af_priv_in.log" \
+     || ! grep -qF '[SKIP] Priv Aged Van Inner: skipped: target no longer exists.' "$TEST_ENV_DIR/van_af_priv_in.log" \
+     || grep -qF 'Refusing to clean' "$TEST_ENV_DIR/van_af_priv_in.log" \
+     || grep -qE '^rm | -delete' "$van_af_priv_in_sudo" \
+     || ! grep -q '^Result: cleaned=0 skipped=1 failed=0 ' "$TEST_ENV_DIR/van_af_priv_in.log" \
+     || ! grep -qF 'Accounted bytes: quarantined=0 permanent=0' "$TEST_ENV_DIR/van_af_priv_in.log" \
+     || [[ -s "$MOCK_HOME/van_af_priv_in_op.log" ]] \
+     || ! python3 - "$TEST_ENV_DIR/van_af_priv_in_report.json" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1]))
+assert rep["cleaned"] == 0 and rep["skipped"] == 1 and rep["failed"] == 0, rep
+assert rep["permanent_bytes"] == 0 and rep["quarantined_bytes"] == 0, rep
+PY
+  then
+    echo -e "${RED}FAIL: privileged aged permanent directory vanish at inner recheck did not skip cleanly.${NC}"
+    cat "$TEST_ENV_DIR/van_af_priv_in.log" "$TEST_ENV_DIR/van_af_priv_in_report.json" "$MOCK_HOME/van_af_priv_in_op.log" "$van_af_priv_in_sudo" 2>/dev/null || true
+    exit 1
+  fi
+
+  # 5c. Privileged excluded permanent directory vanishing before the outer recheck.
+  van_af_priv_excl_out_dir="$MOCK_HOME/.cache/van_priv_excl_outer"
+  mkdir -p "$van_af_priv_excl_out_dir"
+  printf 'keep-me\n' > "$van_af_priv_excl_out_dir/keep.txt"
+  printf '%8192s' '' > "$van_af_priv_excl_out_dir/drop.bin"
+  chmod 000 "$van_af_priv_excl_out_dir"
+  cat > "$TEST_ENV_DIR/van_af_priv_excl_out.conf" <<'EOF'
+safe|Priv Excl Van Outer|$HOME/.cache/van_priv_excl_outer|privileged excluded dir vanishes before outer recheck|0||exclude:keep.txt
+EOF
+  van_af_priv_excl_out_sudo="$TEST_ENV_DIR/van_af_priv_excl_out.sudo"
+  : > "$van_af_priv_excl_out_sudo"
+  rm -f "$van_af_report"
+  cat > "$TEST_ENV_DIR/hook_van_af_priv_excl_out.sh" <<EOF
+#!$van_af_bash
+if [[ "\${1:-}" == "bash" && "\${2:-}" == "-c" && "\${4:-}" == "_" && "\${5:-}" == "$van_af_priv_excl_out_dir" && -f "$van_af_report" && ! -f "$TEST_ENV_DIR/van_af_priv_excl_out.fired" ]]; then
+  : > "$TEST_ENV_DIR/van_af_priv_excl_out.fired"
+  chmod 755 "$van_af_priv_excl_out_dir" 2>/dev/null || true
+  rm -rf -- "$van_af_priv_excl_out_dir"
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_van_af_priv_excl_out.sh"
+  van_af_priv_excl_out_ok=true
+  MOCK_SUDO_UNLOCK_PATH="$van_af_priv_excl_out_dir" MOCK_SUDO_LOG="$van_af_priv_excl_out_sudo" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_van_af_priv_excl_out.sh" \
+    run_test_case "Privileged Excluded Dir Vanish Before Outer Recheck" 0 "van_af_priv_excl_out.log" \
+      --config "$TEST_ENV_DIR/van_af_priv_excl_out.conf" --clean --force --log "$MOCK_HOME/van_af_priv_excl_out_op.log" --log-format json \
+    && run_test_case "Privileged Excluded Dir Vanish Before Outer Recheck Report JSON" 0 "van_af_priv_excl_out_report.json" \
+      --report --json || van_af_priv_excl_out_ok=false
+  chmod 755 "$van_af_priv_excl_out_dir" 2>/dev/null || true
+  if [[ "$van_af_priv_excl_out_ok" != true ]] \
+     || [[ ! -f "$TEST_ENV_DIR/van_af_priv_excl_out.fired" ]] \
+     || ! grep -qF '[SKIP] Priv Excl Van Outer: skipped: target no longer exists.' "$TEST_ENV_DIR/van_af_priv_excl_out.log" \
+     || grep -qF "Error: Skipping 'Priv Excl Van Outer'" "$TEST_ENV_DIR/van_af_priv_excl_out.log" \
+     || grep -qF 'path changed since analysis' "$TEST_ENV_DIR/van_af_priv_excl_out.log" \
+     || grep -qE '^rm | -delete' "$van_af_priv_excl_out_sudo" \
+     || ! grep -q '^Result: cleaned=0 skipped=1 failed=0 ' "$TEST_ENV_DIR/van_af_priv_excl_out.log" \
+     || ! grep -qF 'Accounted bytes: quarantined=0 permanent=0' "$TEST_ENV_DIR/van_af_priv_excl_out.log" \
+     || [[ -s "$MOCK_HOME/van_af_priv_excl_out_op.log" ]] \
+     || ! python3 - "$TEST_ENV_DIR/van_af_priv_excl_out_report.json" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1]))
+assert rep["cleaned"] == 0 and rep["skipped"] == 1 and rep["failed"] == 0, rep
+assert rep["permanent_bytes"] == 0 and rep["quarantined_bytes"] == 0, rep
+PY
+  then
+    echo -e "${RED}FAIL: privileged excluded permanent directory vanish before outer recheck did not skip cleanly.${NC}"
+    cat "$TEST_ENV_DIR/van_af_priv_excl_out.log" "$TEST_ENV_DIR/van_af_priv_excl_out_report.json" "$MOCK_HOME/van_af_priv_excl_out_op.log" "$van_af_priv_excl_out_sudo" 2>/dev/null || true
+    exit 1
+  fi
+
+  # 5d. Privileged excluded permanent directory vanishing between path_is_real_dir and inner recheck.
+  van_af_priv_excl_in_dir="$MOCK_HOME/.cache/van_priv_excl_inner"
+  mkdir -p "$van_af_priv_excl_in_dir"
+  printf 'keep-me\n' > "$van_af_priv_excl_in_dir/keep.txt"
+  printf '%8192s' '' > "$van_af_priv_excl_in_dir/drop.bin"
+  chmod 000 "$van_af_priv_excl_in_dir"
+  cat > "$TEST_ENV_DIR/van_af_priv_excl_in.conf" <<'EOF'
+safe|Priv Excl Van Inner|$HOME/.cache/van_priv_excl_inner|privileged excluded dir vanishes at inner recheck|0||exclude:keep.txt
+EOF
+  van_af_priv_excl_in_sudo="$TEST_ENV_DIR/van_af_priv_excl_in.sudo"
+  : > "$van_af_priv_excl_in_sudo"
+  rm -f "$van_af_report"
+  cat > "$TEST_ENV_DIR/hook_van_af_priv_excl_in.sh" <<EOF
+#!$van_af_bash
+if [[ "\${1:-}" == "bash" && "\${2:-}" == "-c" && "\${4:-}" == "_" && "\${5:-}" == "$van_af_priv_excl_in_dir" && -f "$van_af_report" ]]; then
+  if [[ ! -f "$TEST_ENV_DIR/van_af_priv_excl_in.seen_outer" ]]; then
+    : > "$TEST_ENV_DIR/van_af_priv_excl_in.seen_outer"
+  elif [[ ! -f "$TEST_ENV_DIR/van_af_priv_excl_in.fired" ]]; then
+    : > "$TEST_ENV_DIR/van_af_priv_excl_in.fired"
+    chmod 755 "$van_af_priv_excl_in_dir" 2>/dev/null || true
+    rm -rf -- "$van_af_priv_excl_in_dir"
+  fi
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_van_af_priv_excl_in.sh"
+  van_af_priv_excl_in_ok=true
+  MOCK_SUDO_UNLOCK_PATH="$van_af_priv_excl_in_dir" MOCK_SUDO_LOG="$van_af_priv_excl_in_sudo" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_van_af_priv_excl_in.sh" \
+    run_test_case "Privileged Excluded Dir Vanish At Inner Recheck" 0 "van_af_priv_excl_in.log" \
+      --config "$TEST_ENV_DIR/van_af_priv_excl_in.conf" --clean --force --log "$MOCK_HOME/van_af_priv_excl_in_op.log" --log-format json \
+    && run_test_case "Privileged Excluded Dir Vanish At Inner Recheck Report JSON" 0 "van_af_priv_excl_in_report.json" \
+      --report --json || van_af_priv_excl_in_ok=false
+  chmod 755 "$van_af_priv_excl_in_dir" 2>/dev/null || true
+  if [[ "$van_af_priv_excl_in_ok" != true ]] \
+     || [[ ! -f "$TEST_ENV_DIR/van_af_priv_excl_in.fired" ]] \
+     || ! grep -qF 'Cleaning filtered files in Priv Excl Van Inner with sudo...' "$TEST_ENV_DIR/van_af_priv_excl_in.log" \
+     || ! grep -qF '[SKIP] Priv Excl Van Inner: skipped: target no longer exists.' "$TEST_ENV_DIR/van_af_priv_excl_in.log" \
+     || grep -qF 'Refusing to clean' "$TEST_ENV_DIR/van_af_priv_excl_in.log" \
+     || grep -qE '^rm | -delete' "$van_af_priv_excl_in_sudo" \
+     || ! grep -q '^Result: cleaned=0 skipped=1 failed=0 ' "$TEST_ENV_DIR/van_af_priv_excl_in.log" \
+     || ! grep -qF 'Accounted bytes: quarantined=0 permanent=0' "$TEST_ENV_DIR/van_af_priv_excl_in.log" \
+     || [[ -s "$MOCK_HOME/van_af_priv_excl_in_op.log" ]] \
+     || ! python3 - "$TEST_ENV_DIR/van_af_priv_excl_in_report.json" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1]))
+assert rep["cleaned"] == 0 and rep["skipped"] == 1 and rep["failed"] == 0, rep
+assert rep["permanent_bytes"] == 0 and rep["quarantined_bytes"] == 0, rep
+PY
+  then
+    echo -e "${RED}FAIL: privileged excluded permanent directory vanish at inner recheck did not skip cleanly.${NC}"
+    cat "$TEST_ENV_DIR/van_af_priv_excl_in.log" "$TEST_ENV_DIR/van_af_priv_excl_in_report.json" "$MOCK_HOME/van_af_priv_excl_in_op.log" "$van_af_priv_excl_in_sudo" 2>/dev/null || true
+    exit 1
+  fi
+
+  # 5e. Negative control: privileged quarantine (--trash) aged directory vanishing before the outer recheck still fails as path changed.
+  van_af_priv_q_dir="$MOCK_HOME/.cache/van_priv_aged_q_outer"
+  mkdir -p "$van_af_priv_q_dir"
+  printf '%8192s' '' > "$van_af_priv_q_dir/old.bin"
+  touch -d "10 days ago" "$van_af_priv_q_dir/old.bin"
+  chmod 000 "$van_af_priv_q_dir"
+  cat > "$TEST_ENV_DIR/van_af_priv_q.conf" <<'EOF'
+safe|Priv Aged Q Outer|$HOME/.cache/van_priv_aged_q_outer|privileged quarantine aged dir vanishes before outer recheck|5||
+EOF
+  rm -f "$van_af_report"
+  cat > "$TEST_ENV_DIR/hook_van_af_priv_q.sh" <<EOF
+#!$van_af_bash
+if [[ "\${1:-}" == "bash" && "\${2:-}" == "-c" && "\${4:-}" == "_" && "\${5:-}" == "$van_af_priv_q_dir" && -f "$van_af_report" && ! -f "$TEST_ENV_DIR/van_af_priv_q.fired" ]]; then
+  : > "$TEST_ENV_DIR/van_af_priv_q.fired"
+  chmod 755 "$van_af_priv_q_dir" 2>/dev/null || true
+  rm -rf -- "$van_af_priv_q_dir"
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/hook_van_af_priv_q.sh"
+  van_af_priv_q_ok=true
+  MOCK_SUDO_UNLOCK_PATH="$van_af_priv_q_dir" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/hook_van_af_priv_q.sh" \
+    run_test_case "Privileged Quarantine Aged Dir Vanish Keeps Outer Failure" 1 "van_af_priv_q.log" \
+      --config "$TEST_ENV_DIR/van_af_priv_q.conf" --trash --clean --force --log "$MOCK_HOME/van_af_priv_q_op.log" --log-format json || van_af_priv_q_ok=false
+  chmod 755 "$van_af_priv_q_dir" 2>/dev/null || true
+  if [[ "$van_af_priv_q_ok" != true ]] \
+     || [[ ! -f "$TEST_ENV_DIR/van_af_priv_q.fired" ]] \
+     || ! grep -qF "Error: Skipping 'Priv Aged Q Outer' ('$van_af_priv_q_dir'): path changed since analysis; left in place." "$TEST_ENV_DIR/van_af_priv_q.log" \
+     || grep -qF 'skipped: target no longer exists.' "$TEST_ENV_DIR/van_af_priv_q.log" \
+     || ! grep -q '^Result: cleaned=0 skipped=0 failed=1 ' "$TEST_ENV_DIR/van_af_priv_q.log" \
+     || ! grep -qF '"outcome":"failed"' "$MOCK_HOME/van_af_priv_q_op.log"; then
+    echo -e "${RED}FAIL: privileged quarantine aged directory vanish changed outer recheck behavior.${NC}"
+    cat "$TEST_ENV_DIR/van_af_priv_q.log" "$MOCK_HOME/van_af_priv_q_op.log" 2>/dev/null || true
+    exit 1
+  fi
+fi
+
+# 6a. Negative control: aged permanent directory swapped for a symlink (rc=1) at inner recheck refuses with exit 1.
+van_af_sym_dir="$MOCK_HOME/.cache/aged_inner_swap_sym"
+van_af_sym_canary="$OUTSIDE_DIR/aged_inner_swap_sym_canary"
+van_af_sym_saved="$TEST_ENV_DIR/aged_inner_swap_sym_saved"
+mkdir -p "$van_af_sym_dir" "$van_af_sym_canary"
+printf 'keep-canary\n' > "$van_af_sym_canary/secret_old.txt"
+printf '%4096s' '' > "$van_af_sym_dir/orig_old.bin"
+touch -d "10 days ago" "$van_af_sym_canary/secret_old.txt" "$van_af_sym_dir/orig_old.bin"
+cat > "$TEST_ENV_DIR/van_af_sym.conf" <<'EOF'
+safe|Aged Inner Swap Sym|$HOME/.cache/aged_inner_swap_sym|aged dir swapped for symlink at inner recheck|5||
+EOF
+rm -f "$van_af_report"
+cat > "$TEST_ENV_DIR/bin/bash" <<EOF
+#!$van_af_bash
+if [[ "\${1:-}" == "-c" && "\${3:-}" == "_" && "\${4:-}" == "$van_af_sym_dir" && -f "$van_af_report" ]]; then
+  if [[ ! -f "$TEST_ENV_DIR/van_af_sym.seen_outer" ]]; then
+    : > "$TEST_ENV_DIR/van_af_sym.seen_outer"
+  elif [[ ! -f "$TEST_ENV_DIR/van_af_sym.fired" ]]; then
+    : > "$TEST_ENV_DIR/van_af_sym.fired"
+    mv -- "$van_af_sym_dir" "$van_af_sym_saved"
+    ln -s "$van_af_sym_canary" "$van_af_sym_dir"
+  fi
+fi
+exec "$van_af_bash" "\$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin/bash"
+van_af_sym_ok=true
+run_test_case "Aged Inner Recheck Refuses Symlink Swap" 1 "van_af_sym.log" \
+  --config "$TEST_ENV_DIR/van_af_sym.conf" --clean --force --no-sudo --log "$MOCK_HOME/van_af_sym_op.log" --log-format json || van_af_sym_ok=false
+rm -f "$TEST_ENV_DIR/bin/bash"
+if [[ "$van_af_sym_ok" != true ]] \
+   || [[ ! -f "$TEST_ENV_DIR/van_af_sym.fired" ]] \
+   || ! grep -qxF 'keep-canary' "$van_af_sym_canary/secret_old.txt" \
+   || [[ ! -f "$van_af_sym_saved/orig_old.bin" ]] \
+   || ! grep -qF "Error: Refusing to clean '$van_af_sym_dir': path changed since analysis." "$TEST_ENV_DIR/van_af_sym.log" \
+   || grep -qF 'skipped: target no longer exists.' "$TEST_ENV_DIR/van_af_sym.log" \
+   || ! grep -q '^Result: cleaned=0 skipped=0 failed=1 ' "$TEST_ENV_DIR/van_af_sym.log" \
+   || ! grep -qF '"outcome":"failed"' "$MOCK_HOME/van_af_sym_op.log" \
+   || grep -qF '"outcome":"success"' "$MOCK_HOME/van_af_sym_op.log"; then
+  echo -e "${RED}FAIL: aged inner recheck did not refuse a directory swapped for a symlink.${NC}"
+  cat "$TEST_ENV_DIR/van_af_sym.log" "$MOCK_HOME/van_af_sym_op.log" 2>/dev/null || true
+  exit 1
+fi
+rm -f "$van_af_sym_dir"
+
+# 6b. Negative control: absent aged permanent directory behind a symlinked ancestor (rc=1) at inner recheck refuses with exit 1.
+van_af_anc_dir="$MOCK_HOME/.cache/aged_inner_swap_anc"
+van_af_anc_canary="$OUTSIDE_DIR/aged_inner_swap_anc_canary"
+van_af_anc_saved="$TEST_ENV_DIR/aged_inner_swap_anc_saved_cache"
+mkdir -p "$van_af_anc_dir" "$van_af_anc_canary"
+printf '%4096s' '' > "$van_af_anc_dir/orig_old.bin"
+touch -d "10 days ago" "$van_af_anc_dir/orig_old.bin"
+cat > "$TEST_ENV_DIR/van_af_anc.conf" <<'EOF'
+safe|Aged Inner Swap Anc|$HOME/.cache/aged_inner_swap_anc|aged dir absent behind symlinked ancestor at inner recheck|5||
+EOF
+rm -f "$van_af_report"
+cat > "$TEST_ENV_DIR/bin/bash" <<EOF
+#!$van_af_bash
+if [[ "\${1:-}" == "-c" && "\${3:-}" == "_" && "\${4:-}" == "$van_af_anc_dir" && -f "$van_af_report" ]]; then
+  if [[ ! -f "$TEST_ENV_DIR/van_af_anc.seen_outer" ]]; then
+    : > "$TEST_ENV_DIR/van_af_anc.seen_outer"
+  elif [[ ! -f "$TEST_ENV_DIR/van_af_anc.fired" ]]; then
+    : > "$TEST_ENV_DIR/van_af_anc.fired"
+    mv -- "$MOCK_HOME/.cache" "$van_af_anc_saved"
+    ln -s "$van_af_anc_canary" "$MOCK_HOME/.cache"
+  fi
+fi
+exec "$van_af_bash" "\$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin/bash"
+van_af_anc_ok=true
+run_test_case "Aged Inner Recheck Refuses Symlinked Ancestor" 1 "van_af_anc.log" \
+  --config "$TEST_ENV_DIR/van_af_anc.conf" --clean --force --no-sudo --log "$MOCK_HOME/van_af_anc_op.log" --log-format json || van_af_anc_ok=false
+rm -f "$TEST_ENV_DIR/bin/bash"
+if [[ -L "$MOCK_HOME/.cache" && -d "$van_af_anc_saved" ]]; then
+  rm -f "$MOCK_HOME/.cache"
+  mv -- "$van_af_anc_saved" "$MOCK_HOME/.cache"
+fi
+if [[ "$van_af_anc_ok" != true ]] \
+   || [[ ! -f "$TEST_ENV_DIR/van_af_anc.fired" ]] \
+   || [[ ! -f "$van_af_anc_dir/orig_old.bin" ]] \
+   || ! grep -qF "Error: Refusing to clean '$van_af_anc_dir': path changed since analysis." "$TEST_ENV_DIR/van_af_anc.log" \
+   || grep -qF 'skipped: target no longer exists.' "$TEST_ENV_DIR/van_af_anc.log" \
+   || ! grep -q '^Result: cleaned=0 skipped=0 failed=1 ' "$TEST_ENV_DIR/van_af_anc.log" \
+   || ! grep -qF '"outcome":"failed"' "$MOCK_HOME/van_af_anc_op.log" \
+   || grep -qF '"outcome":"success"' "$MOCK_HOME/van_af_anc_op.log"; then
+  echo -e "${RED}FAIL: aged inner recheck did not refuse an absent directory behind a symlinked ancestor.${NC}"
+  cat "$TEST_ENV_DIR/van_af_anc.log" "$MOCK_HOME/van_af_anc_op.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 6c. Negative control: aged permanent directory replaced with a different inode (rc=3) at inner recheck refuses with exit 1.
+van_af_ino_dir="$MOCK_HOME/.cache/aged_inner_swap_ino"
+van_af_ino_saved="$TEST_ENV_DIR/aged_inner_swap_ino_saved"
+mkdir -p "$van_af_ino_dir"
+printf '%4096s' '' > "$van_af_ino_dir/orig_old.bin"
+touch -d "10 days ago" "$van_af_ino_dir/orig_old.bin"
+cat > "$TEST_ENV_DIR/van_af_ino.conf" <<'EOF'
+safe|Aged Inner Swap Inode|$HOME/.cache/aged_inner_swap_ino|aged dir replaced with different inode at inner recheck|5||
+EOF
+rm -f "$van_af_report"
+cat > "$TEST_ENV_DIR/bin/bash" <<EOF
+#!$van_af_bash
+if [[ "\${1:-}" == "-c" && "\${3:-}" == "_" && "\${4:-}" == "$van_af_ino_dir" && -f "$van_af_report" ]]; then
+  if [[ ! -f "$TEST_ENV_DIR/van_af_ino.seen_outer" ]]; then
+    : > "$TEST_ENV_DIR/van_af_ino.seen_outer"
+  elif [[ ! -f "$TEST_ENV_DIR/van_af_ino.fired" ]]; then
+    : > "$TEST_ENV_DIR/van_af_ino.fired"
+    mv -- "$van_af_ino_dir" "$van_af_ino_saved"
+    mkdir -p "$van_af_ino_dir"
+    printf 'replacement-inode\n' > "$van_af_ino_dir/new_old.txt"
+    touch -d "10 days ago" "$van_af_ino_dir/new_old.txt"
+  fi
+fi
+exec "$van_af_bash" "\$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin/bash"
+van_af_ino_ok=true
+run_test_case "Aged Inner Recheck Refuses Replaced Inode" 1 "van_af_ino.log" \
+  --config "$TEST_ENV_DIR/van_af_ino.conf" --clean --force --no-sudo --log "$MOCK_HOME/van_af_ino_op.log" --log-format json || van_af_ino_ok=false
+rm -f "$TEST_ENV_DIR/bin/bash"
+if [[ "$van_af_ino_ok" != true ]] \
+   || [[ ! -f "$TEST_ENV_DIR/van_af_ino.fired" ]] \
+   || ! grep -qxF 'replacement-inode' "$van_af_ino_dir/new_old.txt" \
+   || [[ ! -f "$van_af_ino_saved/orig_old.bin" ]] \
+   || ! grep -qF "Error: Refusing to clean '$van_af_ino_dir': path changed since analysis." "$TEST_ENV_DIR/van_af_ino.log" \
+   || grep -qF 'skipped: target no longer exists.' "$TEST_ENV_DIR/van_af_ino.log" \
+   || ! grep -q '^Result: cleaned=0 skipped=0 failed=1 ' "$TEST_ENV_DIR/van_af_ino.log" \
+   || ! grep -qF '"outcome":"failed"' "$MOCK_HOME/van_af_ino_op.log" \
+   || grep -qF '"outcome":"success"' "$MOCK_HOME/van_af_ino_op.log"; then
+  echo -e "${RED}FAIL: aged inner recheck did not refuse a directory replaced with a different inode.${NC}"
+  cat "$TEST_ENV_DIR/van_af_ino.log" "$MOCK_HOME/van_af_ino_op.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: vanished aged and excluded permanent directories skip cleanly at outer and inner cleanup rechecks while symlink, ancestor, inode swaps, and quarantine behavior remain unchanged.${NC}"
+
 echo -e "\n${BOLD}Test Case: Quarantine Named Symlink Refusal, Restore Latest Enumeration Error, and Symlinked Quarantine Metrics${NC}"
 setup_mock_env
 q_sym_base="$MOCK_HOME/.cache/linux-cleaner/quarantine"
