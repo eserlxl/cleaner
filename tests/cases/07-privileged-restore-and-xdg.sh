@@ -779,6 +779,118 @@ if ! run_test_case "Restore Mkdir Failure" 1 "restore_mkdir.log" --restore 2020-
 fi
 echo -e "${GREEN}PASS: restore mkdir failure keeps metadata aligned and reports the error.${NC}"
 
+# A parent chain whose mkdir fails after earlier components were created (here a
+# component longer than NAME_MAX) must prune those components while keeping the
+# pre-existing ancestor, the payload and the records, on both access routes.
+for pc_sudo in false true; do
+  setup_mock_env
+  pc_name_max=$(getconf NAME_MAX "$MOCK_HOME" 2>/dev/null || true)
+  if [[ "$pc_name_max" != 255 ]]; then
+    echo -e "${YELLOW}SKIP: Restore Parent Chain Failure Prunes Created Components ($pc_sudo): NAME_MAX for $MOCK_HOME is '${pc_name_max:-unknown}', not 255.${NC}"
+    continue
+  fi
+  printf -v pc_long '%*s' 256 ''
+  pc_long=${pc_long// /a}
+  pc_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-03-04_00-00-00"
+  pc_exist="$MOCK_HOME/pc_exist"
+  mkdir -p "$pc_session/0_PcFull" "$pc_session/1_PcAged/sub" "$pc_exist"
+  printf 'pc-full\n' > "$pc_session/0_PcFull/item.txt"
+  printf 'pc-aged\n' > "$pc_session/1_PcAged/sub/leaf.txt"
+  printf 'full|0_PcFull|%s/newA/%s/target|%s|%s|%s\naged|1_PcAged|%s/newB/%s/target|%s|%s|%s\n' \
+    "$pc_exist" "$pc_long" "$pc_sudo" "$(id -u)" "$(id -g)" \
+    "$pc_exist" "$pc_long" "$pc_sudo" "$(id -u)" "$(id -g)" > "$pc_session/quarantine.meta"
+  pc_sudo_log="$TEST_ENV_DIR/restore_parent_chain_sudo.calls"
+  : > "$pc_sudo_log"
+  pc_ok=true
+  MOCK_SUDO_LOG="$pc_sudo_log" \
+    run_test_case "Restore Parent Chain Failure Prunes Created Components ($pc_sudo)" 1 "restore_parent_chain_$pc_sudo.log" \
+    --restore 2020-03-04_00-00-00 || pc_ok=false
+  # The true route must create the chain through the root mkdir helper; the
+  # false route must never call sudo for it.
+  pc_mkdir_calls=$(command grep -c '^bash -c umask 077; target=.1;' "$pc_sudo_log" || true)
+  if [[ "$pc_ok" != true ]] \
+     || { [[ "$pc_sudo" == true ]] && [[ "$pc_mkdir_calls" != 2 ]]; } \
+     || { [[ "$pc_sudo" == false ]] && [[ "$pc_mkdir_calls" != 0 ]]; } \
+     || ! grep -qx 'pc-full' "$pc_session/0_PcFull/item.txt" \
+     || ! grep -qx 'pc-aged' "$pc_session/1_PcAged/sub/leaf.txt" \
+     || ! grep -q '^full|0_PcFull|' "$pc_session/quarantine.meta" \
+     || ! grep -q '^aged|1_PcAged|' "$pc_session/quarantine.meta"; then
+    echo -e "${RED}FAIL: a $pc_sudo-route restore whose parent chain failed mid-creation took the wrong access route or lost its payload or records.${NC}"
+    cat "$TEST_ENV_DIR/restore_parent_chain_$pc_sudo.log" "$pc_session/quarantine.meta" "$pc_sudo_log" 2>/dev/null || true
+    exit 1
+  fi
+  if [[ -e "$pc_exist/newA" || -L "$pc_exist/newA" ]] \
+     || [[ -e "$pc_exist/newB" || -L "$pc_exist/newB" ]] \
+     || [[ ! -d "$pc_exist" ]]; then
+    echo -e "${RED}FAIL: a $pc_sudo-route restore whose parent chain failed mid-creation left created components behind or removed the existing ancestor.${NC}"
+    ls -la "$pc_exist" 2>/dev/null || true
+    cat "$TEST_ENV_DIR/restore_parent_chain_$pc_sudo.log" 2>/dev/null || true
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: a $pc_sudo-route restore prunes parent components it created before a mid-chain mkdir failure.${NC}"
+done
+
+# An aged restore refused for lack of space after creating its destination
+# parents must prune them, keep the pre-existing ancestor, and keep the record.
+for ns_sudo in false true; do
+  setup_mock_env
+  ns_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-03-05_00-00-00"
+  ns_exist="$MOCK_HOME/ns_exist"
+  mkdir -p "$ns_session/0_NsAged/sub" "$ns_exist"
+  printf 'ns-aged\n' > "$ns_session/0_NsAged/sub/leaf.txt"
+  printf 'aged|0_NsAged|%s/newC/newD/target|%s|%s|%s\n' \
+    "$ns_exist" "$ns_sudo" "$(id -u)" "$(id -g)" > "$ns_session/quarantine.meta"
+  ns_meta=$(cat "$ns_session/quarantine.meta")
+  cat > "$TEST_ENV_DIR/bin/stat" <<'MOCK_NS_RESTORE_STAT'
+#!/usr/bin/env bash
+real_stat=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v stat)
+if [[ "${1:-}" == "-c" && ( "${2:-}" == "%d" || "${2:-}" == "%d %m" ) ]]; then
+  case "${3:-}" in
+    */.cache/linux-cleaner/quarantine/*)
+      if [[ "${2:-}" == "%d %m" ]]; then echo "999991 /home"; else echo 999991; fi
+      exit 0
+      ;;
+    */mock_home/ns_exist/*)
+      if [[ "${2:-}" == "%d %m" ]]; then echo "999992 /mnt/ns"; else echo 999992; fi
+      exit 0
+      ;;
+  esac
+fi
+exec "$real_stat" "$@"
+MOCK_NS_RESTORE_STAT
+  cat > "$TEST_ENV_DIR/bin/df" <<'MOCK_NS_RESTORE_DF'
+#!/usr/bin/env bash
+real_df=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v df)
+for arg in "$@"; do
+  case "$arg" in
+    */mock_home/ns_exist/*)
+      "$real_df" "$@" > /dev/null 2>&1 || exit 1
+      printf 'Avail\n1\n'
+      exit 0
+      ;;
+  esac
+done
+exec "$real_df" "$@"
+MOCK_NS_RESTORE_DF
+  chmod +x "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df"
+  ns_ok=true
+  run_test_case "Restore Aged No Space Prunes Created Parents ($ns_sudo)" 1 "restore_aged_nospace_$ns_sudo.log" \
+    --restore 2020-03-05_00-00-00 || ns_ok=false
+  rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/bin/df"
+  if [[ "$ns_ok" != true ]] \
+     || ! grep -q "Error: Not enough free space to restore '$ns_exist/newC/newD/target' (needs .*, 1 B free); kept in quarantine\." "$TEST_ENV_DIR/restore_aged_nospace_$ns_sudo.log" \
+     || ! grep -qx 'ns-aged' "$ns_session/0_NsAged/sub/leaf.txt" \
+     || [[ "$(cat "$ns_session/quarantine.meta")" != "$ns_meta" ]] \
+     || [[ -e "$ns_exist/newC" || -L "$ns_exist/newC" ]] \
+     || [[ ! -d "$ns_exist" ]]; then
+    echo -e "${RED}FAIL: a $ns_sudo-route aged restore refused for space left created parents behind, removed the existing ancestor, or lost its payload or record.${NC}"
+    ls -la "$ns_exist" 2>/dev/null || true
+    cat "$TEST_ENV_DIR/restore_aged_nospace_$ns_sudo.log" 2>/dev/null || true
+    exit 1
+  fi
+  echo -e "${GREEN}PASS: a $ns_sudo-route aged restore refused for space prunes the parents it created.${NC}"
+done
+
 # A failed sudo authentication for the second record must fail that record only:
 # the first record was already restored, so it has to leave the metadata too.
 setup_mock_env
