@@ -104,7 +104,7 @@ Options:
   --log-format FORMAT        With --log: format of operation log entries: text (default) or json (NDJSON; env: LINUX_CLEANER_LOG_FORMAT).
   -q, --quiet                Suppress per-target status lines; keep errors, totals, and final summary.
   --debug                    Show per-target FOUND, CLEAN and PROTECTED lines (suppressed by default; overridden by --quiet).
-  --show-matches             List eligible paths under each ordinary target in a text dry run (overridden by --quiet).
+  --show-matches             List eligible paths under each ordinary target in a dry run (text, or a matches array per --json target; --quiet hides the text list).
   --exit-code                Dry-run only: exit 2 if cleanup would run, 0 if it would skip (errors: 1).
   --notify                   With cleanup: send a desktop notification summarizing the result (no-op on dry-run; env: LINUX_CLEANER_NOTIFY).
   --fail-fast                With cleanup: stop after the first failed target and skip inline retention (env: LINUX_CLEANER_FAIL_FAST).
@@ -1647,9 +1647,9 @@ if [[ "$EXIT_CODE" == true && ( "$DRY_RUN" != true || "$CLEAN_EXPLICIT" == true 
   exit 1
 fi
 
-# Match listings are only meaningful for a text cleanup preview.
-if [[ "$SHOW_MATCHES" == true && ( "$DRY_RUN" != true || "$CLEAN_EXPLICIT" == true || "$FORCE_CLI" == true || "$INTERACTIVE" == true || "$JSON_OUTPUT" == true || -n "$RESTORE_TARGET" || -n "$PURGE_TARGET" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
-  echo -e "${RED}Error: --show-matches cannot be combined with --clean, --force, --interactive, --json, --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor.${NC}" >&2
+# Match listings are only meaningful for a cleanup preview (text or JSON dry run).
+if [[ "$SHOW_MATCHES" == true && ( "$DRY_RUN" != true || "$CLEAN_EXPLICIT" == true || "$FORCE_CLI" == true || "$INTERACTIVE" == true || -n "$RESTORE_TARGET" || -n "$PURGE_TARGET" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
+  echo -e "${RED}Error: --show-matches cannot be combined with --clean, --force, --interactive, --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor.${NC}" >&2
   exit 1
 fi
 
@@ -2889,9 +2889,12 @@ emit_dry_run_json() {
     json_escape "${json_descs[$i]}" desc
     json_escape "${json_ages[$i]}" min_age
     json_escape "${json_reasons[$i]:-}" reason
-    printf '{"name":"%s","id":"%s","path":"%s","risk":"%s","bytes":%s,"size_human":"%s","status":"%s","description":"%s","min_age_days":"%s","size_at_run_time":%s,"reason":"%s","trash_policy":"%s"}' \
+    printf '{"name":"%s","id":"%s","path":"%s","risk":"%s","bytes":%s,"size_human":"%s","status":"%s","description":"%s","min_age_days":"%s","size_at_run_time":%s,"reason":"%s","trash_policy":"%s"' \
       "$name" "${dr_ids[$i]}" "$path" "$risk" "${json_bytes[$i]}" "$size_human" "$status" "$desc" \
       "$min_age" "${json_runtime_sized[$i]:-false}" "$reason" "${json_trash_policies[$i]:-inherit}"
+    # --show-matches: the eligible paths of each target the text listing expands.
+    [[ -z "${json_matches[$i]:-}" ]] || printf ',"matches":%s' "${json_matches[$i]}"
+    printf '}'
   done
   printf ']'
   emit_incomplete_discovery_json
@@ -12722,24 +12725,42 @@ has_matching_files() {
   [[ -n "$match" ]]
 }
 
-# List the same eligible files/symlinks as has_matching_files; whole targets stay compact.
-print_matching_paths() {
-  local target_path="$1" age_days="$2" use_sudo="$3" match_path
+# Print NUL-delimited the same eligible files/symlinks as has_matching_files;
+# a whole target stays compact (the target path alone).
+matching_paths_print0() {
+  local target_path="$1" age_days="$2" use_sudo="$3"
   local -a mtime_args=()
   if has_positive_age "$age_days"; then
     mtime_args=(-mtime "+$age_days")
   fi
-  {
-    if path_is_real_dir "$use_sudo" "$target_path" && { has_positive_age "$age_days" || [[ "$TARGET_EXCLUDE_ACTIVE" == true ]]; }; then
-      # An unreadable subdirectory makes find exit non-zero; under pipefail that
-      # would end the whole preview, so list what is readable and carry on.
-      with_sudo "$use_sudo" find "$target_path" -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" \( -type f -o -type l \) "${mtime_args[@]}" -print0 2>/dev/null || true
-    elif has_positive_age "$age_days"; then
-      with_sudo "$use_sudo" find "$target_path" -mtime +"$age_days" -print0 2>/dev/null || true
-    else
-      printf '%s\0' "$target_path"
-    fi
-  } | {
+  if path_is_real_dir "$use_sudo" "$target_path" && { has_positive_age "$age_days" || [[ "$TARGET_EXCLUDE_ACTIVE" == true ]]; }; then
+    # An unreadable subdirectory makes find exit non-zero; under pipefail that
+    # would end the whole preview, so list what is readable and carry on.
+    with_sudo "$use_sudo" find "$target_path" -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" \( -type f -o -type l \) "${mtime_args[@]}" -print0 2>/dev/null || true
+  elif has_positive_age "$age_days"; then
+    with_sudo "$use_sudo" find "$target_path" -mtime +"$age_days" -print0 2>/dev/null || true
+  else
+    printf '%s\0' "$target_path"
+  fi
+}
+
+# Store in variable $1 a JSON array of the paths matching_paths_print0 prints for
+# TARGET AGE USE_SUDO ($2-$4), each through json_escape.
+matching_paths_json_to() {
+  local -n _mpj_out="$1"
+  local match_path escaped_path json="[" sep="" read_rc=0
+  while read_rc=0; IFS= read -r -d '' match_path || read_rc=$?; (( read_rc == 0 )); do
+    json_escape "$match_path" escaped_path
+    json+="$sep\"$escaped_path\""
+    sep=","
+  done < <(matching_paths_print0 "$2" "$3" "$4" 9>&- 8>&- 7<&- 6<&-)
+  _mpj_out="$json]"
+}
+
+# List the paths matching_paths_print0 prints as indented text lines.
+print_matching_paths() {
+  local match_path
+  matching_paths_print0 "$1" "$2" "$3" | {
     local read_rc=0
     while read_rc=0; IFS= read -r -d '' match_path || read_rc=$?; (( read_rc == 0 )); do
       # Cache file names are not trusted: a control character (escape, newline)
@@ -15536,6 +15557,7 @@ json_reasons=()
 json_descs=()
 json_ages=()
 json_trash_policies=()
+json_matches=()
 
 total_reclaimable_bytes=0
 total_in_use_bytes=0
@@ -16040,6 +16062,8 @@ while read_expanded_config_row; do
     fi
   fi
 
+  # This row's --show-matches JSON array; empty when the row is not listed.
+  row_matches_json=""
   if [[ "$exists" == true ]]; then
     # Only eligible rows claim a physical path. Include every execution guard so a
     # duplicate cannot bypass a danger prompt, age filter or process recheck.
@@ -16069,8 +16093,12 @@ while read_expanded_config_row; do
         status_echo "$eligible_message"
       else
         debug_echo "$eligible_message"
-        if [[ "$SHOW_MATCHES" == true && "$QUIET" != true && "$custom_clean_cmd" != action:* ]]; then
-          print_matching_paths "$path" "$effective_age" "$use_sudo"
+        if [[ "$SHOW_MATCHES" == true && "$custom_clean_cmd" != action:* ]]; then
+          if [[ "$JSON_OUTPUT" == true ]]; then
+            matching_paths_json_to row_matches_json "$path" "$effective_age" "$use_sudo"
+          elif [[ "$QUIET" != true ]]; then
+            print_matching_paths "$path" "$effective_age" "$use_sudo"
+          fi
         fi
       fi
     fi
@@ -16087,6 +16115,7 @@ while read_expanded_config_row; do
     json_descs+=("$desc")
     json_ages+=("$min_age")
     json_trash_policies+=("$trash_policy")
+    json_matches+=("$row_matches_json")
   fi
 
   # Keep track of valid targets for execution

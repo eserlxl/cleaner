@@ -402,13 +402,19 @@ each found ordinary target. Directory listings use the same age and exclusion
 predicates as cleanup; single files apply their age limit. Without age or
 exclusions, print only the target's own path. Skips action:* targets;
 .B \-\-quiet
-suppresses the listing. CLI-only (no environment mirror). Cannot be combined with
+suppresses the listing. With
+.BR \-\-dry\-run " " \-\-json ,
+each target the text listing would expand gets a
+.B matches
+array of the same paths (JSON-escaped; invalid UTF-8 becomes U+FFFD) and other
+targets carry no
+.B matches
+key. CLI-only (no environment mirror). Cannot be combined with
 .BR \-\-clean ,
 .BR \-\-force ,
 .BR \-\-interactive
 (even with a later
 .BR \-\-dry\-run ),
-.BR \-\-json ,
 .BR \-\-restore ,
 .BR \-\-purge\-sessions ,
 .BR \-\-list\-sessions ,
@@ -542,7 +548,12 @@ emit a machine-readable JSON summary instead of human-formatted output
 per-target
 .BR id /\: bytes /\: size_human /\: description /\: min_age_days /\: size_at_run_time /\: reason ,
 and
-.BR trash_policy ).
+.BR trash_policy ,
+plus
+.B matches
+on each target
+.B \-\-show\-matches
+lists).
 The top-level
 .B would_skip
 names the gate a cleanup run would stop at

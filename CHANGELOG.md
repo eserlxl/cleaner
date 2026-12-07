@@ -26,6 +26,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 - `--dry-run --json` now escapes strings in the preview process, avoiding eight subshells per target.
 - Recursive wildcard rows that share a directory prefix now sort and cache only paths whose final name matches a selected row. This reduces memory use on trees with many unrelated directories, including the default `/opt` scan.
 - Unprivileged same-filesystem quarantine, restore, pre-restore backup, and rollback payload moves now rename directly with GNU `mv --no-copy` on filesystems allow-listed for `RENAME_NOREPLACE` instead of starting Python 3 for every file, avoiding per-file interpreter startup overhead on large aged cleanups. Cross-filesystem (`EXDEV`), privileged, and unlisted-filesystem moves still use the Python 3 mover.
+- `--show-matches` now works with `--dry-run --json`: each target the text listing would expand carries a `matches` array of the same eligible paths (JSON-escaped, invalid UTF-8 as U+FFFD), other targets carry no `matches` key, so a monitor can audit a timer's deletion set without parsing text; mutating `--clean`/`--force` runs still refuse `--show-matches`.
 
 ### Fixed
 

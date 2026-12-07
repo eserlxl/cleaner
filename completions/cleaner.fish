@@ -72,7 +72,7 @@ complete -c cleaner -l log-max-size -x -d 'With --log: rotate the log to <log>.1
 complete -c cleaner -l log-format -x -a 'text json' -d 'With --log: format of operation log entries: text (default) or json (NDJSON; env: LINUX_CLEANER_LOG_FORMAT)'
 complete -c cleaner -o q -l quiet -d 'Suppress per-target status lines; keep errors, totals, and final summary'
 complete -c cleaner -l debug -d 'Show per-target FOUND, CLEAN and PROTECTED lines (suppressed by default; overridden by --quiet)'
-complete -c cleaner -l show-matches -d 'List eligible paths under each ordinary target in a text dry run (overridden by --quiet)'
+complete -c cleaner -l show-matches -d 'List eligible paths under each ordinary target in a text or JSON dry run (--quiet hides the text list)'
 complete -c cleaner -l exit-code -d 'Dry-run only: exit 2 if cleanup would run, 0 if it would skip (errors: 1)'
 complete -c cleaner -l notify -d 'With cleanup: send a desktop notification summarizing the result (no-op on dry-run; env: LINUX_CLEANER_NOTIFY)'
 complete -c cleaner -l fail-fast -d 'With cleanup: stop after the first failed target and skip inline retention (env: LINUX_CLEANER_FAIL_FAST)'

@@ -1751,7 +1751,7 @@ if ! run_test_case "Show Matches Lists Only Eligible Files" 0 "show_matches.log"
   exit 1
 fi
 
-for sm_mode in --clean --force -f --interactive -i --json --restore --purge-sessions \
+for sm_mode in --clean --force -f --interactive -i --restore --purge-sessions \
     --list-sessions --list-targets --check-config --report --init-config --init-env --doctor; do
   sm_args=("$sm_mode")
   case "$sm_mode" in
@@ -1769,6 +1769,58 @@ for sm_mode in --clean --force -f --interactive -i --json --restore --purge-sess
     exit 1
   fi
 done
+
+# A JSON dry run carries the same eligible paths as a "matches" array on each
+# listed target (raw names JSON-escaped, invalid UTF-8 as U+FFFD) and omits the
+# key elsewhere; a mutating JSON cleanup still refuses --show-matches.
+echo -e "\n${BOLD}Test Case: Show Matches JSON Lists Only Eligible Files${NC}"
+sm_odd_dir="$MOCK_HOME/.cache/sm odd"
+mkdir -p "$sm_odd_dir"
+printf 'x\n' > "$sm_odd_dir/bad"$'\xff'"name"
+printf 'x\n' > "$sm_odd_dir/nl"$'\n'"name"
+printf 'x\n' > "$sm_odd_dir/excluded.txt"
+cat > "$TEST_ENV_DIR/show_matches_json.conf" <<EOF
+safe|Match Target|\$HOME/.cache/show matches|Match preview|7||
+safe|Odd Names|\$HOME/.cache/sm odd|Odd file names|0||
+safe|Missing Target|\$HOME/.cache/sm missing|Missing preview|0||
+EOF
+smj_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/show_matches_json.conf" \
+  --dry-run --json --show-matches --exclude excluded.txt \
+  < /dev/null > "$TEST_ENV_DIR/show_matches_json.out" 2> "$TEST_ENV_DIR/show_matches_json.err" || smj_ec=$?
+smj_plain_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/show_matches_json.conf" \
+  --dry-run --json --exclude excluded.txt \
+  < /dev/null > "$TEST_ENV_DIR/show_matches_json_plain.out" 2>&1 || smj_plain_ec=$?
+smj_check_ec=0
+python3 - "$TEST_ENV_DIR/show_matches_json.out" "$TEST_ENV_DIR/show_matches_json_plain.out" "$sm_dir" "$sm_odd_dir" <<'PY' || smj_check_ec=$?
+import json, sys
+out, plain_out, sm_dir, odd_dir = sys.argv[1:]
+with open(out, encoding="utf-8") as fh:
+    data = json.load(fh)
+targets = {t["name"]: t for t in data["targets"]}
+assert targets["Match Target"]["status"] == "found", targets["Match Target"]
+assert targets["Match Target"]["matches"] == [sm_dir + "/old file.txt"], targets["Match Target"]
+assert sorted(targets["Odd Names"]["matches"]) == sorted(
+    [odd_dir + "/bad�name", odd_dir + "/nl\nname"]), targets["Odd Names"]
+assert targets["Missing Target"]["status"] == "missing", targets["Missing Target"]
+assert "matches" not in targets["Missing Target"], targets["Missing Target"]
+with open(plain_out, encoding="utf-8") as fh:
+    plain = json.load(fh)
+assert all("matches" not in t for t in plain["targets"]), plain
+PY
+if [[ $smj_ec -ne 0 || $smj_plain_ec -ne 0 || $smj_check_ec -ne 0 || -s "$TEST_ENV_DIR/show_matches_json.err" ]] \
+   || ! run_test_case "Show Matches Rejects --clean --json" 1 "show_matches_conflict.log" \
+       --config "$TEST_ENV_DIR/show_matches_json.conf" --clean --json --show-matches \
+   || ! grep -q 'cannot be combined' "$TEST_ENV_DIR/show_matches_conflict.log" \
+   || [[ ! -f "$sm_dir/old file.txt" || ! -f "$sm_dir/new file.txt" || ! -f "$sm_dir/excluded.txt" ]] \
+   || [[ ! -f "$sm_odd_dir/bad"$'\xff'"name" || ! -f "$sm_odd_dir/nl"$'\n'"name" || ! -f "$sm_odd_dir/excluded.txt" ]]; then
+  echo -e "${RED}FAIL: --dry-run --json --show-matches did not list exactly the eligible paths per target (exit $smj_ec/$smj_plain_ec/$smj_check_ec), or a JSON cleanup accepted it.${NC}"
+  cat "$TEST_ENV_DIR/show_matches_json.out" "$TEST_ENV_DIR/show_matches_json.err"
+  exit 1
+fi
+rm -rf "$sm_odd_dir"
+echo -e "${GREEN}PASS: --dry-run --json --show-matches lists exactly the eligible paths per target.${NC}"
 
 for ec_mode in --clean --force -f --interactive -i --restore --purge-sessions \
     --hold-session --release-session --list-sessions --list-targets --check-config --report --init-config --init-env --doctor; do
