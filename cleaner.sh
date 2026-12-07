@@ -7024,7 +7024,7 @@ restore_chown_leaf() {
 # RENAME_NOREPLACE). Compiled once into readonly _PAYLOAD_MOVE_PY_ONELINE so
 # sudo invocations (and MOCK_SUDO_LOG) stay on one line per call and inherited
 # environment values can never override it.
-# Args: [--stage-dir DIR] [--pin-dir PATH=DEV:INO]... [--] SRC DEST
+# Args: [--stage-dir DIR] [--pin-dir PATH=DEV:INO]... [--expect-src-id DEV:INO] [--] SRC DEST
 # Exit codes:
 #   0   moved (same-fs renameat2 or cross-fs exclusive stage + sync + publish + sync + rm src)
 #   1   move failed before publishing DEST (DEST and SRC untouched)
@@ -7044,12 +7044,19 @@ def _main():
     args = sys.argv[1:]
     stage_parent = None
     pin_dirs = {}
+    expect_src_id = None
     while args:
       if args[0] == "--":
         args = args[1:]
         break
       if args[0] == "--stage-dir" and len(args) >= 2:
         stage_parent = os.fsencode(args[1])
+        args = args[2:]
+      elif args[0] == "--expect-src-id" and len(args) >= 2:
+        s_id_parts = os.fsencode(args[1]).split(b":")
+        if len(s_id_parts) != 2 or not s_id_parts[0].isdigit() or not s_id_parts[1].isdigit():
+          sys.exit(1)
+        expect_src_id = (int(s_id_parts[0]), int(s_id_parts[1]))
         args = args[2:]
       elif args[0] == "--pin-dir" and len(args) >= 2:
         spec = os.fsencode(args[1])
@@ -7346,6 +7353,15 @@ def _main():
       except OSError as exc:
         sys.stderr.write(f"Error: Failed to open payload parent directory: {exc.strerror or exc}\n")
         sys.exit(1)
+      if expect_src_id is not None:
+        try:
+          pre_st = os.lstat(src_base, dir_fd=src_parent_fd)
+        except OSError as exc:
+          sys.stderr.write(f"Error: Cannot stat source payload: {exc.strerror or exc}\n")
+          sys.exit(1)
+        if (pre_st.st_dev, pre_st.st_ino) != expect_src_id:
+          sys.stderr.write("Error: Source payload identity changed before publish.\n")
+          sys.exit(1)
       # 1. Try direct kernel no-replace rename.
       err = -1
       signal.pthread_sigmask(signal.SIG_BLOCK, sigset)
@@ -7376,6 +7392,9 @@ def _main():
         src_st = os.lstat(src_base, dir_fd=src_parent_fd)
       except OSError as exc:
         sys.stderr.write(f"Error: Cannot stat source payload: {exc.strerror or exc}\n")
+        sys.exit(1)
+      if expect_src_id is not None and (src_st.st_dev, src_st.st_ino) != expect_src_id:
+        sys.stderr.write("Error: Source payload identity changed before cross-filesystem copy.\n")
         sys.exit(1)
       try:
         if not dest_dir_ro:
@@ -7461,6 +7480,10 @@ def _main():
                 os.close(cur)
               except OSError:
                 pass
+        if expect_src_id is not None:
+          cur_pre_st = os.lstat(src_base, dir_fd=src_parent_fd)
+          if (cur_pre_st.st_dev, cur_pre_st.st_ino) != expect_src_id:
+            raise OSError(errno.EPERM, "source payload identity changed before publish")
         # 3. Publish staged copy atomically without replacement; block INT/TERM
         #    across publish + state update so a signal after publish exits 3.
         pub_err = -1
@@ -7688,7 +7711,7 @@ _payload_rename_same_fs() {
 # path-walking symlinks or FIFOs), publishes without replacement, syncs
 # DEST_PARENT, then checks source (st_dev, st_ino) before removing it.
 _payload_move_shell_fallback() {
-  local src="$1" dest="$2" stage_parent="${3:-}" rc=0 dest_parent="" dest_base=""
+  local src="$1" dest="$2" stage_parent="${3:-}" expect_src_id="${4:-}" rc=0 dest_parent="" dest_base=""
   local dp_dev="" sp_dev="" src_id="" src_is_dir=false
   local stage="" published=false child_pid="" cp_rc=0 sync_rc=0 pub_rc=0 cur_id="" rm_rc=0 fb_sig_rc=0
   while [[ ${#src} -gt 1 && "$src" == */ ]]; do src=${src%/}; done
@@ -7713,6 +7736,11 @@ _payload_move_shell_fallback() {
   fi
   if [[ "$stage_parent" != /* && "$stage_parent" != . && "$stage_parent" != ./* ]]; then
     stage_parent="./$stage_parent"
+  fi
+  if [[ -n "$expect_src_id" ]]; then
+    [[ "$expect_src_id" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+    src_id=$(LC_ALL=C stat -c '%d:%i' -- "$src" 2>/dev/null) || return 1
+    [[ "$src_id" == "$expect_src_id" ]] || return 1
   fi
   _payload_rename_same_fs "$src" "$dest" "$dest_parent" || rc=$?
   if [[ "$rc" -ne 18 ]]; then
@@ -7739,6 +7767,9 @@ _payload_move_shell_fallback() {
   [[ ! -e "$dest" && ! -L "$dest" ]] || return 2
   src_id=$(LC_ALL=C stat -c '%d:%i' -- "$src" 2>/dev/null) || return 1
   [[ -n "$src_id" ]] || return 1
+  if [[ -n "$expect_src_id" && "$src_id" != "$expect_src_id" ]]; then
+    return 1
+  fi
   [[ ! -L "$src" && -d "$src" ]] && src_is_dir=true
   (
     # shellcheck disable=SC2329  # invoked via INT/TERM traps below
@@ -7782,6 +7813,13 @@ _payload_move_shell_fallback() {
     if [[ "$sync_rc" -ne 0 ]]; then
       _payload_stage_cleanup_local "$stage"
       exit 1
+    fi
+    if [[ -n "$expect_src_id" ]]; then
+      cur_id=$(LC_ALL=C stat -c '%d:%i' -- "$src" 2>/dev/null) || cur_id=""
+      if [[ "$cur_id" != "$expect_src_id" ]]; then
+        _payload_stage_cleanup_local "$stage"
+        exit 1
+      fi
     fi
     fb_sig_rc=0
     trap 'fb_sig_rc=130' INT
@@ -7928,12 +7966,16 @@ _retire_aged_staging_privileged() {
 # Exit codes: 0 moved, 1 error before publish, 2 EEXIST conflict,
 # 3 published after EXDEV but source removal failed, 23 safe publish unavailable.
 _move_payload_noreplace() {
-  local use_sudo="$1" src="$2" dest="$3" stage_parent="${4:-}" helper_defs=""
-  local -a py_stage_args=() py_pin_args=()
+  local use_sudo="$1" src="$2" dest="$3" stage_parent="${4:-}" expect_src_id="${5:-}" helper_defs=""
+  local -a py_stage_args=() py_pin_args=() py_src_id_args=()
   local need_pin_base=false need_pin_sess=false pin_p=""
   local q_base="${_QUARANTINE_BASE_PHYS:-}" q_base_id="${_QUARANTINE_BASE_ID:-}"
   local q_sess="${_QUARANTINE_SESSION_PATH:-}" q_sess_id="${_QUARANTINE_SESSION_ID:-}"
   [[ -n "$stage_parent" ]] && py_stage_args=(--stage-dir "$stage_parent")
+  if [[ -n "$expect_src_id" ]]; then
+    [[ "$expect_src_id" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+    py_src_id_args=(--expect-src-id "$expect_src_id")
+  fi
   if [[ -n "$q_base" && "$q_base_id" =~ ^[0-9]+:[0-9]+$ ]]; then
     for pin_p in "$src" "$dest" "$stage_parent"; do
       [[ -n "$pin_p" ]] || continue
@@ -7959,7 +8001,7 @@ _move_payload_noreplace() {
         exec 8>&- 7<&- 6<&-
         trap : INT TERM HUP QUIT
         local sup_rc=0
-        with_sudo true python3 -IBS -c "$_PAYLOAD_MOVE_PY_ONELINE" "${py_stage_args[@]}" "${py_pin_args[@]}" -- "$src" "$dest" || sup_rc=$?
+        with_sudo true python3 -IBS -c "$_PAYLOAD_MOVE_PY_ONELINE" "${py_stage_args[@]}" "${py_pin_args[@]}" "${py_src_id_args[@]}" -- "$src" "$dest" || sup_rc=$?
         exit "$sup_rc"
       )
       return
@@ -7978,7 +8020,7 @@ _move_payload_noreplace() {
         pin_guard+='[[ -d "$6" && ! -L "$6" && "$(LC_ALL=C stat -c "%d:%i" -- "$6" 2>/dev/null)" == "$7" ]] || exit 1; '
       fi
       # shellcheck disable=SC2016
-      with_sudo true bash -c "$helper_defs"$'\n'"$pin_guard"'trap true INT TERM; rc=0; _payload_move_shell_fallback "$1" "$2" "$3" || rc=$?; [[ "$rc" -ne 0 ]] && exit "$rc"; '"$pin_guard"'exit 0' _ "$src" "$dest" "$stage_parent" "$q_base" "$q_base_id" "$q_sess" "$q_sess_id" || sup_rc=$?
+      with_sudo true bash -c "$helper_defs"$'\n'"$pin_guard"'trap true INT TERM; rc=0; _payload_move_shell_fallback "$1" "$2" "$3" "$8" || rc=$?; [[ "$rc" -ne 0 ]] && exit "$rc"; '"$pin_guard"'exit 0' _ "$src" "$dest" "$stage_parent" "$q_base" "$q_base_id" "$q_sess" "$q_sess_id" "$expect_src_id" || sup_rc=$?
       exit "$sup_rc"
     )
     return
@@ -8006,6 +8048,11 @@ _move_payload_noreplace() {
           if [[ "$dest_parent" != /* && "$dest_parent" != . && "$dest_parent" != ./* ]]; then
             dest_parent="./$dest_parent"
           fi
+          if [[ -n "$expect_src_id" ]]; then
+            local fast_src_id=""
+            fast_src_id=$(exec 9>&- 8>&- 7<&- 6<&-; LC_ALL=C stat -c '%d:%i' -- "$src" 2>/dev/null) || return 1
+            [[ "$fast_src_id" == "$expect_src_id" ]] || return 1
+          fi
           _payload_rename_same_fs "$src" "$dest" "$dest_parent" quiet || fast_rc=$?
           case "$fast_rc" in
             18|23) ;;
@@ -8018,7 +8065,7 @@ _move_payload_noreplace() {
       exec 8>&- 7<&- 6<&-
       trap : INT TERM HUP QUIT
       local sup_rc=0
-      python3 -IBS -c "$_PAYLOAD_MOVE_PY_ONELINE" "${py_stage_args[@]}" "${py_pin_args[@]}" -- "$src" "$dest" 9>&- || sup_rc=$?
+      python3 -IBS -c "$_PAYLOAD_MOVE_PY_ONELINE" "${py_stage_args[@]}" "${py_pin_args[@]}" "${py_src_id_args[@]}" -- "$src" "$dest" 9>&- || sup_rc=$?
       exit "$sup_rc"
     )
     return
@@ -8037,7 +8084,7 @@ _move_payload_noreplace() {
         [[ -d "$q_sess" && ! -L "$q_sess" && "$(LC_ALL=C stat -c '%d:%i' -- "$q_sess" 2>/dev/null)" == "$q_sess_id" ]] || exit 1
       fi
       local fb_rc=0
-      _payload_move_shell_fallback "$src" "$dest" "$stage_parent" || fb_rc=$?
+      _payload_move_shell_fallback "$src" "$dest" "$stage_parent" "$expect_src_id" || fb_rc=$?
       [[ "$fb_rc" -eq 0 ]] || exit "$fb_rc"
       if [[ "$need_pin_base" == true ]]; then
         [[ -d "$q_base" && ! -L "$q_base" && "$(LC_ALL=C stat -c '%d:%i' -- "$q_base" 2>/dev/null)" == "$q_base_id" ]] || exit 1
@@ -8199,13 +8246,165 @@ path_lookup_status() {
 # presence and source absence without symlinked source ancestors.
 move_pending_payload() {
   local move_rc=0 rc=0
-  _move_payload_noreplace "$1" "$2" "$3" "${4:-}" || move_rc=$?
+  _move_payload_noreplace "$1" "$2" "$3" "${4:-}" "${5:-}" || move_rc=$?
   if [[ "$move_rc" -ne 0 ]]; then
     return "$move_rc"
   fi
   path_lookup_status "$1" "$3" || return 1
   path_lookup_status "$1" "$2" || rc=$?
   [[ "$rc" == 1 ]] && ! restore_ancestor_conflict "$1" "$2"
+}
+
+# Generate a random 16-hex token for a temporary pending-restore claim name
+# without inheriting quarantine lock/pin/JSON descriptors.
+_pending_claim_token() {
+  local hex=""
+  if [[ -r /dev/urandom ]]; then
+    hex=$(exec 9>&- 8>&- 7<&- 6<&-; LC_ALL=C od -An -N8 -tx1 /dev/urandom 2>/dev/null | LC_ALL=C tr -d ' \n') || hex=""
+  fi
+  if [[ ! "$hex" =~ ^[0-9a-f]{16}$ ]]; then
+    printf -v hex '%04x%04x%04x%04x' "$RANDOM" "$RANDOM" "$(( $$ & 0xffff ))" "$RANDOM"
+  fi
+  printf '%s' "$hex"
+}
+
+# Allocate a fresh single-component temporary claim name inside RESTORE_DIR
+# that neither exists on disk nor matches any active root in META_FILE.
+_allocate_pending_claim_rel() {
+  local access="$1" restore_dir="$2" meta_file="$3"
+  local -n _ap_out="$4"
+  local -a existing_rows=()
+  local -A used_roots=()
+  local row="" trimmed="" rest="" row_rel="" row_root="" cand="" lookup_rc=0 attempt=0
+  read_quarantine_metadata "$meta_file" existing_rows || return 1
+  for row in "${existing_rows[@]}"; do
+    trim_to trimmed "$row"
+    [[ -z "$trimmed" || "$trimmed" == \#* ]] && continue
+    if [[ "$row" == *'|'* ]]; then
+      rest="${row#*|}"
+      row_rel="${rest%%|*}"
+      trim_to row_rel "$row_rel"
+      row_root="${row_rel%%/*}"
+      [[ -n "$row_root" ]] && used_roots["$row_root"]=1
+    fi
+  done
+  for (( attempt = 0; attempt < 64; attempt++ )); do
+    cand=".pending-claim.$(_pending_claim_token)"
+    [[ -z "${used_roots[$cand]+set}" ]] || continue
+    lookup_rc=0
+    path_lookup_status "$access" "$restore_dir/$cand" || lookup_rc=$?
+    if [[ "$lookup_rc" -eq 1 ]]; then
+      _ap_out="$cand"
+      return 0
+    elif [[ "$lookup_rc" -eq 2 ]]; then
+      return 1
+    fi
+  done
+  return 1
+}
+
+# Durably append a temporary pending-restore claim row to META_FILE via atomic
+# pinned metadata replacement before claiming the staged entry.
+_record_pending_claim_row() {
+  local meta_file="$1" claim_record="$2"
+  local -a rows=()
+  read_quarantine_metadata "$meta_file" rows || return 1
+  rows+=("$claim_record")
+  write_quarantine_metadata "$meta_file" true "${rows[@]}"
+}
+
+# Remove one exact temporary pending-restore claim row from META_FILE.
+_remove_pending_claim_row() {
+  local meta_file="$1" claim_record="$2" removed=false line=""
+  local -a rows=() out_rows=()
+  read_quarantine_metadata "$meta_file" rows || return 1
+  for line in "${rows[@]}"; do
+    if [[ "$removed" == false && "$line" == "$claim_record" ]]; then
+      removed=true
+      continue
+    fi
+    out_rows+=("$line")
+  done
+  [[ "$removed" == true ]] || return 0
+  write_quarantine_metadata "$meta_file" true "${out_rows[@]}"
+}
+
+# Clean up a temporary pending-restore claim after claim failure, identity
+# mismatch, or failed publication. When CLAIM_PATH still exists, try a
+# no-replace rollback to SRC_PATH while the pinned session is intact; drop
+# CLAIM_RECORD from META_FILE only once CLAIM_PATH is confirmed absent.
+_cleanup_pending_claim() {
+  local access="$1" restore_dir="$2" meta_file="$3" src_path="$4" claim_path="$5" claim_record="$6" try_rollback="${7:-true}"
+  local claim_rc=0
+  path_lookup_status "$access" "$claim_path" || claim_rc=$?
+  if [[ "$claim_rc" -eq 0 && "$try_rollback" == true ]]; then
+    if quarantine_dir_safe "$access" "$restore_dir"; then
+      _move_payload_noreplace "$access" "$claim_path" "$src_path" || true
+    fi
+    claim_rc=0
+    path_lookup_status "$access" "$claim_path" || claim_rc=$?
+  fi
+  if [[ "$claim_rc" -eq 1 ]] && ! restore_ancestor_conflict "$access" "$claim_path"; then
+    _remove_pending_claim_row "$meta_file" "$claim_record" || true
+  fi
+}
+
+# Claim a verified staged pending payload under a recorded temporary name in
+# the pinned session, verify the claimed object's identity against the pending
+# record, and publish it at ORIGINAL_PATH only when verified. On mismatch or
+# failure, never publish to ORIGINAL_PATH, roll the claimed entry back without
+# replacement when possible, and retain the pending mapping.
+_restore_pending_payload() {
+  local access="$1" restore_dir="$2" meta_file="$3" type="$4" rel_path="$5"
+  local src_path="$6" original_path="$7" use_sudo="$8" uid="$9" gid="${10}" identity="${11}"
+  local parent="${original_path%/*}"
+  local claim_rel="" claim_path="" claim_record="" root_id="" expect_src_id=""
+  local claim_mv_rc=0 pub_mv_rc=0
+  RESTORE_PENDING_CLAIM_LEFT=""
+
+  _restore_mkdir_components "$access" "${parent:-/}" || return 1
+  move_has_room "$src_path" "$access" "${parent:-/}" "$access" "" || return 1
+  pending_restore_state "$access" "$restore_dir" "$type" "$rel_path" "$original_path" "$use_sudo" "$identity" || return 1
+  quarantine_dir_safe "$access" "$restore_dir" || return 1
+
+  _allocate_pending_claim_rel "$access" "$restore_dir" "$meta_file" claim_rel || return 1
+  claim_path="$restore_dir/$claim_rel"
+  claim_record="${type}|${claim_rel}|${original_path}|${use_sudo}|${uid}|${gid}|${identity}|manual"
+  _record_pending_claim_row "$meta_file" "$claim_record" || return 1
+
+  move_pending_payload "$access" "$src_path" "$claim_path" || claim_mv_rc=$?
+  if [[ "$claim_mv_rc" -ne 0 ]]; then
+    local claim_rb=true
+    [[ "$claim_mv_rc" -eq 2 ]] && claim_rb=false
+    _cleanup_pending_claim "$access" "$restore_dir" "$meta_file" "$src_path" "$claim_path" "$claim_record" "$claim_rb"
+    return 1
+  fi
+
+  if ! quarantine_dir_safe "$access" "$restore_dir" \
+     || ! pending_restore_state "$access" "$restore_dir" "$type" "$claim_rel" "$original_path" "$use_sudo" "$identity" \
+     || ! move_has_room "$claim_path" "$access" "${parent:-/}" "$access" ""; then
+    _cleanup_pending_claim "$access" "$restore_dir" "$meta_file" "$src_path" "$claim_path" "$claim_record"
+    return 1
+  fi
+
+  root_id="${identity%%/*}"
+  expect_src_id="${root_id%:*}"
+  move_pending_payload "$access" "$claim_path" "$original_path" "" "$expect_src_id" || pub_mv_rc=$?
+  if [[ "$pub_mv_rc" -ne 0 ]]; then
+    _cleanup_pending_claim "$access" "$restore_dir" "$meta_file" "$src_path" "$claim_path" "$claim_record"
+    return 1
+  fi
+
+  if ! _restore_cleanup_path_safe "$access" "$original_path" \
+     || ! check_tree_mounts "$access" "$original_path" >&2; then
+    _cleanup_pending_claim "$access" "$restore_dir" "$meta_file" "$src_path" "$claim_path" "$claim_record"
+    return 1
+  fi
+
+  if ! _remove_pending_claim_row "$meta_file" "$claim_record"; then
+    RESTORE_PENDING_CLAIM_LEFT="$claim_record"
+  fi
+  return 0
 }
 
 quarantine_move_full() {
@@ -9126,16 +9325,16 @@ restore_quarantine() {
         fi
       fi
       if [[ "$DRY_RUN_EXPLICIT" != true ]]; then
-        local parent=${original_path%/*}
-        if [[ "$pending_status" == "would restore" ]] && _restore_mkdir_components "$access" "${parent:-/}" \
-           && move_has_room "$src_path" "$access" "${parent:-/}" "$access" "" \
-           && pending_restore_state "$access" "$restore_dir" "$type" "$rel_path" "$original_path" "$use_sudo" "$identity" \
-           && move_pending_payload "$access" "$src_path" "$original_path" \
-           && _restore_cleanup_path_safe "$access" "$original_path" \
-           && check_tree_mounts "$access" "$original_path" >&2; then
+        local RESTORE_PENDING_CLAIM_LEFT=""
+        if [[ "$pending_status" == "would restore" ]] \
+           && _restore_pending_payload "$access" "$restore_dir" "$meta_file" "$type" "$rel_path" "$src_path" "$original_path" "$use_sudo" "$uid" "$gid" "$identity"; then
           chown_unshared_tree "$access" "$uid:$gid" "$original_path" 2>/dev/null || true
           reconcile_key="rec:$meta_line"
           restored["$reconcile_key"]=$(( ${restored[$reconcile_key]:-0} + 1 ))
+          if [[ -n "$RESTORE_PENDING_CLAIM_LEFT" ]]; then
+            reconcile_key="rec:$RESTORE_PENDING_CLAIM_LEFT"
+            restored["$reconcile_key"]=$(( ${restored[$reconcile_key]:-0} + 1 ))
+          fi
           log_restore_outcome "$restore_dir" "$original_path" success
         else
           echo "Error: Recovery mapping for '$original_path' needs manual inspection. Keeping the record." >&2

@@ -481,7 +481,7 @@ find.unlink()
 # beside the staged original, including when retry requests backups.
 partial = fixture("partial")
 py_mv = stub("python3", f"""
-if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == */partial/payload ]]; then
+if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == */partial/.pending-claim.* && "${{!#}}" == "$HOME/partial" ]]; then
   mkdir -- "${{!#}}"
   printf part > "${{!#}}/data"
   exit 3
@@ -489,7 +489,7 @@ fi
 exec "{sys.executable}" "$@"
 """)
 mv_mv = stub("mv", """
-if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */partial/payload ]]; then
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */partial/.pending-claim.* && "${!#}" == "$HOME/partial" ]]; then
   echo "mv: cannot move '${@: -2:1}' to '${!#}': Invalid cross-device link" >&2
   exit 1
 fi
@@ -3578,21 +3578,29 @@ if strace_bin:
 assert strace_ok, "strace renameat2 EXDEV injection is required to exercise late rival races"
 
 def run_with_late_rival(args, match_src, rival_content, expected_stage_parent=None,
-                        rival_symlink=None, extra_env=None, expected_rc=1):
+                        rival_symlink=None, extra_env=None, expected_rc=1, match_dest=None):
     dest_file = work / "xfs_rival.dest"
     stage_log = work / "xfs_rival.stage"
     dest_file.unlink(missing_ok=True)
     stage_log.unlink(missing_ok=True)
+    if match_dest is not None:
+        src_cond = f'"$src" == "{match_src}"* && "$dest" == "{match_dest}"'
+        mv_cond = f'"${{@: -2:1}}" == "{match_src}"* && "${{!#}}" == "{match_dest}"'
+        cp_src_cond = f'"$src" == "{match_src}"*'
+    else:
+        src_cond = f'"$src" == "{match_src}"'
+        mv_cond = f'"${{@: -2:1}}" == "{match_src}"'
+        cp_src_cond = f'"$src" == "{match_src}"'
     py_stub = stub("python3", f"""
 src="${{@: -2:1}}" dest="${{!#}}"
-if [[ "$*" == *"# payload-move-noreplace"* && "$src" == "{match_src}" ]]; then
+if [[ "$*" == *"# payload-move-noreplace"* && {src_cond} ]]; then
   printf '%s' "$dest" > "{dest_file}"
   exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_py}" "$@"
 fi
 exec "{real_py}" "$@"
 """)
     mv_stub = stub("mv", f"""
-if [[ "$*" == *"--no-copy"* && "${{@: -2:1}}" == "{match_src}" ]]; then
+if [[ "$*" == *"--no-copy"* && {mv_cond} ]]; then
   exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_mv}" "$@"
 fi
 exec "{real_mv}" "$@"
@@ -3609,7 +3617,7 @@ if [[ "$src_arg" == /proc/self/fd/*/* ]]; then
   src_parent_abs=$(readlink "/proc/$$/fd/${{src_rest%%/*}}")
   src="${{src_parent_abs%/}}/${{src_rest#*/}}"
 fi
-if [[ "$src_arg" == /proc/self/fd/*/* && "$src" == "{match_src}" && "$stage_p" == /proc/self/fd/*/p && -f "{dest_file}" ]]; then
+if [[ "$src_arg" == /proc/self/fd/*/* && {cp_src_cond} && "$stage_p" == /proc/self/fd/*/p && -f "{dest_file}" ]]; then
   # The mover hands cp both its pinned source parent and staging directory as inherited fds.
   stage_fd="${{stage_p#/proc/self/fd/}}"
   stage_abs=$(readlink "/proc/$$/fd/${{stage_fd%/p}}")
@@ -3811,7 +3819,8 @@ pend_rec = f"pending-full|0_Pend|{pend_orig}|{owner}|{pend_id}\n"
 (sess_pend / "quarantine.meta").write_text(pend_rec, encoding="utf-8")
 res_pend, dest_pend = run_with_late_rival(
     ["--restore", sess_pend.name],
-    match_src=str(pend_src),
+    match_src=f"{sess_pend}/.pending-claim.",
+    match_dest=str(pend_orig),
     rival_content="precious-pending-rival\n",
 )
 assert "manual inspection" in res_pend.stderr, res_pend.stderr
@@ -6456,3 +6465,382 @@ SUPERVISOR_LOCK_PY
 fi
 echo -e "${GREEN}PASS: killing cleaner during a payload transfer keeps cleaner.lock held in the supervisor until the transfer exits.${NC}"
 
+echo -e "\n${BOLD}Test Case: Pending Restore Verifies Claimed Payload Before Publish${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$MOCK_HOME" "$TEST_ENV_DIR" <<'PENDING_CLAIM_PY'; then
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+cleaner, home, work = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+base = home / ".cache/linux-cleaner/quarantine"
+real_mv = shutil.which("mv")
+real_py = sys.executable
+env = dict(os.environ, HOME=str(home), PATH=f"{work}/bin:{os.environ['PATH']}", NO_COLOR="1")
+uid, gid = os.getuid(), os.getgid()
+owner = f"false|{uid}|{gid}"
+
+def run_cmd(*args, rc=0, extra_env=None):
+    run_env = env | (extra_env or {})
+    cmd = ["bash", "-c", 'export CLEANER_TEST_PID=$$; exec "$@"', "_", cleaner, *args]
+    p = subprocess.run(cmd, env=run_env, capture_output=True, text=True, timeout=30, check=False)
+    assert p.returncode == rc, (args, p.returncode, p.stdout, p.stderr)
+    return p
+
+def stub(name, script):
+    path = work / "bin" / name
+    path.write_text("#!/usr/bin/env bash\nset -eu\n" + script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+def reset_quarantine():
+    if base.exists():
+        shutil.rmtree(base)
+
+def file_id(path):
+    return subprocess.check_output(
+        ["stat", "-c", "%d:%i:%.9W", "--", str(path)],
+        env=env | {"LC_ALL": "C"}, text=True,
+    ).strip()
+
+def aged_leaf_id(root):
+    script = (
+        'root=$1; shift; cd -- "$root" || exit 1; '
+        'LC_ALL=C stat --printf="%d:%i:%.9W:%f:%s:%.9Y:%n\\0" -- "${@/#"$root"/.}"'
+    )
+    out = subprocess.check_output(
+        ["bash", "-c",
+         'find -P "$1" -xdev -mindepth 1 ! -type d -exec bash -c "$2" _ "$1" {} + | LC_ALL=C sort -z | sha256sum',
+         "_", str(root), script],
+        env=env | {"LC_ALL": "C"}, text=True,
+    )
+    return out.split()[0]
+
+# 1. Unprivileged pending-full swap after the pre-move check:
+#    Verify the temporary claim name is recorded in quarantine.meta before moving,
+#    swap the staged leaf aside and place a different regular file at its name,
+#    and confirm publication stops, both files survive intact, exit is non-zero,
+#    and the pending mapping is retained.
+reset_quarantine()
+s1 = base / "2026-04-06_00-00-01"
+s1.mkdir(parents=True)
+s1_staged = s1 / "0_Pend"
+s1_staged.write_text("original-verified\n", encoding="utf-8")
+s1_orig = home / "pending_claim_orig_1"
+s1_aside = home / "pending_claim_aside_1"
+s1_meta_rec = f"pending-full|0_Pend|{s1_orig}|{owner}|{file_id(s1_staged)}\n"
+(s1 / "quarantine.meta").write_text(s1_meta_rec, encoding="utf-8")
+s1_recorded_flag = work / "s1_recorded_before_claim"
+s1_swapped_flag = work / "s1_swapped"
+s1_swap_body = f"""
+if [[ ! -e "{s1_swapped_flag}" && "${{@: -2:1}}" == "{s1_staged}" ]]; then
+  dst="${{!#}}"
+  dst_base="${{dst##*/}}"
+  if [[ "$dst" == "{s1}/.pending-claim."* ]] && grep -qF "pending-full|${{dst_base}}|{s1_orig}|{owner}|" "{s1}/quarantine.meta"; then
+    touch "{s1_recorded_flag}"
+  fi
+  touch "{s1_swapped_flag}"
+  "{real_mv}" -T -- "{s1_staged}" "{s1_aside}"
+  printf 'attacker-replacement\\n' > "{s1_staged}"
+fi
+"""
+mv_s1 = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* ]]; then
+{s1_swap_body}
+fi
+exec "{real_mv}" "$@"
+""")
+py_s1 = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+{s1_swap_body}
+fi
+exec "{real_py}" "$@"
+""")
+try:
+    p1 = run_cmd("--restore", s1.name, rc=1)
+finally:
+    mv_s1.unlink(missing_ok=True)
+    py_s1.unlink(missing_ok=True)
+assert s1_swapped_flag.exists(), "swap hook did not fire"
+assert s1_recorded_flag.exists(), "temporary claim name was not recorded in quarantine.meta before claim move"
+assert "manual inspection" in p1.stderr, p1.stderr
+assert not s1_orig.exists(), "replacement file was published to original path"
+assert s1_aside.read_text(encoding="utf-8") == "original-verified\n"
+assert s1_staged.read_text(encoding="utf-8") == "attacker-replacement\n"
+assert (s1 / "quarantine.meta").read_text(encoding="utf-8") == s1_meta_rec
+assert not list(s1.glob(".pending-claim.*")), list(s1.iterdir())
+s1_aside.unlink()
+
+# 2. Swap after pre-move check + late EEXIST at staged name during rollback:
+#    Rollback must never overwrite the newly arrived file at 0_Pend; all three files
+#    stay intact, and the recorded temporary claim row stays in quarantine.meta so
+#    inventory sees zero unrecorded entries and flags the session unhealthy.
+reset_quarantine()
+s2 = base / "2026-04-06_00-00-02"
+s2.mkdir(parents=True)
+s2_staged = s2 / "0_Pend"
+s2_staged.write_text("original-verified-2\n", encoding="utf-8")
+s2_orig = home / "pending_claim_orig_2"
+s2_aside = home / "pending_claim_aside_2"
+s2_meta_rec = f"pending-full|0_Pend|{s2_orig}|{owner}|{file_id(s2_staged)}\n"
+(s2 / "quarantine.meta").write_text(s2_meta_rec, encoding="utf-8")
+s2_swapped_flag = work / "s2_swapped"
+s2_swap_and_reoccupy = f"""
+if [[ ! -e "{s2_swapped_flag}" && "${{@: -2:1}}" == "{s2_staged}" ]]; then
+  touch "{s2_swapped_flag}"
+  "{real_mv}" -T -- "{s2_staged}" "{s2_aside}"
+  printf 'attacker-replacement-2\\n' > "{s2_staged}"
+  rc=0
+  "$REAL_TOOL" "$@" || rc=$?
+  printf 'third-arrival\\n' > "{s2_staged}"
+  exit "$rc"
+fi
+"""
+mv_s2 = stub("mv", f"""
+REAL_TOOL="{real_mv}"
+if [[ "$*" == *"--no-copy"* ]]; then
+{s2_swap_and_reoccupy}
+fi
+exec "{real_mv}" "$@"
+""")
+py_s2 = stub("python3", f"""
+REAL_TOOL="{real_py}"
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+{s2_swap_and_reoccupy}
+fi
+exec "{real_py}" "$@"
+""")
+try:
+    p2 = run_cmd("--restore", s2.name, rc=1)
+finally:
+    mv_s2.unlink(missing_ok=True)
+    py_s2.unlink(missing_ok=True)
+assert s2_swapped_flag.exists() and "manual inspection" in p2.stderr, p2.stderr
+assert not s2_orig.exists()
+assert s2_aside.read_text(encoding="utf-8") == "original-verified-2\n"
+assert s2_staged.read_text(encoding="utf-8") == "third-arrival\n"
+s2_claims = list(s2.glob(".pending-claim.*"))
+assert len(s2_claims) == 1 and s2_claims[0].read_text(encoding="utf-8") == "attacker-replacement-2\n", s2_claims
+s2_meta_lines = (s2 / "quarantine.meta").read_text(encoding="utf-8").splitlines()
+assert s2_meta_rec.rstrip("\n") in s2_meta_lines, s2_meta_lines
+assert any(l.startswith(f"pending-full|{s2_claims[0].name}|{s2_orig}|") and l.endswith("|manual") for l in s2_meta_lines), s2_meta_lines
+s2_inv = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert len(s2_inv["sessions"]) == 1
+assert s2_inv["sessions"][0]["unrecorded_entry_count"] == 0 and not s2_inv["sessions"][0]["healthy"], s2_inv
+s2_aside.unlink()
+
+# 3. SIGKILL after the claim move and before publish leaves the claimed payload
+#    recorded in quarantine.meta (zero unrecorded entries, unhealthy, manual inspection).
+reset_quarantine()
+s3 = base / "2026-04-06_00-00-03"
+s3.mkdir(parents=True)
+s3_staged = s3 / "0_Pend"
+s3_staged.write_text("original-crash-claimed\n", encoding="utf-8")
+s3_orig = home / "pending_claim_orig_3"
+s3_meta_rec = f"pending-full|0_Pend|{s3_orig}|{owner}|{file_id(s3_staged)}\n"
+(s3 / "quarantine.meta").write_text(s3_meta_rec, encoding="utf-8")
+s3_kill_body = f"""
+if [[ "${{@: -2:1}}" == "{s3_staged}" && "${{!#}}" == "{s3}/.pending-claim."* ]]; then
+  "$REAL_TOOL" "$@"
+  kill -KILL "$CLEANER_TEST_PID"
+  exit 0
+fi
+"""
+mv_s3 = stub("mv", f"""
+REAL_TOOL="{real_mv}"
+if [[ "$*" == *"--no-copy"* ]]; then
+{s3_kill_body}
+fi
+exec "{real_mv}" "$@"
+""")
+py_s3 = stub("python3", f"""
+REAL_TOOL="{real_py}"
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+{s3_kill_body}
+fi
+exec "{real_py}" "$@"
+""")
+try:
+    run_cmd("--restore", s3.name, rc=-signal.SIGKILL)
+finally:
+    mv_s3.unlink(missing_ok=True)
+    py_s3.unlink(missing_ok=True)
+assert not s3_orig.exists() and not s3_staged.exists()
+s3_claims = list(s3.glob(".pending-claim.*"))
+assert len(s3_claims) == 1 and s3_claims[0].read_text(encoding="utf-8") == "original-crash-claimed\n", s3_claims
+s3_inv = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert s3_inv["sessions"][0]["unrecorded_entry_count"] == 0 and not s3_inv["sessions"][0]["healthy"], s3_inv
+p3_retry = run_cmd("--restore", s3.name, rc=1)
+assert "manual inspection" in p3_retry.stderr and not s3_orig.exists()
+assert s3_claims[0].read_text(encoding="utf-8") == "original-crash-claimed\n"
+
+# 4. pending-aged leaf swap after the pre-move check stops publication to the
+#    original directory, keeps both leaf files intact, exits non-zero, and retains mapping.
+reset_quarantine()
+s4 = base / "2026-04-06_00-00-04"
+s4_staged = s4 / "0_Aged"
+(s4_staged / "sub").mkdir(parents=True)
+s4_leaf = s4_staged / "sub" / "leaf.txt"
+s4_leaf.write_text("aged-verified\n", encoding="utf-8")
+s4_orig = home / "pending_claim_aged_orig"
+s4_aside = home / "pending_claim_aged_aside"
+s4_meta_rec = f"pending-aged|0_Aged|{s4_orig}|{owner}|{file_id(s4_staged)}/{aged_leaf_id(s4_staged)}\n"
+(s4 / "quarantine.meta").write_text(s4_meta_rec, encoding="utf-8")
+s4_swapped = work / "s4_aged_swapped"
+s4_swap_body = f"""
+if [[ ! -e "{s4_swapped}" && "${{@: -2:1}}" == "{s4_staged}" ]]; then
+  touch "{s4_swapped}"
+  "{real_mv}" -T -- "{s4_leaf}" "{s4_aside}"
+  printf 'aged-replacement\\n' > "{s4_leaf}"
+fi
+"""
+mv_s4 = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* ]]; then
+{s4_swap_body}
+fi
+exec "{real_mv}" "$@"
+""")
+py_s4 = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+{s4_swap_body}
+fi
+exec "{real_py}" "$@"
+""")
+try:
+    p4 = run_cmd("--restore", s4.name, rc=1)
+finally:
+    mv_s4.unlink(missing_ok=True)
+    py_s4.unlink(missing_ok=True)
+assert s4_swapped.exists() and "manual inspection" in p4.stderr, p4.stderr
+assert not s4_orig.exists()
+assert s4_aside.read_text(encoding="utf-8") == "aged-verified\n"
+assert s4_leaf.read_text(encoding="utf-8") == "aged-replacement\n"
+assert (s4 / "quarantine.meta").read_text(encoding="utf-8") == s4_meta_rec
+assert not list(s4.glob(".pending-claim.*")), list(s4.iterdir())
+s4_aside.unlink()
+
+# 5. Privileged (use_sudo=true) pending-full swap after pre-move check, and
+#    privileged swap of the claimed leaf right before publish (--expect-src-id).
+if os.geteuid() != 0:
+    reset_quarantine()
+    s5 = base / "2026-04-06_00-00-05"
+    s5.mkdir(parents=True)
+    s5_staged = s5 / "0_Priv"
+    s5_staged.write_text("priv-verified\n", encoding="utf-8")
+    s5_orig = home / "pending_claim_priv_orig"
+    s5_aside = home / "pending_claim_priv_aside"
+    s5_meta_rec = f"pending-full|0_Priv|{s5_orig}|true|{uid}|{gid}|{file_id(s5_staged)}\n"
+    (s5 / "quarantine.meta").write_text(s5_meta_rec, encoding="utf-8")
+    s5_swapped = work / "s5_priv_swapped"
+    py_s5 = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && ! -e "{s5_swapped}" && "${{@: -2:1}}" == "{s5_staged}" ]]; then
+  touch "{s5_swapped}"
+  "{real_mv}" -T -- "{s5_staged}" "{s5_aside}"
+  printf 'priv-replacement\\n' > "{s5_staged}"
+fi
+exec "{real_py}" "$@"
+""")
+    try:
+        p5 = run_cmd("--restore", s5.name, rc=1)
+    finally:
+        py_s5.unlink(missing_ok=True)
+    assert s5_swapped.exists() and "manual inspection" in p5.stderr, p5.stderr
+    assert not s5_orig.exists()
+    assert s5_aside.read_text(encoding="utf-8") == "priv-verified\n"
+    assert s5_staged.read_text(encoding="utf-8") == "priv-replacement\n"
+    assert (s5 / "quarantine.meta").read_text(encoding="utf-8") == s5_meta_rec
+    assert not list(s5.glob(".pending-claim.*")), list(s5.iterdir())
+    # Restore original staged file and test swap of the claimed temporary entry right before publish.
+    s5_staged.unlink()
+    s5_aside.rename(s5_staged)
+    s5_pub_swapped = work / "s5_pub_swapped"
+    py_s5_pub = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && ! -e "{s5_pub_swapped}" && "${{@: -2:1}}" == "{s5}/.pending-claim."* && "${{!#}}" == "{s5_orig}" ]]; then
+  touch "{s5_pub_swapped}"
+  claim_src="${{@: -2:1}}"
+  "{real_mv}" -T -- "$claim_src" "{s5_aside}"
+  printf 'priv-pub-replacement\\n' > "$claim_src"
+fi
+exec "{real_py}" "$@"
+""")
+    try:
+        p5b = run_cmd("--restore", s5.name, rc=1)
+    finally:
+        py_s5_pub.unlink(missing_ok=True)
+    assert s5_pub_swapped.exists() and "manual inspection" in p5b.stderr, p5b.stderr
+    assert not s5_orig.exists()
+    assert s5_aside.read_text(encoding="utf-8") == "priv-verified\n"
+    assert s5_staged.read_text(encoding="utf-8") == "priv-pub-replacement\n"
+    assert (s5 / "quarantine.meta").read_text(encoding="utf-8") == s5_meta_rec
+    s5_aside.unlink()
+
+# 6. No-Python fallback path (HIDE_PYTHON=yes) also claims, verifies, stops publish,
+#    keeps both files intact, and retains the pending mapping on swap.
+reset_quarantine()
+s6 = base / "2026-04-06_00-00-06"
+s6.mkdir(parents=True)
+s6_staged = s6 / "0_NoPy"
+s6_staged.write_text("nopy-verified\n", encoding="utf-8")
+s6_orig = home / "pending_claim_nopy_orig"
+s6_aside = home / "pending_claim_nopy_aside"
+s6_meta_rec = f"pending-full|0_NoPy|{s6_orig}|{owner}|{file_id(s6_staged)}\n"
+(s6 / "quarantine.meta").write_text(s6_meta_rec, encoding="utf-8")
+hide_py_pc = work / "pending_claim_hide_py.env"
+hide_py_pc.write_text(
+    'command() {\n'
+    '  if [[ "$*" == "-v python3" ]]; then return 1; fi\n'
+    '  builtin command "$@"\n'
+    '}\n'
+    'python3() { return 127; }\n',
+    encoding="utf-8",
+)
+s6_swapped = work / "s6_nopy_swapped"
+mv_s6 = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* && ! -e "{s6_swapped}" && "${{@: -2:1}}" == "{s6_staged}" ]]; then
+  touch "{s6_swapped}"
+  "{real_mv}" -T -- "{s6_staged}" "{s6_aside}"
+  printf 'nopy-replacement\\n' > "{s6_staged}"
+fi
+exec "{real_mv}" "$@"
+""")
+try:
+    p6 = run_cmd("--restore", s6.name, rc=1, extra_env={"BASH_ENV": str(hide_py_pc)})
+finally:
+    mv_s6.unlink(missing_ok=True)
+assert s6_swapped.exists() and "manual inspection" in p6.stderr, p6.stderr
+assert not s6_orig.exists()
+assert s6_aside.read_text(encoding="utf-8") == "nopy-verified\n"
+assert s6_staged.read_text(encoding="utf-8") == "nopy-replacement\n"
+assert (s6 / "quarantine.meta").read_text(encoding="utf-8") == s6_meta_rec
+assert not list(s6.glob(".pending-claim.*")), list(s6.iterdir())
+s6_aside.unlink()
+
+# 7. Positive control: unswapped pending-full and pending-aged rows restore cleanly
+#    through claim -> verify -> publish and retire the session cleanly.
+reset_quarantine()
+s7 = base / "2026-04-06_00-00-07"
+s7_aged = s7 / "1_AgedOk"
+(s7_aged / "dir").mkdir(parents=True)
+s7_full = s7 / "0_FullOk"
+s7_full.write_text("full-ok\n", encoding="utf-8")
+(s7_aged / "dir" / "item.txt").write_text("aged-ok\n", encoding="utf-8")
+s7_full_orig = home / "pending_claim_full_ok"
+s7_aged_orig = home / "pending_claim_aged_ok"
+(s7 / "quarantine.meta").write_text(
+    f"pending-full|0_FullOk|{s7_full_orig}|{owner}|{file_id(s7_full)}\n"
+    f"pending-aged|1_AgedOk|{s7_aged_orig}|{owner}|{file_id(s7_aged)}/{aged_leaf_id(s7_aged)}\n",
+    encoding="utf-8",
+)
+run_cmd("--restore", s7.name, rc=0)
+assert s7_full_orig.read_text(encoding="utf-8") == "full-ok\n"
+assert (s7_aged_orig / "dir" / "item.txt").read_text(encoding="utf-8") == "aged-ok\n"
+assert not s7.exists() and not base.exists()
+PENDING_CLAIM_PY
+  echo -e "${RED}FAIL: Pending Restore Verifies Claimed Payload Before Publish failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: pending restore claims and verifies staged payloads under a recorded temporary name before publishing to the original path.${NC}"

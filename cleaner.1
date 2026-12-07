@@ -2278,6 +2278,16 @@ Cleanup writes and syncs a pending mapping before moving a whole or aged target.
 After an interruption, restore returns a pending payload only when its staging
 name is unique, its identity matches the mapping, the tree can be inspected
 safely and lookup confirms that the recorded original path is absent.
+Before publishing a pending payload at the original path, restore records a
+temporary
+.B .pending\-claim.*
+manual row in
+.BR quarantine.meta ,
+claims the staged entry under that temporary name without replacement, and
+re-verifies the claimed object's identity against the pending record; on
+mismatch, publication stops, the claimed entry is rolled back without
+replacement when possible (otherwise kept recorded), both files remain intact,
+and the pending mapping is retained.
 The destination mount must be writable even for privileged moves.
 Unprivileged restore also requires write and search access to the staging parent
 and the nearest existing destination directory. For an aged target, restore checks the staged
