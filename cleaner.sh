@@ -9094,13 +9094,13 @@ stage_quarantine_mapping() {
            9>&- 8>&- \
          && sync -f -- "/proc/self/fd/$_QUARANTINE_SESSION_FD/quarantine.meta" 6<&- 9>&- 8>&-; then
         # If this attempt returns a failure, publish its manual status at compaction.
-        quarantine_row_updates["pending-$1|$2"]="pending-$1|$2|manual"
+        quarantine_inflight_key="pending-$1|$2" quarantine_row_updates["pending-$1|$2"]="pending-$1|$2|manual"
         return 0
       fi
     elif [[ ! -L "$meta" && ( ! -e "$meta" || -f "$meta" ) ]] \
          && printf '%s' "$line" >> "$meta" && sync -f -- "$meta"; then
       # If this attempt returns a failure, publish its manual status at compaction.
-      quarantine_row_updates["pending-$1|$2"]="pending-$1|$2|manual"
+      quarantine_inflight_key="pending-$1|$2" quarantine_row_updates["pending-$1|$2"]="pending-$1|$2|manual"
       return 0
     fi
   fi
@@ -9110,12 +9110,11 @@ stage_quarantine_mapping() {
 }
 
 complete_quarantine_mapping() {
-  quarantine_row_updates["pending-$1|$2"]="$1"
-  quarantine_moved=true
+  quarantine_row_updates["pending-$1|$2"]="$1" quarantine_inflight_key="" quarantine_moved=true
 }
 
 drop_quarantine_mapping() {
-  quarantine_row_updates["pending-$1|$2"]=""
+  quarantine_row_updates["pending-$1|$2"]="" quarantine_inflight_key=""
 }
 
 # 0 present (including dangling symlinks), 1 ENOENT, 2 inconclusive.
@@ -10138,6 +10137,7 @@ quarantine_move_full() {
   stage_quarantine_mapping "$record" "$identity" || return 1
   if ! cleanup_target_path_unchanged "$use_sudo" "$src" "$planned_identity" \
      || ! quarantine_new_dest_safe "$use_sudo" "$dest"; then
+    quarantine_inflight_key=""
     echo "Warning: kept partial quarantine copy if present at '$dest'. Pending mapping needs manual inspection." >&2
     return 1
   fi
@@ -10150,16 +10150,21 @@ quarantine_move_full() {
         return 1
       fi
     fi
+    quarantine_inflight_key=""
     echo "Warning: kept partial quarantine copy if present at '$dest'. Pending mapping needs manual inspection." >&2
     return 1
   fi
   if restore_source_conflict "$use_sudo" "$QUARANTINE_DIR" "$dest" false; then
+    quarantine_inflight_key=""
     echo "Error: Quarantine destination '$dest' or an ancestor became a symlink; refusing to chown." >&2
     return 1
   fi
   if [[ "$use_sudo" == true ]]; then
-    check_tree_mounts true "$QUARANTINE_DIR" >&2 || return 1
-    chown_unshared_tree true "$(id -u):$(id -g)" "$dest" || return 1
+    if ! check_tree_mounts true "$QUARANTINE_DIR" >&2 \
+       || ! chown_unshared_tree true "$(id -u):$(id -g)" "$dest"; then
+      quarantine_inflight_key=""
+      return 1
+    fi
   fi
   complete_quarantine_mapping "$record" "$identity"
 }
@@ -15975,8 +15980,37 @@ format_cleanup_result_report() {
 
 handle_cleanup_signal() {
   local sig="$1" code="$2" context="${3:-before all targets finished}"
-  trap - INT TERM
+  trap '' INT TERM
   _cleanup_qu_meta_tmp
+  if [[ "$context" == "before all targets finished" ]]; then
+    if [[ -n "${quarantine_inflight_key:-}" ]]; then
+      if (( ${#quarantine_row_updates[@]} )); then
+        local -A _settled_row_updates=()
+        local _row_key=""
+        for _row_key in "${!quarantine_row_updates[@]}"; do
+          if [[ "$_row_key" == "$quarantine_inflight_key" ]]; then
+            continue
+          fi
+          _settled_row_updates["$_row_key"]="${quarantine_row_updates[$_row_key]}"
+        done
+        quarantine_row_updates=()
+        if (( ${#_settled_row_updates[@]} )); then
+          for _row_key in "${!_settled_row_updates[@]}"; do
+            quarantine_row_updates["$_row_key"]="${_settled_row_updates[$_row_key]}"
+          done
+        fi
+      fi
+      quarantine_inflight_key=""
+    fi
+    if (( ${#quarantine_row_updates[@]} )); then
+      compact_quarantine_metadata || compaction_rc=$?
+      if (( compaction_rc != 0 )); then
+        echo "Error: Could not finalize recovery mappings in '$QUARANTINE_DIR'." >&2
+        OPERATION_FAILED=true
+      fi
+      quarantine_row_updates=()
+    fi
+  fi
   if declare -F _unpin_quarantine_session >/dev/null 2>&1; then
     _unpin_quarantine_session
   fi
@@ -16115,6 +16149,7 @@ budget_not_attempted=0
 
 QUARANTINE_DIR=""
 declare -A quarantine_row_updates=()
+quarantine_inflight_key=""
 compaction_rc=0
 quarantine_moved=false
 quarantine_write_failed=false
@@ -16727,6 +16762,9 @@ for i in "${!parsed_names[@]}"; do
                 success=false
               fi
             fi
+            if [[ "$success" == false ]]; then
+              quarantine_inflight_key=""
+            fi
             check_tree_mounts "$use_sudo" "$path" contents >&2 || success=false
             if [[ "$success" == true && "$aged_moved" == true ]]; then
               aged_verify_scope=exact
@@ -16745,20 +16783,24 @@ for i in "${!parsed_names[@]}"; do
               continue
             fi
             [[ "$aged_pending" == false || "$aged_moved" == true ]] || success=false
+            quarantine_inflight_key=""
           fi
         else
           # Single file or symlink
           if ! quarantine_move_full "$path" "$q_target" "$q_rel" "$use_sudo" "$owner_info" "$planned_identity"; then
+            quarantine_inflight_key=""
             success=false
           fi
         fi
       else
         # Full folder/file quarantine (no age limit, no exclusions)
         if ! quarantine_move_full "$path" "$q_target" "$q_rel" "$use_sudo" "$owner_info" "$planned_identity"; then
+          quarantine_inflight_key=""
           success=false
         fi
       fi
     fi
+    quarantine_inflight_key=""
     
     if [[ "$success" = true ]]; then
       total_deleted_bytes=$((total_deleted_bytes + size))
@@ -16850,7 +16892,9 @@ if (( ${#quarantine_row_updates[@]} )); then
     echo "Error: Could not finalize recovery mappings in '$QUARANTINE_DIR'." >&2
     OPERATION_FAILED=true
   fi
+  quarantine_row_updates=()
 fi
+quarantine_inflight_key=""
 _unpin_quarantine_session
 format_cleanup_result_report
 printf '%s\n' "$RESULT_REPORT_TEXT"

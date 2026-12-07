@@ -8707,3 +8707,394 @@ STRAY_AGED_MANIFEST_PY
   exit 1
 fi
 echo -e "${GREEN}PASS: stray .aged-manifest. regular files are counted as unrecorded payload, keep metadata on purge error, and survive restore with and without Python 3.${NC}"
+
+echo -e "\n${BOLD}Test Case: Signal Compacts Settled Quarantine Metadata Before Unpinning${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$MOCK_HOME" "$TEST_ENV_DIR" <<'SIGNAL_COMPACT_PY'; then
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+cleaner, home, work = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+base = home / ".cache/linux-cleaner/quarantine"
+lock_path = home / ".cache/linux-cleaner/cleaner.lock"
+report_path = Path(os.environ["XDG_STATE_HOME"]) / "linux-cleaner/last-report.txt"
+real_mv = shutil.which("mv")
+real_py = sys.executable
+real_rm = shutil.which("rm")
+real_sync = shutil.which("sync")
+real_mktemp = shutil.which("mktemp")
+strace_bin = shutil.which("strace")
+assert strace_bin, "strace is required to inject EXDEV/ENOSYS for signal compaction tests"
+env = dict(os.environ, HOME=str(home), PATH=f"{work}/bin:{os.environ['PATH']}", NO_COLOR="1")
+uid, gid = os.getuid(), os.getgid()
+
+def wait_lock_released():
+    if lock_path.exists():
+        with lock_path.open("rb") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+def run_cmd(*args, rc=0, timeout=30):
+    cmd = ["bash", "-c", 'export CLEANER_TEST_PID=$$; exec "$@"', "_", cleaner, *args]
+    p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
+    assert p.returncode == rc, (args, p.returncode, p.stdout, p.stderr)
+    return p
+
+def stub(name, script):
+    path = work / "bin" / name
+    path.write_text("#!/usr/bin/env bash\nset -eu\n" + script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+def reset_quarantine():
+    if base.exists():
+        shutil.rmtree(base)
+
+def make_aged_target(dirname, files, fresh_files=()):
+    root = home / dirname
+    if root.exists():
+        shutil.rmtree(root)
+    root.mkdir(parents=True)
+    for rel, content in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        os.utime(p, (1, 1))
+    for rel, content in fresh_files:
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    return root
+
+# 1. Target 0 (aged) fails _verify_aged_staged_leaves due to tampered staging,
+#    then target 1 receives SIGTERM mid-move: target 0 must retain |manual
+#    (blocking auto-restore of tampered staging), while interrupted in-flight
+#    target 1 stays unmarked pending-full for verified auto-recovery.
+reset_quarantine()
+orig1_0 = make_aged_target("sig_t0_tampered", {"good.txt": "good-0\n"}, fresh_files=[("fresh.txt", "fresh-0\n")])
+orig1_1 = home / "sig_t1_inflight"
+orig1_1.write_text("inflight-1\n", encoding="utf-8")
+orig1_2 = home / "sig_t2_unreached"
+orig1_2.write_text("unreached-2\n", encoding="utf-8")
+cfg1 = work / "sig_compact_1.conf"
+cfg1.write_text(
+    f"safe|Failed Aged|{orig1_0}|tampered aged target|5||\n"
+    f"safe|Inflight Full|{orig1_1}|interrupted full target|0||\n"
+    f"safe|Unreached|{orig1_2}|never reached|0||\n",
+    encoding="utf-8",
+)
+hook1 = f"""
+if [[ $# -ge 2 ]]; then
+  src="${{@: -2:1}}"
+  dst="${{@: -1}}"
+  if [[ "$src" == "{orig1_0}/good.txt" ]]; then
+    "$REAL_TOOL" "$@"
+    printf 'evil-0\\n' > "${{dst%/*}}/evil.txt"
+    exit 0
+  elif [[ "$src" == "{orig1_1}" ]]; then
+    "$REAL_TOOL" "$@"
+    kill -TERM "$CLEANER_TEST_PID"
+    exit 0
+  fi
+fi
+"""
+mv1 = stub("mv", f"""
+REAL_TOOL="{real_mv}"
+if [[ "$*" == *"--no-copy"* ]]; then
+{hook1}
+fi
+exec "{real_mv}" "$@"
+""")
+py1 = stub("python3", f"""
+REAL_TOOL="{real_py}"
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+{hook1}
+fi
+exec "{real_py}" "$@"
+""")
+try:
+    p1 = run_cmd("--config", str(cfg1), "--clean", "--trash", "--force", rc=143)
+finally:
+    mv1.unlink(missing_ok=True)
+    py1.unlink(missing_ok=True)
+    wait_lock_released()
+
+assert "Interrupted: SIGTERM before all targets finished" in p1.stdout, p1.stdout
+assert orig1_2.read_text(encoding="utf-8") == "unreached-2\n"
+sess1, = base.iterdir()
+meta1_lines = (sess1 / "quarantine.meta").read_text(encoding="utf-8").splitlines()
+assert len(meta1_lines) == 2, meta1_lines
+assert meta1_lines[0].startswith(f"pending-aged|0_Failed_Aged|{orig1_0}|false|{uid}|{gid}|") and meta1_lines[0].endswith("/manifest|manual"), meta1_lines
+assert meta1_lines[1].startswith(f"pending-full|1_Inflight_Full|{orig1_1}|false|{uid}|{gid}|") and not meta1_lines[1].endswith("|manual"), meta1_lines
+assert (sess1 / ".aged-manifest.0_Failed_Aged").is_file()
+assert not (orig1_0 / "good.txt").exists() and not orig1_1.exists()
+
+r1 = run_cmd("--restore", sess1.name, rc=1)
+assert "manual inspection" in r1.stderr, r1.stderr
+# Tampered target 0 must NOT auto-restore any file.
+assert not (orig1_0 / "good.txt").exists() and not (orig1_0 / "evil.txt").exists()
+assert (orig1_0 / "fresh.txt").read_text(encoding="utf-8") == "fresh-0\n"
+assert (sess1 / "0_Failed_Aged/good.txt").read_text(encoding="utf-8") == "good-0\n"
+assert (sess1 / "0_Failed_Aged/evil.txt").read_text(encoding="utf-8") == "evil-0\n"
+# Unmarked in-flight target 1 must auto-recover cleanly.
+assert orig1_1.read_text(encoding="utf-8") == "inflight-1\n"
+assert not (sess1 / "1_Inflight_Full").exists()
+meta1_after = (sess1 / "quarantine.meta").read_text(encoding="utf-8").splitlines()
+assert meta1_after == [meta1_lines[0]], meta1_after
+
+# 2. Target 0 completes a cross-fs (EXDEV) full move, target 1 drops its mapping
+#    on ENOSYS (exit 23), and target 2 (aged) receives SIGINT mid-move:
+#    target 0 is promoted to full|..., target 1 is removed from quarantine.meta,
+#    target 2 stays unmarked pending-aged|...|manifest, health is clean, and
+#    --restore recovers both targets cleanly with exit 0.
+reset_quarantine()
+orig2_0 = home / "sig_t0_xdev"
+orig2_0.write_text("xdev-payload-0\n", encoding="utf-8")
+orig2_0_ino = orig2_0.stat().st_ino
+orig2_1 = home / "sig_t1_dropped"
+orig2_1.write_text("dropped-stay-1\n", encoding="utf-8")
+orig2_2 = make_aged_target("sig_t2_aged_inflight", {"a.txt": "aged-a\n", "b.txt": "aged-b\n"}, fresh_files=[("fresh.txt", "fresh-2\n")])
+orig2_3 = home / "sig_t3_unreached"
+orig2_3.write_text("unreached-3\n", encoding="utf-8")
+cfg2 = work / "sig_compact_2.conf"
+cfg2.write_text(
+    f"safe|Completed Xdev|{orig2_0}|cross-fs full target|0||\n"
+    f"safe|Dropped Enosys|{orig2_1}|dropped target|0||\n"
+    f"safe|Inflight Aged|{orig2_2}|interrupted aged target|5||\n"
+    f"safe|Unreached Two|{orig2_3}|never reached|0||\n",
+    encoding="utf-8",
+)
+cnt2 = work / "sig_compact_2_cnt"
+cnt2.write_text("0\n", encoding="utf-8")
+hook2_py = f"""
+if [[ $# -ge 2 ]]; then
+  src="${{@: -2:1}}"
+  if [[ "$src" == "{orig2_0}" ]]; then
+    exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_py}" "$@"
+  elif [[ "$src" == "{orig2_1}" ]]; then
+    exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=ENOSYS "{real_py}" "$@"
+  elif [[ "$src" == "{orig2_2}/"* ]]; then
+    n=$(cat "{cnt2}")
+    "{real_py}" "$@"
+    n=$((n + 1))
+    printf '%s\\n' "$n" > "{cnt2}"
+    if (( n == 1 )); then
+      kill -INT "$CLEANER_TEST_PID"
+    fi
+    exit 0
+  fi
+fi
+"""
+hook2_mv = f"""
+if [[ $# -ge 2 ]]; then
+  src="${{@: -2:1}}"
+  if [[ "$src" == "{orig2_0}" ]]; then
+    exec "{strace_bin}" -qq -o /dev/null -e inject=renameat2:error=EXDEV:when=1 "{real_mv}" "$@"
+  elif [[ "$src" == "{orig2_1}" ]]; then
+    printf "mv: cannot move '%s' to '%s': Invalid cross-device link\\n" "$src" "${{@: -1}}" >&2
+    exit 1
+  elif [[ "$src" == "{orig2_2}/"* ]]; then
+    n=$(cat "{cnt2}")
+    "{real_mv}" "$@"
+    n=$((n + 1))
+    printf '%s\\n' "$n" > "{cnt2}"
+    if (( n == 1 )); then
+      kill -INT "$CLEANER_TEST_PID"
+    fi
+    exit 0
+  fi
+fi
+"""
+mv2 = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* ]]; then
+{hook2_mv}
+fi
+exec "{real_mv}" "$@"
+""")
+py2 = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+{hook2_py}
+fi
+exec "{real_py}" "$@"
+""")
+try:
+    p2 = run_cmd("--config", str(cfg2), "--clean", "--trash", "--force", rc=130)
+finally:
+    mv2.unlink(missing_ok=True)
+    py2.unlink(missing_ok=True)
+    wait_lock_released()
+
+assert "Interrupted: SIGINT before all targets finished" in p2.stdout, p2.stdout
+assert orig2_1.read_text(encoding="utf-8") == "dropped-stay-1\n"
+assert orig2_3.read_text(encoding="utf-8") == "unreached-3\n"
+sess2, = base.iterdir()
+assert (sess2 / "0_Completed_Xdev").read_text(encoding="utf-8") == "xdev-payload-0\n"
+assert (sess2 / "0_Completed_Xdev").stat().st_ino != orig2_0_ino, "expected cross-fs copy to allocate a new inode"
+assert not (sess2 / "1_Dropped_Enosys").exists()
+meta2_lines = (sess2 / "quarantine.meta").read_text(encoding="utf-8").splitlines()
+assert len(meta2_lines) == 2, meta2_lines
+assert meta2_lines[0] == f"full|0_Completed_Xdev|{orig2_0}|false|{uid}|{gid}", meta2_lines
+assert meta2_lines[1].startswith(f"pending-aged|2_Inflight_Aged|{orig2_2}|false|{uid}|{gid}|") and meta2_lines[1].endswith("/manifest"), meta2_lines
+assert (sess2 / ".aged-manifest.2_Inflight_Aged").is_file()
+staged2_leaves = [p.name for p in (sess2 / "2_Inflight_Aged").iterdir() if not p.is_dir()]
+assert len(staged2_leaves) == 1 and ((orig2_2 / "a.txt").exists() != (orig2_2 / "b.txt").exists()), staged2_leaves
+inv2 = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert inv2["corrupted_count"] == 0 and inv2["sessions"][0]["healthy"] is True, inv2
+run_cmd("--restore", sess2.name, rc=0)
+assert orig2_0.read_text(encoding="utf-8") == "xdev-payload-0\n"
+assert (orig2_2 / "a.txt").read_text(encoding="utf-8") == "aged-a\n"
+assert (orig2_2 / "b.txt").read_text(encoding="utf-8") == "aged-b\n"
+assert (orig2_2 / "fresh.txt").read_text(encoding="utf-8") == "fresh-2\n"
+assert not sess2.exists() and not base.exists()
+
+# 3. Completed aged target 0 (retiring its .aged-manifest.* sidecar) + failed
+#    full target 1 (rival destination -> |manual) + SIGTERM during permanent
+#    target 2 + a second SIGTERM during signal-time compaction (masked by
+#    trap '' INT TERM): compaction still publishes cleanly before unpinning.
+reset_quarantine()
+orig3_0 = make_aged_target("sig_t0_aged_ok", {"ok.txt": "aged-ok-0\n"}, fresh_files=[("fresh.txt", "fresh-3\n")])
+orig3_1 = home / "sig_t1_rival"
+orig3_1.write_text("rival-orig-1\n", encoding="utf-8")
+orig3_2 = home / "sig_t2_perm"
+orig3_2.write_text("perm-2\n", encoding="utf-8")
+cfg3 = work / "sig_compact_3.conf"
+cfg3.write_text(
+    f"safe|Aged Ok|{orig3_0}|completed aged target|5|||quarantine\n"
+    f"safe|Rival Full|{orig3_1}|failed full target|0|||quarantine\n"
+    f"safe|Perm Stop|{orig3_2}|permanent target triggers signal|0||\n",
+    encoding="utf-8",
+)
+second_sig_marker = work / "sig_compact_3_second_sig"
+second_sig_marker.unlink(missing_ok=True)
+hook3 = f"""
+if [[ $# -ge 2 && "${{@: -2:1}}" == "{orig3_1}" ]]; then
+  printf 'rival-dest\\n' > "${{@: -1}}"
+  rc=0
+  "$REAL_TOOL" "$@" || rc=$?
+  exit "$rc"
+fi
+"""
+mv3 = stub("mv", f"""
+REAL_TOOL="{real_mv}"
+if [[ "$*" == *"--no-copy"* ]]; then
+{hook3}
+fi
+exec "{real_mv}" "$@"
+""")
+py3 = stub("python3", f"""
+REAL_TOOL="{real_py}"
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+{hook3}
+fi
+exec "{real_py}" "$@"
+""")
+rm3 = stub("rm", f"""
+for arg in "$@"; do
+  if [[ "$arg" == "{orig3_2}" ]]; then
+    kill -TERM "$CLEANER_TEST_PID"
+    exit 0
+  fi
+done
+exec "{real_rm}" "$@"
+""")
+sync3 = stub("sync", f"""
+if [[ "${{!#}}" == */.restore-meta.* && ! -e "{second_sig_marker}" ]]; then
+  touch "{second_sig_marker}"
+  kill -TERM "$CLEANER_TEST_PID"
+fi
+exec "{real_sync}" "$@"
+""")
+try:
+    p3 = run_cmd("--config", str(cfg3), "--clean", "--force", rc=143)
+finally:
+    mv3.unlink(missing_ok=True)
+    py3.unlink(missing_ok=True)
+    rm3.unlink(missing_ok=True)
+    sync3.unlink(missing_ok=True)
+    wait_lock_released()
+
+assert second_sig_marker.exists(), "expected second SIGTERM to fire during signal-time compaction"
+assert "Interrupted: SIGTERM before all targets finished" in p3.stdout, p3.stdout
+sess3, = base.iterdir()
+assert not list(base.glob(".restore-meta.*")), list(base.glob(".restore-meta.*"))
+assert not (sess3 / ".aged-manifest.0_Aged_Ok").exists(), "promoted aged sidecar must be unlinked before unpinning"
+meta3_lines = (sess3 / "quarantine.meta").read_text(encoding="utf-8").splitlines()
+assert len(meta3_lines) == 2, meta3_lines
+assert meta3_lines[0] == f"aged|0_Aged_Ok|{orig3_0}|false|{uid}|{gid}", meta3_lines
+assert meta3_lines[1].startswith(f"pending-full|1_Rival_Full|{orig3_1}|false|{uid}|{gid}|") and meta3_lines[1].endswith("|manual"), meta3_lines
+run_cmd("--restore", sess3.name, "--only-exact", str(orig3_0), rc=0)
+assert (orig3_0 / "ok.txt").read_text(encoding="utf-8") == "aged-ok-0\n"
+r3_fail = run_cmd("--restore", sess3.name, rc=1)
+assert "manual inspection" in r3_fail.stderr and (sess3 / "1_Rival_Full").read_text(encoding="utf-8") == "rival-dest\n"
+
+# 4. Signal-time compaction failure sets compaction_rc / OPERATION_FAILED=true,
+#    reports Result: incomplete (quarantine metadata), removes temp files, and
+#    preserves synced pending rows for recovery.
+reset_quarantine()
+orig4_0 = home / "sig_cf_0"
+orig4_0.write_text("cf-0\n", encoding="utf-8")
+orig4_1 = home / "sig_cf_1"
+orig4_1.write_text("cf-1\n", encoding="utf-8")
+cfg4 = work / "sig_compact_4.conf"
+cfg4.write_text(
+    f"safe|CF Zero|{orig4_0}|settled before signal|0||\n"
+    f"safe|CF One|{orig4_1}|signal mid-move|0||\n",
+    encoding="utf-8",
+)
+hook4 = f"""
+if [[ $# -ge 2 && "${{@: -2:1}}" == "{orig4_1}" ]]; then
+  "$REAL_TOOL" "$@"
+  kill -TERM "$CLEANER_TEST_PID"
+  exit 0
+fi
+"""
+mv4 = stub("mv", f"""
+REAL_TOOL="{real_mv}"
+if [[ "$*" == *"--no-copy"* ]]; then
+{hook4}
+fi
+exec "{real_mv}" "$@"
+""")
+py4 = stub("python3", f"""
+REAL_TOOL="{real_py}"
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+{hook4}
+fi
+exec "{real_py}" "$@"
+""")
+mk4 = stub("mktemp", f"""
+if [[ "$*" == *".restore-meta."* ]]; then
+  exit 1
+fi
+exec "{real_mktemp}" "$@"
+""")
+try:
+    p4 = run_cmd("--config", str(cfg4), "--clean", "--trash", "--force", rc=143)
+finally:
+    mv4.unlink(missing_ok=True)
+    py4.unlink(missing_ok=True)
+    mk4.unlink(missing_ok=True)
+    wait_lock_released()
+
+assert "Result: incomplete (quarantine metadata)" in p4.stdout, p4.stdout
+assert "Interrupted: SIGTERM before all targets finished" in p4.stdout, p4.stdout
+assert "Could not finalize recovery mappings" in p4.stderr, p4.stderr
+rep4 = report_path.read_text(encoding="utf-8")
+assert "Result: incomplete (quarantine metadata)" in rep4 and "Interrupted: SIGTERM before all targets finished" in rep4, rep4
+assert not list(base.glob(".restore-meta.*")), list(base.glob(".restore-meta.*"))
+sess4, = base.iterdir()
+meta4_lines = (sess4 / "quarantine.meta").read_text(encoding="utf-8").splitlines()
+assert len(meta4_lines) == 2 and meta4_lines[0].startswith("pending-full|0_CF_Zero|") and meta4_lines[1].startswith("pending-full|1_CF_One|"), meta4_lines
+run_cmd("--restore", sess4.name, rc=0)
+assert orig4_0.read_text(encoding="utf-8") == "cf-0\n" and orig4_1.read_text(encoding="utf-8") == "cf-1\n"
+assert not sess4.exists() and not base.exists()
+SIGNAL_COMPACT_PY
+  echo -e "${RED}FAIL: Signal Compacts Settled Quarantine Metadata Before Unpinning failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: cleanup signals compact settled quarantine metadata updates before unpinning while keeping in-flight targets unmarked pending-*.${NC}"
