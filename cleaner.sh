@@ -16100,7 +16100,7 @@ format_cleanup_result_report() {
     RESULT_REPORT_TEXT=$'Result: incomplete (quarantine metadata)\nTarget result: '"${RESULT_REPORT_TEXT#Result: }"
   fi
   if [[ -n "${fail_fast_stopped:-}" ]]; then
-    RESULT_REPORT_TEXT+=$'\n'"Stopped early: --fail-fast after ${fail_fast_stopped}; $((${#parsed_names[@]} - i - 1)) targets not attempted"
+    RESULT_REPORT_TEXT+=$'\n'"Stopped early: --fail-fast after ${fail_fast_stopped}; ${fail_fast_not_attempted} targets not attempted"
   elif [[ "${budget_stopped:-false}" == true ]]; then
     RESULT_REPORT_TEXT+=$'\n'"Stopped early: --max-duration ${MAX_DURATION}s reached; ${budget_not_attempted} targets not attempted"
     RESULT_REPORT_TEXT+=$'\n'"Budget stopped: true"
@@ -16273,6 +16273,7 @@ done
 result_failed=0
 result_failed_names=""
 fail_fast_stopped=""
+fail_fast_not_attempted=0
 budget_stopped=false
 budget_not_attempted=0
 
@@ -16543,6 +16544,12 @@ for i in "${!parsed_names[@]}"; do
       RESULT_FAILED_TARGETS+=("$name")
       log_operation_event --mode action --risk "$risk_level" --target "$name" --path "$path" --action "$custom_clean_cmd" --outcome failed
       if [[ "$FAIL_FAST" == true ]]; then
+        fail_fast_not_attempted=0
+        for (( j = i + 1; j < ${#parsed_names[@]}; j++ )); do
+          if [[ "${parsed_exists[$j]}" == true && "${parsed_safety[$j]}" -ne 1 ]]; then
+            fail_fast_not_attempted=$((fail_fast_not_attempted + 1))
+          fi
+        done
         fail_fast_stopped="$name"
         break
       fi
@@ -17023,6 +17030,12 @@ for i in "${!parsed_names[@]}"; do
     result_failed_names+="${result_failed_names:+, }${name}"
     RESULT_FAILED_TARGETS+=("$name")
     if [[ "$FAIL_FAST" == true ]]; then
+      fail_fast_not_attempted=0
+      for (( j = i + 1; j < ${#parsed_names[@]}; j++ )); do
+        if [[ "${parsed_exists[$j]}" == true && "${parsed_safety[$j]}" -ne 1 ]]; then
+          fail_fast_not_attempted=$((fail_fast_not_attempted + 1))
+        fi
+      done
       fail_fast_stopped="$name"
       break
     fi

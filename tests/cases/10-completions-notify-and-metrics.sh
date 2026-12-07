@@ -1215,6 +1215,81 @@ then
   exit 1
 fi
 
+# Non-cleanable trailing rows (missing, already-clean, blocked, protected, unsafe,
+# symlink) must not inflate the --fail-fast not-attempted count on either break site.
+for ff_kind in delete action; do
+  for ff_has_cleanable in true false; do
+    setup_mock_env
+    ff_first="$MOCK_HOME/.cache/uv"
+    ff_clean="$MOCK_HOME/.cache/ff_empty_clean"
+    ff_blocked="$MOCK_HOME/.cache/ff_blocked_after"
+    ff_protected="$MOCK_HOME/.cache/ff_protected_after"
+    ff_sym_target="$MOCK_HOME/.cache/ff_sym_target"
+    ff_sym_link="$MOCK_HOME/.cache/ff_sym_link"
+    ff_later="$MOCK_HOME/.cache/ff_cleanable_after"
+    mkdir -p "$ff_first" "$ff_clean" "$ff_blocked" "$ff_protected" "$ff_sym_target"
+    printf 'first payload\n' > "$ff_first/file"
+    printf 'blocked payload\n' > "$ff_blocked/file"
+    printf 'protected payload\n' > "$ff_protected/file"
+    printf 'sym payload\n' > "$ff_sym_target/file"
+    ln -s "$ff_sym_target" "$ff_sym_link"
+    ff_cmd=""
+    if [[ "$ff_kind" == delete ]]; then
+      cat > "$TEST_ENV_DIR/bin/rm" <<EOF
+#!/usr/bin/env bash
+real_rm=\$(PATH="\${PATH#"\$TEST_ENV_DIR/bin:"}" command -v rm)
+for arg in "\$@"; do
+  [[ "\$arg" == "$ff_first" ]] && exit 1
+done
+exec "\$real_rm" "\$@"
+EOF
+      chmod +x "$TEST_ENV_DIR/bin/rm"
+    else
+      ff_cmd="action:uv_cache_prune"
+      printf '#!/usr/bin/env bash\nexit 1\n' > "$TEST_ENV_DIR/bin/uv"
+      chmod +x "$TEST_ENV_DIR/bin/uv"
+    fi
+    {
+      printf 'protect|%s\n' "$ff_protected"
+      printf 'safe|First|%s|first fixture|0||%s\n' "$ff_first" "$ff_cmd"
+      printf 'safe|Missing|%s/.cache/ff_missing_after|missing fixture|0||\n' "$MOCK_HOME"
+      printf 'safe|Already Clean|%s|empty clean fixture|0||\n' "$ff_clean"
+      printf 'safe|Blocked|%s|blocked fixture|0|mock_running_pr|\n' "$ff_blocked"
+      printf 'safe|Protected|%s|protected fixture|0||\n' "$ff_protected"
+      printf 'safe|Unsafe|/|unsafe fixture|0||\n'
+      printf 'safe|Symlink|%s|symlink fixture|0||\n' "$ff_sym_link"
+      if [[ "$ff_has_cleanable" == true ]]; then
+        mkdir -p "$ff_later"
+        printf 'later payload\n' > "$ff_later/file"
+        printf 'safe|Later|%s|cleanable fixture|0||\n' "$ff_later"
+      fi
+    } > "$TEST_ENV_DIR/ff_noncleanable.conf"
+    ff_expected_count=0
+    [[ "$ff_has_cleanable" == true ]] && ff_expected_count=1
+    run_test_case "Fail Fast Counts Only Remaining Cleanable Targets ($ff_kind trailing_cleanable=$ff_has_cleanable)" 1 "ff_noncleanable.log" \
+      --config "$TEST_ENV_DIR/ff_noncleanable.conf" --clean --force --fail-fast || exit 1
+    ff_saved="$XDG_STATE_HOME/linux-cleaner/last-report.txt"
+    if ! grep -qx "Targets: found=$((ff_expected_count + 1)) clean/missing=2 skipped=0 blocked=1 protected=1 unsafe/symlink=2 root=0" "$ff_saved" \
+       || ! grep -qx "Stopped early: --fail-fast after First; ${ff_expected_count} targets not attempted" "$TEST_ENV_DIR/ff_noncleanable.log" \
+       || ! grep -qx "Stopped early: --fail-fast after First; ${ff_expected_count} targets not attempted" "$ff_saved" \
+       || ! grep -q '^Result: cleaned=0 skipped=0 failed=1 ' "$ff_saved" \
+       || [[ "$ff_has_cleanable" == true && ! -f "$ff_later/file" ]] \
+       || ! run_test_case "Fail Fast Non-Cleanable Report JSON ($ff_kind trailing_cleanable=$ff_has_cleanable)" 0 "ff_noncleanable.json" --report --json \
+       || ! python3 - "$TEST_ENV_DIR/ff_noncleanable.json" <<'FF_NC_JSON'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d["result"] == "completed" and (d["cleaned"], d["skipped"], d["failed"]) == (0, 0, 1), d
+assert d["failed_targets"] == ["First"], d
+assert d["fail_fast_stopped"] is True and d["budget_stopped"] is None, d
+FF_NC_JSON
+    then
+      echo -e "${RED}FAIL: --fail-fast miscounted remaining cleanable targets ($ff_kind trailing_cleanable=$ff_has_cleanable).${NC}"
+      cat "$TEST_ENV_DIR/ff_noncleanable.log" "$ff_saved" 2>/dev/null || true
+      exit 1
+    fi
+  done
+done
+
 # Inherited automation defaults must not reject non-cleanup commands, including
 # the hold/release guard; explicit combinations are covered by the pair matrix.
 for ff_mode in --check-config --list-targets --list-sessions --report; do

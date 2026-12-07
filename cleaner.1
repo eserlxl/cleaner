@@ -463,7 +463,9 @@ With cleanup: after the first failed target's accounting and log entry, stop
 before the next target and skip inline retention, even if the last target failed.
 The run exits 1 and the printed and saved result report includes
 .B "Stopped early: \-\-fail-fast after <name>; <N> targets not attempted"
-(exposed as additive nullable boolean
+(where
+.I N
+counts remaining cleanable targets; exposed as additive nullable boolean
 .B fail_fast_stopped
 in
 .BR "\-\-report \-\-json" ).
