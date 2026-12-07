@@ -147,6 +147,73 @@ if ! run_test_case "Trash Keep Latest Leading Zero" 0 "tkl_zero_ok.log" \
   tkl_fail "--trash-keep-latest 01 did not keep one session." "$TEST_ENV_DIR/tkl_zero_ok.log"
 fi
 echo -e "${GREEN}PASS: --trash-keep-latest 01 keeps the newest session.${NC}"
+# A cleanup preview names the sessions inline retention would purge, read-only.
+tkl_reset_sessions
+tkl_all_sessions_kept() {
+  [[ -d "$tkl_qbase/2026-01-01_00-00-00" && -d "$tkl_qbase/2026-01-02_00-00-00" && -d "$tkl_qbase/2026-01-03_00-00-00" ]]
+}
+tkl_preview_heading="Retention preview (a cleanup run would purge after cleaning):"
+if ! run_test_case "Cleanup Dry Run Previews Inline Retention" 0 "tkl_preview.log" \
+     --config "$TEST_ENV_DIR/tkl_idle.conf" --dry-run --trash --trash-keep-latest 2 \
+   || ! grep -qF "$tkl_preview_heading" "$TEST_ENV_DIR/tkl_preview.log" \
+   || ! grep -qF "=== Would purge Quarantine Sessions ===" "$TEST_ENV_DIR/tkl_preview.log" \
+   || ! grep -qE '^  2026-01-01_00-00-00  size=' "$TEST_ENV_DIR/tkl_preview.log" \
+   || grep -qE '^  2026-01-0[23]_00-00-00  size=' "$TEST_ENV_DIR/tkl_preview.log" \
+   || grep -qF "Permanently delete" "$TEST_ENV_DIR/tkl_preview.log" \
+   || ! tkl_all_sessions_kept; then
+  tkl_fail "--dry-run --trash-keep-latest 2 did not list only the oldest session, or removed a session." "$TEST_ENV_DIR/tkl_preview.log"
+fi
+# Without --dry-run the default preview has DRY_RUN_EXPLICIT=false: it must still only list.
+if ! run_test_case "Cleanup Default Preview Previews Inline Retention" 0 "tkl_preview_implicit.log" \
+     --config "$TEST_ENV_DIR/tkl_idle.conf" --trash --trash-keep-latest 2 \
+   || ! grep -qF "$tkl_preview_heading" "$TEST_ENV_DIR/tkl_preview_implicit.log" \
+   || ! grep -qF "=== Would purge Quarantine Sessions ===" "$TEST_ENV_DIR/tkl_preview_implicit.log" \
+   || ! grep -qE '^  2026-01-01_00-00-00  size=' "$TEST_ENV_DIR/tkl_preview_implicit.log" \
+   || grep -qF "Permanently delete" "$TEST_ENV_DIR/tkl_preview_implicit.log" \
+   || ! tkl_all_sessions_kept; then
+  tkl_fail "The default cleanup preview with --trash-keep-latest 2 did not list read-only, or removed a session." "$TEST_ENV_DIR/tkl_preview_implicit.log"
+fi
+: > "$tkl_qbase/2026-01-02_00-00-00/.hold"
+touch -r "$tkl_qbase/2026-01-02_00-00-00/payload" "$tkl_qbase/2026-01-02_00-00-00"
+if ! run_test_case "Cleanup Dry Run Retention Preview Skips Held" 0 "tkl_preview_held.log" \
+     --config "$TEST_ENV_DIR/tkl_idle.conf" --dry-run --trash --trash-keep-latest 1 \
+   || ! grep -qF "Skipping held session 2026-01-02_00-00-00" "$TEST_ENV_DIR/tkl_preview_held.log" \
+   || ! grep -qE '^  2026-01-01_00-00-00  size=' "$TEST_ENV_DIR/tkl_preview_held.log" \
+   || grep -qE '^  2026-01-0[23]_00-00-00  size=' "$TEST_ENV_DIR/tkl_preview_held.log" \
+   || ! tkl_all_sessions_kept || [[ ! -f "$tkl_qbase/2026-01-02_00-00-00/.hold" ]]; then
+  tkl_fail "The retention preview did not mark the held session as skipped, or removed a session." "$TEST_ENV_DIR/tkl_preview_held.log"
+fi
+rm -f "$tkl_qbase/2026-01-02_00-00-00/.hold"
+# A fresh successful report puts the --min-interval run inside its cooldown.
+tkl_report="$XDG_STATE_HOME/linux-cleaner/last-report.txt"
+mkdir -p "${tkl_report%/*}"
+[[ ! -e "$tkl_report" ]] || mv -- "$tkl_report" "$tkl_report.tkl-saved"
+printf 'Saved: %s\nPlan: mode=clean\n\nResult: cleaned=1 skipped=0 failed=0 elapsed=1s\n' \
+  "$(date '+%Y-%m-%dT%H:%M:%S')" > "$tkl_report"
+if ! run_test_case "Cleanup Dry Run Retention Preview Quiet" 0 "tkl_preview_quiet.log" \
+     --config "$TEST_ENV_DIR/tkl_idle.conf" --dry-run --quiet --trash --trash-keep-latest 2 \
+   || grep -qF "Retention preview" "$TEST_ENV_DIR/tkl_preview_quiet.log" \
+   || grep -qF "2026-01-01_00-00-00" "$TEST_ENV_DIR/tkl_preview_quiet.log" \
+   || ! run_test_case "Cleanup Dry Run Without Retention Options" 0 "tkl_preview_none.log" \
+     --config "$TEST_ENV_DIR/tkl_idle.conf" --dry-run --trash \
+   || grep -qF "Retention preview" "$TEST_ENV_DIR/tkl_preview_none.log" \
+   || grep -qF "Would purge" "$TEST_ENV_DIR/tkl_preview_none.log" \
+   || ! run_test_case "Cleanup Dry Run Retention Preview JSON" 0 "tkl_preview_json.log" \
+     --config "$TEST_ENV_DIR/tkl_idle.conf" --dry-run --json --trash --trash-keep-latest 2 \
+   || grep -qF "Retention preview" "$TEST_ENV_DIR/tkl_preview_json.log" \
+   || grep -qF "Would purge" "$TEST_ENV_DIR/tkl_preview_json.log" \
+   || ! run_test_case "Cleanup Dry Run Retention Preview Min Interval" 0 "tkl_preview_cool.log" \
+     --config "$TEST_ENV_DIR/tkl_idle.conf" --dry-run --trash --trash-keep-latest 2 --min-interval 3600 \
+   || ! grep -qF "within --min-interval 3600" "$TEST_ENV_DIR/tkl_preview_cool.log" \
+   || grep -qF "Retention preview" "$TEST_ENV_DIR/tkl_preview_cool.log" \
+   || ! tkl_all_sessions_kept; then
+  tkl_fail "A quiet, JSON, cooldown or retention-free dry run printed a retention preview, or a session disappeared." \
+    "$TEST_ENV_DIR/tkl_preview_quiet.log" "$TEST_ENV_DIR/tkl_preview_none.log" \
+    "$TEST_ENV_DIR/tkl_preview_json.log" "$TEST_ENV_DIR/tkl_preview_cool.log"
+fi
+rm -f -- "$tkl_report"
+[[ ! -e "$tkl_report.tkl-saved" ]] || mv -- "$tkl_report.tkl-saved" "$tkl_report"
+echo -e "${GREEN}PASS: a cleanup dry run lists the sessions inline retention would purge and modifies nothing.${NC}"
 tkl_bin="$TEST_ENV_DIR/tkl_bin"
 mkdir -p "$tkl_bin" "$MOCK_HOME/.config/linux-cleaner"
 cat > "$tkl_bin/systemctl" <<'TKL_SC'

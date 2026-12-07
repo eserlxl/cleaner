@@ -15,6 +15,10 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ## [Unreleased]
 
+### Added
+
+- A text cleanup dry run with `--trash-keep-days`, `--trash-max-size` or `--trash-keep-latest` now prints a `Retention preview (a cleanup run would purge after cleaning):` section listing, read-only and without the lock, the sessions each inline retention selector would purge now (held sessions marked as skipped, as `--purge-sessions SELECTOR --dry-run` does), so the one permanent step of a quarantine run is no longer hidden from its preview; `--quiet`, `--json` and `--min-interval`-skipped previews print no such section, and the exit status is unchanged.
+
 ### Changed
 
 - File-by-file quarantine (an age filter or exclusions) no longer prunes empty source directories, so an empty sibling that held no payload survives and a restore puts files back into the same tree. Permanent cleanup still prunes emptied directories.

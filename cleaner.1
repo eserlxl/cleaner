@@ -2173,7 +2173,21 @@ days (a non-negative integer) at the end of a non-dry-run cleanup via
 .BI older\-than: DAYS
 retention (confirming unless
 .B \-\-force
-is set, and exiting 0 when no sessions match). A dry-run purges nothing. Exits 1
+is set, and exiting 0 when no sessions match). A dry-run purges nothing; its
+text preview lists, under one
+.B "Retention preview (a cleanup run would purge after cleaning):"
+heading, the sessions each inline retention selector would purge now, read-only,
+without the lock and with held sessions marked as skipped, as
+.B \-\-purge\-sessions
+.I SELECTOR
+.B \-\-dry\-run
+does (not with
+.BR \-\-quiet ,
+.BR \-\-json ,
+or inside a
+.B \-\-min\-interval
+cooldown). The real run can select fewer, after an earlier selector purged, or
+more, once its own new session counts. Exits 1
 on a malformed
 .IR DAYS
 or if any session purge fails. With
@@ -2213,7 +2227,10 @@ when both are set; confirming unless
 .B \-\-force
 is set, and exiting 0 when within budget). Held sessions still count toward
 .I SIZE
-and are skipped. A dry-run purges nothing. CLI flags override
+and are skipped. A dry-run purges nothing and lists this selector in its
+retention preview (see
+.BR \-\-trash\-keep\-days ).
+CLI flags override
 .BR LINUX_CLEANER_TRASH_MAX_SIZE .
 Exits 1 on a malformed or overflowing
 .IR SIZE
@@ -2252,7 +2269,10 @@ is set, and exiting 0 when no sessions are beyond the newest
 .IR N ).
 Held sessions still count toward
 .I N
-and are skipped. A dry-run purges nothing. CLI flags override
+and are skipped. A dry-run purges nothing and lists this selector in its
+retention preview (see
+.BR \-\-trash\-keep\-days ).
+CLI flags override
 .BR LINUX_CLEANER_TRASH_KEEP_LATEST .
 Exits 1 on a zero or non-ASCII count
 or if any session purge fails. With

@@ -16187,7 +16187,26 @@ if [[ "$DRY_RUN" = true ]]; then
     status_echo "Above --max-reclaim ${MAX_RECLAIM}: a cleanup run would skip."
   elif [[ "$MIN_FREE_BYTES" -gt 0 && "$home_free_bytes" -ge "$MIN_FREE_BYTES" ]]; then
     status_echo "Free space $(format_bytes "$home_free_bytes") is at or above --min-free ${MIN_FREE}: a cleanup run would skip."
-  elif [[ "$total_reclaimable_bytes" -gt 0 || "$has_cleanable_target" == true ]]; then
+  fi
+  # Inline retention is the one permanent step of a quarantine run, and it runs even
+  # when the cleanup skips (only the --min-interval cooldown exits before it). List
+  # what each selector would purge now, in apply_trash_retention's order, through the
+  # read-only, lock-free --purge-sessions dry-run path; a subshell contains its exits.
+  if [[ "$QUIET" != true && "$min_interval_active" != true ]] \
+     && [[ -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" || -n "$TRASH_KEEP_LATEST" ]]; then
+    retention_preview_selectors=()
+    [[ -n "$TRASH_KEEP_DAYS" ]] && retention_preview_selectors+=("older-than:$TRASH_KEEP_DAYS")
+    [[ -n "$TRASH_MAX_SIZE" ]] && retention_preview_selectors+=("max-size:$TRASH_MAX_SIZE")
+    [[ -n "$TRASH_KEEP_LATEST" ]] && retention_preview_selectors+=("keep-latest:$TRASH_KEEP_LATEST")
+    status_echo "Retention preview (a cleanup run would purge after cleaning):"
+    for retention_preview_selector in "${retention_preview_selectors[@]}"; do
+      if ! ( DRY_RUN_EXPLICIT=true; JSON_OUTPUT=false; purge_quarantine_sessions "$retention_preview_selector" ) 9>&- 8>&- 7<&- 6<&-; then
+        printf '%b%s%b\n' "$YELLOW" "Warning: retention preview for ${retention_preview_selector} is unavailable." "$NC" >&2
+      fi
+    done
+    status_echo "Note: each retention selector above is evaluated against the current sessions; a cleanup run applies them in order, so a later one can select fewer, and counts its own new quarantine session toward max-size and keep-latest, so those can select more."
+  fi
+  if [[ "$preview_would_skip" == null ]]; then
     # Repeat the options that shaped this preview, so the apply run plans the same targets.
     next_args=(cleaner --clean)
     if [[ "$ENV_FILE_CLI" == true ]]; then
