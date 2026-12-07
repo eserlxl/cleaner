@@ -3039,13 +3039,22 @@ reserved file exists. Dry-run and read-only modes never write the file.
 .TP
 .B LINUX_CLEANER_PREVIEW_METRICS_FILE
 Environment-only (no CLI flag). When set, a cleanup dry run (text or JSON)
-atomically writes a Prometheus textfile with HELP and TYPE lines for three gauges:
+atomically writes a Prometheus textfile with HELP and TYPE lines for four gauges:
 .BR linux_cleaner_preview_timestamp_seconds
 (Unix timestamp of the preview),
 .BR linux_cleaner_preview_reclaimable_bytes
-(the planned reclaimable total), and
+(the planned reclaimable total),
 .BR linux_cleaner_preview_would_skip
-(1 for a minimum-interval, minimum-reclaim, maximum-reclaim, or minimum-free skip or nothing to clean, otherwise 0).
+(1 for a minimum-interval, minimum-reclaim, maximum-reclaim, or minimum-free skip or nothing to clean, otherwise 0), and
+.BR linux_cleaner_preview_target_reclaimable_bytes
+with labels
+.B id
+and
+.BR risk :
+one sample per selected target name (wildcard matches summed into one series),
+labelled with the JSON preview's
+.B id
+of the name's first row; the samples sum to the planned total.
 Requires a literal absolute file path without line feeds and an existing writable
 directory. The same reserved state paths as for cleanup metrics apply.
 Symlinked targets or parent directories are refused. Invalid paths,

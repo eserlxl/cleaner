@@ -18,6 +18,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 ### Added
 
 - A text cleanup dry run with `--trash-keep-days`, `--trash-max-size` or `--trash-keep-latest` now prints a `Retention preview (a cleanup run would purge after cleaning):` section listing, read-only and without the lock, the sessions each inline retention selector would purge now (held sessions marked as skipped, as `--purge-sessions SELECTOR --dry-run` does), so the one permanent step of a quarantine run is no longer hidden from its preview; `--quiet`, `--json` and `--min-interval`-skipped previews print no such section, and the exit status is unchanged.
+- `LINUX_CLEANER_PREVIEW_METRICS_FILE` also writes `linux_cleaner_preview_target_reclaimable_bytes{id="...",risk="..."}`, one sample per selected target name (wildcard matches summed into one series) labelled with the JSON preview's `id`; the samples sum to `linux_cleaner_preview_reclaimable_bytes`.
 
 ### Changed
 

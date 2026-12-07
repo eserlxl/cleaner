@@ -1596,10 +1596,22 @@ import json, pathlib, re, sys, time
 path = pathlib.Path(sys.argv[1])
 assert path.is_file() and not path.is_symlink()
 lines = path.read_text(encoding="utf-8").splitlines()
-gauges = dict(line.split() for line in lines if not line.startswith("#"))
+gauges = dict(line.split() for line in lines if not line.startswith("#") and "{" not in line)
 expected = {"linux_cleaner_preview_timestamp_seconds", "linux_cleaner_preview_reclaimable_bytes",
             "linux_cleaner_preview_would_skip"}
 assert set(gauges) == expected, gauges
+target_metric = "linux_cleaner_preview_target_reclaimable_bytes"
+sample_re = re.compile(target_metric + r'\{id="([A-Za-z0-9_]+)",risk="([A-Za-z]+)"\} ([0-9]+)')
+samples = []
+for line in lines:
+    if line.startswith("#") or "{" not in line:
+        continue
+    m = sample_re.fullmatch(line)
+    assert m, line
+    samples.append((m.group(1), m.group(2), int(m.group(3))))
+assert len(samples) == 1 and samples[0][1] == "safe" and samples[0][2] == 2049, samples
+assert f"# TYPE {target_metric} gauge" in lines, lines
+assert any(line.startswith(f"# HELP {target_metric} ") for line in lines), lines
 for name in expected:
     assert f"# TYPE {name} gauge" in lines, lines
     assert any(line.startswith(f"# HELP {name} ") for line in lines), lines
@@ -1611,6 +1623,7 @@ if sys.argv[3] == "json":
     report = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
     assert report["total_reclaimable_bytes"] == int(gauges["linux_cleaner_preview_reclaimable_bytes"])
     assert report["would_skip"] is None, report
+    assert [(t["id"], t["risk"]) for t in report["targets"]] == [s[:2] for s in samples], (report, samples)
 assert not list(path.parent.glob(".linux-cleaner-metrics.*"))
 assert not (path.parent / "cleanup.prom").exists()
 PREVIEW_PY
@@ -1619,6 +1632,58 @@ PREVIEW_PY
     exit 1
   fi
 done
+
+# A wildcard row that expands to two paths is one per-target series; a missing row reports 0.
+mkdir -p "$MOCK_HOME/.cache/preview_wild_a" "$MOCK_HOME/.cache/preview_wild_b"
+truncate -s 3000 "$MOCK_HOME/.cache/preview_wild_a/a.bin"
+truncate -s 5000 "$MOCK_HOME/.cache/preview_wild_b/b.bin"
+{
+  printf 'safe|Preview Target|%s/.cache/preview_target/file.txt|Preview metrics test|0||\n' "$MOCK_HOME"
+  printf 'safe|Preview Wild|%s/.cache/preview_wild_*|Preview wildcard test|0||\n' "$MOCK_HOME"
+  printf 'Safe|Preview Missing|%s/.cache/preview_missing|Preview missing test|0||\n' "$MOCK_HOME"
+  printf 'medium|Preview Hidden|%s/.cache/preview_hidden|Hidden by --risk|0||\n' "$MOCK_HOME"
+  # A name is data: grouping must never evaluate it (bash arithmetic subscripts may).
+  # shellcheck disable=SC2016 # the literal $(...) is the hostile name under test
+  printf 'safe|Preview $(touch %s/preview_pwned) x]|%s/.cache/preview_hostile|Hostile name|0||\n' "$TEST_ENV_DIR" "$MOCK_HOME"
+} > "$TEST_ENV_DIR/preview_wild.conf"
+mkdir -p "$MOCK_HOME/.cache/preview_hostile"
+truncate -s 700 "$MOCK_HOME/.cache/preview_hostile/h.bin"
+rm -f "$preview_file" "$TEST_ENV_DIR/preview_pwned"
+if ! LINUX_CLEANER_PREVIEW_METRICS_FILE="$preview_file" \
+     run_test_case "Prometheus Preview Per-Target Wildcard" 0 "preview_wild.log" \
+       --config "$TEST_ENV_DIR/preview_wild.conf" --dry-run --json \
+   || [[ -e "$TEST_ENV_DIR/preview_pwned" ]] \
+   || ! python3 - "$preview_file" "$TEST_ENV_DIR/preview_wild.log" <<'PREVIEW_WILD_PY'
+import json, pathlib, re, sys
+lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+report = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+target_metric = "linux_cleaner_preview_target_reclaimable_bytes"
+sample_re = re.compile(target_metric + r'\{id="([A-Za-z0-9_]+)",risk="([A-Za-z]+)"\} ([0-9]+)')
+samples = [sample_re.fullmatch(line).groups() for line in lines if line.startswith(target_metric + "{")]
+assert len(samples) == sum(1 for line in lines if not line.startswith("#") and "{" in line), lines
+total = int(dict(line.split() for line in lines if not line.startswith("#") and "{" not in line)
+            ["linux_cleaner_preview_reclaimable_bytes"])
+assert total == report["total_reclaimable_bytes"], (total, report)
+names = [t["name"] for t in report["targets"]]
+assert names.count("Preview Wild") == 2, names
+assert report["hidden_by_risk"]["names"] == ["Preview Hidden"] and len(samples) == 4, (report, samples)
+first = {}
+for t in report["targets"]:
+    first.setdefault(t["name"], t)
+assert [(first[n]["id"], first[n]["risk"]) for n in first] == [s[:2] for s in samples], (report, samples)
+values = {first[n]["id"]: int(s[2]) for n, s in zip(first, samples)}
+wild_bytes = sum(t["bytes"] for t in report["targets"] if t["name"] == "Preview Wild")
+assert wild_bytes >= 8000 and values[first["Preview Wild"]["id"]] == wild_bytes, (values, report)
+assert values[first["Preview Target"]["id"]] == 2049, values
+assert values[first["Preview Missing"]["id"]] == 0 and first["Preview Missing"]["risk"] == "Safe", values
+hostile = [n for n in first if n.startswith("Preview $(touch ")]
+assert len(hostile) == 1 and values[first[hostile[0]]["id"]] == 700, (first, values)
+assert sum(values.values()) == total, (values, total)
+PREVIEW_WILD_PY
+then
+  echo -e "${RED}FAIL: per-target preview metrics did not collapse the wildcard row or match the JSON preview.${NC}"
+  exit 1
+fi
 
 # Threshold and nothing-to-clean verdicts must match the JSON preview.
 for preview_gate in reclaim free empty; do

@@ -13703,6 +13703,36 @@ write_preview_metrics() {
     return 0
   fi
   [[ "$preview_would_skip" != null ]] && would_skip=1
+  # One series per target name (wildcard rows collapse), labelled with the id the
+  # JSON preview gives the name's first row; values use the planned-total predicate.
+  # Names only key pm_slot; sums live in indexed arrays, so a name never reaches
+  # an arithmetic subscript (which bash would evaluate).
+  local i slot
+  local -a pm_ids=() pm_first=() pm_bytes=() target_metrics=()
+  local -A pm_slot=()
+  target_ids_to pm_ids "${parsed_names[@]}"
+  for i in "${!parsed_names[@]}"; do
+    slot="${pm_slot[${parsed_names[$i]}]-}"
+    if [[ -z "$slot" ]]; then
+      slot=${#pm_first[@]}
+      pm_slot["${parsed_names[$i]}"]=$slot
+      pm_first+=("$i")
+      pm_bytes+=(0)
+    fi
+    if [[ "${parsed_exists[$i]}" == true && "${parsed_safety[$i]}" -ne 1 ]]; then
+      pm_bytes[slot]=$((pm_bytes[slot] + parsed_sizes[i]))
+    fi
+  done
+  if (( ${#pm_first[@]} )); then
+    target_metrics=(
+      "# HELP linux_cleaner_preview_target_reclaimable_bytes Planned reclaimable bytes per configured target in the cleanup preview."
+      "# TYPE linux_cleaner_preview_target_reclaimable_bytes gauge"
+    )
+    for slot in "${!pm_first[@]}"; do
+      i=${pm_first[$slot]}
+      target_metrics+=("linux_cleaner_preview_target_reclaimable_bytes{id=\"${pm_ids[$i]}\",risk=\"${parsed_risks[$i]}\"} ${pm_bytes[$slot]}")
+    done
+  fi
   now=$(date +%s 2>/dev/null) || now=0
   write_metrics_textfile "$metrics_file" LINUX_CLEANER_PREVIEW_METRICS_FILE preview \
     "# HELP linux_cleaner_preview_timestamp_seconds Unix timestamp of the cleanup preview." \
@@ -13713,7 +13743,8 @@ write_preview_metrics() {
     "linux_cleaner_preview_reclaimable_bytes ${total_reclaimable_bytes}" \
     "# HELP linux_cleaner_preview_would_skip Whether cleanup would skip (1) or proceed (0)." \
     "# TYPE linux_cleaner_preview_would_skip gauge" \
-    "linux_cleaner_preview_would_skip ${would_skip}" || true
+    "linux_cleaner_preview_would_skip ${would_skip}" \
+    "${target_metrics[@]}" || true
 }
 
 # Save the plan plus the result. Non-fatal: a bad state path or a write error
