@@ -13417,15 +13417,18 @@ write_metrics_textfile() {
 write_cleanup_metrics() {
   local metrics_file="${LINUX_CLEANER_METRICS_FILE:-}"
   [[ -n "$metrics_file" ]] || return 0
-  local line cleaned=0 skipped=0 failed=0 quarantined_bytes=0 permanent_bytes=0 interrupted="" success=1 now elapsed=""
+  local line cleaned=0 skipped=0 failed=0 quarantined_bytes=0 permanent_bytes=0 interrupted="" result_incomplete=false success=1 now elapsed=""
   while IFS= read -r line || [[ -n "$line" ]]; do
     case "$line" in
-      "Result: cleaned="*)
-        if [[ "$line" =~ ^Result:\ cleaned=([[:digit:]]+)\ skipped=([[:digit:]]+)\ failed=([[:digit:]]+)\ elapsed=([[:digit:]]+)s$ ]]; then
-          cleaned="${BASH_REMATCH[1]}"
-          skipped="${BASH_REMATCH[2]}"
-          failed="${BASH_REMATCH[3]}"
-          elapsed="${BASH_REMATCH[4]}"
+      "Result: incomplete"*)
+        result_incomplete=true
+        ;;
+      "Result: cleaned="*|"Target result: cleaned="*)
+        if [[ -z "$elapsed" && "$line" =~ ^(Result|Target\ result):\ cleaned=([0123456789]+)\ skipped=([0123456789]+)\ failed=([0123456789]+)\ elapsed=([0123456789]+)s$ ]]; then
+          cleaned="${BASH_REMATCH[2]}"
+          skipped="${BASH_REMATCH[3]}"
+          failed="${BASH_REMATCH[4]}"
+          elapsed="${BASH_REMATCH[5]}"
         fi
         ;;
       "Accounted bytes:"*)
@@ -13439,7 +13442,7 @@ write_cleanup_metrics() {
         ;;
     esac
   done <<< "${RESULT_REPORT_TEXT:-}"
-  if [[ "${OPERATION_FAILED:-false}" == true || -n "$interrupted" ]]; then
+  if [[ "${OPERATION_FAILED:-false}" == true || -n "$interrupted" || "$result_incomplete" == true || "$failed" == *[^0]* ]]; then
     success=0
   fi
   local quarantine_base="$HOME/.cache/linux-cleaner/quarantine" quarantine_bytes=0 q_sessions=0 q_held=0 q_corrupted=0
@@ -13456,11 +13459,17 @@ write_cleanup_metrics() {
         echo "Warning: could not measure quarantine size at '$quarantine_base'; omitting linux_cleaner_quarantine_bytes." >&2
         quarantine_bytes=""
       fi
+      local q_prefix="${quarantine_base%/}/" q_name=""
       local q_session="" q_stream_rc="" q_read_rc=0 q_sessions_cnt=0 q_held_cnt=0 q_corrupted_cnt=0 q_problems=0
       while q_read_rc=0; IFS= read -r -d '' q_session || q_read_rc=$?; (( q_read_rc == 0 )); do
         if [[ -z "$q_session" ]]; then
           IFS= read -r -d '' q_stream_rc || { q_read_rc=$?; q_stream_rc=""; }
           break
+        fi
+        [[ "$q_session" == "$q_prefix"* ]] || continue
+        q_name="${q_session#"$q_prefix"}"
+        if [[ -z "$q_name" || "$q_name" == "." || "$q_name" == ".." || "$q_name" == */* || "$q_name" == *$'\n'* || "$q_name" == .cleaner-stage.* ]]; then
+          continue
         fi
         q_sessions_cnt=$((q_sessions_cnt + 1))
         session_is_held "$q_session" && q_held_cnt=$((q_held_cnt + 1))
@@ -13499,7 +13508,7 @@ write_cleanup_metrics() {
       "linux_cleaner_quarantine_corrupted_sessions ${q_corrupted}"
     )
   fi
-  # Absent until the Result line is parsed, so an early exit does not report 0.
+  # Absent until a Result or Target result line is parsed, so an early exit does not report 0.
   local -a duration_metrics=()
   if [[ -n "$elapsed" ]]; then
     duration_metrics=(

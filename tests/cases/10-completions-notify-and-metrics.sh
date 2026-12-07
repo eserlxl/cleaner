@@ -2056,6 +2056,235 @@ fi
 rm -f "$MOCK_HOME/.cache/linux-cleaner/quarantine"
 echo -e "${GREEN}PASS: early exit before a result line omits the duration sample.${NC}"
 
+# Compaction-incomplete Target result: metrics and newline-named quarantine dirs.
+echo -e "\n${BOLD}Test Case: Prometheus Metrics Target Result And Newline Quarantine Sessions${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$MOCK_HOME" "$TEST_ENV_DIR" <<'METRICS_REPAIR_PY'
+import json, os, pathlib, re, shutil, subprocess, sys
+
+cleaner, home, root = map(pathlib.Path, sys.argv[1:])
+state = root / "metrics-repair-state"
+metrics_dir = root / "metrics-repair-out"
+bin_dir = root / "metrics-repair-bin"
+state.mkdir(parents=True)
+metrics_dir.mkdir(parents=True)
+bin_dir.mkdir(parents=True)
+
+base_env = dict(
+    os.environ,
+    HOME=str(home),
+    XDG_STATE_HOME=str(state),
+    PATH=f"{bin_dir}:{root / 'bin'}:{os.environ['PATH']}",
+    NO_COLOR="1",
+)
+
+def parse_gauges(prom_path):
+    lines = prom_path.read_text(encoding="utf-8").splitlines()
+    return lines, dict(line.split(None, 1) for line in lines if line and not line.startswith("#"))
+
+# 1. End-to-end compaction-incomplete cleanup: metrics match --report --json.
+t1 = home / ".cache/mr_t1"
+t2 = home / ".cache/mr_t2"
+skip_git = home / ".cache/mr_skip_repo/.git"
+fail_uv = home / ".cache/uv"
+for d in (t1, t2, skip_git, fail_uv):
+    d.mkdir(parents=True)
+(t1 / "a.bin").write_bytes(b"A" * 65536)
+(t2 / "b.bin").write_bytes(b"B" * 1024)
+(skip_git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+real_py = shutil.which("python3")
+real_mv = shutil.which("mv")
+py_stub = bin_dir / "python3"
+py_stub.write_text(
+    f'#!/usr/bin/env bash\nif [[ "${{!#}}" == */quarantine.meta ]]; then exit 1; fi\nexec "{real_py}" "$@"\n',
+    encoding="utf-8",
+)
+py_stub.chmod(0o755)
+mv_stub = bin_dir / "mv"
+mv_stub.write_text(
+    f'#!/usr/bin/env bash\nif [[ "${{!#}}" == */quarantine.meta ]]; then exit 1; fi\nexec "{real_mv}" "$@"\n',
+    encoding="utf-8",
+)
+mv_stub.chmod(0o755)
+uv_stub = bin_dir / "uv"
+uv_stub.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+uv_stub.chmod(0o755)
+
+comp_conf = root / "metrics-compaction.conf"
+comp_conf.write_text(
+    f"safe|T1|{t1}|t1|0||\n"
+    f"safe|T2|{t2}|t2|0||\n"
+    f"safe|SkipGit|{skip_git}|skip git|0||\n"
+    f"safe|FailUV|{fail_uv}|fail uv|0||action:uv_cache_prune\n",
+    encoding="utf-8",
+)
+comp_metrics = metrics_dir / "compaction.prom"
+try:
+    r_comp = subprocess.run(
+        [str(cleaner), "--config", str(comp_conf), "--clean", "--trash", "--force"],
+        env=base_env | {"LINUX_CLEANER_METRICS_FILE": str(comp_metrics)},
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+    )
+finally:
+    py_stub.unlink(missing_ok=True)
+    mv_stub.unlink(missing_ok=True)
+    uv_stub.unlink(missing_ok=True)
+
+assert r_comp.returncode == 1, r_comp
+saved_report = (state / "linux-cleaner/last-report.txt").read_text(encoding="utf-8")
+assert "Result: incomplete (quarantine metadata)\n" in saved_report, saved_report
+assert "Target result: cleaned=2 skipped=1 failed=1 elapsed=" in saved_report, saved_report
+r_rep = subprocess.run(
+    [str(cleaner), "--report", "--json"],
+    env=base_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+)
+assert r_rep.returncode == 0, r_rep
+rep = json.loads(r_rep.stdout)
+assert rep["result"] == "incomplete" and rep["target_result"] == "completed", rep
+assert (rep["cleaned"], rep["skipped"], rep["failed"]) == (2, 1, 1), rep
+assert isinstance(rep["elapsed_seconds"], int) and rep["elapsed_seconds"] >= 0, rep
+comp_lines, comp_gauges = parse_gauges(comp_metrics)
+assert comp_gauges["linux_cleaner_last_run_success"] == "0", comp_lines
+assert comp_gauges['linux_cleaner_targets{result="cleaned"}'] == "2", comp_lines
+assert comp_gauges['linux_cleaner_targets{result="skipped"}'] == "1", comp_lines
+assert comp_gauges['linux_cleaner_targets{result="failed"}'] == "1", comp_lines
+assert comp_gauges['linux_cleaner_reclaimed_bytes{kind="quarantined"}'] == str(rep["quarantined_bytes"]), (comp_lines, rep)
+assert comp_gauges['linux_cleaner_reclaimed_bytes{kind="permanent"}'] == "0", comp_lines
+assert "# TYPE linux_cleaner_last_run_duration_seconds gauge" in comp_lines, comp_lines
+assert comp_gauges["linux_cleaner_last_run_duration_seconds"] == str(rep["elapsed_seconds"]), (comp_lines, rep)
+
+# 2. Standalone write_cleanup_metrics extraction: exact Target result: elapsed=7s,
+#    incomplete with failed=0, early-abort without Target result:, and precedence.
+source = cleaner.read_text(encoding="utf-8")
+m_wcm = re.search(r"^write_cleanup_metrics\(\)\s*\{.*?^\}", source, re.M | re.S)
+assert m_wcm is not None
+harness = root / "wcm_harness.sh"
+harness.write_text(
+    "#!/bin/bash\nset -euo pipefail\n"
+    "write_metrics_textfile() { local f=$1; shift 3; printf '%s\\n' \"$@\" > \"$f\"; }\n"
+    + m_wcm.group(0) + "\nwrite_cleanup_metrics\n",
+    encoding="utf-8",
+)
+clean_home = root / "wcm_clean_home"
+clean_home.mkdir()
+unit_cases = [
+    (
+        "compaction_incomplete",
+        "Result: incomplete (quarantine metadata)\nTarget result: cleaned=2 skipped=1 failed=1 elapsed=7s\nAccounted bytes: quarantined=65536 permanent=0",
+        "true",
+        {"success": "0", "cleaned": "2", "skipped": "1", "failed": "1", "duration": "7", "quarantined": "65536"},
+    ),
+    (
+        "compaction_incomplete_zero_failed",
+        "Result: incomplete (quarantine metadata)\nTarget result: cleaned=2 skipped=1 failed=0 elapsed=7s\nAccounted bytes: quarantined=65536 permanent=0",
+        "false",
+        {"success": "0", "cleaned": "2", "skipped": "1", "failed": "0", "duration": "7", "quarantined": "65536"},
+    ),
+    (
+        "early_abort_incomplete",
+        "Result: incomplete (started 2026-01-01T00:00:00)",
+        "true",
+        {"success": "0", "cleaned": "0", "skipped": "0", "failed": "0", "duration": None, "quarantined": "0"},
+    ),
+    (
+        "result_precedence_over_target_result",
+        "Result: cleaned=1 skipped=0 failed=0 elapsed=2s\nTarget result: cleaned=9 skipped=9 failed=9 elapsed=99s\nAccounted bytes: quarantined=0 permanent=512",
+        "false",
+        {"success": "1", "cleaned": "1", "skipped": "0", "failed": "0", "duration": "2", "quarantined": "0"},
+    ),
+]
+for name, report_text, op_failed, exp in unit_cases:
+    out_prom = metrics_dir / f"{name}.prom"
+    res = subprocess.run(
+        ["bash", str(harness)],
+        env=dict(
+            os.environ,
+            HOME=str(clean_home),
+            LINUX_CLEANER_METRICS_FILE=str(out_prom),
+            RESULT_REPORT_TEXT=report_text,
+            OPERATION_FAILED=op_failed,
+        ),
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+    )
+    assert res.returncode == 0 and not res.stderr, (name, res)
+    ulines, ugauges = parse_gauges(out_prom)
+    assert ugauges["linux_cleaner_last_run_success"] == exp["success"], (name, ulines)
+    assert ugauges['linux_cleaner_targets{result="cleaned"}'] == exp["cleaned"], (name, ulines)
+    assert ugauges['linux_cleaner_targets{result="skipped"}'] == exp["skipped"], (name, ulines)
+    assert ugauges['linux_cleaner_targets{result="failed"}'] == exp["failed"], (name, ulines)
+    assert ugauges['linux_cleaner_reclaimed_bytes{kind="quarantined"}'] == exp["quarantined"], (name, ulines)
+    if exp["duration"] is None:
+        assert "linux_cleaner_last_run_duration_seconds" not in ugauges, (name, ulines)
+    else:
+        assert ugauges["linux_cleaner_last_run_duration_seconds"] == exp["duration"], (name, ulines)
+
+# 3. Newline-named directories under quarantine/ are excluded from session, held,
+#    and corrupted gauges to match --list-sessions and --doctor.
+q_base = home / ".cache/linux-cleaner/quarantine"
+shutil.rmtree(q_base, ignore_errors=True)
+for bad_name in ("bad\nsession", "trailing\n"):
+    bad_dir = q_base / bad_name
+    bad_dir.mkdir(parents=True)
+    (bad_dir / ".hold").touch()
+    (bad_dir / "0_orphan").write_text("orphan\n", encoding="utf-8")
+
+empty_conf = root / "metrics-empty.conf"
+empty_conf.write_text("# empty\n", encoding="utf-8")
+nl_metrics = metrics_dir / "newline.prom"
+
+def assert_session_parity(exp_sessions, exp_held, exp_corrupted, conf=empty_conf, extra_args=()):
+    r_run = subprocess.run(
+        [str(cleaner), "--config", str(conf), "--clean", "--force", *extra_args],
+        env=base_env | {"LINUX_CLEANER_METRICS_FILE": str(nl_metrics)},
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+    )
+    assert r_run.returncode == 0, r_run
+    r_ls = subprocess.run(
+        [str(cleaner), "--list-sessions", "--json"],
+        env=base_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+    )
+    assert r_ls.returncode == 0, r_ls
+    ls = json.loads(r_ls.stdout)
+    r_doc = subprocess.run(
+        [str(cleaner), "--config", str(empty_conf), "--doctor", "--json"],
+        env=base_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+    )
+    assert r_doc.returncode == 0, r_doc
+    doc_q = json.loads(r_doc.stdout)["quarantine"]
+    nlines, ngauges = parse_gauges(nl_metrics)
+    assert len(ls["sessions"]) == exp_sessions and ls["corrupted_count"] == exp_corrupted, ls
+    assert (doc_q["session_count"], doc_q["held_count"], doc_q["corrupted_count"]) == (
+        exp_sessions, exp_held, exp_corrupted
+    ), doc_q
+    assert ngauges["linux_cleaner_quarantine_sessions"] == str(exp_sessions), nlines
+    assert ngauges["linux_cleaner_quarantine_held_sessions"] == str(exp_held), nlines
+    assert ngauges["linux_cleaner_quarantine_corrupted_sessions"] == str(exp_corrupted), nlines
+
+# 3a. Only newline-named directories present -> 0/0/0 across metrics, --list-sessions, --doctor.
+assert_session_parity(0, 0, 0)
+
+# 3b. Valid session alongside newline-named directories -> 1/0/0, then held -> 1/1/0.
+valid_src = home / ".cache/mr_valid"
+valid_src.mkdir(parents=True)
+(valid_src / "payload.txt").write_text("ok\n", encoding="utf-8")
+valid_conf = root / "metrics-valid.conf"
+valid_conf.write_text(f"safe|Valid|{valid_src}|valid|0||\n", encoding="utf-8")
+assert_session_parity(1, 0, 0, conf=valid_conf, extra_args=("--trash",))
+
+r_hold = subprocess.run(
+    [str(cleaner), "--hold-session", "latest"],
+    env=base_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+)
+assert r_hold.returncode == 0, r_hold
+assert_session_parity(1, 1, 0)
+METRICS_REPAIR_PY
+then
+  echo -e "${RED}FAIL: compaction-incomplete Target result: or newline-named quarantine session metrics drifted.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: compaction-incomplete Target result: metrics and newline-named quarantine sessions match reports and session audits.${NC}"
+
 echo -e "\n${BOLD}Test Case: Optional Outputs Preserve Reports, Quarantine And The Mutation Lock${NC}"
 setup_mock_env
 python3 - "$CLEANER_SH" "$MOCK_HOME" "$TEST_ENV_DIR" <<'OUTPUT_STATE_PY'
