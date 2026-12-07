@@ -209,6 +209,137 @@ PY
     grep -F 'cannot verify mount points' "$TEST_ENV_DIR/mount-bad-$bad_label.log" >/dev/null
     [[ -f "${trees[0]}/child/dir/file" && "$(stat -c %a -- "${trees[0]}/child")" == 555 ]]
   done
+
+  # Octal escapes followed by digits 0-7 (\0401, \0400, \0111, \0121) and
+  # literal-backslash sequences (\134040, \134\0401) must decode literally
+  # without consuming trailing octal digits or truncating on NUL.
+  rm -f "$TEST_ENV_DIR/bin/rm"
+  oct_tab_dir="$MOCK_HOME/octal_dir"$'\t'"1"
+  oct_lf_dir="$MOCK_HOME/octal_dir"$'\n'"1"
+  oct_bs040_dir="$MOCK_HOME/octal_dir\\040"
+  oct_bs040x_dir="$MOCK_HOME/octal_dir\\040x"
+  oct_bssp1_dir="$MOCK_HOME/octal_dir\\ 1"
+  oct_trash_mounted="$MOCK_HOME/octal_trash 1"
+  oct_trash_clean="$MOCK_HOME/octal_trash"
+  mkdir -p \
+    "$MOCK_HOME/octal_backup 1" \
+    "$MOCK_HOME/octal_backup 0" \
+    "$MOCK_HOME/octal_backup" \
+    "$oct_tab_dir" \
+    "$MOCK_HOME/octal_dirI" \
+    "$oct_lf_dir" \
+    "$MOCK_HOME/octal_dirQ" \
+    "$oct_bs040_dir" \
+    "$oct_bs040x_dir" \
+    "$MOCK_HOME/octal_dir " \
+    "$MOCK_HOME/octal_dir x" \
+    "$oct_bssp1_dir" \
+    "$oct_trash_mounted/files/old" "$oct_trash_mounted/info" \
+    "$oct_trash_clean/files/old" "$oct_trash_clean/info"
+  for oct_d in \
+    "$MOCK_HOME/octal_backup 1" \
+    "$MOCK_HOME/octal_backup 0" \
+    "$MOCK_HOME/octal_backup" \
+    "$oct_tab_dir" \
+    "$MOCK_HOME/octal_dirI" \
+    "$oct_lf_dir" \
+    "$MOCK_HOME/octal_dirQ" \
+    "$oct_bs040_dir" \
+    "$oct_bs040x_dir" \
+    "$MOCK_HOME/octal_dir " \
+    "$MOCK_HOME/octal_dir x" \
+    "$oct_bssp1_dir" \
+    "$oct_trash_mounted/files/old" \
+    "$oct_trash_clean/files/old"; do
+    printf 'keep-octal\n' > "$oct_d/file"
+  done
+  printf '[Trash Info]\nDeletionDate=2000-01-01T00:00:00\n' > "$oct_trash_mounted/info/old.trashinfo"
+  printf '[Trash Info]\nDeletionDate=2000-01-01T00:00:00\n' > "$oct_trash_clean/info/old.trashinfo"
+  {
+    printf '1 0 8:1 / / rw - ext4 /dev/root rw\n'
+    printf '21 1 8:1 /o1 %s/octal_backup\\0401 rw - ext4 /dev/root rw\n' "$MOCK_HOME"
+    printf '22 1 8:1 /o2 %s/octal_backup\\0400 rw - ext4 /dev/root rw\n' "$MOCK_HOME"
+    printf '23 1 8:1 /o3 %s/octal_dir\\0111 rw - ext4 /dev/root rw\n' "$MOCK_HOME"
+    printf '24 1 8:1 /o4 %s/octal_dir\\0121 rw - ext4 /dev/root rw\n' "$MOCK_HOME"
+    printf '25 1 8:1 /o5 %s/octal_dir\\134040 rw - ext4 /dev/root rw\n' "$MOCK_HOME"
+    printf '26 1 8:1 /o6 %s/octal_dir\\134040x rw - ext4 /dev/root rw\n' "$MOCK_HOME"
+    printf '27 1 8:1 /o7 %s/octal_dir\\134\\0401 rw - ext4 /dev/root rw\n' "$MOCK_HOME"
+    printf '28 1 8:1 /o8 %s/octal_trash\\0401/files/old rw - ext4 /dev/root rw\n' "$MOCK_HOME"
+  } > "$TEST_ENV_DIR/mountinfo"
+  # shellcheck disable=SC2016
+  {
+    printf 'safe|Octal Space 1|$HOME/octal_backup 1|space+1 mount|0||\n'
+    printf 'safe|Octal Space 0|$HOME/octal_backup 0|space+0 mount|0||\n'
+    printf 'safe|Octal Space Plain|$HOME/octal_backup|unmounted prefix|0||\n'
+    printf 'safe|Octal Tab 1|$HOME/octal_dir\t1|tab+1 mount|0||\n'
+    printf 'safe|Octal Tab I|$HOME/octal_dirI|unmounted I sibling|0||\n'
+    printf 'safe|Octal LF Q|$HOME/octal_dirQ|unmounted Q sibling|0||\n'
+    printf 'safe|Octal BS040|$HOME/octal_dir\\040|literal bs040 mount|0||\n'
+    printf 'safe|Octal Space X|$HOME/octal_dir x|unmounted space x sibling|0||\n'
+    printf 'safe|Octal Trash 1|$HOME/octal_trash 1|timed trash with space+1 mount|1||action:trash_expire\n'
+    printf 'safe|Octal Trash Clean|$HOME/octal_trash|timed trash without mount|1||action:trash_expire\n'
+  } > "$TEST_ENV_DIR/mount-octal.conf"
+  run_test_case "Octal-Digit Mount Escape Preview" 0 mount-octal-preview.log \
+    --config "$TEST_ENV_DIR/mount-octal.conf" --dry-run --json
+  python3 - "$TEST_ENV_DIR/mount-octal-preview.log" <<'PY'
+import json, sys
+by_name = {t["name"]: t for t in json.load(open(sys.argv[1]))["targets"]}
+for mounted in ("Octal Space 1", "Octal Space 0", "Octal Tab 1", "Octal BS040", "Octal Trash 1"):
+    assert by_name[mounted]["status"] == "skipped" and "mount point" in by_name[mounted]["reason"], by_name[mounted]
+for unmounted in ("Octal Space Plain", "Octal Tab I", "Octal LF Q", "Octal Space X", "Octal Trash Clean"):
+    assert by_name[unmounted]["status"] == "found", by_name[unmounted]
+PY
+  run_test_case "Octal-Digit Mount Escape Cleanup And Timed Trash" 0 mount-octal-clean.log \
+    --config "$TEST_ENV_DIR/mount-octal.conf" --action-timeout 30 --force
+  for oct_keep in \
+    "$MOCK_HOME/octal_backup 1" \
+    "$MOCK_HOME/octal_backup 0" \
+    "$oct_tab_dir" \
+    "$oct_bs040_dir" \
+    "$oct_trash_mounted/files/old"; do
+    grep -qx 'keep-octal' "$oct_keep/file"
+  done
+  for oct_gone in \
+    "$MOCK_HOME/octal_backup" \
+    "$MOCK_HOME/octal_dirI" \
+    "$MOCK_HOME/octal_dirQ" \
+    "$MOCK_HOME/octal_dir x" \
+    "$oct_trash_clean/files/old"; do
+    [[ ! -e "$oct_gone" ]]
+  done
+  # Directly verify check_tree_mounts for paths that cleaner.conf cannot spell literally
+  # (embedded LF in \0121, trailing space beside \134040, and combined \134\0401).
+  (
+    PATH="$TEST_ENV_DIR/bin:$PATH"
+    # shellcheck source=/dev/null
+    source <(awk '/^(with_sudo|path_is_real_dir|check_tree_mounts)\(\) \{/,/^\}/' "$CLEANER_SH")
+    for oct_mounted in \
+      "$MOCK_HOME/octal_backup 1" \
+      "$MOCK_HOME/octal_backup 0" \
+      "$oct_tab_dir" \
+      "$oct_lf_dir" \
+      "$oct_bs040_dir" \
+      "$oct_bs040x_dir" \
+      "$oct_bssp1_dir"; do
+      oct_msg=""
+      if oct_msg=$(check_tree_mounts false "$oct_mounted"); then
+        printf 'FAIL: check_tree_mounts missed mounted path %q\n' "$oct_mounted" >&2
+        exit 1
+      fi
+      [[ "$oct_msg" == *"mount point"* ]] || { printf 'FAIL: unexpected reason for %q: %s\n' "$oct_mounted" "$oct_msg" >&2; exit 1; }
+    done
+    for oct_clean in \
+      "$MOCK_HOME/octal_backup" \
+      "$MOCK_HOME/octal_dirI" \
+      "$MOCK_HOME/octal_dirQ" \
+      "$MOCK_HOME/octal_dir " \
+      "$MOCK_HOME/octal_dir x"; do
+      if ! check_tree_mounts false "$oct_clean" >/dev/null; then
+        printf 'FAIL: check_tree_mounts falsely refused unmounted path %q\n' "$oct_clean" >&2
+        exit 1
+      fi
+    done
+  )
 )
 
 if [[ "$EUID" -ne 0 ]]; then

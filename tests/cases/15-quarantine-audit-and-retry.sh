@@ -10023,3 +10023,230 @@ AGED_ZERO_MOVED_PY
   exit 1
 fi
 echo -e "${GREEN}PASS: zero-moved aged targets retire empty staging, drop pending-aged mappings, and clean up pre-write metadata failures.${NC}"
+
+echo -e "\n${BOLD}Test Case: Restore Mountinfo Parsers Decode Escapes Literally And Validate Separators${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'RESTORE_MOUNTINFO_PY'; then
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+cleaner = Path(sys.argv[1]).read_text(encoding="utf-8")
+work = Path(sys.argv[2]) / "restore_mountinfo_check"
+work.mkdir(parents=True)
+mock_mountinfo = work / "mountinfo"
+root = work / "tree"
+root.mkdir()
+
+def extract_func(name: str) -> str:
+    m = re.search(rf"^{re.escape(name)}\(\) \{{.*?\n\}}$", cleaner, re.M | re.S)
+    assert m is not None, f"missing function {name}"
+    return m.group(0)
+
+m_py = re.search(
+    r"^readonly _PAYLOAD_MOVE_PY='.*?^unset _payload_move_py_build$",
+    cleaner,
+    re.M | re.S,
+)
+assert m_py is not None, "missing _PAYLOAD_MOVE_PY block"
+py_block = m_py.group(0)
+
+fn_local = extract_func("_mountinfo_paths_clean_local")
+fn_prune = extract_func("_prune_pending_leaf_dirs")
+fn_pub = extract_func("_restore_pending_aged_publish_privileged")
+for label, body in (("local", fn_local), ("prune", fn_prune), ("pub", fn_pub)):
+    assert "/proc/self/mountinfo" in body, f"{label} missing /proc/self/mountinfo"
+
+harness = work / "harness.sh"
+harness.write_text(
+    "\n".join([
+        "set -euo pipefail",
+        'with_sudo() { shift; "$@"; }',
+        "restore_ancestor_conflict() { return 1; }",
+        "_quarantine_path_in_pinned_session() { return 1; }",
+        "_sudo_has_python3() { return 0; }",
+        py_block,
+        fn_local.replace("/proc/self/mountinfo", str(mock_mountinfo)),
+        fn_prune.replace("/proc/self/mountinfo", str(mock_mountinfo)),
+        fn_pub.replace("/proc/self/mountinfo", str(mock_mountinfo)),
+        "",
+    ]),
+    encoding="utf-8",
+)
+
+def enc_mount(path: str) -> str:
+    return (
+        path.replace("\\", "\\134")
+        .replace(" ", "\\040")
+        .replace("\t", "\\011")
+        .replace("\n", "\\012")
+    )
+
+def run_bash(snippet: str, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["bash", "-c", f'source "{harness}"\n{snippet}', "_", *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+def call_local(leaf_is_link: str, dest_file: str, *extra_dirs: str) -> int:
+    res = run_bash('_mountinfo_paths_clean_local "$@"', leaf_is_link, dest_file, *extra_dirs)
+    return res.returncode
+
+def call_prune(access: str, target_dir: Path) -> None:
+    res = run_bash('dirs=("$2"); _prune_pending_leaf_dirs "$1" dirs', access, str(target_dir))
+    assert res.returncode == 0, (access, target_dir, res)
+
+owner = f"{os.getuid()}:{os.getgid()}"
+claim_seq = 0
+
+def call_publish(dest_file: Path, created_dirs: list[Path], *, is_link: bool = False) -> int:
+    global claim_seq
+    claim_seq += 1
+    cdir = work / f"claim_{claim_seq}"
+    cdir.mkdir()
+    cleaf = cdir / "leaf"
+    if is_link:
+        cleaf.symlink_to("target")
+    else:
+        cleaf.write_text("payload\n", encoding="utf-8")
+    claim_id = subprocess.check_output(
+        ["stat", "-c", "%d:%i:%.9W", "--", str(cdir)], text=True
+    ).strip()
+    leaf_id = subprocess.check_output(
+        ["stat", "-c", "%d:%i", "--", str(cleaf)], text=True
+    ).strip()
+    res = run_bash(
+        'rc=0; _restore_pending_aged_publish_privileged "$@" || rc=$?; exit "$rc"',
+        str(work),
+        str(cdir),
+        str(cleaf),
+        str(dest_file),
+        claim_id,
+        leaf_id,
+        "true" if is_link else "false",
+        owner,
+        *(str(d) for d in created_dirs),
+    )
+    shutil.rmtree(cdir, ignore_errors=True)
+    return res.returncode
+
+# 1. Literal escape decoding for \0401, \0400, \0111, \0121, \134040, \134\0401
+#    alongside valid 9-field empty-source lines.
+mounted_names = [
+    "backup 1",
+    "backup 0",
+    "dir\t1",
+    "dir\n1",
+    r"dir\040",
+    r"dir\ 1",
+]
+clean_names = [
+    "backup",
+    "dirI",
+    "dirQ",
+    "dir ",
+    "dir",
+]
+
+mount_lines = [
+    "984 925 0:125 / / rw,relatime - tmpfs  rw,nosuid,nodev",
+    "985 984 0:126 / /dev/shm rw,relatime shared:1 - tmpfs  rw,nosuid,nodev",
+]
+for idx, name in enumerate(mounted_names, start=20):
+    mount_lines.append(f"{idx} 1 8:1 /m{idx} {enc_mount(str(root / name))} rw - ext4 /dev/root rw")
+mount_lines.append(f"40 1 8:1 /ls {enc_mount(str(root / 'link_parent 1/sub'))} rw - ext4 /dev/root rw")
+mount_lines.append(f"41 1 8:1 /ls0 {enc_mount(str(root / 'link_parent 0/sub'))} rw - ext4 /dev/root rw")
+mock_mountinfo.write_text("\n".join(mount_lines) + "\n", encoding="utf-8")
+
+# 1a. _mountinfo_paths_clean_local
+for name in mounted_names:
+    p = str(root / name)
+    assert call_local("false", p) == 1, f"local missed mounted dest {name!r}"
+    assert call_local("false", str(root / "other"), p) == 1, f"local missed mounted extra dir {name!r}"
+for name in clean_names:
+    p = str(root / name)
+    assert call_local("false", p) == 0, f"local falsely blocked unmounted dest {name!r}"
+    assert call_local("false", "", p) == 0, f"local falsely blocked unmounted extra dir {name!r}"
+assert call_local("true", str(root / "link_parent 1/sym")) == 1
+assert call_local("true", str(root / "link_parent 0/sym")) == 1
+assert call_local("true", str(root / "link_parent/sym")) == 0
+
+# 1b. _prune_pending_leaf_dirs (privileged bash -c script AND unprivileged local helper)
+for access in ("true", "false"):
+    for name in mounted_names:
+        d = root / name
+        d.mkdir(exist_ok=True)
+        call_prune(access, d)
+        assert d.is_dir(), f"prune(access={access}) removed mounted dir {name!r}"
+        d.rmdir()
+    for name in clean_names:
+        d = root / name
+        d.mkdir(exist_ok=True)
+        call_prune(access, d)
+        assert not d.exists(), f"prune(access={access}) falsely refused unmounted dir {name!r}"
+
+# 1c. _restore_pending_aged_publish_privileged
+for name in mounted_names:
+    dest = root / name
+    rc = call_publish(dest, [])
+    assert rc == 31, f"publish missed mounted dest {name!r}: rc={rc}"
+    dest.unlink()
+    parent = root / name
+    parent.mkdir()
+    child = parent / "leaf"
+    rc_dir = call_publish(child, [parent])
+    assert rc_dir == 31, f"publish missed mounted created_dir {name!r}: rc={rc_dir}"
+    child.unlink()
+    parent.rmdir()
+for name in clean_names:
+    dest = root / name
+    rc = call_publish(dest, [])
+    assert rc == 0, f"publish falsely failed on unmounted dest {name!r}: rc={rc}"
+    assert dest.read_text(encoding="utf-8") == "payload\n"
+    dest.unlink()
+(root / "link_parent 1").mkdir()
+(root / "link_parent").mkdir()
+assert call_publish(root / "link_parent 1/sym", [], is_link=True) == 31
+(root / "link_parent 1/sym").unlink()
+assert call_publish(root / "link_parent/sym", [], is_link=True) == 0
+(root / "link_parent/sym").unlink()
+(root / "link_parent 1").rmdir()
+(root / "link_parent").rmdir()
+
+# 2. Malformed mountinfo lines (empty, <2 fields after '-', early '-', no '-',
+#    relative mount point, trailing truncated line without LF) fail closed in all three parsers.
+bad_cases = [
+    ("empty", ""),
+    ("truncated-8", "1 0 8:1 / / rw - ext4 /dev/root rw\n984 925 0:125 / /dev/shm rw,relatime - tmpfs\n"),
+    ("truncated-opt-9", "1 0 8:1 / / rw - ext4 /dev/root rw\n984 925 0:125 / /dev/shm rw,relatime shared:1 - tmpfs\n"),
+    ("truncated-opt2-10", "1 0 8:1 / / rw - ext4 /dev/root rw\n984 925 0:125 / /dev/shm rw,relatime shared:1 master:2 - tmpfs\n"),
+    ("zero-after-sep-9", "1 0 8:1 / / rw - ext4 /dev/root rw\n984 925 0:125 / /dev/shm rw,relatime shared:1 master:2 - \n"),
+    ("early-sep-9", "1 0 8:1 / / rw - ext4 /dev/root rw\n984 925 0:125 / /dev/shm - tmpfs none rw\n"),
+    ("no-sep-9", "1 0 8:1 / / rw - ext4 /dev/root rw\n984 925 0:125 / /dev/shm rw,relatime tmpfs none rw\n"),
+    ("no-sep-10", "1 0 8:1 / / rw - ext4 /dev/root rw\n984 925 0:125 / /dev/shm rw,relatime shared:1 tmpfs none rw\n"),
+    ("rel-mount", "1 0 8:1 / / rw - ext4 /dev/root rw\n984 925 0:125 / dev/shm rw,relatime - tmpfs  rw,nosuid,nodev\n"),
+    ("no-nl-truncated-opt-9", "1 0 8:1 / / rw - ext4 /dev/root rw\n984 925 0:125 / /dev/shm rw,relatime shared:1 - tmpfs"),
+]
+for label, content in bad_cases:
+    mock_mountinfo.write_text(content, encoding="utf-8")
+    assert call_local("false", str(root / "clean")) == 1, f"local accepted bad mountinfo {label}"
+    for access in ("true", "false"):
+        keep_dir = root / f"keep_{label}_{access}"
+        keep_dir.mkdir()
+        call_prune(access, keep_dir)
+        assert keep_dir.is_dir(), f"prune(access={access}) accepted bad mountinfo {label}"
+        keep_dir.rmdir()
+    pub_dest = root / f"pub_{label}"
+    rc = call_publish(pub_dest, [])
+    assert rc == 31, f"publish accepted bad mountinfo {label}: rc={rc}"
+    pub_dest.unlink()
+RESTORE_MOUNTINFO_PY
+  echo -e "${RED}FAIL: Restore mountinfo parsers did not decode escapes literally or reject malformed separators.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: restore mountinfo parsers decode escapes literally and reject lines with fewer than two fields after '-'.${NC}"

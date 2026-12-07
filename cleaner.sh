@@ -5998,7 +5998,11 @@ check_tree_mounts() {
   physical=${physical%$'\n.'}
   unset 'mounts[-1]'
   for mount in "${mounts[@]}"; do
-    printf -v point '%b' "$mount"
+    # Decode the four show_mountinfo escapes literally (\134 last so \134040 -> \040).
+    point=${mount//\\040/ }
+    point=${point//\\011/$'\t'}
+    point=${point//\\012/$'\n'}
+    point=${point//\\134/\\}
     if [[ "$point" == "$physical" && "$scope" == contents ]] && path_is_real_dir "$use_sudo" "$target"; then
       continue
     fi
@@ -9291,17 +9295,27 @@ _mountinfo_paths_clean_local() {
   local leaf_is_link="$1" dest_file="$2"
   shift 2
   local -a extra_dirs=("$@") _mf=()
-  local _mline="" _mp="" _mcount=0 _d="" _parent=""
+  local _mline="" _mp="" _mcount=0 _msep=0 _mi=0 _d="" _parent=""
   [[ -r /proc/self/mountinfo ]] || return 1
   if [[ "$leaf_is_link" == true && -n "$dest_file" ]]; then
     _parent="${dest_file%/*}"
     [[ -n "$_parent" ]] || _parent="/"
   fi
-  while IFS= read -r _mline; do
+  while IFS= read -r _mline || [[ -n "$_mline" ]]; do
     IFS=' ' read -r -a _mf <<< "$_mline"
-    (( ${#_mf[@]} >= 9 )) && [[ "$_mline" == *" - "* && "${_mf[4]}" == /* ]] || return 1
+    _msep=0
+    for (( _mi = 6; _mi < ${#_mf[@]}; _mi++ )); do
+      if [[ "${_mf[_mi]}" == "-" ]]; then
+        _msep=$_mi
+        break
+      fi
+    done
+    (( _msep >= 6 && ${#_mf[@]} >= _msep + 3 )) && [[ "${_mf[4]}" == /* ]] || return 1
     _mcount=$((_mcount + 1))
-    printf -v _mp '%b' "${_mf[4]}"
+    _mp=${_mf[4]//\\040/ }
+    _mp=${_mp//\\011/$'\t'}
+    _mp=${_mp//\\012/$'\n'}
+    _mp=${_mp//\\134/\\}
     if [[ -n "$dest_file" ]]; then
       if [[ "$leaf_is_link" == true ]]; then
         if [[ "$_mp" == "${_parent%/}/"* ]]; then
@@ -9351,9 +9365,11 @@ _prune_pending_leaf_dirs() {
     # shellcheck disable=SC2016
     {
       _ppl_script='[[ -r /proc/self/mountinfo ]] || exit 1; mps=(); '
-      _ppl_script+='while IFS= read -r ml; do IFS=" " read -r -a mf <<< "$ml"; '
-      _ppl_script+='(( ${#mf[@]} >= 9 )) && [[ "$ml" == *" - "* && "${mf[4]}" == /* ]] || exit 1; '
-      _ppl_script+='printf -v mp "%b" "${mf[4]}"; mps+=("$mp"); done < /proc/self/mountinfo; '
+      _ppl_script+='while IFS= read -r ml || [[ -n "$ml" ]]; do IFS=" " read -r -a mf <<< "$ml"; '
+      _ppl_script+='sep=0; for (( i = 6; i < ${#mf[@]}; i++ )); do if [[ "${mf[i]}" == "-" ]]; then sep=$i; break; fi; done; '
+      _ppl_script+='(( sep >= 6 && ${#mf[@]} >= sep + 3 )) && [[ "${mf[4]}" == /* ]] || exit 1; '
+      _ppl_script+='mp=${mf[4]//\\040/ }; mp=${mp//\\011/$'\''\t'\''}; mp=${mp//\\012/$'\''\n'\''}; mp=${mp//\\134/\\}; '
+      _ppl_script+='mps+=("$mp"); done < /proc/self/mountinfo; '
       _ppl_script+='(( ${#mps[@]} > 0 )) || exit 1; '
       _ppl_script+='for d in "$@"; do while [[ ${#d} -gt 1 && "$d" == */ ]]; do d=${d%/}; done; '
       _ppl_script+='[[ -n "$d" && "$d" == /?* && ! -L "$d" && -d "$d" ]] || continue; '
@@ -9630,9 +9646,10 @@ _restore_pending_aged_publish_privileged() {
     script+='if [[ "$is_link" != true && -L "$dest_file" ]]; then exit 31; fi; '
     script+='[[ -r /proc/self/mountinfo ]] || exit 31; mc=0; '
     script+='dparent=${dest_file%/*}; [[ -n "$dparent" ]] || dparent=/; '
-    script+='while IFS= read -r ml; do IFS=" " read -r -a mf <<< "$ml"; '
-    script+='(( ${#mf[@]} >= 9 )) && [[ "$ml" == *" - "* && "${mf[4]}" == /* ]] || exit 31; mc=$((mc + 1)); '
-    script+='printf -v mp "%b" "${mf[4]}"; '
+    script+='while IFS= read -r ml || [[ -n "$ml" ]]; do IFS=" " read -r -a mf <<< "$ml"; '
+    script+='sep=0; for (( i = 6; i < ${#mf[@]}; i++ )); do if [[ "${mf[i]}" == "-" ]]; then sep=$i; break; fi; done; '
+    script+='(( sep >= 6 && ${#mf[@]} >= sep + 3 )) && [[ "${mf[4]}" == /* ]] || exit 31; mc=$((mc + 1)); '
+    script+='mp=${mf[4]//\\040/ }; mp=${mp//\\011/$'\''\t'\''}; mp=${mp//\\012/$'\''\n'\''}; mp=${mp//\\134/\\}; '
     script+='if [[ "$is_link" == true ]]; then [[ "$mp" != "${dparent%/}/"* ]] || exit 31; '
     script+='else [[ "$mp" != "$dest_file" && "$mp" != "$dest_file/"* ]] || exit 31; fi; '
     script+='for cd in "$@"; do [[ -n "$cd" ]] || continue; '
