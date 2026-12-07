@@ -6844,3 +6844,571 @@ PENDING_CLAIM_PY
   exit 1
 fi
 echo -e "${GREEN}PASS: pending restore claims and verifies staged payloads under a recorded temporary name before publishing to the original path.${NC}"
+
+echo -e "\n${BOLD}Test Case: Aged Cleanup Verifies Staged Leaves Before Promotion${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$MOCK_HOME" "$TEST_ENV_DIR" <<'AGED_PROMOTE_PY'; then
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+cleaner, home, work = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+base = home / ".cache/linux-cleaner/quarantine"
+real_mv = shutil.which("mv")
+real_py = sys.executable
+real_realpath = shutil.which("realpath")
+real_chown = shutil.which("chown")
+real_find = shutil.which("find")
+env = dict(os.environ, HOME=str(home), PATH=f"{work}/bin:{os.environ['PATH']}", NO_COLOR="1")
+
+def run_cmd(*args, rc=0, extra_env=None):
+    run_env = env | (extra_env or {})
+    p = subprocess.run([cleaner, *args], env=run_env, capture_output=True, text=True, timeout=30, check=False)
+    assert p.returncode == rc, (args, p.returncode, p.stdout, p.stderr)
+    return p
+
+def stub(name, script):
+    path = work / "bin" / name
+    path.write_text("#!/usr/bin/env bash\nset -eu\n" + script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+def reset_quarantine():
+    if base.exists():
+        shutil.rmtree(base)
+
+def make_aged_target(dirname, files, links=()):
+    root = home / dirname
+    if root.exists():
+        shutil.rmtree(root)
+    root.mkdir(parents=True)
+    for rel, content in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        os.utime(p, (1, 1))
+    for rel, target in links:
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.symlink_to(target)
+        os.utime(p, (1, 1), follow_symlinks=False)
+    return root
+
+# 1. Unprivileged aged cleanup: renaming a staged file a -> b right before promotion
+#    prevents promotion to an aged row, fails the cleanup target with the pending-aged
+#    manual row retained, and prevents restore from writing b.
+reset_quarantine()
+orig1 = make_aged_target("aged_promo_rename", {"a": "alpha\n"})
+cfg1 = work / "aged_promo_1.conf"
+cfg1.write_text(f"safe|Aged Promo Rename|{orig1}|aged rename before promotion|5||\n", encoding="utf-8")
+flag1 = work / "aged_promo_1_renamed"
+rp1 = stub("realpath", f"""
+if [[ "${{1:-}}" == -m && "${{!#}}" == "{orig1}" && ! -e "{orig1}/a" && ! -e "{flag1}" ]]; then
+  sess=$("{real_find}" "{base}" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
+  if [[ -n "$sess" && -f "$sess/0_Aged_Promo_Rename/a" ]]; then
+    touch "{flag1}"
+    "{real_mv}" -T -- "$sess/0_Aged_Promo_Rename/a" "$sess/0_Aged_Promo_Rename/b"
+  fi
+fi
+exec "{real_realpath}" "$@"
+""")
+try:
+    p1 = run_cmd("--config", str(cfg1), "--clean", "--trash", "--force", "--no-sudo", rc=1)
+finally:
+    rp1.unlink(missing_ok=True)
+assert flag1.exists(), "post-move rename hook did not fire"
+assert "no longer match the moved leaves" in p1.stderr and "manual inspection" in p1.stderr, p1.stderr
+sess1, = base.iterdir()
+meta1 = (sess1 / "quarantine.meta").read_text(encoding="utf-8")
+assert meta1.startswith(f"pending-aged|0_Aged_Promo_Rename|{orig1}|false|") and meta1.endswith("|manual\n"), meta1
+assert "\naged|" not in f"\n{meta1}", meta1
+assert (sess1 / "0_Aged_Promo_Rename/b").read_text(encoding="utf-8") == "alpha\n"
+assert not (orig1 / "a").exists() and not (orig1 / "b").exists()
+inv1 = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert len(inv1["sessions"]) == 1 and not inv1["sessions"][0]["healthy"]
+assert inv1["sessions"][0]["problem_record_count"] == 1 and inv1["sessions"][0]["unrecorded_entry_count"] == 0
+r1 = run_cmd("--restore", sess1.name, rc=1)
+assert "manual inspection" in r1.stderr, r1.stderr
+assert not (orig1 / "b").exists() and not (orig1 / "a").exists()
+assert (sess1 / "0_Aged_Promo_Rename/b").read_text(encoding="utf-8") == "alpha\n"
+assert (sess1 / "quarantine.meta").read_text(encoding="utf-8") == meta1
+
+# 2. Unprivileged aged cleanup: renaming an already-moved sibling while moving a second
+#    leaf (stubbing both mv --no-copy and python3 # payload-move-noreplace) also prevents
+#    promotion and blocks restore from writing the renamed leaf.
+reset_quarantine()
+orig2 = make_aged_target("aged_promo_mid", {"a": "alpha-2\n", "sub/c": "gamma-2\n"})
+cfg2 = work / "aged_promo_2.conf"
+cfg2.write_text(f"safe|Aged Promo Mid|{orig2}|aged mid-loop rename|5||\n", encoding="utf-8")
+flag2 = work / "aged_promo_2_renamed"
+mid_body = f"""
+rc=0
+"$REAL_TOOL" "$@" || rc=$?
+if [[ "$rc" -eq 0 && ! -e "{flag2}" ]]; then
+  dst="${{!#}}"
+  if [[ "$dst" == */0_Aged_Promo_Mid/sub/c && -f "${{dst%/sub/c}}/a" ]]; then
+    touch "{flag2}"
+    "{real_mv}" -T -- "${{dst%/sub/c}}/a" "${{dst%/sub/c}}/b"
+  elif [[ "$dst" == */0_Aged_Promo_Mid/a && -f "${{dst%/a}}/sub/c" ]]; then
+    touch "{flag2}"
+    "{real_mv}" -T -- "${{dst%/a}}/sub/c" "${{dst%/a}}/sub/b"
+  fi
+fi
+exit "$rc"
+"""
+mv2 = stub("mv", f"""
+REAL_TOOL="{real_mv}"
+if [[ "$*" == *"--no-copy"* ]]; then
+{mid_body}
+fi
+exec "{real_mv}" "$@"
+""")
+py2 = stub("python3", f"""
+REAL_TOOL="{real_py}"
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+{mid_body}
+fi
+exec "{real_py}" "$@"
+""")
+try:
+    p2 = run_cmd("--config", str(cfg2), "--clean", "--trash", "--force", "--no-sudo", rc=1)
+finally:
+    mv2.unlink(missing_ok=True)
+    py2.unlink(missing_ok=True)
+assert flag2.exists(), "mid-loop rename hook did not fire"
+assert "no longer match the moved leaves" in p2.stderr and "manual inspection" in p2.stderr, p2.stderr
+sess2, = base.iterdir()
+meta2 = (sess2 / "quarantine.meta").read_text(encoding="utf-8")
+assert meta2.startswith(f"pending-aged|0_Aged_Promo_Mid|{orig2}|false|") and meta2.endswith("|manual\n"), meta2
+assert "\naged|" not in f"\n{meta2}", meta2
+r2 = run_cmd("--restore", sess2.name, rc=1)
+assert "manual inspection" in r2.stderr, r2.stderr
+assert not (orig2 / "b").exists() and not (orig2 / "sub/b").exists()
+
+# 3. Unprivileged aged cleanup: replacing a staged leaf with a different file at the same
+#    relative name (even with identical size and mtime) fails identity verification.
+reset_quarantine()
+orig3 = make_aged_target("aged_promo_swap", {"a": "original-a\n"})
+aside3 = home / "aged_promo_3_aside"
+cfg3 = work / "aged_promo_3.conf"
+cfg3.write_text(f"safe|Aged Promo Swap|{orig3}|aged leaf swap before promotion|5||\n", encoding="utf-8")
+flag3 = work / "aged_promo_3_swapped"
+rp3 = stub("realpath", f"""
+if [[ "${{1:-}}" == -m && "${{!#}}" == "{orig3}" && ! -e "{orig3}/a" && ! -e "{flag3}" ]]; then
+  sess=$("{real_find}" "{base}" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
+  if [[ -n "$sess" && -f "$sess/0_Aged_Promo_Swap/a" ]]; then
+    touch "{flag3}"
+    "{real_mv}" -T -- "$sess/0_Aged_Promo_Swap/a" "{aside3}"
+    printf 'tampered-a\\n' > "$sess/0_Aged_Promo_Swap/a"
+    touch -d '@1' -- "$sess/0_Aged_Promo_Swap/a"
+  fi
+fi
+exec "{real_realpath}" "$@"
+""")
+try:
+    p3 = run_cmd("--config", str(cfg3), "--clean", "--trash", "--force", "--no-sudo", rc=1)
+finally:
+    rp3.unlink(missing_ok=True)
+assert flag3.exists(), "leaf swap hook did not fire"
+assert "no longer match the moved leaves" in p3.stderr and "manual inspection" in p3.stderr, p3.stderr
+sess3, = base.iterdir()
+meta3 = (sess3 / "quarantine.meta").read_text(encoding="utf-8")
+assert meta3.startswith(f"pending-aged|0_Aged_Promo_Swap|{orig3}|false|") and meta3.endswith("|manual\n"), meta3
+assert aside3.read_text(encoding="utf-8") == "original-a\n"
+assert (sess3 / "0_Aged_Promo_Swap/a").read_text(encoding="utf-8") == "tampered-a\n"
+r3 = run_cmd("--restore", sess3.name, rc=1)
+assert "manual inspection" in r3.stderr and not (orig3 / "a").exists()
+aside3.unlink()
+
+# 4. Unprivileged aged cleanup: injecting an extra leaf b alongside a before promotion
+#    fails verification and prevents restore from writing b.
+reset_quarantine()
+orig4 = make_aged_target("aged_promo_extra", {"a": "alpha-4\n"})
+cfg4 = work / "aged_promo_4.conf"
+cfg4.write_text(f"safe|Aged Promo Extra|{orig4}|aged extra leaf before promotion|5||\n", encoding="utf-8")
+flag4 = work / "aged_promo_4_extra"
+rp4 = stub("realpath", f"""
+if [[ "${{1:-}}" == -m && "${{!#}}" == "{orig4}" && ! -e "{orig4}/a" && ! -e "{flag4}" ]]; then
+  sess=$("{real_find}" "{base}" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
+  if [[ -n "$sess" && -f "$sess/0_Aged_Promo_Extra/a" ]]; then
+    touch "{flag4}"
+    printf 'injected\\n' > "$sess/0_Aged_Promo_Extra/b"
+  fi
+fi
+exec "{real_realpath}" "$@"
+""")
+try:
+    p4 = run_cmd("--config", str(cfg4), "--clean", "--trash", "--force", "--no-sudo", rc=1)
+finally:
+    rp4.unlink(missing_ok=True)
+assert flag4.exists(), "extra leaf hook did not fire"
+assert "no longer match the moved leaves" in p4.stderr and "manual inspection" in p4.stderr, p4.stderr
+sess4, = base.iterdir()
+meta4 = (sess4 / "quarantine.meta").read_text(encoding="utf-8")
+assert meta4.startswith(f"pending-aged|0_Aged_Promo_Extra|{orig4}|false|") and meta4.endswith("|manual\n"), meta4
+r4 = run_cmd("--restore", sess4.name, rc=1)
+assert "manual inspection" in r4.stderr and not (orig4 / "b").exists() and not (orig4 / "a").exists()
+
+# 5. Privileged (use_sudo=true) aged cleanup:
+#    5a) Renaming a -> b before chown refuses chown, retains pending-aged|manual, blocks restore.
+#    5b) Renaming a -> b during chown still refuses promotion, retains pending-aged|manual, blocks restore.
+#    5c) Positive control with a setuid (04755) file + symlink passes post-chown verification and restores cleanly.
+if os.geteuid() != 0:
+    # 5a: rename before chown_unshared_tree
+    reset_quarantine()
+    orig5a = make_aged_target("aged_promo_priv1", {"a": "priv-a\n"})
+    orig5a.chmod(0)
+    cfg5a = work / "aged_promo_5a.conf"
+    cfg5a.write_text(f"safe|Aged Promo Priv1|{orig5a}|privileged aged pre-chown rename|5||\n", encoding="utf-8")
+    flag5a = work / "aged_promo_5a_renamed"
+    sudo_log5a = work / "aged_promo_5a.sudo"
+    sudo_log5a.write_text("", encoding="utf-8")
+    hook5a = work / "aged_promo_5a_hook.sh"
+    hook5a.write_text(f"""#!/usr/bin/env bash
+set -eu
+if [[ ! -e "{flag5a}" && -d "{base}" ]]; then
+  sess=$("{real_find}" "{base}" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
+  if [[ -n "$sess" && -f "$sess/0_Aged_Promo_Priv1/a" && ! -e "{orig5a}/a" ]]; then
+    touch "{flag5a}"
+    "{real_mv}" -T -- "$sess/0_Aged_Promo_Priv1/a" "$sess/0_Aged_Promo_Priv1/b"
+  fi
+fi
+""", encoding="utf-8")
+    hook5a.chmod(0o755)
+    try:
+        p5a = run_cmd(
+            "--config", str(cfg5a), "--clean", "--trash", "--force", rc=1,
+            extra_env={
+                "MOCK_SUDO_UNLOCK_PATH": str(orig5a),
+                "MOCK_SUDO_BEFORE": str(hook5a),
+                "MOCK_SUDO_LOG": str(sudo_log5a),
+            },
+        )
+    finally:
+        orig5a.chmod(0o700)
+    assert flag5a.exists(), "privileged pre-chown rename hook did not fire"
+    assert "refusing to chown" in p5a.stderr and "manual inspection" in p5a.stderr, p5a.stderr
+    assert "chown -h" not in sudo_log5a.read_text(encoding="utf-8"), sudo_log5a.read_text(encoding="utf-8")
+    sess5a, = base.iterdir()
+    meta5a = (sess5a / "quarantine.meta").read_text(encoding="utf-8")
+    assert meta5a.startswith(f"pending-aged|0_Aged_Promo_Priv1|{orig5a}|true|") and meta5a.endswith("|manual\n"), meta5a
+    r5a = run_cmd("--restore", sess5a.name, rc=1)
+    assert "manual inspection" in r5a.stderr and not (orig5a / "b").exists() and not (orig5a / "a").exists()
+
+    # 5b: rename during chown_unshared_tree
+    reset_quarantine()
+    orig5b = make_aged_target("aged_promo_priv2", {"a": "priv-b\n"})
+    orig5b.chmod(0)
+    cfg5b = work / "aged_promo_5b.conf"
+    cfg5b.write_text(f"safe|Aged Promo Priv2|{orig5b}|privileged aged post-chown rename|5||\n", encoding="utf-8")
+    flag5b = work / "aged_promo_5b_renamed"
+    chown5b = stub("chown", f"""
+"{real_chown}" "$@"
+if [[ ! -e "{flag5b}" && "${{!#}}" == "./a" && "$PWD" == */0_Aged_Promo_Priv2 ]]; then
+  touch "{flag5b}"
+  "{real_mv}" -T -- "$PWD/a" "$PWD/b"
+fi
+""")
+    try:
+        p5b = run_cmd(
+            "--config", str(cfg5b), "--clean", "--trash", "--force", rc=1,
+            extra_env={"MOCK_SUDO_UNLOCK_PATH": str(orig5b)},
+        )
+    finally:
+        chown5b.unlink(missing_ok=True)
+        orig5b.chmod(0o700)
+    assert flag5b.exists(), "privileged chown rename hook did not fire"
+    assert "no longer match the moved leaves" in p5b.stderr and "manual inspection" in p5b.stderr, p5b.stderr
+    sess5b, = base.iterdir()
+    meta5b = (sess5b / "quarantine.meta").read_text(encoding="utf-8")
+    assert meta5b.startswith(f"pending-aged|0_Aged_Promo_Priv2|{orig5b}|true|") and meta5b.endswith("|manual\n"), meta5b
+    r5b = run_cmd("--restore", sess5b.name, rc=1)
+    assert "manual inspection" in r5b.stderr and not (orig5b / "b").exists() and not (orig5b / "a").exists()
+
+    # 5c: positive control with setuid (04755) file + regular file + symlink
+    reset_quarantine()
+    orig5c = make_aged_target(
+        "aged_promo_priv_ok",
+        {"suid.bin": "suid-bytes\n", "sub/plain.txt": "plain\n"},
+        links=[("sub/link", "plain.txt")],
+    )
+    os.chmod(orig5c / "suid.bin", 0o4755)
+    orig5c.chmod(0)
+    cfg5c = work / "aged_promo_5c.conf"
+    cfg5c.write_text(f"safe|Aged Promo PrivOk|{orig5c}|privileged aged setuid positive control|5||\n", encoding="utf-8")
+    try:
+        run_cmd(
+            "--config", str(cfg5c), "--clean", "--trash", "--force", rc=0,
+            extra_env={"MOCK_SUDO_UNLOCK_PATH": str(orig5c)},
+        )
+    finally:
+        orig5c.chmod(0o700)
+    sess5c, = base.iterdir()
+    meta5c = (sess5c / "quarantine.meta").read_text(encoding="utf-8")
+    assert meta5c.startswith(f"aged|0_Aged_Promo_PrivOk|{orig5c}|true|"), meta5c
+    run_cmd("--restore", sess5c.name, rc=0)
+    assert (orig5c / "suid.bin").read_text(encoding="utf-8") == "suid-bytes\n"
+    assert (orig5c / "sub/plain.txt").read_text(encoding="utf-8") == "plain\n"
+    assert (orig5c / "sub/link").is_symlink() and os.readlink(orig5c / "sub/link") == "plain.txt"
+    assert not sess5c.exists()
+
+# 6. Unprivileged positive control: regular file, nested symlink, filename with a newline,
+#    and a sibling refreshed after find (leaving an empty subdir in staging) all promote
+#    cleanly to aged and restore cleanly.
+reset_quarantine()
+orig6 = make_aged_target(
+    "aged_promo_ok",
+    {"a": "ok-a\n", "nl\nname": "ok-nl\n", "sub2/refreshed": "keep-fresh\n"},
+    links=[("sub/link", "rel-target")],
+)
+cfg6 = work / "aged_promo_6.conf"
+cfg6.write_text(f"safe|Aged Promo Ok|{orig6}|aged positive control|5||\n", encoding="utf-8")
+flag6 = work / "aged_promo_6_refreshed"
+find6 = stub("find", f"""
+if [[ "${{1:-}}" == "{orig6}" && "${{!#}}" == -print0 && ! -e "{flag6}" ]]; then
+  touch "{flag6}"
+  "{real_find}" "$@" > "{work}/aged_promo_6.paths"
+  touch -- "{orig6}/sub2/refreshed"
+  exec sort -z "{work}/aged_promo_6.paths"
+fi
+exec "{real_find}" "$@"
+""")
+try:
+    run_cmd("--config", str(cfg6), "--clean", "--trash", "--force", "--no-sudo", rc=0)
+finally:
+    find6.unlink(missing_ok=True)
+assert flag6.exists()
+sess6, = base.iterdir()
+meta6 = (sess6 / "quarantine.meta").read_text(encoding="utf-8")
+assert meta6.startswith(f"aged|0_Aged_Promo_Ok|{orig6}|false|") and "pending-aged|" not in meta6, meta6
+assert (orig6 / "sub2/refreshed").read_text(encoding="utf-8") == "keep-fresh\n"
+assert not (orig6 / "a").exists() and not (orig6 / "nl\nname").exists() and not (orig6 / "sub/link").is_symlink()
+run_cmd("--restore", sess6.name, rc=0)
+assert (orig6 / "a").read_text(encoding="utf-8") == "ok-a\n"
+assert (orig6 / "nl\nname").read_text(encoding="utf-8") == "ok-nl\n"
+assert (orig6 / "sub/link").is_symlink() and os.readlink(orig6 / "sub/link") == "rel-target"
+assert (orig6 / "sub2/refreshed").read_text(encoding="utf-8") == "keep-fresh\n"
+assert not sess6.exists() and not base.exists()
+
+# 7. Unprivileged aged cleanup (T1): replacing the source leaf with a different file
+#    of different size between the pre-move stat and the move fails the target,
+#    retains pending-aged|manual without promoting, and blocks restore.
+reset_quarantine()
+orig7 = make_aged_target("aged_promo_src_replace", {"a": "orig-a\n"})
+orig7_st = (orig7 / "a").stat()
+aside7 = home / "aged_promo_7_aside"
+aside7.unlink(missing_ok=True)
+cfg7 = work / "aged_promo_7.conf"
+cfg7.write_text(f"safe|Aged Promo SrcReplace|{orig7}|aged source replace before move|5||\n", encoding="utf-8")
+flag7 = work / "aged_promo_7_replaced"
+replace_body7 = f"""
+if [[ $# -ge 2 && ! -e "{flag7}" ]]; then
+  src="${{@: -2:1}}"
+  if [[ "$src" == "{orig7}/a" && -f "$src" ]]; then
+    touch "{flag7}"
+    "{real_mv}" -T -- "$src" "{aside7}"
+    printf 'replaced-with-a-different-size-file\\n' > "$src"
+  fi
+fi
+"""
+mv7 = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* ]]; then
+{replace_body7}
+fi
+exec "{real_mv}" "$@"
+""")
+py7 = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+{replace_body7}
+fi
+exec "{real_py}" "$@"
+""")
+try:
+    p7 = run_cmd("--config", str(cfg7), "--clean", "--trash", "--force", "--no-sudo", rc=1)
+finally:
+    mv7.unlink(missing_ok=True)
+    py7.unlink(missing_ok=True)
+assert flag7.exists(), "unprivileged source-replace hook did not fire"
+assert "could not be verified" in p7.stderr and "manual inspection" in p7.stderr, p7.stderr
+sess7, = base.iterdir()
+meta7 = (sess7 / "quarantine.meta").read_text(encoding="utf-8")
+assert meta7.startswith(f"pending-aged|0_Aged_Promo_SrcReplace|{orig7}|false|") and meta7.endswith("|manual\n"), meta7
+assert "\naged|" not in f"\n{meta7}", meta7
+assert aside7.read_text(encoding="utf-8") == "orig-a\n"
+staged7 = sess7 / "0_Aged_Promo_SrcReplace/a"
+assert staged7.read_text(encoding="utf-8") == "replaced-with-a-different-size-file\n"
+staged7_st = staged7.stat()
+assert staged7_st.st_ino != orig7_st.st_ino and staged7_st.st_size != orig7_st.st_size, (orig7_st, staged7_st)
+assert not (orig7 / "a").exists()
+r7 = run_cmd("--restore", sess7.name, rc=1)
+assert "manual inspection" in r7.stderr and not (orig7 / "a").exists(), r7.stderr
+assert (sess7 / "quarantine.meta").read_text(encoding="utf-8") == meta7
+aside7.unlink()
+
+# 8. Unprivileged aged cleanup (T2): modifying the same source inode in place
+#    (appending bytes so size and mtime change while dev:ino stays unchanged)
+#    between the pre-move stat and the move fails the target, retains
+#    pending-aged|manual without promoting, and blocks restore.
+reset_quarantine()
+orig8 = make_aged_target("aged_promo_src_inplace", {"a": "orig-a\n"})
+orig8_st = (orig8 / "a").stat()
+cfg8 = work / "aged_promo_8.conf"
+cfg8.write_text(f"safe|Aged Promo SrcInplace|{orig8}|aged source in-place edit before move|5||\n", encoding="utf-8")
+flag8 = work / "aged_promo_8_edited"
+inplace_body8 = f"""
+if [[ $# -ge 2 && ! -e "{flag8}" ]]; then
+  src="${{@: -2:1}}"
+  if [[ "$src" == "{orig8}/a" && -f "$src" ]]; then
+    touch "{flag8}"
+    printf 'appended-in-place-bytes\\n' >> "$src"
+  fi
+fi
+"""
+mv8 = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* ]]; then
+{inplace_body8}
+fi
+exec "{real_mv}" "$@"
+""")
+py8 = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+{inplace_body8}
+fi
+exec "{real_py}" "$@"
+""")
+try:
+    p8 = run_cmd("--config", str(cfg8), "--clean", "--trash", "--force", "--no-sudo", rc=1)
+finally:
+    mv8.unlink(missing_ok=True)
+    py8.unlink(missing_ok=True)
+assert flag8.exists(), "unprivileged in-place edit hook did not fire"
+assert "could not be verified" in p8.stderr and "manual inspection" in p8.stderr, p8.stderr
+sess8, = base.iterdir()
+meta8 = (sess8 / "quarantine.meta").read_text(encoding="utf-8")
+assert meta8.startswith(f"pending-aged|0_Aged_Promo_SrcInplace|{orig8}|false|") and meta8.endswith("|manual\n"), meta8
+assert "\naged|" not in f"\n{meta8}", meta8
+staged8 = sess8 / "0_Aged_Promo_SrcInplace/a"
+assert staged8.read_text(encoding="utf-8") == "orig-a\nappended-in-place-bytes\n"
+staged8_st = staged8.stat()
+assert staged8_st.st_dev == orig8_st.st_dev and staged8_st.st_ino == orig8_st.st_ino, (orig8_st, staged8_st)
+assert staged8_st.st_size != orig8_st.st_size and staged8_st.st_mtime_ns != orig8_st.st_mtime_ns, (orig8_st, staged8_st)
+assert not (orig8 / "a").exists()
+r8 = run_cmd("--restore", sess8.name, rc=1)
+assert "manual inspection" in r8.stderr and not (orig8 / "a").exists(), r8.stderr
+assert (sess8 / "quarantine.meta").read_text(encoding="utf-8") == meta8
+
+# 9. Privileged (use_sudo=true) aged cleanup (T3):
+#    9a) Replacing the source leaf with a different file of different size between
+#        the in-sudo pre-move stat and the python3 move fails the target, skips
+#        chown, retains pending-aged|manual without promoting, and blocks restore.
+#    9b) Modifying the same source inode in place (append bytes, same dev:ino)
+#        between the in-sudo pre-move stat and the python3 move fails the target,
+#        skips chown, retains pending-aged|manual without promoting, and blocks restore.
+if os.geteuid() != 0:
+    # 9a: privileged source replacement
+    reset_quarantine()
+    orig9a = make_aged_target("aged_promo_priv_src_replace", {"a": "priv-orig-a\n"})
+    orig9a_st = (orig9a / "a").stat()
+    orig9a.chmod(0)
+    aside9a = home / "aged_promo_9a_aside"
+    aside9a.unlink(missing_ok=True)
+    cfg9a = work / "aged_promo_9a.conf"
+    cfg9a.write_text(f"safe|Aged Promo PrivSrcReplace|{orig9a}|privileged aged source replace before move|5||\n", encoding="utf-8")
+    flag9a = work / "aged_promo_9a_replaced"
+    sudo_log9a = work / "aged_promo_9a.sudo"
+    sudo_log9a.write_text("", encoding="utf-8")
+    py9a = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && $# -ge 2 && ! -e "{flag9a}" ]]; then
+  src="${{@: -2:1}}"
+  if [[ "$src" == "{orig9a}/a" && -f "$src" ]]; then
+    touch "{flag9a}"
+    "{real_mv}" -T -- "$src" "{aside9a}"
+    printf 'priv-replaced-with-different-size\\n' > "$src"
+  fi
+fi
+exec "{real_py}" "$@"
+""")
+    try:
+        p9a = run_cmd(
+            "--config", str(cfg9a), "--clean", "--trash", "--force", rc=1,
+            extra_env={
+                "MOCK_SUDO_UNLOCK_PATH": str(orig9a),
+                "MOCK_SUDO_LOG": str(sudo_log9a),
+            },
+        )
+    finally:
+        py9a.unlink(missing_ok=True)
+        orig9a.chmod(0o700)
+    assert flag9a.exists(), "privileged source-replace hook did not fire"
+    assert "could not be verified" in p9a.stderr and "manual inspection" in p9a.stderr, p9a.stderr
+    assert "chown -h" not in sudo_log9a.read_text(encoding="utf-8"), sudo_log9a.read_text(encoding="utf-8")
+    sess9a, = base.iterdir()
+    meta9a = (sess9a / "quarantine.meta").read_text(encoding="utf-8")
+    assert meta9a.startswith(f"pending-aged|0_Aged_Promo_PrivSrcReplace|{orig9a}|true|") and meta9a.endswith("|manual\n"), meta9a
+    assert "\naged|" not in f"\n{meta9a}", meta9a
+    assert aside9a.read_text(encoding="utf-8") == "priv-orig-a\n"
+    staged9a = sess9a / "0_Aged_Promo_PrivSrcReplace/a"
+    assert staged9a.read_text(encoding="utf-8") == "priv-replaced-with-different-size\n"
+    staged9a_st = staged9a.stat()
+    assert staged9a_st.st_ino != orig9a_st.st_ino and staged9a_st.st_size != orig9a_st.st_size, (orig9a_st, staged9a_st)
+    assert not (orig9a / "a").exists()
+    r9a = run_cmd("--restore", sess9a.name, rc=1)
+    assert "manual inspection" in r9a.stderr and not (orig9a / "a").exists(), r9a.stderr
+    assert (sess9a / "quarantine.meta").read_text(encoding="utf-8") == meta9a
+    aside9a.unlink()
+
+    # 9b: privileged same-inode in-place modification
+    reset_quarantine()
+    orig9b = make_aged_target("aged_promo_priv_src_inplace", {"a": "priv-orig-b\n"})
+    orig9b_st = (orig9b / "a").stat()
+    orig9b.chmod(0)
+    cfg9b = work / "aged_promo_9b.conf"
+    cfg9b.write_text(f"safe|Aged Promo PrivSrcInplace|{orig9b}|privileged aged source in-place edit before move|5||\n", encoding="utf-8")
+    flag9b = work / "aged_promo_9b_edited"
+    sudo_log9b = work / "aged_promo_9b.sudo"
+    sudo_log9b.write_text("", encoding="utf-8")
+    py9b = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && $# -ge 2 && ! -e "{flag9b}" ]]; then
+  src="${{@: -2:1}}"
+  if [[ "$src" == "{orig9b}/a" && -f "$src" ]]; then
+    touch "{flag9b}"
+    printf 'priv-appended-in-place-bytes\\n' >> "$src"
+  fi
+fi
+exec "{real_py}" "$@"
+""")
+    try:
+        p9b = run_cmd(
+            "--config", str(cfg9b), "--clean", "--trash", "--force", rc=1,
+            extra_env={
+                "MOCK_SUDO_UNLOCK_PATH": str(orig9b),
+                "MOCK_SUDO_LOG": str(sudo_log9b),
+            },
+        )
+    finally:
+        py9b.unlink(missing_ok=True)
+        orig9b.chmod(0o700)
+    assert flag9b.exists(), "privileged in-place edit hook did not fire"
+    assert "could not be verified" in p9b.stderr and "manual inspection" in p9b.stderr, p9b.stderr
+    assert "chown -h" not in sudo_log9b.read_text(encoding="utf-8"), sudo_log9b.read_text(encoding="utf-8")
+    sess9b, = base.iterdir()
+    meta9b = (sess9b / "quarantine.meta").read_text(encoding="utf-8")
+    assert meta9b.startswith(f"pending-aged|0_Aged_Promo_PrivSrcInplace|{orig9b}|true|") and meta9b.endswith("|manual\n"), meta9b
+    assert "\naged|" not in f"\n{meta9b}", meta9b
+    staged9b = sess9b / "0_Aged_Promo_PrivSrcInplace/a"
+    assert staged9b.read_text(encoding="utf-8") == "priv-orig-b\npriv-appended-in-place-bytes\n"
+    staged9b_st = staged9b.stat()
+    assert staged9b_st.st_dev == orig9b_st.st_dev and staged9b_st.st_ino == orig9b_st.st_ino, (orig9b_st, staged9b_st)
+    assert staged9b_st.st_size != orig9b_st.st_size and staged9b_st.st_mtime_ns != orig9b_st.st_mtime_ns, (orig9b_st, staged9b_st)
+    assert not (orig9b / "a").exists()
+    r9b = run_cmd("--restore", sess9b.name, rc=1)
+    assert "manual inspection" in r9b.stderr and not (orig9b / "a").exists(), r9b.stderr
+    assert (sess9b / "quarantine.meta").read_text(encoding="utf-8") == meta9b
+AGED_PROMOTE_PY
+  echo -e "${RED}FAIL: Aged Cleanup Verifies Staged Leaves Before Promotion failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: aged cleanup verifies staged leaf names and identities before promoting pending-aged rows.${NC}"

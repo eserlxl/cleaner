@@ -4754,6 +4754,137 @@ aged_leaf_identity() {
   [[ "$digest" =~ ^[0123456789abcdef]{64}$ ]] && printf '%s' "$digest"
 }
 
+# Validate a pre-move and post-move leaf stat tuple ("%d:%i:%.9W:%f:%s:%.9Y")
+# for an aged cleanup leaf. Same-inode renames must match every field; EXDEV
+# copies must preserve regular-file/symlink type, permission bits, size, and
+# mtime seconds.
+_aged_moved_leaf_consistent() {
+  local pre="$1" post="$2"
+  local re='^[0-9]+:[0-9]+:-?[0-9]+([.][0-9]+)?:[0-9a-fA-F]+:[0-9]+:-?[0-9]+([.][0-9]+)?$'
+  [[ "$pre" =~ $re && "$post" =~ $re ]] || return 1
+  local p_rest="$pre" d_rest="$post"
+  local p_dev p_ino p_mode p_size p_mtime
+  local d_dev d_ino d_mode d_size d_mtime
+  p_dev=${p_rest%%:*}; p_rest=${p_rest#*:}
+  p_ino=${p_rest%%:*}; p_rest=${p_rest#*:}
+  p_rest=${p_rest#*:}
+  p_mode=${p_rest%%:*}; p_rest=${p_rest#*:}
+  p_size=${p_rest%%:*}; p_mtime=${p_rest#*:}
+  d_dev=${d_rest%%:*}; d_rest=${d_rest#*:}
+  d_ino=${d_rest%%:*}; d_rest=${d_rest#*:}
+  d_rest=${d_rest#*:}
+  d_mode=${d_rest%%:*}; d_rest=${d_rest#*:}
+  d_size=${d_rest%%:*}; d_mtime=${d_rest#*:}
+  local p_ftype=$(( 16#$p_mode & 0xf000 ))
+  local d_ftype=$(( 16#$d_mode & 0xf000 ))
+  (( p_ftype == 0x8000 || p_ftype == 0xa000 )) && (( p_ftype == d_ftype )) || return 1
+  if [[ "$p_dev" == "$d_dev" && "$p_ino" == "$d_ino" ]]; then
+    [[ "$pre" == "$post" ]]
+    return
+  fi
+  [[ "$p_size" == "$d_size" && "${p_mtime%.*}" == "${d_mtime%.*}" ]] \
+    && (( (16#$p_mode & 0x1ff) == (16#$d_mode & 0x1ff) ))
+}
+
+# Verify that the aged staging root Q_TARGET still matches EXPECTED_ROOT_ID,
+# remains safe and mount-free, and holds the exact relative names and leaf
+# identities of the leaves actually moved (with optional post_chown mode
+# normalization for setuid/setgid bits cleared by privileged chown).
+# Return codes: 0 verified, 10 staging dir/ancestor/pin unsafe, 1 mismatch/error.
+_verify_aged_staged_leaves() {
+  local access="$1" q_target="" expected_root_id="$3"
+  local -n _vas_moved="$4"
+  local mode_scope="${5:-exact}"
+  local cur_root_id="" expected_digest="" actual_digest=""
+  local entry="" rest="" l_dev="" l_ino="" l_btime="" l_mode="" l_size="" l_mtime="" mode_norm=""
+  local stat_leaves_norm="" check_pin=false script="" rc=0
+  local -a expected_rows=()
+
+  strip_trailing_slashes_to q_target "$2"
+  (( ${#_vas_moved[@]} > 0 )) || return 1
+  [[ -n "$q_target" && -n "$expected_root_id" ]] || return 1
+
+  if [[ "$mode_scope" == post_chown ]]; then
+    for entry in "${_vas_moved[@]}"; do
+      rest="$entry"
+      l_dev=${rest%%:*}; rest=${rest#*:}
+      l_ino=${rest%%:*}; rest=${rest#*:}
+      l_btime=${rest%%:*}; rest=${rest#*:}
+      l_mode=${rest%%:*}; rest=${rest#*:}
+      l_size=${rest%%:*}; rest=${rest#*:}
+      l_mtime=${rest%%:*}; rest=${rest#*:}
+      [[ "$l_mode" =~ ^[0-9a-fA-F]+$ ]] || return 1
+      printf -v mode_norm '%x' "$(( 16#$l_mode & ~0xc00 ))"
+      expected_rows+=("${l_dev}:${l_ino}:${l_btime}:${mode_norm}:${l_size}:${l_mtime}:${rest}")
+    done
+    expected_digest=$(
+      exec 9>&- 8>&- 7<&- 6<&-
+      printf '%s\0' "${expected_rows[@]}" | LC_ALL=C sort -z | sha256sum
+    ) || return 1
+  else
+    expected_digest=$(
+      exec 9>&- 8>&- 7<&- 6<&-
+      printf '%s\0' "${_vas_moved[@]}" | LC_ALL=C sort -z | sha256sum
+    ) || return 1
+  fi
+  expected_digest=${expected_digest%% *}
+  [[ "$expected_digest" =~ ^[0123456789abcdef]{64}$ ]] || return 1
+
+  if [[ "$access" == true ]]; then
+    [[ "$mode_scope" == exact ]] || return 1
+    if _quarantine_path_in_pinned_session "$q_target"; then
+      check_pin=true
+    fi
+    # Single root step: verify staging dir/ancestors/pin, root_id, and exact leaf fingerprint.
+    # shellcheck disable=SC2016
+    {
+      script='set -o pipefail; dir=$1; exp_root=$2; exp_leaf=$3; '
+      script+='[[ -d "$dir" && ! -L "$dir" ]] || exit 10; '
+      script+='cur=$dir; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
+      script+='if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then exit 10; fi; done; '
+      if [[ "$check_pin" == true ]]; then
+        script+='q_base=$4; q_base_id=$5; q_sess=$6; q_sess_id=$7; '
+        script+='[[ -d "$q_base" && ! -L "$q_base" && -d "$q_sess" && ! -L "$q_sess" ]] || exit 10; '
+        script+='[[ "$(LC_ALL=C stat -c "%d:%i" -- "$q_base" 2>/dev/null)" == "$q_base_id" ]] || exit 10; '
+        script+='[[ "$(LC_ALL=C stat -c "%d:%i" -- "$q_sess" 2>/dev/null)" == "$q_sess_id" ]] || exit 10; '
+      fi
+      script+='cur_root=$(LC_ALL=C stat -c "%d:%i:%.9W" -- "$dir" 2>/dev/null) || exit 1; '
+      script+='[[ "$cur_root" == "$exp_root" ]] || exit 1; '
+      script+='stat_leaves='\''root=$1; shift; cd -- "$root" || exit 1; LC_ALL=C stat --printf="%d:%i:%.9W:%f:%s:%.9Y:%n\0" -- "${@/#"$root"/.}"'\''; '
+      script+='actual=$(find -P "$dir" -xdev -mindepth 1 ! -type d -exec bash -c "$stat_leaves" _ "$dir" {} + | LC_ALL=C sort -z | sha256sum) || exit 1; '
+      script+='actual=${actual%% *}; [[ "$actual" =~ ^[0123456789abcdef]{64}$ && "$actual" == "$exp_leaf" ]]'
+    }
+    if [[ "$check_pin" == true ]]; then
+      with_sudo true bash -c "$script" _ "$q_target" "$expected_root_id" "$expected_digest" \
+        "$_QUARANTINE_BASE_PHYS" "$_QUARANTINE_BASE_ID" "$_QUARANTINE_SESSION_PATH" "$_QUARANTINE_SESSION_ID" || rc=$?
+    else
+      with_sudo true bash -c "$script" _ "$q_target" "$expected_root_id" "$expected_digest" || rc=$?
+    fi
+    return "$rc"
+  fi
+
+  quarantine_dir_safe false "$q_target" || return 10
+  check_tree_mounts false "$q_target" >&2 || return 1
+  cur_root_id=$(pending_file_identity false "$q_target") || return 1
+  [[ "$cur_root_id" == "$expected_root_id" ]] || return 1
+
+  if [[ "$mode_scope" == post_chown ]]; then
+    # shellcheck disable=SC2016
+    stat_leaves_norm='set -eu; root=$1; shift; cd -- "$root" || exit 1; exec 3< <(LC_ALL=C stat --printf="%d:%i:%.9W:%f:%s:%.9Y:%n\0" -- "${@/#"$root"/.}"); pid=$!; rc=0; while rc=0; IFS= read -r -d "" rec <&3 || rc=$?; (( rc == 0 )); do rest=$rec; d=${rest%%:*}; rest=${rest#*:}; i=${rest%%:*}; rest=${rest#*:}; w=${rest%%:*}; rest=${rest#*:}; f=${rest%%:*}; rest=${rest#*:}; s=${rest%%:*}; rest=${rest#*:}; y=${rest%%:*}; n=${rest#*:}; [[ "$f" =~ ^[0-9a-fA-F]+$ ]] || exit 1; printf "%s:%s:%s:%x:%s:%s:%s\0" "$d" "$i" "$w" "$(( 16#$f & ~0xc00 ))" "$s" "$y" "$n"; done; exec 3<&-; (( rc <= 128 )) || exit 1; wait "$pid"'
+    actual_digest=$(
+      exec 9>&- 8>&- 7<&- 6<&-
+      with_sudo false find -P "$q_target" -xdev -mindepth 1 ! -type d -exec bash -c "$stat_leaves_norm" _ "$q_target" {} + \
+        | LC_ALL=C sort -z | sha256sum
+    ) || return 1
+    actual_digest=${actual_digest%% *}
+    [[ "$actual_digest" =~ ^[0123456789abcdef]{64}$ && "$actual_digest" == "$expected_digest" ]]
+    return
+  fi
+
+  actual_digest=$(exec 9>&- 8>&- 7<&- 6<&-; aged_leaf_identity false "$q_target" ! -type d) || return 1
+  [[ "$actual_digest" == "$expected_digest" ]]
+}
+
 pending_file_identity() {
   with_sudo "$1" env LC_ALL=C stat -c '%d:%i:%.9W' -- "$2"
 }
@@ -8139,6 +8270,7 @@ quarantine_privileged_aged_move() {
     script+='if [[ -e "$dest_file" || -L "$dest_file" ]]; then exit 13; fi; '
     script+='links=$(find -P "$file" -maxdepth 0 "${@:5}" -printf %n) || exit 16; '
     script+='[[ -n "$links" ]] || exit 17; [[ "$links" == 1 ]] || exit 16; '
+    script+='pre_id=$(LC_ALL=C stat --printf="%d:%i:%.9W:%f:%s:%.9Y" -- "$file" 2>/dev/null) || exit 14; '
     if _sudo_has_python3; then
       py_q="'${_PAYLOAD_MOVE_PY_ONELINE//\'/\'\\\'\'}'"
       if _quarantine_path_in_pinned_session "$clean_q_target"; then
@@ -8154,17 +8286,31 @@ quarantine_privileged_aged_move() {
       fi
     fi
     script+='if [[ "$mv_rc" -eq 2 ]]; then exit 13; elif [[ "$mv_rc" -eq 23 ]]; then exit 23; elif [[ "$mv_rc" -ne 0 ]]; then exit 14; fi; '
-    script+='stat -- "$dest_file" >/dev/null || exit 14; '
+    script+='post_id=$(LC_ALL=C stat --printf="%d:%i:%.9W:%f:%s:%.9Y" -- "$dest_file" 2>/dev/null) || exit 14; '
     script+='rc=0; error=$(LC_ALL=C stat -- "$file" 2>&1 >/dev/null) || rc=$?; '
-    script+='[[ "$rc" == 1 && "$error" == "stat: cannot stat"*": No such file or directory" ]] || exit 14'
+    script+='[[ "$rc" == 1 && "$error" == "stat: cannot stat"*": No such file or directory" ]] || exit 14; '
+    script+='printf "%s %s\n" "$pre_id" "$post_id"'
   }
-  (
+  AGED_MOVED_LEAF_STAT=""
+  local out="" sup_rc=0 pre_id="" post_id="" extra=""
+  out=$(
     exec 8>&- 7<&- 6<&-
     trap : INT TERM HUP QUIT
-    local sup_rc=0
-    with_sudo true bash -c "$script" _ "$clean_path" "$file" "$clean_q_target" "$dest_file" "${@:5}" || sup_rc=$?
-    exit "$sup_rc"
-  )
+    local rc=0
+    with_sudo true bash -c "$script" _ "$clean_path" "$file" "$clean_q_target" "$dest_file" "${@:5}" || rc=$?
+    exit "$rc"
+  ) || sup_rc=$?
+  if [[ "$sup_rc" -eq 0 ]]; then
+    if [[ "$out" != *$'\n'* ]]; then
+      read -r pre_id post_id extra <<< "$out"
+      if [[ -z "$extra" ]] && _aged_moved_leaf_consistent "$pre_id" "$post_id"; then
+        AGED_MOVED_LEAF_STAT="$post_id"
+        return 0
+      fi
+    fi
+    return 14
+  fi
+  return "$sup_rc"
 }
 
 # True when SRC and DEST_DIR sit on different filesystems or mounts and SRC is
@@ -14688,6 +14834,7 @@ for i in "${!parsed_names[@]}"; do
           aged_moved=false
           aged_link_refused=false
           aged_match_changed=false
+          aged_moved_leaves=()
           if [[ "$success" = true ]] && ! cleanup_target_path_unchanged "$use_sudo" "$path" "$planned_identity"; then
             echo "  ${RED}Error: Target path '$path' changed since analysis; refusing to move to quarantine.${NC}" >&2
             success=false
@@ -14740,7 +14887,9 @@ for i in "${!parsed_names[@]}"; do
                 aged_pending=true
               fi
               # ${dest_file%/*}, not $(dirname): keep a trailing line feed in a directory name.
+              aged_post_stat=""
               if [[ "$use_sudo" = true ]]; then
+                AGED_MOVED_LEAF_STAT=""
                 mv_rc=0
                 quarantine_privileged_aged_move "$path" "$file" "$q_target" "$dest_file" "${file_match_args[@]}" || mv_rc=$?
                 case "$mv_rc" in
@@ -14797,6 +14946,7 @@ for i in "${!parsed_names[@]}"; do
                     break
                     ;;
                 esac
+                aged_post_stat="$AGED_MOVED_LEAF_STAT"
               else
                 if ! quarantine_dir_safe false "$QUARANTINE_DIR" \
                    || restore_source_conflict false "$path" "$file" true \
@@ -14812,6 +14962,11 @@ for i in "${!parsed_names[@]}"; do
                   continue
                 fi
                 if ! quarantine_new_dest_safe false "$dest_file"; then
+                  echo "Error: Move of '$file' could not be verified. Pending mapping needs manual inspection." >&2
+                  success=false
+                  break
+                fi
+                if ! aged_pre_stat=$(with_sudo false env LC_ALL=C stat --printf='%d:%i:%.9W:%f:%s:%.9Y' -- "$file" 2>/dev/null); then
                   echo "Error: Move of '$file' could not be verified. Pending mapping needs manual inspection." >&2
                   success=false
                   break
@@ -14835,23 +14990,47 @@ for i in "${!parsed_names[@]}"; do
                   success=false
                   break
                 fi
+                if ! aged_post_stat=$(with_sudo false env LC_ALL=C stat --printf='%d:%i:%.9W:%f:%s:%.9Y' -- "$dest_file" 2>/dev/null) \
+                   || ! _aged_moved_leaf_consistent "$aged_pre_stat" "$aged_post_stat"; then
+                  echo "Error: Move of '$file' could not be verified. Pending mapping needs manual inspection." >&2
+                  success=false
+                  break
+                fi
               fi
+              aged_moved_leaves+=("${aged_post_stat}:./${rel_path}")
               aged_moved=true
             done < <(print0_with_status with_sudo "$use_sudo" find "$path" -xdev -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" "${file_match_args[@]}" -print0)
             [[ "$read_rc" -le 128 && "$stream_rc" == 0 ]] || success=false
             if [[ "$success" == true && "$aged_moved" == true ]]; then
               if ! check_tree_mounts "$use_sudo" "$QUARANTINE_DIR" >&2; then
                 success=false
-              elif ! quarantine_dir_safe "$use_sudo" "$q_target"; then
+              elif [[ "$use_sudo" == true ]]; then
+                aged_verify_rc=0
+                _verify_aged_staged_leaves true "$q_target" "$root_id" aged_moved_leaves exact || aged_verify_rc=$?
+                if [[ "$aged_verify_rc" -eq 10 ]]; then
+                  echo "Error: Quarantine staging directory '$q_target' or an ancestor became unsafe; refusing to chown." >&2
+                  success=false
+                elif [[ "$aged_verify_rc" -ne 0 ]]; then
+                  echo "Error: Staged aged files in '$q_target' no longer match the moved leaves; refusing to chown. Pending mapping needs manual inspection." >&2
+                  success=false
+                else
+                  chown_unshared_tree true "$(id -u):$(id -g)" "$q_target" || success=false
+                fi
+              elif ! quarantine_dir_safe false "$q_target"; then
                 echo "Error: Quarantine staging directory '$q_target' or an ancestor became unsafe; refusing to chown." >&2
                 success=false
-              elif [[ "$use_sudo" == true ]]; then
-                chown_unshared_tree true "$(id -u):$(id -g)" "$q_target" || success=false
               fi
             fi
             check_tree_mounts "$use_sudo" "$path" contents >&2 || success=false
             if [[ "$success" == true && "$aged_moved" == true ]]; then
-              complete_quarantine_mapping "$aged_record" "$aged_identity"
+              aged_verify_scope=exact
+              [[ "$use_sudo" == true ]] && aged_verify_scope=post_chown
+              if ! _verify_aged_staged_leaves false "$q_target" "$root_id" aged_moved_leaves "$aged_verify_scope"; then
+                echo "Error: Staged aged files in '$q_target' no longer match the moved leaves. Pending mapping needs manual inspection." >&2
+                success=false
+              else
+                complete_quarantine_mapping "$aged_record" "$aged_identity"
+              fi
             fi
             [[ "$aged_link_refused" == false ]] || success=false
             if [[ "$success" = true && "$aged_match_changed" = true && "$aged_moved" = false && "$aged_pending" = false ]]; then

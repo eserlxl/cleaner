@@ -2274,7 +2274,7 @@ or
 .TP
 .B \-\-restore \fISESSION\fR
 Restore files from a quarantine session (latest or a timestamp).
-Cleanup writes and syncs a pending mapping before moving a whole or aged target.
+Cleanup writes and syncs a pending mapping before moving a whole or aged target, and verifies staged aged leaf names and identities against the leaves actually moved before promoting a pending-aged row to aged (retaining the pending row for manual inspection on mismatch).
 After an interruption, restore returns a pending payload only when its staging
 name is unique, its identity matches the mapping, the tree can be inspected
 safely and lookup confirms that the recorded original path is absent.
