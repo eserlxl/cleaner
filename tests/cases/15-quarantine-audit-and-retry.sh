@@ -1330,7 +1330,7 @@ finally:
 
 # A.3b: sorted_quarantine_session_paths (sleep without writing again so pipefail alone cannot mask timeout)
 slow_stat = stub("stat", """
-if [[ "${1:-}" == "--printf" ]]; then /usr/bin/stat "$1" "$2" "$3" "$4"; sleep 0.15; exit 0; fi
+if [[ "${1:-}" == "--printf" ]]; then /usr/bin/stat "$1" "$2" "$3" "$4"; sleep 2; exit 0; fi
 exec /usr/bin/stat "$@"
 """)
 try:
@@ -1350,7 +1350,7 @@ a3_acfg.write_text(f"safe|A3 Aged|{a3_aged}|aged|5||\n")
 slow_find = stub("find", f"""
 if [[ "${{1:-}}" == "{a3_aged}" && "$*" == *-print0* ]]; then
   printf '%s\\0' "{a3_aged}/f1"
-  sleep 0.15
+  sleep 2
   printf '%s\\0' "{a3_aged}/f2"
   exit 0
 fi
@@ -1387,7 +1387,7 @@ finally:
 (a3_aged / "f3").write_text("three")
 os.utime(a3_aged / "f3", (1, 1))
 slow_du = stub("du", f"""
-if [[ "$*" == *-0* && "$*" == *"{a3_aged}"* ]]; then printf '5\\t{a3_aged}/f3\\0'; sleep 0.15; exit 0; fi
+if [[ "$*" == *-0* && "$*" == *"{a3_aged}"* ]]; then printf '5\\t{a3_aged}/f3\\0'; sleep 2; exit 0; fi
 exec /usr/bin/du "$@"
 """)
 try:
