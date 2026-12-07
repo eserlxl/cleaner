@@ -61,11 +61,12 @@ cleaner re-verifies as root and refuses on any mismatch, keeping the data:
 - restore: the physical quarantine base is pinned and the selected session entry
   is opened once with `O_DIRECTORY|O_NOFOLLOW` (without following leaf symlinks),
   retaining its pinned `(st_dev, st_ino)` across unprivileged and `sudo` source
-  confinement checks, metadata rewrites, and session retirement; retirement removes
-  only `quarantine.meta` and `.hold` via the pinned session descriptor and removes
-  the session via `unlinkat(AT_REMOVEDIR)` / `rmdir` (never `rm -rf`) only while its
-  base entry still matches the pinned identity, restoring `quarantine.meta` if new
-  entries prevent removal. The quarantined source must stay inside its session with
+  confinement checks, metadata rewrites, and session retirement; retirement stashes
+  only regular `quarantine.meta`, `.hold`, and `.aged-manifest.*` entries observed at
+  the emptiness check via the pinned session descriptor and removes the session via
+  `unlinkat(AT_REMOVEDIR)` / `rmdir` (never `rm -rf`) only while its base entry still
+  matches the pinned identity, restoring stashed files if a new entry, symlink, or
+  non-regular file prevents removal. The quarantined source must stay inside its session with
   no symlinked component (per file for aged records), `.` and `..` record components
   are refused, and ownership changes require a safe destination ancestor chain and a
   single hard link for each non-directory entry.
@@ -77,10 +78,17 @@ swap the session or plant a symlink in it could equally delete the payload and
 `quarantine.meta` directly — so unprivileged same-filesystem moves (on filesystems
 allow-listed by destination magic number via `stat -f -c %t`) skip descriptor walking
 and rename via GNU `mv --no-copy -vnT`, saving ~15 ms per file; privileged (`sudo`)
-and direct-root (`EUID == 0`) moves into or out of a pinned quarantine base or session
-walk pinned descriptors in the Python 3 mover when available. Neither the unprivileged
-fast path nor the no-Python shell fallback can detect a seccomp profile that blocks
-`renameat2` (where GNU `mv -n` silently falls back to racy `lstat` + `renameat`).
+and direct-root (`EUID == 0`) moves always walk `O_NOFOLLOW` parent descriptors (and
+verify pinned quarantine base/session identities when applicable) in the Python 3 mover
+when available. Session-descriptor pinning and the no-Python retirement fallback rely
+on `/proc/self/fd`, which is probed once when pinning the quarantine base and enforced
+fail-closed for mutating quarantine creation and `--restore`; read-only previews
+(`--restore --dry-run`) and non-pinned session commands (`--list-sessions`,
+`--purge-sessions`, `--hold-session`, `--release-session`) do not require
+`/proc/self/fd`, and unmounting or hiding `/proc/self/fd` mid-run is not defended.
+Neither the unprivileged fast path nor the no-Python shell fallback can detect a
+seccomp profile that blocks `renameat2` (where GNU `mv -n` silently falls back to racy
+`lstat` + `renameat`).
 Without Python 3, the shell fallback refuses cross-filesystem moves as `EUID 0` unless
 source, staging, and destination ancestors up to `/` are root-owned and not group- or
 other-writable. A rename or a new hard link can occur between

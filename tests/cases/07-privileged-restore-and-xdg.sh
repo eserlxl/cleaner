@@ -4003,4 +4003,321 @@ if [[ "$pin_f5a_ok" != true || ! -e "$pin_f5a_marker" || -z "$pin_f5a_sess" ]] \
   cat "$TEST_ENV_DIR/pin_f5a.log" 2>/dev/null || true
   exit 1
 fi
+
+# (f6a) No-Python retirement fallback: a .hold arriving after the emptiness
+# check must NOT be stashed or deleted; rmdir must fail, quarantine.meta must
+# be restored, .hold and the session must survive, and restore must exit 1.
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_f6a_sess="$pin_qbase/2026-04-09_00-00-01"
+pin_f6a_dest="$MOCK_HOME/.cache/pin_f6a_dest"
+mkdir -p "$pin_f6a_sess/0_F6a"
+printf 'f6a-payload\n' > "$pin_f6a_sess/0_F6a/item.txt"
+printf 'full|0_F6a|%s|false|%s|%s\n' "$pin_f6a_dest" "$(id -u)" "$(id -g)" > "$pin_f6a_sess/quarantine.meta"
+cp -- "$pin_f6a_sess/quarantine.meta" "$TEST_ENV_DIR/pin_f6a_meta.before"
+pin_f6a_meta_ino=$(stat -c '%i' -- "$pin_f6a_sess/quarantine.meta")
+cat > "$TEST_ENV_DIR/pin_f6_hide_py.env" <<'PIN_F6_HIDE_PY'
+command() {
+  if [[ "$*" == "-v python3" ]]; then return 1; fi
+  builtin command "$@"
+}
+python3() { return 127; }
+PIN_F6_HIDE_PY
+pin_f6a_marker="$TEST_ENV_DIR/pin_f6a_arrived"
+rm -f "$pin_f6a_marker"
+cat > "$TEST_ENV_DIR/bin/find" <<'PIN_F6A_FIND'
+#!/usr/bin/env bash
+real_find=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v find)
+"$real_find" "$@" || exit $?
+if [[ "${1:-}" == /proc/self/fd/*/. && "$*" == *"-mindepth 1 -maxdepth 1 ! -name quarantine.meta"*"-printf %f -quit"* && ! -e "$PIN_F6A_MARKER" ]]; then
+  : > "$PIN_F6A_MARKER"
+  printf 'late-hold-f6a\n' > "$PIN_F6A_SESS/.hold"
+fi
+PIN_F6A_FIND
+chmod +x "$TEST_ENV_DIR/bin/find"
+pin_f6a_ok=true
+BASH_ENV="$TEST_ENV_DIR/pin_f6_hide_py.env" PIN_F6A_SESS="$pin_f6a_sess" PIN_F6A_MARKER="$pin_f6a_marker" \
+  run_test_case "Quarantine And Restore Pin Session Identity (F6A Fallback Late Hold Kept And Blocks Retirement)" 1 "pin_f6a.log" \
+    --restore 2026-04-09_00-00-01 || pin_f6a_ok=false
+rm -f "$TEST_ENV_DIR/bin/find"
+if [[ "$pin_f6a_ok" != true || ! -e "$pin_f6a_marker" ]] \
+   || ! grep -qx 'f6a-payload' "$pin_f6a_dest/item.txt" \
+   || [[ ! -d "$pin_f6a_sess" ]] \
+   || [[ -L "$pin_f6a_sess/.hold" || ! -f "$pin_f6a_sess/.hold" ]] \
+   || ! grep -qx 'late-hold-f6a' "$pin_f6a_sess/.hold" \
+   || ! cmp -s "$pin_f6a_sess/quarantine.meta" "$TEST_ENV_DIR/pin_f6a_meta.before" \
+   || [[ "$(stat -c '%i' -- "$pin_f6a_sess/quarantine.meta")" != "$pin_f6a_meta_ino" ]] \
+   || [[ -n "$(find "$pin_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit 2>/dev/null)" ]] \
+   || grep -qF 'Restoration complete!' "$TEST_ENV_DIR/pin_f6a.log"; then
+  echo -e "${RED}FAIL: no-Python fallback deleted a late .hold arriving after the emptiness check or failed to keep the session.${NC}"
+  cat "$TEST_ENV_DIR/pin_f6a.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (f6b) No-Python retirement fallback: a symlinked .hold pointing to a regular
+# file must never be followed or deleted — both when swapped before .hold's
+# pre-stash ! -L check and when swapped right before .hold's mv (caught by the
+# post-mv non-symlink regular-file verification).
+for pin_f6b_phase in pre_stash pre_mv; do
+  setup_mock_env
+  pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+  pin_f6b_sess="$pin_qbase/2026-04-09_00-00-02"
+  pin_f6b_dest="$MOCK_HOME/.cache/pin_f6b_dest"
+  pin_f6b_canary="$OUTSIDE_DIR/f6b_canary_${pin_f6b_phase}"
+  mkdir -p "$pin_f6b_sess/0_F6b"
+  printf 'f6b-payload\n' > "$pin_f6b_sess/0_F6b/item.txt"
+  printf 'full|0_F6b|%s|false|%s|%s\n' "$pin_f6b_dest" "$(id -u)" "$(id -g)" > "$pin_f6b_sess/quarantine.meta"
+  printf 'orig-hold-f6b\n' > "$pin_f6b_sess/.hold"
+  printf 'canary-hold-target\n' > "$pin_f6b_canary"
+  cp -- "$pin_f6b_sess/quarantine.meta" "$TEST_ENV_DIR/pin_f6b_meta.before"
+  pin_f6b_meta_ino=$(stat -c '%i' -- "$pin_f6b_sess/quarantine.meta")
+  cat > "$TEST_ENV_DIR/pin_f6_hide_py.env" <<'PIN_F6B_HIDE_PY'
+command() {
+  if [[ "$*" == "-v python3" ]]; then return 1; fi
+  builtin command "$@"
+}
+python3() { return 127; }
+PIN_F6B_HIDE_PY
+  pin_f6b_marker="$TEST_ENV_DIR/pin_f6b_swapped"
+  rm -f "$pin_f6b_marker"
+  cat > "$TEST_ENV_DIR/bin/mv" <<'PIN_F6B_MV'
+#!/usr/bin/env bash
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+if [[ "$PIN_F6B_PHASE" == "pre_stash" \
+      && "${@: -2:1}" == /proc/self/fd/*/quarantine.meta \
+      && "${!#}" == /proc/self/fd/*/.restore-meta.* \
+      && ! -e "$PIN_F6B_MARKER" ]]; then
+  : > "$PIN_F6B_MARKER"
+  rm -f -- "$PIN_F6B_SESS/.hold"
+  ln -s -- "$PIN_F6B_CANARY" "$PIN_F6B_SESS/.hold"
+elif [[ "$PIN_F6B_PHASE" == "pre_mv" \
+        && "${@: -2:1}" == /proc/self/fd/*/.hold \
+        && "${!#}" == /proc/self/fd/*/.restore-meta.* \
+        && ! -e "$PIN_F6B_MARKER" ]]; then
+  : > "$PIN_F6B_MARKER"
+  rm -f -- "$PIN_F6B_SESS/.hold"
+  ln -s -- "$PIN_F6B_CANARY" "$PIN_F6B_SESS/.hold"
+fi
+exec "$real_mv" "$@"
+PIN_F6B_MV
+  chmod +x "$TEST_ENV_DIR/bin/mv"
+  pin_f6b_ok=true
+  BASH_ENV="$TEST_ENV_DIR/pin_f6_hide_py.env" PIN_F6B_PHASE="$pin_f6b_phase" \
+    PIN_F6B_SESS="$pin_f6b_sess" PIN_F6B_CANARY="$pin_f6b_canary" PIN_F6B_MARKER="$pin_f6b_marker" \
+    run_test_case "Quarantine And Restore Pin Session Identity (F6B Fallback Symlinked Hold Kept: ${pin_f6b_phase})" 1 "pin_f6b_${pin_f6b_phase}.log" \
+      --restore 2026-04-09_00-00-02 || pin_f6b_ok=false
+  rm -f "$TEST_ENV_DIR/bin/mv"
+  if [[ "$pin_f6b_ok" != true || ! -e "$pin_f6b_marker" ]] \
+     || ! grep -qx 'f6b-payload' "$pin_f6b_dest/item.txt" \
+     || [[ ! -d "$pin_f6b_sess" ]] \
+     || [[ ! -L "$pin_f6b_sess/.hold" ]] \
+     || [[ "$(readlink -- "$pin_f6b_sess/.hold" 2>/dev/null || true)" != "$pin_f6b_canary" ]] \
+     || ! grep -qx 'canary-hold-target' "$pin_f6b_canary" \
+     || ! cmp -s "$pin_f6b_sess/quarantine.meta" "$TEST_ENV_DIR/pin_f6b_meta.before" \
+     || [[ "$(stat -c '%i' -- "$pin_f6b_sess/quarantine.meta")" != "$pin_f6b_meta_ino" ]] \
+     || [[ -n "$(find "$pin_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit 2>/dev/null)" ]] \
+     || ! grep -qF "$pin_f6b_sess/.hold" "$TEST_ENV_DIR/pin_f6b_${pin_f6b_phase}.log" \
+     || grep -qF 'Restoration complete!' "$TEST_ENV_DIR/pin_f6b_${pin_f6b_phase}.log"; then
+    echo -e "${RED}FAIL: no-Python fallback followed or deleted a symlinked .hold (${pin_f6b_phase}).${NC}"
+    cat "$TEST_ENV_DIR/pin_f6b_${pin_f6b_phase}.log" 2>/dev/null || true
+    exit 1
+  fi
+done
+
+# (f6c) Python retire-session: a SIGTERM delivered right after os.rmdir removes
+# the pinned session must stay masked through exit(0) so restore exits 0 with
+# no error printed and leaves no .restore-meta.* files behind.
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_f6c_sess="$pin_qbase/2026-04-09_00-00-03"
+pin_f6c_dest="$MOCK_HOME/.cache/pin_f6c_dest"
+mkdir -p "$pin_f6c_sess/0_F6c"
+printf 'f6c-payload\n' > "$pin_f6c_sess/0_F6c/item.txt"
+printf 'full|0_F6c|%s|false|%s|%s\n' "$pin_f6c_dest" "$(id -u)" "$(id -g)" > "$pin_f6c_sess/quarantine.meta"
+printf 'held-f6c\n' > "$pin_f6c_sess/.hold"
+pin_f6c_marker="$TEST_ENV_DIR/pin_f6c_signaled"
+rm -f "$pin_f6c_marker"
+cat > "$TEST_ENV_DIR/bin/python3" <<'PIN_F6C_PY'
+#!/usr/bin/env bash
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+if [[ "${1:-}" == "-IBS" && "${2:-}" == "-c" && "${4:-}" == "retire-session" ]]; then
+  shim='import os as _o, signal as _s
+_orig_rmdir = _o.rmdir
+def _wrapped_rmdir(*a, **k):
+  r = _orig_rmdir(*a, **k)
+  open(_o.environ["PIN_F6C_MARKER"], "w").close()
+  _o.kill(_o.getpid(), _s.SIGTERM)
+  return r
+_o.rmdir = _wrapped_rmdir'
+  exec "$real_py" "$1" "$2" "$shim"$'\n'"$3" "${@:4}"
+fi
+exec "$real_py" "$@"
+PIN_F6C_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
+pin_f6c_ok=true
+PIN_F6C_MARKER="$pin_f6c_marker" \
+  run_test_case "Quarantine And Restore Pin Session Identity (F6C Python retire-session SIGTERM After rmdir Exits 0)" 0 "pin_f6c.log" \
+    --restore 2026-04-09_00-00-03 || pin_f6c_ok=false
+rm -f "$TEST_ENV_DIR/bin/python3"
+if [[ "$pin_f6c_ok" != true || ! -e "$pin_f6c_marker" ]] \
+   || ! grep -qx 'f6c-payload' "$pin_f6c_dest/item.txt" \
+   || [[ -e "$pin_f6c_sess" ]] \
+   || [[ -d "$pin_qbase" && -n "$(find "$pin_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit 2>/dev/null)" ]] \
+   || grep -qF 'Error:' "$TEST_ENV_DIR/pin_f6c.log" \
+   || ! grep -qF 'Restoration complete!' "$TEST_ENV_DIR/pin_f6c.log"; then
+  echo -e "${RED}FAIL: SIGTERM after Python retire-session rmdir reported a retirement error or failed restore.${NC}"
+  cat "$TEST_ENV_DIR/pin_f6c.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (f6d) No-Python retirement fallback: a SIGTERM arriving while stat'ing the
+# mktemp placeholder in the .aged-manifest.* stash loop must not abort on an
+# unbound array element under set -u; it must restore all stashed entries and
+# remove the 0-byte placeholder.
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_f6d_sess="$pin_qbase/2026-04-09_00-00-04"
+pin_f6d_dest="$MOCK_HOME/.cache/pin_f6d_dest"
+mkdir -p "$pin_f6d_sess/0_F6d"
+printf 'f6d-payload\n' > "$pin_f6d_sess/0_F6d/item.txt"
+printf 'full|0_F6d|%s|false|%s|%s\n' "$pin_f6d_dest" "$(id -u)" "$(id -g)" > "$pin_f6d_sess/quarantine.meta"
+printf 'held-f6d\n' > "$pin_f6d_sess/.hold"
+printf 'manifest-a-f6d\n' > "$pin_f6d_sess/.aged-manifest.0_F6d"
+printf 'manifest-b-f6d\n' > "$pin_f6d_sess/.aged-manifest.1_F6d"
+cp -- "$pin_f6d_sess/quarantine.meta" "$TEST_ENV_DIR/pin_f6d_meta.before"
+pin_f6d_meta_ino=$(stat -c '%i' -- "$pin_f6d_sess/quarantine.meta")
+pin_f6d_hold_ino=$(stat -c '%i' -- "$pin_f6d_sess/.hold")
+pin_f6d_man0_ino=$(stat -c '%i' -- "$pin_f6d_sess/.aged-manifest.0_F6d")
+pin_f6d_man1_ino=$(stat -c '%i' -- "$pin_f6d_sess/.aged-manifest.1_F6d")
+cat > "$TEST_ENV_DIR/pin_f6_hide_py.env" <<'PIN_F6D_HIDE_PY'
+command() {
+  if [[ "$*" == "-v python3" ]]; then return 1; fi
+  builtin command "$@"
+}
+python3() { return 127; }
+PIN_F6D_HIDE_PY
+pin_f6d_marker="$TEST_ENV_DIR/pin_f6d_signaled"
+pin_f6d_count="$TEST_ENV_DIR/pin_f6d_stat_count"
+rm -f "$pin_f6d_marker" "$pin_f6d_count"
+cat > "$TEST_ENV_DIR/bin/stat" <<'PIN_F6D_STAT'
+#!/usr/bin/env bash
+real_stat=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v stat)
+if [[ "${1:-}" == "-c" && "${2:-}" == "%d:%i" \
+      && "${!#}" == /proc/self/fd/*/.restore-meta.* \
+      && ! -e "$PIN_F6D_MARKER" ]]; then
+  cnt=0
+  [[ -f "$PIN_F6D_COUNT" ]] && cnt=$(cat "$PIN_F6D_COUNT")
+  cnt=$((cnt + 1))
+  printf '%s' "$cnt" > "$PIN_F6D_COUNT"
+  # 1: quarantine.meta, 2: .hold, 3: first .aged-manifest.*, 4: second .aged-manifest.*
+  if [[ "$cnt" -eq 4 ]]; then
+    p="$PPID"
+    while [[ "$p" -gt 1 ]]; do
+      sigcgt=$(awk '/^SigCgt:/{print $2}' "/proc/$p/status" 2>/dev/null || true)
+      if [[ -n "$sigcgt" ]] && (( (16#$sigcgt & 0x4000) != 0 )); then
+        : > "$PIN_F6D_MARKER"
+        kill -TERM "$p"
+        exit 143
+      fi
+      p=$(awk '/^PPid:/{print $2}' "/proc/$p/status" 2>/dev/null || echo 0)
+    done
+  fi
+fi
+exec "$real_stat" "$@"
+PIN_F6D_STAT
+chmod +x "$TEST_ENV_DIR/bin/stat"
+pin_f6d_ok=true
+BASH_ENV="$TEST_ENV_DIR/pin_f6_hide_py.env" PIN_F6D_MARKER="$pin_f6d_marker" PIN_F6D_COUNT="$pin_f6d_count" \
+  run_test_case "Quarantine And Restore Pin Session Identity (F6D Fallback Sidecar Stash Signal Restores Without Unbound Abort)" 1 "pin_f6d.log" \
+    --restore 2026-04-09_00-00-04 || pin_f6d_ok=false
+rm -f "$TEST_ENV_DIR/bin/stat" "$TEST_ENV_DIR/pin_f6_hide_py.env"
+if [[ "$pin_f6d_ok" != true || ! -e "$pin_f6d_marker" ]] \
+   || ! grep -qx 'f6d-payload' "$pin_f6d_dest/item.txt" \
+   || grep -qi 'unbound variable' "$TEST_ENV_DIR/pin_f6d.log" \
+   || ! cmp -s "$pin_f6d_sess/quarantine.meta" "$TEST_ENV_DIR/pin_f6d_meta.before" \
+   || [[ "$(stat -c '%i' -- "$pin_f6d_sess/quarantine.meta")" != "$pin_f6d_meta_ino" ]] \
+   || ! grep -qx 'held-f6d' "$pin_f6d_sess/.hold" \
+   || [[ "$(stat -c '%i' -- "$pin_f6d_sess/.hold")" != "$pin_f6d_hold_ino" ]] \
+   || ! grep -qx 'manifest-a-f6d' "$pin_f6d_sess/.aged-manifest.0_F6d" \
+   || [[ "$(stat -c '%i' -- "$pin_f6d_sess/.aged-manifest.0_F6d")" != "$pin_f6d_man0_ino" ]] \
+   || ! grep -qx 'manifest-b-f6d' "$pin_f6d_sess/.aged-manifest.1_F6d" \
+   || [[ "$(stat -c '%i' -- "$pin_f6d_sess/.aged-manifest.1_F6d")" != "$pin_f6d_man1_ino" ]] \
+   || [[ -n "$(find "$pin_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit 2>/dev/null)" ]]; then
+  echo -e "${RED}FAIL: signal during fallback sidecar stash aborted on unbound variable, failed to restore files, or leaked a placeholder.${NC}"
+  cat "$TEST_ENV_DIR/pin_f6d.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (f6e) Direct-root (EUID == 0) moves must always use _PAYLOAD_MOVE_PY when
+# python3 is available, even when py_pin_args is empty (pre-restore conflict
+# backups and rollbacks outside pinned quarantine directories).
+setup_mock_env
+pin_f6e_dir="$MOCK_HOME/.cache/pin_f6e"
+pin_f6e_src="$pin_f6e_dir/live.txt"
+pin_f6e_dst="$pin_f6e_dir/live.txt.pre-restore-2026-04-09_00-00-05"
+mkdir -p "$pin_f6e_dir"
+printf 'f6e-root-move\n' > "$pin_f6e_src"
+pin_f6e_mv_log="$TEST_ENV_DIR/pin_f6e_mv.log"
+pin_f6e_py_log="$TEST_ENV_DIR/pin_f6e_py.log"
+: > "$pin_f6e_mv_log"
+: > "$pin_f6e_py_log"
+cat > "$TEST_ENV_DIR/bin/mv" <<'PIN_F6E_MV'
+#!/usr/bin/env bash
+echo "mv $*" >> "$PIN_F6E_MV_LOG"
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+PIN_F6E_MV
+cat > "$TEST_ENV_DIR/bin/python3" <<'PIN_F6E_PY'
+#!/usr/bin/env bash
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+  echo "mover" >> "$PIN_F6E_PY_LOG"
+fi
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+PIN_F6E_PY
+chmod +x "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/python3"
+pin_f6e_harness="$TEST_ENV_DIR/pin_f6e_driver.sh"
+python3 - "$CLEANER_SH" "$pin_f6e_harness" "$EUID" <<'PIN_F6E_EXTRACT'
+import sys
+from pathlib import Path
+
+cleaner_text = Path(sys.argv[1]).read_text(encoding="utf-8")
+out_path = Path(sys.argv[2])
+cur_euid = int(sys.argv[3])
+lines = cleaner_text.splitlines()
+
+py_start = next(i for i, l in enumerate(lines) if l.startswith("readonly _PAYLOAD_MOVE_PY='"))
+py_end = next(i for i in range(py_start + 1, len(lines)) if lines[i] == "unset _payload_move_py_build")
+parts = ["\n".join(lines[py_start:py_end + 1])]
+
+for fn in ("_mv_lacks_no_copy", "_mv_noreplace_rename_only", "_payload_rename_same_fs", "_move_payload_noreplace"):
+    s = next(i for i, l in enumerate(lines) if l.startswith(f"{fn}() {{"))
+    e = next(i for i in range(s + 1, len(lines)) if lines[i] == "}")
+    body = "\n".join(lines[s:e + 1])
+    if fn == "_move_payload_noreplace" and cur_euid != 0:
+        patched = body.replace('"$EUID"', '"0"')
+        assert patched != body, "expected $EUID check in _move_payload_noreplace"
+        body = patched
+    parts.append(body)
+
+parts.append('_QUARANTINE_BASE_PHYS="" _QUARANTINE_BASE_ID="" _QUARANTINE_SESSION_PATH="" _QUARANTINE_SESSION_ID=""')
+parts.append('_move_payload_noreplace false "$1" "$2"')
+out_path.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + "\n".join(parts) + "\n", encoding="utf-8")
+PIN_F6E_EXTRACT
+pin_f6e_rc=0
+pin_f6e_path="$TEST_ENV_DIR/bin:$PATH"
+PATH="$pin_f6e_path" TEST_ENV_DIR="$TEST_ENV_DIR" \
+  PIN_F6E_MV_LOG="$pin_f6e_mv_log" PIN_F6E_PY_LOG="$pin_f6e_py_log" \
+  bash "$pin_f6e_harness" "$pin_f6e_src" "$pin_f6e_dst" 2>"$TEST_ENV_DIR/pin_f6e.err" || pin_f6e_rc=$?
+rm -f "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/python3" "$pin_f6e_harness"
+pin_f6e_py_count=$(wc -l < "$pin_f6e_py_log" 2>/dev/null || echo 0)
+if [[ "$pin_f6e_rc" -ne 0 ]] \
+   || [[ -e "$pin_f6e_src" ]] \
+   || ! grep -qx 'f6e-root-move' "$pin_f6e_dst" \
+   || [[ -s "$pin_f6e_mv_log" ]] \
+   || [[ "$pin_f6e_py_count" -ne 1 ]]; then
+  echo -e "${RED}FAIL: direct-root move with empty py_pin_args took the plain mv fast path (py_count=${pin_f6e_py_count}, rc=${pin_f6e_rc}).${NC}"
+  cat "$pin_f6e_mv_log" "$pin_f6e_py_log" "$TEST_ENV_DIR/pin_f6e.err" 2>/dev/null || true
+  exit 1
+fi
 echo -e "${GREEN}PASS: quarantine and restore pin session identity across staging, moves, compaction, selection, and non-recursive retirement.${NC}"

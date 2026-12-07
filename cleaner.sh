@@ -7387,12 +7387,13 @@ def _main():
         stashed.clear()
         sys.exit(0)
       finally:
-        if not retired and stashed:
-          try:
-            restore_stashed(stashed)
-          except OSError:
-            pass
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, sigset)
+        if not retired:
+          if stashed:
+            try:
+              restore_stashed(stashed)
+            except OSError:
+              pass
+          signal.pthread_sigmask(signal.SIG_UNBLOCK, sigset)
     except (OSError, ValueError):
       sys.exit(3)
   if cmd == "rmdir-base" and len(args) == 3:
@@ -8905,9 +8906,9 @@ _move_payload_noreplace() {
     # directly, so fd pinning protects nothing there and costs ~15 ms per file.
     # Try the same-filesystem mv fast path for every unprivileged move (pinned
     # or not) and fall back to _PAYLOAD_MOVE_PY (with --pin-dir) only on 18/23.
-    # Direct root runs (EUID == 0) into/out of a pinned base or session keep
-    # walking pinned descriptors in _PAYLOAD_MOVE_PY.
-    if [[ "$EUID" -ne 0 || ${#py_pin_args[@]} -eq 0 ]]; then
+    # Direct root runs (EUID == 0) always walk O_NOFOLLOW parent descriptors
+    # (and any --pin-dir checks) in _PAYLOAD_MOVE_PY when python3 is available.
+    if [[ "$EUID" -ne 0 ]]; then
       local fast_rc=0 dest_parent="." dest_base="" src_base=""
       while [[ ${#src} -gt 1 && "$src" == */ ]]; do src=${src%/}; done
       while [[ ${#dest} -gt 1 && "$dest" == */ ]]; do dest=${dest%/}; done
@@ -10740,23 +10741,36 @@ _retire_pinned_quarantine_session() {
     local sess_meta="/proc/self/fd/$_QUARANTINE_SESSION_FD/quarantine.meta"
     local sess_hold="/proc/self/fd/$_QUARANTINE_SESSION_FD/.hold"
     local extra="" tmp_meta="" tmp_hold="" use_nocopy=false
+    local have_meta=false have_hold=false
     local tmp_meta_init_id="" tmp_hold_init_id=""
     local meta_mv_started=false hold_mv_started=false retired=false
     local -a man_names=() man_stashed_names=() man_tmps=() man_init_ids=() man_started=()
-    local man_entry="" man_stream_rc="" man_read_rc=0 man_i=0 man_tmp="" man_init_id="" man_sess_f=""
-    if ! extra=$(find "$sess_root" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) ! \( -name '.aged-manifest.?*' -type f \) -printf '%f' -quit 2>/dev/null); then
-      exit 3
-    fi
-    if [[ -n "$extra" ]]; then
-      printf '%s' "$extra"
+    local man_entry="" man_stream_rc="" man_read_rc=0 man_i=0 man_idx=0 man_tmp="" man_init_id="" man_sess_f=""
+    if [[ -L "$sess_meta" || ( -e "$sess_meta" && ! -f "$sess_meta" ) ]]; then
+      printf '%s' "quarantine.meta"
       exit 2
     fi
-    if [[ -L "$sess_meta" || ( -e "$sess_meta" && ! -f "$sess_meta" ) ]]; then
+    if [[ ! -L "$sess_meta" && -f "$sess_meta" ]]; then
+      have_meta=true
+    elif [[ -L "$sess_meta" || -e "$sess_meta" ]]; then
       printf '%s' "quarantine.meta"
       exit 2
     fi
     if [[ -L "$sess_hold" || ( -e "$sess_hold" && ! -f "$sess_hold" ) ]]; then
       printf '%s' ".hold"
+      exit 2
+    fi
+    if [[ ! -L "$sess_hold" && -f "$sess_hold" ]]; then
+      have_hold=true
+    elif [[ -L "$sess_hold" || -e "$sess_hold" ]]; then
+      printf '%s' ".hold"
+      exit 2
+    fi
+    if ! extra=$(find "$sess_root" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) ! \( -name '.aged-manifest.?*' -type f \) -printf '%f' -quit 2>/dev/null); then
+      exit 3
+    fi
+    if [[ -n "$extra" ]]; then
+      printf '%s' "$extra"
       exit 2
     fi
     while man_read_rc=0; IFS= read -r -d '' man_entry || man_read_rc=$?; (( man_read_rc == 0 )); do
@@ -10804,7 +10818,7 @@ _retire_pinned_quarantine_session() {
     _fb_discard_stashed() {
       local idx=0
       for (( idx = ${#man_tmps[@]} - 1; idx >= 0; idx-- )); do
-        [[ -z "${man_tmps[idx]}" ]] || rm -f -- "${man_tmps[idx]}" 2>/dev/null || true
+        [[ -z "${man_tmps[idx]:-}" ]] || rm -f -- "${man_tmps[idx]}" 2>/dev/null || true
       done
       [[ -z "$tmp_hold" ]] || rm -f -- "$tmp_hold" 2>/dev/null || true
       [[ -z "$tmp_meta" ]] || rm -f -- "$tmp_meta" 2>/dev/null || true
@@ -10815,9 +10829,12 @@ _retire_pinned_quarantine_session() {
       _fb_restore_one "$tmp_meta" "$tmp_meta_init_id" "$meta_mv_started" "$sess_meta" "quarantine.meta" || restore_rc=1
       _fb_restore_one "$tmp_hold" "$tmp_hold_init_id" "$hold_mv_started" "$sess_hold" ".hold" || restore_rc=1
       for idx in "${!man_tmps[@]}"; do
-        _fb_restore_one "${man_tmps[idx]}" "${man_init_ids[idx]}" "${man_started[idx]}" \
-          "/proc/self/fd/$_QUARANTINE_SESSION_FD/${man_stashed_names[idx]}" "${man_stashed_names[idx]}" || restore_rc=1
+        _fb_restore_one "${man_tmps[idx]:-}" "${man_init_ids[idx]:-}" "${man_started[idx]:-false}" \
+          "/proc/self/fd/$_QUARANTINE_SESSION_FD/${man_stashed_names[idx]:-}" "${man_stashed_names[idx]:-}" || restore_rc=1
       done
+      if [[ -n "$man_tmp" ]]; then
+        rm -f -- "$man_tmp" 2>/dev/null || true
+      fi
       return "$restore_rc"
     }
     # shellcheck disable=SC2329  # invoked via INT/TERM traps below
@@ -10838,42 +10855,74 @@ _retire_pinned_quarantine_session() {
     }
     trap '_fb_on_sig 130' INT
     trap '_fb_on_sig 143' TERM
-    if [[ -f "$sess_meta" ]]; then
-      tmp_meta=$(mktemp "$base_fd_dir/.restore-meta.XXXXXX") || exit 3
-      if ! tmp_meta_init_id=$(LC_ALL=C stat -c '%d:%i' -- "$tmp_meta" 2>/dev/null) || [[ -z "$tmp_meta_init_id" ]]; then
+    if [[ "$have_meta" == true ]]; then
+      if [[ -L "$sess_meta" || ( -e "$sess_meta" && ! -f "$sess_meta" ) ]]; then
         _fb_restore_stashed || true
-        exit 3
+        printf '%s' "quarantine.meta"
+        exit 2
       fi
-      meta_mv_started=true
-      if [[ "$use_nocopy" == true ]]; then
-        if ! mv --no-copy -fT -- "$sess_meta" "$tmp_meta" 2>/dev/null; then
+      if [[ ! -L "$sess_meta" && -f "$sess_meta" ]]; then
+        tmp_meta=$(mktemp "$base_fd_dir/.restore-meta.XXXXXX") || exit 3
+        if ! tmp_meta_init_id=$(LC_ALL=C stat -c '%d:%i' -- "$tmp_meta" 2>/dev/null) || [[ -z "$tmp_meta_init_id" ]]; then
           _fb_restore_stashed || true
           exit 3
         fi
-      elif ! mv -fT -- "$sess_meta" "$tmp_meta" 2>/dev/null; then
+        meta_mv_started=true
+        if [[ "$use_nocopy" == true ]]; then
+          if ! mv --no-copy -fT -- "$sess_meta" "$tmp_meta" 2>/dev/null; then
+            _fb_restore_stashed || true
+            exit 3
+          fi
+        elif ! mv -fT -- "$sess_meta" "$tmp_meta" 2>/dev/null; then
+          _fb_restore_stashed || true
+          exit 3
+        fi
+        if [[ -L "$tmp_meta" || ! -f "$tmp_meta" ]]; then
+          _fb_restore_stashed || true
+          printf '%s' "quarantine.meta"
+          exit 2
+        fi
+      elif [[ -L "$sess_meta" || -e "$sess_meta" ]]; then
         _fb_restore_stashed || true
-        exit 3
+        printf '%s' "quarantine.meta"
+        exit 2
       fi
     fi
-    if [[ -f "$sess_hold" ]]; then
-      tmp_hold=$(mktemp "$base_fd_dir/.restore-meta.XXXXXX") || tmp_hold=""
-      if [[ -z "$tmp_hold" ]]; then
+    if [[ "$have_hold" == true ]]; then
+      if [[ -L "$sess_hold" || ( -e "$sess_hold" && ! -f "$sess_hold" ) ]]; then
         _fb_restore_stashed || true
-        exit 3
+        printf '%s' ".hold"
+        exit 2
       fi
-      if ! tmp_hold_init_id=$(LC_ALL=C stat -c '%d:%i' -- "$tmp_hold" 2>/dev/null) || [[ -z "$tmp_hold_init_id" ]]; then
-        _fb_restore_stashed || true
-        exit 3
-      fi
-      hold_mv_started=true
-      if [[ "$use_nocopy" == true ]]; then
-        if ! mv --no-copy -fT -- "$sess_hold" "$tmp_hold" 2>/dev/null; then
+      if [[ ! -L "$sess_hold" && -f "$sess_hold" ]]; then
+        tmp_hold=$(mktemp "$base_fd_dir/.restore-meta.XXXXXX") || tmp_hold=""
+        if [[ -z "$tmp_hold" ]]; then
           _fb_restore_stashed || true
           exit 3
         fi
-      elif ! mv -fT -- "$sess_hold" "$tmp_hold" 2>/dev/null; then
+        if ! tmp_hold_init_id=$(LC_ALL=C stat -c '%d:%i' -- "$tmp_hold" 2>/dev/null) || [[ -z "$tmp_hold_init_id" ]]; then
+          _fb_restore_stashed || true
+          exit 3
+        fi
+        hold_mv_started=true
+        if [[ "$use_nocopy" == true ]]; then
+          if ! mv --no-copy -fT -- "$sess_hold" "$tmp_hold" 2>/dev/null; then
+            _fb_restore_stashed || true
+            exit 3
+          fi
+        elif ! mv -fT -- "$sess_hold" "$tmp_hold" 2>/dev/null; then
+          _fb_restore_stashed || true
+          exit 3
+        fi
+        if [[ -L "$tmp_hold" || ! -f "$tmp_hold" ]]; then
+          _fb_restore_stashed || true
+          printf '%s' ".hold"
+          exit 2
+        fi
+      elif [[ -L "$sess_hold" || -e "$sess_hold" ]]; then
         _fb_restore_stashed || true
-        exit 3
+        printf '%s' ".hold"
+        exit 2
       fi
     fi
     for man_i in "${!man_names[@]}"; do
@@ -10883,30 +10932,44 @@ _retire_pinned_quarantine_session() {
         printf '%s' "${man_names[man_i]}"
         exit 2
       fi
-      [[ -f "$man_sess_f" ]] || continue
-      man_tmp=$(mktemp "$base_fd_dir/.restore-meta.XXXXXX") || man_tmp=""
-      if [[ -z "$man_tmp" ]]; then
-        _fb_restore_stashed || true
-        exit 3
-      fi
-      man_stashed_names+=("${man_names[man_i]}")
-      man_tmps+=("$man_tmp")
-      man_init_id=$(LC_ALL=C stat -c '%d:%i' -- "$man_tmp" 2>/dev/null) || man_init_id=""
-      man_init_ids+=("$man_init_id")
-      man_started+=(false)
-      if [[ -z "$man_init_id" ]]; then
-        _fb_restore_stashed || true
-        exit 3
-      fi
-      man_started[${#man_started[@]}-1]=true
-      if [[ "$use_nocopy" == true ]]; then
-        if ! mv --no-copy -fT -- "$man_sess_f" "$man_tmp" 2>/dev/null; then
+      if [[ ! -L "$man_sess_f" && -f "$man_sess_f" ]]; then
+        man_tmp=""
+        man_tmp=$(mktemp "$base_fd_dir/.restore-meta.XXXXXX") || man_tmp=""
+        if [[ -z "$man_tmp" ]]; then
           _fb_restore_stashed || true
           exit 3
         fi
-      elif ! mv -fT -- "$man_sess_f" "$man_tmp" 2>/dev/null; then
+        man_idx=${#man_tmps[@]}
+        man_stashed_names+=("${man_names[man_i]}")
+        man_init_ids+=("")
+        man_started+=(false)
+        man_tmps+=("$man_tmp")
+        man_tmp=""
+        man_init_id=$(LC_ALL=C stat -c '%d:%i' -- "${man_tmps[man_idx]}" 2>/dev/null) || man_init_id=""
+        if [[ -z "$man_init_id" ]]; then
+          _fb_restore_stashed || true
+          exit 3
+        fi
+        man_init_ids[man_idx]="$man_init_id"
+        man_started[man_idx]=true
+        if [[ "$use_nocopy" == true ]]; then
+          if ! mv --no-copy -fT -- "$man_sess_f" "${man_tmps[man_idx]}" 2>/dev/null; then
+            _fb_restore_stashed || true
+            exit 3
+          fi
+        elif ! mv -fT -- "$man_sess_f" "${man_tmps[man_idx]}" 2>/dev/null; then
+          _fb_restore_stashed || true
+          exit 3
+        fi
+        if [[ -L "${man_tmps[man_idx]}" || ! -f "${man_tmps[man_idx]}" ]]; then
+          _fb_restore_stashed || true
+          printf '%s' "${man_names[man_i]}"
+          exit 2
+        fi
+      elif [[ -L "$man_sess_f" || -e "$man_sess_f" ]]; then
         _fb_restore_stashed || true
-        exit 3
+        printf '%s' "${man_names[man_i]}"
+        exit 2
       fi
     done
     local cur_entry_id="" cur_nlink=""
@@ -10931,6 +10994,10 @@ _retire_pinned_quarantine_session() {
     extra=$(find "$sess_root" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) ! \( -name '.aged-manifest.?*' -type f \) -printf '%f' -quit 2>/dev/null || true)
     if [[ -n "$extra" ]]; then
       printf '%s' "$extra"
+      exit 2
+    fi
+    if [[ -L "$sess_meta" || ( -e "$sess_meta" && ! -f "$sess_meta" ) ]]; then
+      printf '%s' "quarantine.meta"
       exit 2
     fi
     exit 3
