@@ -2109,6 +2109,12 @@ try:
 
     ra_ok = run_cli(env4, ["--config", str(cfg4), "--clean", "--force", "--log", str(log4), "--log-format", "json"])
     assert ra_ok.returncode == 0, ra_ok
+    log4_txt = h4 / "actions_text.log"
+    ra_ok_txt = run_cli(env4, ["--config", str(cfg4), "--clean", "--force", "--log", str(log4_txt), "--log-format", "text"])
+    assert ra_ok_txt.returncode == 0, ra_ok_txt
+    assert log4_txt.read_text(encoding="utf-8").splitlines()[0].split(" ", 1)[1] == (
+        f"mode=action risk=safe target='UV Cache' path='{uv_dir}' action=action:uv_cache_prune outcome=success"
+    ), log4_txt.read_text(encoding="utf-8")
     uv_stub.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
     os.chmod(uv_stub, 0o755)
     ra_fail = run_cli(env4, ["--config", str(cfg4), "--clean", "--force", "--log", str(log4), "--log-format", "json"])
@@ -2131,7 +2137,120 @@ try:
         assert r_rs.returncode == 0, r_rs
         assert log_root.is_file(), r_rs
         rs_objs = parse_ndjson(log_root)
-        assert any(x["outcome"] == "skipped" and x.get("reason") == "requires-root" and x["id"] == "apt_cache" and x["bytes"] is None for x in rs_objs), rs_objs
+        assert any(
+            x["mode"] == "action"
+            and x["action"] == "action:apt_clean"
+            and x["outcome"] == "skipped"
+            and x.get("reason") == "requires-root"
+            and x["id"] == "apt_cache"
+            and x["bytes"] is None
+            for x in rs_objs
+        ), rs_objs
+
+        # Root-skipped action:* targets log mode=action + action:* + reason=requires-root in both
+        # JSON and text formats (even under --trash), while ordinary root-skipped targets keep
+        # mode=delete or mode=quarantine unchanged.
+        ord_root = h4 / "ord_needs_root"
+        ord_q_root = h4 / "ord_policy_root"
+        for d in (ord_root, ord_q_root):
+            d.mkdir(parents=True)
+            (d / "secret.txt").write_text("secret\n", encoding="utf-8")
+            os.chmod(d, 0o000)
+        try:
+            apt_path = os.path.realpath("/var/cache/apt/archives")
+            cfg_root_mix = tmp / "c_root_mix.conf"
+            cfg_root_mix.write_text(
+                "medium|APT Cache|/var/cache/apt/archives|apt|0||action:apt_clean\n"
+                f"safe|Ordinary Root|{ord_root}|unreadable|0||\n"
+                f"safe|Policy Root|{ord_q_root}|unreadable|0|||quarantine\n",
+                encoding="utf-8",
+            )
+            for use_trash, ord_mode in ((False, "delete"), (True, "quarantine")):
+                trash_args = ["--trash"] if use_trash else []
+                suffix = "trash" if use_trash else "notrash"
+                log_mix_j = h4 / f"root_mix_{suffix}.jsonl"
+                r_mj = run_cli(
+                    env4,
+                    ["--config", str(cfg_root_mix), "--risk", "medium", "--no-sudo", "--clean", "--force", *trash_args, "--log", str(log_mix_j), "--log-format", "json"],
+                )
+                assert r_mj.returncode == 0, (suffix, r_mj)
+                mix_objs = parse_ndjson(log_mix_j)
+                by_id = {x["id"]: x for x in mix_objs}
+                assert set(by_id) == {"apt_cache", "ordinary_root", "policy_root"}, (suffix, mix_objs)
+                assert by_id["apt_cache"]["mode"] == "action" and by_id["apt_cache"]["action"] == "action:apt_clean", (suffix, by_id["apt_cache"])
+                assert by_id["apt_cache"]["outcome"] == "skipped" and by_id["apt_cache"].get("reason") == "requires-root" and by_id["apt_cache"]["bytes"] is None, (suffix, by_id["apt_cache"])
+                assert by_id["ordinary_root"]["mode"] == ord_mode and by_id["ordinary_root"]["action"] == ord_mode, (suffix, by_id["ordinary_root"])
+                assert by_id["ordinary_root"]["outcome"] == "skipped" and by_id["ordinary_root"].get("reason") == "requires-root" and by_id["ordinary_root"]["bytes"] is None, (suffix, by_id["ordinary_root"])
+                assert by_id["policy_root"]["mode"] == "quarantine" and by_id["policy_root"]["action"] == "quarantine", (suffix, by_id["policy_root"])
+                assert by_id["policy_root"]["outcome"] == "skipped" and by_id["policy_root"].get("reason") == "requires-root" and by_id["policy_root"]["bytes"] is None, (suffix, by_id["policy_root"])
+
+                log_mix_t = h4 / f"root_mix_{suffix}.log"
+                r_mt = run_cli(
+                    env4,
+                    ["--config", str(cfg_root_mix), "--risk", "medium", "--no-sudo", "--clean", "--force", *trash_args, "--log", str(log_mix_t), "--log-format", "text"],
+                )
+                assert r_mt.returncode == 0, (suffix, r_mt)
+                txt_bodies = [ln.split(" ", 1)[1] for ln in log_mix_t.read_text(encoding="utf-8").splitlines()]
+                assert txt_bodies == [
+                    f"mode=action risk=medium target='APT Cache' path='{apt_path}' action=action:apt_clean outcome=skipped reason=requires-root",
+                    f"mode={ord_mode} risk=safe target='Ordinary Root' path='{ord_root}' outcome=skipped reason=requires-root",
+                    f"mode=quarantine risk=safe target='Policy Root' path='{ord_q_root}' outcome=skipped reason=requires-root",
+                ], (suffix, txt_bodies)
+                assert "quarantine" not in txt_bodies[0], (suffix, txt_bodies[0])
+
+            # Cleanup-loop root-skip (sudo succeeds during analysis, then fails before execution)
+            # also logs mode=action and action:apt_clean with reason=requires-root even under --trash.
+            bin_late = tmp / "bin_late_sudo"
+            bin_late.mkdir(parents=True)
+            apt_stub_late = bin_late / "apt-get"
+            apt_stub_late.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            os.chmod(apt_stub_late, 0o755)
+            late_sudo_stub = bin_late / "sudo"
+            late_sudo_stub.write_text(
+                "#!/usr/bin/env bash\n"
+                "if [[ \"${1:-}\" == \"-n\" && \"${2:-}\" == \"true\" ]]; then\n"
+                "  if [[ -f \"$LATE_SUDO_MARK\" ]]; then\n"
+                "    exit 1\n"
+                "  fi\n"
+                "  : > \"$LATE_SUDO_MARK\"\n"
+                "  exit 0\n"
+                "fi\n"
+                "[[ \"${1:-}\" == \"--\" ]] && shift\n"
+                "exec \"$@\"\n",
+                encoding="utf-8",
+            )
+            os.chmod(late_sudo_stub, 0o755)
+            apt_late_dir = h4 / "apt_late_archives"
+            apt_late_dir.mkdir(parents=True)
+            (apt_late_dir / "pkg.deb").write_bytes(b"x" * 1024)
+            cfg_late = tmp / "c_root_late.conf"
+            cfg_late.write_text(f"medium|APT Late|{apt_late_dir}|apt|0||action:apt_clean\n", encoding="utf-8")
+            env_late = base_env(h4, s4, extra_path=bin_late)
+            for fmt, log_name in (("json", "root_late.jsonl"), ("text", "root_late.log")):
+                mark = tmp / f"late_sudo_mark_{fmt}"
+                mark.unlink(missing_ok=True)
+                log_late = h4 / log_name
+                r_late = run_cli(
+                    env_late | {"LATE_SUDO_MARK": str(mark)},
+                    ["--config", str(cfg_late), "--risk", "medium", "--clean", "--force", "--trash", "--log", str(log_late), "--log-format", fmt],
+                )
+                assert r_late.returncode == 0, (fmt, r_late)
+                assert mark.is_file(), (fmt, r_late)
+                if fmt == "json":
+                    late_objs = parse_ndjson(log_late)
+                    assert len(late_objs) == 1, late_objs
+                    lo = late_objs[0]
+                    assert lo["mode"] == "action" and lo["action"] == "action:apt_clean" and lo["outcome"] == "skipped", lo
+                    assert lo.get("reason") == "requires-root" and lo["id"] == "apt_late" and lo["bytes"] is None, lo
+                else:
+                    late_lines = [ln.split(" ", 1)[1] for ln in log_late.read_text(encoding="utf-8").splitlines()]
+                    assert late_lines == [
+                        f"mode=action risk=medium target='APT Late' path='{apt_late_dir}' action=action:apt_clean outcome=skipped reason=requires-root"
+                    ], late_lines
+        finally:
+            for d in (ord_root, ord_q_root):
+                if d.exists():
+                    os.chmod(d, 0o700)
 
     uv_stub.write_text("#!/usr/bin/env bash\nkill -TERM \"$PPID\"\nexit 0\n", encoding="utf-8")
     os.chmod(uv_stub, 0o755)

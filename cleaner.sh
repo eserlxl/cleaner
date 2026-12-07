@@ -4030,6 +4030,7 @@ log_operation_event() {
         ;;
       action)
         text_line+=" risk=${ev_risk} target='${ev_target}' path='${ev_path}' action=${ev_action} outcome=${ev_outcome}"
+        [[ -n "$ev_reason" ]] && text_line+=" reason=${ev_reason}"
         ;;
       *)
         text_line+=" risk=${ev_risk} target='${ev_target}' path='${ev_path}' outcome=${ev_outcome}"
@@ -12366,12 +12367,16 @@ target_uses_trash() {
 
 # One stderr warning (--quiet does not hide it) and one opt-in log line.
 warn_root_skip() {
-  local name="$1" path="$2" risk="$3" trash_policy="${4:-inherit}" mode=delete
+  local name="$1" path="$2" risk="$3" trash_policy="${4:-inherit}" custom_cmd="${5:-}" mode=delete
   echo "Warning: skipping '$name' ($path): requires root privileges that are not available." >&2
-  if target_uses_trash "$trash_policy"; then
-    mode=quarantine
+  if [[ "$custom_cmd" == action:* ]]; then
+    log_operation_event --mode action --risk "$risk" --target "$name" --path "$path" --action "$custom_cmd" --outcome skipped --reason requires-root
+  else
+    if target_uses_trash "$trash_policy"; then
+      mode=quarantine
+    fi
+    log_operation_event --mode "$mode" --risk "$risk" --target "$name" --path "$path" --outcome skipped --reason requires-root
   fi
-  log_operation_event --mode "$mode" --risk "$risk" --target "$name" --path "$path" --outcome skipped --reason requires-root
 }
 
 # Check if the path is safe to delete
@@ -15736,7 +15741,7 @@ while read_expanded_config_row; do
                 use_sudo=false
                 target_status=skipped
                 target_reason="requires root"
-                warn_root_skip "$name" "$path" "$risk" "$trash_policy"
+                warn_root_skip "$name" "$path" "$risk" "$trash_policy" "$custom_clean_cmd"
               fi
             elif [[ "${NO_SUDO:-false}" == true ]]; then
               root_unavailable=true
@@ -16417,7 +16422,7 @@ for i in "${!parsed_names[@]}"; do
 
   use_sudo="${parsed_sudos[$i]:-false}"
   if [[ "$use_sudo" == true ]] && ! ensure_sudo; then
-    warn_root_skip "$name" "$path" "$risk_level" "$row_trash_policy"
+    warn_root_skip "$name" "$path" "$risk_level" "$row_trash_policy" "${parsed_cmds[$i]:-}"
     result_skipped=$((result_skipped + 1))
     continue
   fi
