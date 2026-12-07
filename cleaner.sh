@@ -6596,6 +6596,8 @@ _restore_cleanup_path_safe() {
 # itself was newly created and populating RESTORE_MKDIR_CREATED_DIRS with every
 # newly created component in creation order), 2 on symlink/non-directory
 # conflict (setting RESTORE_ANCESTOR_CONFLICT), or 1 on other mkdir failure.
+# On failure, components it already created are pruned while empty and
+# RESTORE_MKDIR_CREATED_DIRS is cleared.
 _restore_mkdir_components() {
   local use_sudo="$1" target=""
   RESTORE_ANCESTOR_CONFLICT=""
@@ -6632,11 +6634,13 @@ _restore_mkdir_components() {
         [[ "$created_last" == true ]] && RESTORE_MKDIR_CREATED=true
         return 0
       elif [[ "$stream_rc" -eq 2 ]]; then
+        [[ ${#RESTORE_MKDIR_CREATED_DIRS[@]} -gt 0 ]] && _prune_pending_leaf_dirs true RESTORE_MKDIR_CREATED_DIRS
         RESTORE_MKDIR_CREATED_DIRS=()
         [[ -n "$RESTORE_ANCESTOR_CONFLICT" ]] || RESTORE_ANCESTOR_CONFLICT="$target"
         return 2
       fi
     fi
+    [[ ${#RESTORE_MKDIR_CREATED_DIRS[@]} -gt 0 ]] && _prune_pending_leaf_dirs true RESTORE_MKDIR_CREATED_DIRS
     RESTORE_MKDIR_CREATED_DIRS=()
     return 1
   fi
@@ -6653,27 +6657,32 @@ _restore_mkdir_components() {
     [[ -n "$comp" && "$comp" != "." ]] || continue
     if [[ "$comp" == ".." ]]; then
       RESTORE_ANCESTOR_CONFLICT="$target"
+      _prune_pending_leaf_dirs false RESTORE_MKDIR_CREATED_DIRS
       RESTORE_MKDIR_CREATED_DIRS=()
       return 2
     fi
     cur="$cur/$comp"
     if [[ -L "$cur" ]]; then
       RESTORE_ANCESTOR_CONFLICT="$cur"
+      _prune_pending_leaf_dirs false RESTORE_MKDIR_CREATED_DIRS
       RESTORE_MKDIR_CREATED_DIRS=()
       return 2
     elif [[ -d "$cur" ]]; then
       created=0
     elif [[ -e "$cur" ]]; then
       RESTORE_ANCESTOR_CONFLICT="$cur"
+      _prune_pending_leaf_dirs false RESTORE_MKDIR_CREATED_DIRS
       RESTORE_MKDIR_CREATED_DIRS=()
       return 2
     else
       if ! (umask 077; mkdir -- "$cur"); then
         if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then
           RESTORE_ANCESTOR_CONFLICT="$cur"
+          _prune_pending_leaf_dirs false RESTORE_MKDIR_CREATED_DIRS
           RESTORE_MKDIR_CREATED_DIRS=()
           return 2
         fi
+        _prune_pending_leaf_dirs false RESTORE_MKDIR_CREATED_DIRS
         RESTORE_MKDIR_CREATED_DIRS=()
         return 1
       fi
@@ -11754,6 +11763,11 @@ restore_quarantine() {
           _restore_rollback_move "$use_sudo" "$full_backup" "$clean_full_orig"
         fi
       fi
+      # A failed attempt removes the empty parents it created so a retry
+      # recreates them and transfers their ownership after the payload.
+      if [[ "$success" == false && ${#RESTORE_MKDIR_CREATED_DIRS[@]} -gt 0 ]]; then
+        _prune_pending_leaf_dirs "$use_sudo" RESTORE_MKDIR_CREATED_DIRS
+      fi
     elif [[ "$type" == "aged" ]]; then
       local clean_aged_orig="" aged_root_backup="" RESTORE_BACKUP_PATH=""
       strip_trailing_slashes_to clean_aged_orig "$original_path"
@@ -11832,6 +11846,9 @@ restore_quarantine() {
                 _restore_rollback_move "$use_sudo" "$aged_root_backup" "$clean_aged_orig"
               fi
             fi
+          fi
+          if [[ ${#aged_new_dirs[@]} -gt 0 ]]; then
+            _prune_pending_leaf_dirs "$use_sudo" aged_new_dirs
           fi
         else
           stream_rc=""
@@ -12123,6 +12140,10 @@ restore_quarantine() {
           fi
           if [[ ( "$aged_restored_any" == true || "$success" == true ) && ${#aged_new_dirs[@]} -gt 0 ]]; then
             chown_created_dirs_deepest_first "$use_sudo" "$uid:$gid" "${aged_new_dirs[@]}"
+          elif [[ ${#aged_new_dirs[@]} -gt 0 ]]; then
+            # Nothing restored: remove the empty parents this attempt created so a
+            # retry recreates them and transfers their ownership after the payload.
+            _prune_pending_leaf_dirs "$use_sudo" aged_new_dirs
           fi
         fi
       fi

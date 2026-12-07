@@ -4466,6 +4466,48 @@ if [[ "$mp_fail_ok" != true ]] \
   rm -f "$TEST_ENV_DIR/bin/chown"
   exit 1
 fi
+# The failed attempt must prune the empty parents it created (never the
+# pre-existing ancestor), so the retry recreates them and chowns them.
+if [[ -e "$mp_fail_exist/miss_ff_a" || -L "$mp_fail_exist/miss_ff_a" ]] \
+   || [[ -e "$mp_fail_exist/miss_af_a" || -L "$mp_fail_exist/miss_af_a" ]] \
+   || [[ ! -d "$mp_fail_exist" ]]; then
+  echo -e "${RED}FAIL: failed privileged full/aged restore left newly created parent directories behind or removed an existing ancestor.${NC}"
+  ls -laR "$mp_fail_exist" 2>/dev/null || true
+  cat "$TEST_ENV_DIR/mp_fail_restore.log" 2>/dev/null || true
+  rm -f "$TEST_ENV_DIR/bin/chown"
+  exit 1
+fi
+mp_retry_chown_log="$TEST_ENV_DIR/mp_retry_chown.log"
+: > "$mp_retry_chown_log"
+export MP_CHOWN_LOG="$mp_retry_chown_log"
+mp_retry_ok=true
+run_test_case "Retried Privileged Full And Aged Restore Chowns Recreated Parents" 0 "mp_retry_restore.log" \
+  --restore 2026-04-10_00-00-02 || mp_retry_ok=false
+unset MP_CHOWN_LOG
+if [[ "$mp_retry_ok" != true ]] \
+   || ! grep -qx 'fail-full' "$mp_fail_full/item.txt" \
+   || ! grep -qx 'fail-aged' "$mp_fail_aged/sub/leaf.txt" \
+   || ! python3 - "$mp_retry_chown_log" "$mp_fail_exist" <<'MP_RETRY_PY'; then
+import os, sys
+chown_log, exist = sys.argv[1:3]
+paths = []
+for raw in open(chown_log, encoding="utf-8").read().splitlines():
+    cwd, args = raw.split("|", 1)
+    target = args.split()[-1]
+    paths.append(os.path.normpath(target if os.path.isabs(target) else os.path.join(cwd, target)))
+assert exist not in paths, paths
+for a, b, leaf in (("miss_ff_a", "miss_ff_b", "target_ff/item.txt"),
+                   ("miss_af_a", "miss_af_b", "target_af/sub/leaf.txt")):
+    pa = paths.index(os.path.join(exist, a))
+    pb = paths.index(os.path.join(exist, a, b))
+    pl = paths.index(os.path.join(exist, a, b, leaf))
+    assert pl < pb < pa, (a, pl, pb, pa, paths)
+MP_RETRY_PY
+  echo -e "${RED}FAIL: retried privileged full/aged restore did not restore payloads or chown recreated parents deepest-first.${NC}"
+  cat "$TEST_ENV_DIR/mp_retry_restore.log" "$mp_retry_chown_log" 2>/dev/null || true
+  rm -f "$TEST_ENV_DIR/bin/chown"
+  exit 1
+fi
 
 # (c) Ancestor-symlink swap between payload chown and parent chown on privileged
 # full restore must refuse to chown directories inside the swapped canary tree.
