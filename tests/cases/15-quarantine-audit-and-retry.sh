@@ -9586,6 +9586,7 @@ base = home / ".cache/linux-cleaner/quarantine"
 real_mv = shutil.which("mv")
 real_py = sys.executable
 real_sync = shutil.which("sync")
+real_find = shutil.which("find")
 env = dict(os.environ, HOME=str(home), PATH=f"{work}/bin:{os.environ['PATH']}", NO_COLOR="1")
 
 def run_cmd(*args, rc=0, extra_env=None):
@@ -9858,6 +9859,165 @@ exec "$@"
     assert (aside_sess / ".aged-manifest.0_Priv_PostPin").is_file()
     meta_pp = (aside_sess / "quarantine.meta").read_text(encoding="utf-8")
     assert meta_pp.startswith("pending-aged|0_Priv_PostPin|"), meta_pp
+
+# 6. Aged quarantine target whose eligible file vanishes between analysis and
+#    the cleanup loop's find skips cleanly with zero accounted bytes, no
+#    outcome=success log entry, and a healthy empty session.
+reset_quarantine()
+van_dir = make_aged_target("aged_vanish_prefind", {"sub/old.bin": "x" * 65536})
+van_file = van_dir / "sub/old.bin"
+van_cfg = work / "aged_vanish_prefind.conf"
+van_cfg.write_text(f"safe|Aged Vanish PreFind|{van_dir}|vanishes before cleanup find|5||\n", encoding="utf-8")
+van_log = home / "aged_vanish_prefind.log"
+van_log.unlink(missing_ok=True)
+van_flag = work / "aged_vanish_prefind.flag"
+van_flag.unlink(missing_ok=True)
+find_van = stub("find", f"""
+if [[ "${{1:-}}" == "{van_dir}" && "$*" == *"-xdev"* && "$*" == *"-print0"* && ! -e "{van_flag}" ]]; then
+  : > "{van_flag}"
+  rm -f -- "{van_file}"
+fi
+exec "{real_find}" "$@"
+""")
+try:
+    p_van = run_cmd("--config", str(van_cfg), "--clean", "--trash", "--force", "--no-sudo", "--log", str(van_log), rc=0)
+finally:
+    find_van.unlink(missing_ok=True)
+assert van_flag.exists(), "expected find hook to remove aged file before cleanup find"
+assert "[SKIP] Aged Vanish PreFind: no queued files still match." in p_van.stdout, p_van.stdout
+assert "Result: cleaned=0 skipped=1 failed=0 " in p_van.stdout, p_van.stdout
+assert "Reclaimed: quarantined=0 B permanent=0 B" in p_van.stdout, p_van.stdout
+assert "Accounted bytes: quarantined=0 permanent=0" in p_van.stdout, p_van.stdout
+assert "Undo: cleaner --restore" not in p_van.stdout, p_van.stdout
+assert "Failed to move" not in p_van.stderr and "manual inspection" not in p_van.stderr, p_van.stderr
+van_log_text = van_log.read_text(encoding="utf-8") if van_log.exists() else ""
+assert "outcome=success" not in van_log_text and van_log_text == "", van_log_text
+sess_van, = base.iterdir()
+assert list(sess_van.iterdir()) == [], list(sess_van.iterdir())
+ls_van = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert ls_van["corrupted_count"] == 0, ls_van
+assert ls_van["sessions"][0]["healthy"] is True, ls_van
+assert ls_van["sessions"][0]["unrecorded_entry_count"] == 0, ls_van
+assert ls_van["sessions"][0]["problem_record_count"] == 0, ls_van
+assert ls_van["sessions"][0]["targets"] == [], ls_van
+
+# 7. Aged quarantine target whose eligible file refreshes (becomes newer) before
+#    the cleanup loop's find skips cleanly, preserves the file, credits 0 bytes,
+#    writes no outcome=success log entry, and leaves a healthy session.
+reset_quarantine()
+ref0_dir = make_aged_target("aged_refresh_prefind", {"sub/old.bin": "r" * 65536})
+ref0_file = ref0_dir / "sub/old.bin"
+ref0_cfg = work / "aged_refresh_prefind.conf"
+ref0_cfg.write_text(f"safe|Aged Refresh PreFind|{ref0_dir}|refreshes before cleanup find|5||\n", encoding="utf-8")
+ref0_log = home / "aged_refresh_prefind.log"
+ref0_log.unlink(missing_ok=True)
+ref0_flag = work / "aged_refresh_prefind.flag"
+ref0_flag.unlink(missing_ok=True)
+find_ref0 = stub("find", f"""
+if [[ "${{1:-}}" == "{ref0_dir}" && "$*" == *"-xdev"* && "$*" == *"-print0"* && ! -e "{ref0_flag}" ]]; then
+  : > "{ref0_flag}"
+  touch -- "{ref0_file}"
+fi
+exec "{real_find}" "$@"
+""")
+try:
+    p_ref0 = run_cmd("--config", str(ref0_cfg), "--clean", "--trash", "--force", "--no-sudo", "--log", str(ref0_log), rc=0)
+finally:
+    find_ref0.unlink(missing_ok=True)
+assert ref0_flag.exists(), "expected find hook to refresh aged file before cleanup find"
+assert "[SKIP] Aged Refresh PreFind: no queued files still match." in p_ref0.stdout, p_ref0.stdout
+assert "Result: cleaned=0 skipped=1 failed=0 " in p_ref0.stdout, p_ref0.stdout
+assert "Accounted bytes: quarantined=0 permanent=0" in p_ref0.stdout, p_ref0.stdout
+assert "Undo: cleaner --restore" not in p_ref0.stdout, p_ref0.stdout
+assert "Failed to move" not in p_ref0.stderr and "manual inspection" not in p_ref0.stderr, p_ref0.stderr
+assert ref0_file.read_text(encoding="utf-8") == "r" * 65536
+ref0_log_text = ref0_log.read_text(encoding="utf-8") if ref0_log.exists() else ""
+assert "outcome=success" not in ref0_log_text and ref0_log_text == "", ref0_log_text
+sess_ref0, = base.iterdir()
+assert list(sess_ref0.iterdir()) == [], list(sess_ref0.iterdir())
+ls_ref0 = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert ls_ref0["corrupted_count"] == 0, ls_ref0
+assert ls_ref0["sessions"][0]["healthy"] is True, ls_ref0
+assert ls_ref0["sessions"][0]["unrecorded_entry_count"] == 0, ls_ref0
+assert ls_ref0["sessions"][0]["problem_record_count"] == 0, ls_ref0
+assert ls_ref0["sessions"][0]["targets"] == [], ls_ref0
+
+# 8. Excluded quarantine target (age=0 with --exclude) whose sole eligible file
+#    vanishes before the cleanup loop's find skips cleanly with zero bytes, no
+#    outcome=success log entry, untouched excluded sibling, and healthy session.
+reset_quarantine()
+exc_dir = make_aged_target("excl_vanish_prefind", {"sub/keep.keep": "keep-me\n", "sub/gone.tmp": "e" * 65536})
+exc_keep = exc_dir / "sub/keep.keep"
+exc_gone = exc_dir / "sub/gone.tmp"
+exc_cfg = work / "excl_vanish_prefind.conf"
+exc_cfg.write_text(f"safe|Excluded Vanish PreFind|{exc_dir}|excluded target vanishes before find|0||\n", encoding="utf-8")
+exc_log = home / "excl_vanish_prefind.log"
+exc_log.unlink(missing_ok=True)
+exc_flag = work / "excl_vanish_prefind.flag"
+exc_flag.unlink(missing_ok=True)
+find_exc = stub("find", f"""
+if [[ "${{1:-}}" == "{exc_dir}" && "$*" == *"-xdev"* && "$*" == *"-print0"* && ! -e "{exc_flag}" ]]; then
+  : > "{exc_flag}"
+  rm -f -- "{exc_gone}"
+fi
+exec "{real_find}" "$@"
+""")
+try:
+    p_exc = run_cmd("--config", str(exc_cfg), "--exclude", "*.keep", "--clean", "--trash", "--force", "--no-sudo",
+                    "--log", str(exc_log), rc=0)
+finally:
+    find_exc.unlink(missing_ok=True)
+assert exc_flag.exists(), "expected find hook to remove eligible file in excluded target"
+assert "[SKIP] Excluded Vanish PreFind: no queued files still match." in p_exc.stdout, p_exc.stdout
+assert "Result: cleaned=0 skipped=1 failed=0 " in p_exc.stdout, p_exc.stdout
+assert "Accounted bytes: quarantined=0 permanent=0" in p_exc.stdout, p_exc.stdout
+assert "Undo: cleaner --restore" not in p_exc.stdout, p_exc.stdout
+assert exc_keep.read_text(encoding="utf-8") == "keep-me\n"
+exc_log_text = exc_log.read_text(encoding="utf-8") if exc_log.exists() else ""
+assert "outcome=success" not in exc_log_text and exc_log_text == "", exc_log_text
+sess_exc, = base.iterdir()
+assert list(sess_exc.iterdir()) == [], list(sess_exc.iterdir())
+ls_exc = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert ls_exc["corrupted_count"] == 0, ls_exc
+assert ls_exc["sessions"][0]["healthy"] is True, ls_exc
+assert ls_exc["sessions"][0]["unrecorded_entry_count"] == 0, ls_exc
+assert ls_exc["sessions"][0]["problem_record_count"] == 0, ls_exc
+assert ls_exc["sessions"][0]["targets"] == [], ls_exc
+
+# 9. Negative control: when the cleanup loop's find exits non-zero after
+#    emitting zero records, the target still fails (not skipped), credits 0
+#    bytes, leaves the source intact, and logs outcome=failed.
+reset_quarantine()
+ferr_dir = make_aged_target("aged_find_err", {"sub/old.bin": "f" * 65536})
+ferr_file = ferr_dir / "sub/old.bin"
+ferr_cfg = work / "aged_find_err.conf"
+ferr_cfg.write_text(f"safe|Aged Find Error|{ferr_dir}|find fails in cleanup loop|5||\n", encoding="utf-8")
+ferr_log = home / "aged_find_err.log"
+ferr_log.unlink(missing_ok=True)
+ferr_flag = work / "aged_find_err.flag"
+ferr_flag.unlink(missing_ok=True)
+find_err = stub("find", f"""
+if [[ "${{1:-}}" == "{ferr_dir}" && "$*" == *"-xdev"* && "$*" == *"-print0"* && ! -e "{ferr_flag}" ]]; then
+  : > "{ferr_flag}"
+  echo "find: simulated read error" >&2
+  exit 1
+fi
+exec "{real_find}" "$@"
+""")
+try:
+    p_ferr = run_cmd("--config", str(ferr_cfg), "--clean", "--trash", "--force", "--no-sudo", "--log", str(ferr_log), rc=1)
+finally:
+    find_err.unlink(missing_ok=True)
+assert ferr_flag.exists(), "expected find error hook to fire"
+assert "no queued files still match." not in p_ferr.stdout, p_ferr.stdout
+assert "Result: cleaned=0 skipped=0 failed=1 " in p_ferr.stdout, p_ferr.stdout
+assert "Accounted bytes: quarantined=0 permanent=0" in p_ferr.stdout, p_ferr.stdout
+assert "Failed to move" in p_ferr.stderr, p_ferr.stderr
+assert ferr_file.read_text(encoding="utf-8") == "f" * 65536
+ferr_log_text = ferr_log.read_text(encoding="utf-8") if ferr_log.exists() else ""
+assert "outcome=failed" in ferr_log_text and "outcome=success" not in ferr_log_text, ferr_log_text
+ls_ferr = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert ls_ferr["corrupted_count"] == 0 and ls_ferr["sessions"][0]["healthy"] is True, ls_ferr
 AGED_ZERO_MOVED_PY
   echo -e "${RED}FAIL: Aged Quarantine Retires Empty Staging When Zero Files Move failed.${NC}"
   exit 1

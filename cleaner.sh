@@ -16702,7 +16702,6 @@ for i in "${!parsed_names[@]}"; do
           aged_moved=false
           aged_move_attempted=false
           aged_link_refused=false
-          aged_match_changed=false
           aged_moved_leaves=()
           if [[ "$success" = true ]] && ! cleanup_target_path_unchanged "$use_sudo" "$path" "$planned_identity"; then
             echo "  ${RED}Error: Target path '$path' changed since analysis; refusing to move to quarantine.${NC}" >&2
@@ -16728,7 +16727,6 @@ for i in "${!parsed_names[@]}"; do
                   success=false
                   break
                 elif [[ "$match" != 1 ]]; then
-                  aged_match_changed=true
                   continue
                 fi
                 if ! quarantine_new_dest_safe "$use_sudo" "$q_target"; then
@@ -16805,7 +16803,6 @@ for i in "${!parsed_names[@]}"; do
                     continue
                     ;;
                   17)
-                    aged_match_changed=true
                     continue
                     ;;
                   23)
@@ -16845,7 +16842,6 @@ for i in "${!parsed_names[@]}"; do
                   success=false
                   break
                 elif [[ "$match" != 1 ]]; then
-                  aged_match_changed=true
                   continue
                 fi
                 if ! quarantine_new_dest_safe false "$dest_file"; then
@@ -16935,7 +16931,7 @@ for i in "${!parsed_names[@]}"; do
               fi
             fi
             [[ "$aged_link_refused" == false ]] || success=false
-            if [[ "$success" = true && "$aged_match_changed" = true && "$aged_moved" = false && "$aged_pending" = false ]]; then
+            if [[ "$success" = true && "$aged_moved" = false && "$aged_pending" = false ]]; then
               status_echo "  [${YELLOW}SKIP${NC}] $name: no queued files still match."
               result_skipped=$((result_skipped + 1))
               continue
