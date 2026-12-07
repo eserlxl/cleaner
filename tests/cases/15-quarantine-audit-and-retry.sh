@@ -832,6 +832,66 @@ for vfs, fs in (("ro", "rw"), ("rw", "ro")):
     assert next(s for s in listing["sessions"] if s["timestamp"] == priv.name)["problem_record_count"] == 1
     assert "manual inspection" in run("--restore", priv.name, rc=1, RO_MOUNT_DIR=str(priv)).stderr
     assert snapshot(priv) == before and not (blocked / "absent").exists()
+# 9-field empty-source mountinfo entries (kernel show_mountinfo with empty source)
+# must yield exact writable/read-only verdicts, while empty, truncated, separator-less,
+# or non-absolute mountinfo lines must remain inconclusive (fail closed).
+def write_mountinfo_rows(path, transform):
+    rows = []
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        fields = line.split()
+        sep = fields.index("-")
+        fstype = fields[sep + 1]
+        rows.append(transform(fields, fstype))
+    path.write_text("\n".join(rows) + ("\n" if rows else ""))
+for vfs, fs in (("ro", "rw"), ("rw", "ro"), ("rw", "rw")):
+    write_mountinfo_rows(
+        mountinfo,
+        lambda f, fst, v=vfs, s=fs: f"{f[0]} {f[1]} {f[2]} {f[3]} {f[4]} {v},relatime - {fst}  {s},nosuid,nodev",
+    )
+    inventory = json.loads(run("--purge-sessions", priv.name, "--dry-run", "--json").stdout)
+    assert inventory["sessions"][0]["healthy"] == (vfs == fs == "rw"), inventory
+    assert inventory["sessions"][0]["problem_record_count"] == (0 if vfs == fs == "rw" else 1), inventory
+    if vfs != fs:
+        assert "manual inspection" in run("--restore", priv.name, rc=1).stderr
+        assert snapshot(priv) == before and not (blocked / "absent").exists()
+for vfs, fs in (("ro", "rw"), ("rw", "ro")):
+    write_mountinfo_rows(
+        mountinfo_ro,
+        lambda f, fst, v=vfs, s=fs: f"{f[0]} {f[1]} {f[2]} {f[3]} {f[4]} {v},relatime - {fst}  {s},nosuid,nodev",
+    )
+    inventory = json.loads(run("--purge-sessions", priv.name, "--dry-run", "--json",
+                               RO_MOUNT_DIR=str(priv)).stdout)
+    assert not inventory["sessions"][0]["healthy"] and inventory["sessions"][0]["problem_record_count"] == 1, inventory
+    assert "manual inspection" in run("--restore", priv.name, rc=1, RO_MOUNT_DIR=str(priv)).stderr
+    assert snapshot(priv) == before and not (blocked / "absent").exists()
+write_mountinfo_rows(
+    mountinfo_ro,
+    lambda f, fst: f"{f[0]} {f[1]} {f[2]} {f[3]} {f[4]} rw,relatime shared:1 - {fst}  rw,nosuid,nodev",
+)
+inventory = json.loads(run("--purge-sessions", priv.name, "--dry-run", "--json",
+                           RO_MOUNT_DIR=str(priv)).stdout)
+assert inventory["sessions"][0]["healthy"] and inventory["sessions"][0]["problem_record_count"] == 0, inventory
+bad_mountinfo_cases = (
+    ("empty", None),
+    ("truncated-8-fstype", lambda f, fst: f"{f[0]} {f[1]} {f[2]} {f[3]} {f[4]} rw - {fst}"),
+    ("truncated-8-rw", lambda f, fst: f"{f[0]} {f[1]} {f[2]} {f[3]} {f[4]} rw - rw"),
+    ("truncated-opt-9", lambda f, fst: f"{f[0]} {f[1]} {f[2]} {f[3]} {f[4]} rw shared:1 - rw"),
+    ("no-sep-9", lambda f, fst: f"{f[0]} {f[1]} {f[2]} {f[3]} {f[4]} rw {fst} none rw"),
+    ("no-sep-10", lambda f, fst: f"{f[0]} {f[1]} {f[2]} {f[3]} {f[4]} rw shared:1 {fst} none rw"),
+    ("early-sep", lambda f, fst: f"{f[0]} {f[1]} {f[2]} {f[3]} {f[4]} - {fst} none rw"),
+    ("rel-mount", lambda f, fst: f"{f[0]} {f[1]} {f[2]} {f[3]} {f[4].lstrip('/') or 'rel'} rw - {fst}  rw"),
+)
+for bad_name, bad_transform in bad_mountinfo_cases:
+    if bad_transform is None:
+        mountinfo_ro.write_text("")
+    else:
+        write_mountinfo_rows(mountinfo_ro, bad_transform)
+    p_bad = run("--purge-sessions", priv.name, "--dry-run", "--json", rc=1, RO_MOUNT_DIR=str(priv))
+    assert "incomplete" in p_bad.stderr, (bad_name, p_bad)
+    listing = json.loads(run("--list-sessions", "--json", RO_MOUNT_DIR=str(priv)).stdout)
+    assert next(s for s in listing["sessions"] if s["timestamp"] == priv.name)["problem_record_count"] == 1, bad_name
+    assert "manual inspection" in run("--restore", priv.name, rc=1, RO_MOUNT_DIR=str(priv)).stderr, bad_name
+    assert snapshot(priv) == before and not (blocked / "absent").exists(), bad_name
 mount.unlink()
 run("--purge-sessions", "all", "--force")
 

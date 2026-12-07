@@ -170,6 +170,45 @@ MOUNT_RM
     --config "$TEST_ENV_DIR/mount.conf" --only-target-exact 'Whole cache' --force
   grep -F 'cannot verify mount points' "$TEST_ENV_DIR/mount-unknown.log" >/dev/null
   [[ -f "${trees[0]}/child/dir/file" && "$(stat -c %a -- "${trees[0]}/child")" == 555 ]]
+  # Valid 9-field empty-source mountinfo entries (containers, Flatpak, bubblewrap)
+  # must pass verification while still enforcing nested mount boundaries.
+  mkdir -p "$MOCK_HOME/cache"
+  printf 'clean\n' > "$MOCK_HOME/cache/file"
+  point="${trees[0]// /\\040}/child"
+  {
+    printf '984 925 0:125 / / rw,relatime - tmpfs  rw,nosuid,nodev\n'
+    printf '985 984 0:126 / /dev/shm rw,relatime shared:1 - tmpfs  rw,nosuid,nodev\n'
+    printf '986 984 0:127 / %s rw,relatime - tmpfs  rw,nosuid,nodev\n' "$point"
+  } > "$TEST_ENV_DIR/mountinfo"
+  run_test_case "Empty-Source 9-Field Mountinfo Preview" 0 mount-9field.log \
+    --config "$TEST_ENV_DIR/mount.conf" --dry-run --json
+  python3 - "$TEST_ENV_DIR/mount-9field.log" <<'PY'
+import json, sys
+by_name = {t["name"]: t for t in json.load(open(sys.argv[1]))["targets"]}
+assert by_name["Prefix sibling"]["status"] == "found", by_name["Prefix sibling"]
+assert by_name["Whole cache"]["status"] == "skipped" and "mount point" in by_name["Whole cache"]["reason"], by_name["Whole cache"]
+assert "cannot verify mount points" not in by_name["Whole cache"]["reason"], by_name["Whole cache"]
+PY
+  # Truncated (8-field), optional-truncated (9-field with sep=8), separator-less,
+  # misplaced-separator, and non-absolute-mountpoint lines must still fail closed.
+  for bad_case in \
+    'truncated-8|984 925 0:125 / /dev/shm rw,relatime - tmpfs' \
+    'truncated-opt-9|984 925 0:125 / /dev/shm rw,relatime shared:1 - tmpfs' \
+    'no-sep-9|984 925 0:125 / /dev/shm rw,relatime tmpfs none rw' \
+    'no-sep-10|984 925 0:125 / /dev/shm rw,relatime shared:1 tmpfs none rw' \
+    'early-sep|984 925 0:125 / /dev/shm - tmpfs none rw' \
+    'rel-mount|984 925 0:125 / dev/shm rw,relatime - tmpfs  rw,nosuid,nodev'; do
+    bad_label=${bad_case%%|*}
+    bad_line=${bad_case#*|}
+    {
+      printf '1 0 8:1 / / rw - ext4 /dev/root rw\n'
+      printf '%s\n' "$bad_line"
+    } > "$TEST_ENV_DIR/mountinfo"
+    run_test_case "Malformed Mount Table Refuses Cleanup ($bad_label)" 0 "mount-bad-$bad_label.log" \
+      --config "$TEST_ENV_DIR/mount.conf" --only-target-exact 'Whole cache' --force
+    grep -F 'cannot verify mount points' "$TEST_ENV_DIR/mount-bad-$bad_label.log" >/dev/null
+    [[ -f "${trees[0]}/child/dir/file" && "$(stat -c %a -- "${trees[0]}/child")" == 555 ]]
+  done
 )
 
 if [[ "$EUID" -ne 0 ]]; then

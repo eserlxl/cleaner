@@ -5204,7 +5204,7 @@ _pending_dir_writable() {
   # An open directory identifies the visible mount even on stacked bind mounts.
   # shellcheck disable=SC2016
   options=$(with_sudo "$access" sh -c 'exec awk "$2" /proc/self/fdinfo/0 /proc/self/mountinfo < "${1%/}/."' _ "$dir" \
-    '$1 == "mnt_id:" {id=$2} NF >= 10 && $1 == id {split($6,m,","); split($NF,s,","); print m[1],s[1]}') || return 2
+    'FNR == NR {if ($1 == "mnt_id:") id=$2; next} {sep=0; for (i=7; i<=NF; i++) if ($i == "-") {sep=i; break} if (sep < 7 || NF < sep + 2 || $5 !~ /^\//) exit 1; if (id != "" && $1 == id) {split($6,m,","); split($NF,s,","); print m[1],s[1]}}') || return 2
   case "$options" in
     "rw rw") return 0 ;;
     "ro rw"|"rw ro"|"ro ro") return 1 ;;
@@ -5990,7 +5990,7 @@ check_tree_mounts() {
   # shellcheck disable=SC2016
   if ! physical=$(with_sudo "$use_sudo" realpath -m -- "$target" && printf '.') \
      || [[ "$physical" != /?*$'\n.' ]] \
-     || ! mapfile -t mounts < <(with_sudo "$use_sudo" awk 'NF < 10 || $5 !~ /^\// {exit 1} {print $5}' /proc/self/mountinfo && printf 'end\n') \
+     || ! mapfile -t mounts < <(with_sudo "$use_sudo" awk '{sep=0; for (i=7; i<=NF; i++) if ($i == "-") {sep=i; break} if (sep < 7 || NF < sep + 2 || $5 !~ /^\//) exit 1; print $5}' /proc/self/mountinfo && printf 'end\n') \
      || (( ${#mounts[@]} < 2 )) || [[ "${mounts[-1]}" != end ]]; then
     printf "cannot verify mount points for '%s'\n" "$target"
     return 1
