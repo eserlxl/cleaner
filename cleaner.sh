@@ -9691,8 +9691,11 @@ _restore_pending_aged_leaves() {
   fi
   _pending_dir_writable_cached "$access" "$use_sudo" "$restore_dir" dir_write_cache || w_rc=$?
   [[ "$w_rc" -eq 0 ]] || return 1
-  _pending_dir_writable_cached "$access" "$use_sudo" "$orig_nearest" dir_write_cache || w_rc=$?
-  [[ "$w_rc" -eq 0 ]] || return 1
+  if [[ "$orig_rc" -ne 0 || "$use_sudo" == true ]]; then
+    w_rc=0
+    _pending_dir_writable_cached "$access" "$use_sudo" "$orig_nearest" dir_write_cache || w_rc=$?
+    [[ "$w_rc" -eq 0 ]] || return 1
+  fi
   move_has_room "$src_path" "$access" "$orig_nearest" "$access" "" || return 1
   if [[ "$access" == false ]]; then
     src_dev=$(LC_ALL=C stat -c '%d' -- "$src_path" 9>&- 8>&- 7<&- 6<&- 2>/dev/null) || src_dev=""

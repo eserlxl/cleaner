@@ -8317,6 +8317,122 @@ l17 = json.loads(run_cmd("--list-sessions", "--json").stdout)
 assert l17["corrupted_count"] == 0, l17
 for s17 in l17["sessions"]:
     assert s17["unrecorded_entry_count"] == 0, s17
+
+# 18. Existing 0555 original root with a writable 0755 subdirectory: unprivileged
+#     pending-aged restore defers root writability to each leaf's nearest existing
+#     parent (matching --list-sessions and --restore --dry-run), restoring verified
+#     leaves inside the writable subdirectory and retiring the row when none remain,
+#     while refusing leaves whose direct or nearest existing parent is the 0555 root
+#     and still rejecting a missing root under a 0555 ancestor up front.
+if os.geteuid() != 0:
+    # 18a. All staged leaves belong under the writable 0755 subdir (including a
+    #      recreated nested subdir) beneath an existing 0555 root.
+    reset_quarantine()
+    orig18a = make_aged_target(
+        ".cache/pa_ro_root_ok",
+        {"writable_sub/old1.txt": "ro-sub-1\n", "writable_sub/deep/old2.txt": "ro-sub-2\n"},
+        fresh_files=[("writable_sub/fresh.txt", "keep18a\n")],
+    )
+    (orig18a / "writable_sub").chmod(0o755)
+    cfg18a = work / "pa_18a.conf"
+    cfg18a.write_text(f"safe|PA RO Root Ok|{orig18a}|0555 root with writable subdir|5||\n", encoding="utf-8")
+    orig18a.chmod(0o555)
+    try:
+        sess18a = run_kill_after_all_moves(cfg18a, orig18a, total_moves=2)
+        (orig18a / "writable_sub/deep").rmdir()
+        meta18a = (sess18a / "quarantine.meta").read_text(encoding="utf-8")
+        assert meta18a.startswith(f"pending-aged|0_PA_RO_Root_Ok|{orig18a}|false|") and not meta18a.endswith("|manual\n"), meta18a
+
+        inv18a = json.loads(run_cmd("--list-sessions", "--json").stdout)
+        assert inv18a["corrupted_count"] == 0 and inv18a["sessions"][0]["healthy"] is True, inv18a
+        assert inv18a["sessions"][0]["problem_record_count"] == 0 and inv18a["sessions"][0]["unrecorded_entry_count"] == 0, inv18a
+        prev18a = json.loads(run_cmd("--restore", sess18a.name, "--dry-run", "--json").stdout)
+        assert prev18a["healthy"] is True and prev18a["problem_record_count"] == 0, prev18a
+        assert prev18a["records"][0]["status"] == "would_restore" and prev18a["counts"]["would_restore"] == 1, prev18a
+
+        run_cmd("--restore", sess18a.name, rc=0)
+        assert not sess18a.exists() and not base.exists()
+        assert (orig18a / "writable_sub/old1.txt").read_text(encoding="utf-8") == "ro-sub-1\n"
+        assert (orig18a / "writable_sub/deep/old2.txt").read_text(encoding="utf-8") == "ro-sub-2\n"
+        assert (orig18a / "writable_sub/fresh.txt").read_text(encoding="utf-8") == "keep18a\n"
+        assert (orig18a.stat().st_mode & 0o777) == 0o555
+    finally:
+        orig18a.chmod(0o755)
+
+    # 18b. Mixed leaves under an existing 0555 root: leaf in 0755 writable_sub restores,
+    #      while leaves whose direct or nearest existing parent is the 0555 root stay
+    #      staged under manual inspection until the root becomes writable.
+    reset_quarantine()
+    orig18b = make_aged_target(
+        ".cache/pa_ro_root_mixed",
+        {
+            "writable_sub/ok.txt": "ro-mix-ok\n",
+            "direct.txt": "ro-mix-direct\n",
+            "missing_sub/blocked.txt": "ro-mix-missing\n",
+        },
+        fresh_files=[("writable_sub/fresh.txt", "keep18b\n")],
+    )
+    (orig18b / "writable_sub").chmod(0o755)
+    cfg18b = work / "pa_18b.conf"
+    cfg18b.write_text(f"safe|PA RO Root Mixed|{orig18b}|0555 root mixed leaves|5||\n", encoding="utf-8")
+    sess18b = run_kill_after_all_moves(cfg18b, orig18b, total_moves=3)
+    (orig18b / "missing_sub").rmdir()
+    orig18b.chmod(0o555)
+    try:
+        inv18b = json.loads(run_cmd("--list-sessions", "--json").stdout)
+        assert inv18b["corrupted_count"] == 1 and inv18b["sessions"][0]["healthy"] is False, inv18b
+        assert inv18b["sessions"][0]["problem_record_count"] == 1, inv18b
+        prev18b = json.loads(run_cmd("--restore", sess18b.name, "--dry-run", "--json").stdout)
+        assert prev18b["healthy"] is False and prev18b["records"][0]["status"] == "conflict", prev18b
+
+        r18b = run_cmd("--restore", sess18b.name, rc=1)
+        assert "manual inspection" in r18b.stderr, r18b.stderr
+        assert (orig18b / "writable_sub/ok.txt").read_text(encoding="utf-8") == "ro-mix-ok\n"
+        assert (orig18b / "writable_sub/fresh.txt").read_text(encoding="utf-8") == "keep18b\n"
+        assert not (sess18b / "0_PA_RO_Root_Mixed/writable_sub/ok.txt").exists()
+        assert not (orig18b / "direct.txt").exists() and not (orig18b / "missing_sub").exists()
+        assert (sess18b / "0_PA_RO_Root_Mixed/direct.txt").read_text(encoding="utf-8") == "ro-mix-direct\n"
+        assert (sess18b / "0_PA_RO_Root_Mixed/missing_sub/blocked.txt").read_text(encoding="utf-8") == "ro-mix-missing\n"
+        assert not list(sess18b.glob(".pending-claim.*")), list(sess18b.iterdir())
+        assert (sess18b / ".aged-manifest.0_PA_RO_Root_Mixed").is_file()
+        assert "pending-aged|0_PA_RO_Root_Mixed|" in (sess18b / "quarantine.meta").read_text(encoding="utf-8")
+        assert (orig18b.stat().st_mode & 0o777) == 0o555
+
+        # Unlocking the root allows the remaining leaves to restore and retire the row/session.
+        orig18b.chmod(0o755)
+        inv18b_ok = json.loads(run_cmd("--list-sessions", "--json").stdout)
+        assert inv18b_ok["corrupted_count"] == 0 and inv18b_ok["sessions"][0]["healthy"] is True, inv18b_ok
+        run_cmd("--restore", sess18b.name, rc=0)
+        assert not sess18b.exists() and not base.exists()
+        assert (orig18b / "direct.txt").read_text(encoding="utf-8") == "ro-mix-direct\n"
+        assert (orig18b / "missing_sub/blocked.txt").read_text(encoding="utf-8") == "ro-mix-missing\n"
+    finally:
+        orig18b.chmod(0o755)
+
+    # 18c. Missing original root under an unwritable 0555 ancestor still aborts up front.
+    reset_quarantine()
+    parent18c = home / ".cache/pa_ro_parent"
+    if parent18c.exists():
+        shutil.rmtree(parent18c)
+    orig18c = make_aged_target(".cache/pa_ro_parent/missing_root", {"sub/a.txt": "ro-parent-18c\n"})
+    cfg18c = work / "pa_18c.conf"
+    cfg18c.write_text(f"safe|PA RO Parent|{orig18c}|missing root under 0555 ancestor|5||\n", encoding="utf-8")
+    sess18c = run_kill_after_all_moves(cfg18c, orig18c, total_moves=1)
+    shutil.rmtree(orig18c)
+    parent18c.chmod(0o555)
+    try:
+        inv18c = json.loads(run_cmd("--list-sessions", "--json").stdout)
+        assert inv18c["corrupted_count"] == 1 and inv18c["sessions"][0]["healthy"] is False, inv18c
+        prev18c = json.loads(run_cmd("--restore", sess18c.name, "--dry-run", "--json").stdout)
+        assert prev18c["healthy"] is False and prev18c["records"][0]["status"] == "conflict", prev18c
+        r18c = run_cmd("--restore", sess18c.name, rc=1)
+        assert "manual inspection" in r18c.stderr, r18c.stderr
+        assert not orig18c.exists()
+        assert (sess18c / "0_PA_RO_Parent/sub/a.txt").read_text(encoding="utf-8") == "ro-parent-18c\n"
+        assert not list(sess18c.glob(".pending-claim.*")), list(sess18c.iterdir())
+        assert "pending-aged|0_PA_RO_Parent|" in (sess18c / "quarantine.meta").read_text(encoding="utf-8")
+    finally:
+        parent18c.chmod(0o755)
 PENDING_AGED_LEAVES_PY
   echo -e "${RED}FAIL: Restore Recovers Pending Aged Leaves File By File failed.${NC}"
   exit 1
