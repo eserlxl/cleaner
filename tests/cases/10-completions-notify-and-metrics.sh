@@ -2543,6 +2543,8 @@ def assert_session_parity(exp_sessions, exp_held, exp_corrupted, conf=empty_conf
     assert ngauges["linux_cleaner_quarantine_sessions"] == str(exp_sessions), nlines
     assert ngauges["linux_cleaner_quarantine_held_sessions"] == str(exp_held), nlines
     assert ngauges["linux_cleaner_quarantine_corrupted_sessions"] == str(exp_corrupted), nlines
+    assert isinstance(doc_q["total_bytes"], int), doc_q
+    assert doc_q["total_bytes"] == int(ngauges["linux_cleaner_quarantine_bytes"]), (doc_q, nlines)
 
 # 3a. Only newline-named directories present -> 0/0/0 across metrics, --list-sessions, --doctor.
 assert_session_parity(0, 0, 0)

@@ -15165,7 +15165,7 @@ run_doctor() {
     [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: %s\n' "$location_warning"
   fi
   local -a q_sessions=()
-  local q_session_count=0 q_held_count=0 q_corrupted_count=0 q_problems=0 q_sess=""
+  local q_session_count=0 q_held_count=0 q_corrupted_count=0 q_problems=0 q_sess="" q_total_bytes=""
   if [[ -L "$quarantine_base" ]]; then
     q_status="symlinked"
     q_has_count=false
@@ -15201,6 +15201,18 @@ run_doctor() {
       else
         printf 'INFO: quarantine: %d session(s) (%s)\n' "$q_session_count" "$quarantine_base"
       fi
+    fi
+    # Same total as linux_cleaner_quarantine_bytes: whole base, leftover staging excluded.
+    if [[ -d "$quarantine_base" && ! -L "$quarantine_base" ]]; then
+      q_total_bytes=$(quarantine_size_bytes "$quarantine_base" exclude-staging 2>/dev/null) || q_total_bytes=""
+    else
+      q_total_bytes=0
+    fi
+    if [[ -n "$q_total_bytes" ]]; then
+      [[ "$JSON_OUTPUT" == true ]] || printf 'INFO: quarantine size: %s (%s bytes)\n' "$(format_bytes "$q_total_bytes")" "$q_total_bytes"
+    else
+      doc_warnings+=("quarantine size: could not be measured ($quarantine_base)")
+      [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: quarantine size: could not be measured (%s)\n' "$quarantine_base"
     fi
     if (( q_corrupted_count > 0 )); then
       doc_warnings+=("quarantine: $q_corrupted_count corrupted session(s) detected ($quarantine_base)")
@@ -15287,14 +15299,15 @@ run_doctor() {
     done
     printf '"monitor_env":{"present":%s,"path":"%s","readable":%s,"status":"%s","problems":[%s]},' \
       "$mon_present" "$(json_escape "$monitor_env")" "$mon_read_json" "$mon_status" "$mon_probs_json"
-    local q_cnt_json="null" q_held_json="null" q_corrupted_json="null"
+    local q_cnt_json="null" q_held_json="null" q_corrupted_json="null" q_bytes_json="null"
     if [[ "$q_has_count" == true ]]; then
       q_cnt_json="$q_session_count"
       q_held_json="$q_held_count"
       q_corrupted_json="$q_corrupted_count"
+      [[ -z "$q_total_bytes" ]] || q_bytes_json="$q_total_bytes"
     fi
-    printf '"quarantine":{"path":"%s","status":"%s","session_count":%s,"held_count":%s,"corrupted_count":%s},' \
-      "$(json_escape "$quarantine_base")" "$q_status" "$q_cnt_json" "$q_held_json" "$q_corrupted_json"
+    printf '"quarantine":{"path":"%s","status":"%s","session_count":%s,"held_count":%s,"corrupted_count":%s,"total_bytes":%s},' \
+      "$(json_escape "$quarantine_base")" "$q_status" "$q_cnt_json" "$q_held_json" "$q_corrupted_json" "$q_bytes_json"
     printf '"warnings":['
     first=true
     for p in "${doc_warnings[@]}"; do

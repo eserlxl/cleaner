@@ -67,6 +67,12 @@ positive count adds a `quarantine:` entry to `warnings`, so `--doctor --strict`
 exits `1`. `--purge-sessions SELECTOR --dry-run --json` emits the same per-session
 `date`, `problem_record_count`, and `healthy` fields and top-level `corrupted_count`.
 
+`--doctor --json` adds integer `quarantine.total_bytes` (MINOR, additive): the
+whole quarantine base measured with `du -sb` excluding leftover `.cleaner-stage.*`
+entries, the same total as the `linux_cleaner_quarantine_bytes` metric; `0` when the
+base is absent, `null` when the session count is `null` or `du` fails (which also
+adds a `quarantine size:` entry to `warnings`).
+
 Target JSON adds string `id` (MINOR, additive) to every object in the
 `--list-targets --json` and `--dry-run --json` `targets` arrays, and the
 `--report --json` object (also printed by a `--json` cleanup run) adds the

@@ -60,6 +60,59 @@ if [[ "$doc_all_ec" -ne 0 ]] \
 fi
 echo -e "${GREEN}PASS: --doctor prints OK/INFO lines for an all-present environment without touching any lock or file.${NC}"
 
+# The quarantine size line follows the session line and matches du (leftover staging excluded);
+# a failed measurement is a WARN that --strict turns into exit 1.
+echo -e "\n${BOLD}Test Case: Doctor Reports Total Quarantine Size${NC}"
+doc_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+doc_qstate="$MOCK_HOME/.local/state"
+# A sized .hold gives the total a payload that empty directories (0 bytes on some filesystems) lack.
+head -c 3000 /dev/zero > "$doc_qbase/20260101_000000/.hold"
+mkdir -p "$doc_qbase/.cleaner-stage.leftover"
+head -c 5000 /dev/zero > "$doc_qbase/.cleaner-stage.leftover/blob"
+doc_qsize=$(du -sb --exclude="$doc_qbase/.cleaner-stage.*" -- "$doc_qbase" | cut -f1)
+doc_qsize_full=$(du -sb -- "$doc_qbase" | cut -f1)
+doc_size_ec=0
+XDG_STATE_HOME="$doc_qstate" XDG_CONFIG_HOME="$doctor_xdg" PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --doctor < /dev/null > "$TEST_ENV_DIR/doctor_size.log" 2>&1 || doc_size_ec=$?
+rm -rf "$doc_qbase/.cleaner-stage.leftover"
+doc_size_strict_ec=0
+XDG_STATE_HOME="$doc_qstate" XDG_CONFIG_HOME="$doctor_xdg" PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --doctor --strict < /dev/null > /dev/null 2>&1 || doc_size_strict_ec=$?
+doc_size_line=$(grep -A1 -F "INFO: quarantine: 2 session(s), 1 held ($doc_qbase)" "$TEST_ENV_DIR/doctor_size.log" | tail -n 1)
+if [[ "$doc_size_ec" -ne 0 || "$doc_size_strict_ec" -ne 0 || "$doc_qsize" -lt 3000 || "$doc_qsize" == "$doc_qsize_full" ]] \
+   || ! [[ "$doc_size_line" =~ ^INFO:\ quarantine\ size:\ [0-9.]+\ [KMGT]?B\ \(${doc_qsize}\ bytes\)$ ]]; then
+  echo -e "${RED}FAIL: --doctor did not print 'INFO: quarantine size: ... ($doc_qsize bytes)' after the session line (ec=$doc_size_ec, line='$doc_size_line').${NC}"
+  cat "$TEST_ENV_DIR/doctor_size.log"
+  exit 1
+fi
+doc_real_du=$(type -P du)
+cat > "$TEST_ENV_DIR/bin/du" <<DOC_DU_EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  [[ "\$arg" == */linux-cleaner/quarantine ]] && exit 1
+done
+exec "$doc_real_du" "\$@"
+DOC_DU_EOF
+chmod +x "$TEST_ENV_DIR/bin/du"
+doc_size_ec=0
+XDG_STATE_HOME="$doc_qstate" XDG_CONFIG_HOME="$doctor_xdg" PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --doctor --strict < /dev/null > "$TEST_ENV_DIR/doctor_size.log" 2>&1 || doc_size_ec=$?
+doc_size_json_ec=0
+doc_size_json=$(XDG_STATE_HOME="$doc_qstate" XDG_CONFIG_HOME="$doctor_xdg" PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --doctor --json < /dev/null 2>/dev/null) || doc_size_json_ec=$?
+rm -f "$TEST_ENV_DIR/bin/du" "$doc_qbase/20260101_000000/.hold"
+if [[ "$doc_size_ec" -ne 1 || "$doc_size_json_ec" -ne 0 ]] \
+   || ! grep -qxF "WARN: quarantine size: could not be measured ($doc_qbase)" "$TEST_ENV_DIR/doctor_size.log" \
+   || grep -q '^INFO: quarantine size:' "$TEST_ENV_DIR/doctor_size.log" \
+   || ! grep -qxF "INFO: quarantine: 2 session(s), 1 held ($doc_qbase)" "$TEST_ENV_DIR/doctor_size.log" \
+   || ! python3 -c 'import json,sys; q=json.loads(sys.argv[1]); w=q["warnings"]; q=q["quarantine"]; assert q["session_count"]==2 and q["total_bytes"] is None and q["status"]=="ok", q; assert any(x.startswith("quarantine size: could not be measured") for x in w), w' "$doc_size_json"; then
+  echo -e "${RED}FAIL: --doctor did not warn (and fail under --strict) when the quarantine size could not be measured (strict ec=$doc_size_ec, json ec=$doc_size_json_ec).${NC}"
+  cat "$TEST_ENV_DIR/doctor_size.log"
+  printf '%s\n' "$doc_size_json"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --doctor prints the quarantine size (staging excluded) and warns when it cannot be measured.${NC}"
+
 # Last-cleanup diagnostics use disposable state and never change doctor's status.
 echo -e "\n${BOLD}Test Case: Doctor Last Cleanup Outcome${NC}"
 doc_state="$MOCK_HOME/doctor-state"
@@ -640,6 +693,8 @@ for mode_args, extra in (
     assert d["quarantine_retention"] == {"warn": False, "env_file": None}, d["quarantine_retention"]
     assert d["monitor_env"]["status"] == "absent" and d["monitor_env"]["present"] is False, d["monitor_env"]
     assert d["quarantine"]["status"] == "ok" and d["quarantine"]["session_count"] == 2 and d["quarantine"]["held_count"] == 0, d["quarantine"]
+    q_du = int(subprocess.check_output(["du", "-sb", "--", str(home_p / ".cache/linux-cleaner/quarantine")]).split()[0])
+    assert d["quarantine"]["total_bytes"] == q_du, (d["quarantine"], q_du)
     assert d["warnings"] == [], d["warnings"]
     assert not (home_p / ".cache/linux-cleaner/cleaner.lock").exists()
     assert not state_p.exists()
@@ -716,6 +771,7 @@ assert set(dw["daily_timer_plan"]["problems"]) == {
 assert dw["quarantine_retention"] == {"warn": True, "env_file": str(env_file)}, dw["quarantine_retention"]
 assert dw["monitor_env"]["status"] == "conflict", dw["monitor_env"]
 assert dw["quarantine"]["status"] == "symlinked" and dw["quarantine"]["session_count"] is None and dw["quarantine"]["held_count"] is None, dw["quarantine"]
+assert "total_bytes" in dw["quarantine"] and dw["quarantine"]["total_bytes"] is None, dw["quarantine"]
 assert len(dw["warnings"]) == 5, dw["warnings"]
 
 # Runtime enablement preserves the raw state and runs the same profile and report checks.

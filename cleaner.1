@@ -1376,6 +1376,24 @@ and
 .BR quarantine.held_count ;
 both null when symlinked or unreadable). Held sessions add no warning and do not affect
 .BR \-\-strict .
+The next line prints the quarantine's total size,
+.BR "INFO: quarantine size: <human> (<bytes> bytes)" ,
+measured with
+.B du \-sb
+over the whole quarantine base excluding leftover
+.B .cleaner\-stage.*
+entries (the same total as the
+.B linux_cleaner_quarantine_bytes
+metric; 0 when the base is absent).
+When
+.B du
+fails it prints
+.B "WARN: quarantine size: could not be measured (<path>)"
+instead, which fails
+.BR \-\-strict .
+JSON
+.B quarantine.total_bytes
+holds the byte count (null when the session count is null or the size could not be measured).
 When the
 .B \-\-list\-sessions
 integrity audit finds corrupted sessions, it also prints
