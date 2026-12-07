@@ -1931,6 +1931,9 @@ PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" bash -c 'export AGED_CLEANER_PI
   --config "$TEST_ENV_DIR/aged_interrupted.conf" --clean --trash --force \
   < /dev/null > "$TEST_ENV_DIR/aged_interrupted.log" 2>&1 || aged_int_ec=$?
 rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
+if [[ -f "$MOCK_HOME/.cache/linux-cleaner/cleaner.lock" ]]; then
+  flock -w 5 "$MOCK_HOME/.cache/linux-cleaner/cleaner.lock" true 2>/dev/null || true
+fi
 aged_int_meta=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -name quarantine.meta -print -quit 2>/dev/null)
 if [[ "$aged_int_ec" -ne 137 ]] \
    || [[ ! -f "$aged_int_meta" ]] \
@@ -1941,21 +1944,19 @@ if [[ "$aged_int_ec" -ne 137 ]] \
   cat "$aged_int_meta" "$TEST_ENV_DIR/aged_interrupted.log" 2>/dev/null || true
   exit 1
 fi
-aged_int_stage="${aged_int_meta%/*}/0_Aged_Interrupted"
+aged_int_sess="${aged_int_meta%/*}"
+aged_int_stage="$aged_int_sess/0_Aged_Interrupted"
 aged_int_name=$(find "$aged_int_stage" -type f -printf '%f')
-cp -- "$aged_int_meta" "$TEST_ENV_DIR/aged_int.before"
-if ! run_test_case "Restore Interrupted Aged Quarantine" 1 aged_interrupted_restore.log --restore latest \
-   || ! cmp -s "$aged_int_meta" "$TEST_ENV_DIR/aged_int.before" \
-   || ! grep -qx "${aged_int_name%.txt}-aged" "$aged_int_stage/$aged_int_name" \
-   || [[ -e "$aged_int_target/$aged_int_name" ]] \
-   || ! grep -q 'manual inspection' "$TEST_ENV_DIR/aged_interrupted_restore.log"; then
-  echo "FAIL: restore changed an interrupted aged move requiring inspection."
+if [[ -z "$aged_int_name" ]] \
+   || ! run_test_case "Restore Interrupted Aged Quarantine" 0 aged_interrupted_restore.log --restore latest \
+   || ! grep -qx first-aged "$aged_int_target/first.txt" \
+   || ! grep -qx second-aged "$aged_int_target/second.txt" \
+   || [[ -e "$aged_int_sess" ]]; then
+  echo "FAIL: restore did not recover the verified staged leaf and retire the interrupted aged session."
+  cat "$TEST_ENV_DIR/aged_interrupted_restore.log" 2>/dev/null || true
   exit 1
 fi
-# Manually recover the staged leaf, then exercise a separate uninterrupted run.
-mv -- "$aged_int_stage/$aged_int_name" "$aged_int_target/$aged_int_name"
-grep -qx first-aged "$aged_int_target/first.txt" && grep -qx second-aged "$aged_int_target/second.txt" || exit 1
-run_test_case "Purge Inspected Interrupted Session" 0 aged_int_purge.log --purge-sessions latest --force
+# Exercise a separate uninterrupted run now that the interrupted session retired cleanly.
 touch -d '10 days ago' "$aged_int_target/first.txt" "$aged_int_target/second.txt"
 if ! run_test_case "Uninterrupted Aged Quarantine Single Record" 0 "aged_uninterrupted.log" \
        --config "$TEST_ENV_DIR/aged_interrupted.conf" --clean --trash --force; then
@@ -1969,7 +1970,7 @@ if [[ ! -f "$aged_unint_meta" ]] \
   cat "$aged_unint_meta" 2>/dev/null || true
   exit 1
 fi
-echo -e "${GREEN}PASS: interrupted aged quarantine keeps its pending mapping for inspection.${NC}"
+echo -e "${GREEN}PASS: interrupted aged quarantine records per-leaf identities and restores verified staged leaves cleanly.${NC}"
 
 # A failed metadata sync must stop the loop before its first move.
 setup_mock_env
@@ -2004,7 +2005,7 @@ for aged_stop_name in first.txt second.txt third.txt; do
 done
 aged_stop_moved=0
 if [[ -n "$aged_stop_session" ]]; then
-  aged_stop_moved=$(find "$aged_stop_session" -type f ! -name quarantine.meta | wc -l)
+  aged_stop_moved=$(find "$aged_stop_session" -type f ! -name quarantine.meta ! -name '.aged-manifest.*' | wc -l)
 fi
 if [[ "$aged_stop_ok" == true && "$aged_stop_left" -eq 3 && "$aged_stop_moved" -eq 0 ]]; then
   echo -e "${GREEN}PASS: a failed metadata sync kept all three aged files in place.${NC}"

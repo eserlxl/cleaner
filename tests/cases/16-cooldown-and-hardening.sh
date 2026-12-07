@@ -1746,7 +1746,7 @@ EOF
   q11_sess=$(find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
   if [[ "$q11_ok" != true || ! -f "$q11_marker" || -z "$q11_sess" ]] \
      || ! grep -q '^pending-aged|' "$q11_sess/quarantine.meta" \
-     || [[ -n $(find "$q11_sess" ! -type d ! -name quarantine.meta -print -quit) ]] \
+     || [[ -n $(find "$q11_sess" ! -type d ! -name quarantine.meta ! -name '.aged-manifest.*' -print -quit) ]] \
      || ! grep -qF "changed since analysis; leaving remaining files" "$TEST_ENV_DIR/priv_q11.log" \
      || ! grep -qx 'q11-secret' "$q11_canary/sub/old.txt" \
      || ! grep -qx 'q11-old' "${q11_src}.bak/sub/old.txt" \

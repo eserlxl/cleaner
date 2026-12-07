@@ -7412,3 +7412,853 @@ AGED_PROMOTE_PY
   exit 1
 fi
 echo -e "${GREEN}PASS: aged cleanup verifies staged leaf names and identities before promoting pending-aged rows.${NC}"
+
+echo -e "\n${BOLD}Test Case: Restore Recovers Pending Aged Leaves File By File${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$MOCK_HOME" "$TEST_ENV_DIR" <<'PENDING_AGED_LEAVES_PY'; then
+import fcntl
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+cleaner, home, work = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+base = home / ".cache/linux-cleaner/quarantine"
+lock_path = home / ".cache/linux-cleaner/cleaner.lock"
+real_mv = shutil.which("mv")
+real_py = sys.executable
+real_mktemp = shutil.which("mktemp")
+real_find = shutil.which("find")
+env = dict(os.environ, HOME=str(home), PATH=f"{work}/bin:{os.environ['PATH']}", NO_COLOR="1")
+uid, gid = os.getuid(), os.getgid()
+
+def wait_lock_released():
+    if lock_path.exists():
+        with lock_path.open("rb") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+def run_cmd(*args, rc=0, extra_env=None, timeout=30):
+    run_env = dict(env)
+    if extra_env:
+        run_env.update(extra_env)
+    cmd = ["bash", "-c", 'export CLEANER_TEST_PID=$$; exec "$@"', "_", cleaner, *args]
+    p = subprocess.run(cmd, env=run_env, capture_output=True, text=True, timeout=timeout, check=False)
+    assert p.returncode == rc, (args, p.returncode, p.stdout, p.stderr)
+    return p
+
+def stub(name, script):
+    path = work / "bin" / name
+    path.write_text("#!/usr/bin/env bash\nset -eu\n" + script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+def reset_quarantine():
+    if base.exists():
+        shutil.rmtree(base)
+
+def make_aged_target(dirname, files, links=(), fresh_files=()):
+    root = home / dirname
+    if root.exists():
+        shutil.rmtree(root)
+    root.mkdir(parents=True)
+    for rel, content in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        os.utime(p, (1, 1))
+    for rel, target in links:
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.symlink_to(target)
+        os.utime(p, (1, 1), follow_symlinks=False)
+    for rel, content in fresh_files:
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    return root
+
+def run_interrupted_aged(cfg_path, target_root, kill_after_moves, extra_env=None):
+    counter = work / "pa_move_count"
+    counter.write_text("0\n", encoding="utf-8")
+    body = f"""
+if [[ $# -ge 2 ]]; then
+  src="${{@: -2:1}}"
+  if [[ "$src" == "{target_root}/"* ]]; then
+    n=$(cat "{counter}")
+    if (( n >= {kill_after_moves} )); then
+      kill -KILL "$CLEANER_TEST_PID"
+      exit 1
+    fi
+    rc=0
+    "$REAL_TOOL" "$@" || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+      printf '%s\\n' "$((n + 1))" > "{counter}"
+    fi
+    exit "$rc"
+  fi
+fi
+"""
+    mv_stub = stub("mv", f"""
+REAL_TOOL="{real_mv}"
+if [[ "$*" == *"--no-copy"* ]]; then
+{body}
+fi
+exec "{real_mv}" "$@"
+""")
+    py_stub = stub("python3", f"""
+REAL_TOOL="{real_py}"
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+{body}
+fi
+exec "{real_py}" "$@"
+""")
+    try:
+        run_cmd("--config", str(cfg_path), "--clean", "--trash", "--force",
+                rc=-signal.SIGKILL, extra_env=extra_env)
+    finally:
+        mv_stub.unlink(missing_ok=True)
+        py_stub.unlink(missing_ok=True)
+        wait_lock_released()
+    sess, = base.iterdir()
+    return sess
+
+def run_kill_after_all_moves(cfg_path, target_root, total_moves, extra_env=None):
+    counter = work / "pa_all_move_count"
+    counter.write_text("0\n", encoding="utf-8")
+    body = f"""
+if [[ $# -ge 2 ]]; then
+  src="${{@: -2:1}}"
+  if [[ "$src" == "{target_root}/"* ]]; then
+    rc=0
+    "$REAL_TOOL" "$@" || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+      n=$(( $(cat "{counter}") + 1 ))
+      printf '%s\\n' "$n" > "{counter}"
+      if (( n >= {total_moves} )); then
+        kill -KILL "$CLEANER_TEST_PID"
+      fi
+    fi
+    exit "$rc"
+  fi
+fi
+"""
+    mv_stub = stub("mv", f"""
+REAL_TOOL="{real_mv}"
+if [[ "$*" == *"--no-copy"* ]]; then
+{body}
+fi
+exec "{real_mv}" "$@"
+""")
+    py_stub = stub("python3", f"""
+REAL_TOOL="{real_py}"
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+{body}
+fi
+exec "{real_py}" "$@"
+""")
+    try:
+        run_cmd("--config", str(cfg_path), "--clean", "--trash", "--force",
+                rc=-signal.SIGKILL, extra_env=extra_env)
+    finally:
+        mv_stub.unlink(missing_ok=True)
+        py_stub.unlink(missing_ok=True)
+        wait_lock_released()
+    sess, = base.iterdir()
+    return sess
+
+# 1. Interrupted aged quarantine mid-loop (original dir still exists with unmoved
+#    and fresh files, nested dir, and dangling symlink): audit is healthy, preview
+#    reports would_restore, and --restore returns all verified staged leaves and
+#    retires staging, the pending-aged row, and the session.
+reset_quarantine()
+orig1 = make_aged_target(
+    "pa_clean",
+    {"a.txt": "alpha\n", "sub/b.txt": "beta\n", "c.txt": "gamma\n"},
+    links=[("sub/dangling", "/nonexistent-pa-target")],
+    fresh_files=[("fresh.txt", "keep-fresh\n")],
+)
+cfg1 = work / "pa_1.conf"
+cfg1.write_text(f"safe|PA Clean|{orig1}|interrupted aged clean restore|5||\n", encoding="utf-8")
+sess1 = run_interrupted_aged(cfg1, orig1, kill_after_moves=2)
+meta1 = (sess1 / "quarantine.meta").read_text(encoding="utf-8")
+assert meta1.startswith(f"pending-aged|0_PA_Clean|{orig1}|false|") and not meta1.endswith("|manual\n"), meta1
+# Ensure original dir still exists and exactly 2 leaves were staged while 2 aged leaves remain in orig1.
+staged1 = [p.relative_to(sess1 / "0_PA_Clean") for p in (sess1 / "0_PA_Clean").rglob("*") if not p.is_dir()]
+assert len(staged1) == 2, staged1
+for rel in staged1:
+    assert not (orig1 / rel).exists() and not (orig1 / rel).is_symlink(), rel
+assert (orig1 / "fresh.txt").read_text(encoding="utf-8") == "keep-fresh\n"
+
+inv1 = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert inv1["corrupted_count"] == 0 and inv1["sessions"][0]["healthy"] is True, inv1
+assert inv1["sessions"][0]["problem_record_count"] == 0 and inv1["sessions"][0]["unrecorded_entry_count"] == 0, inv1
+doc1 = json.loads(run_cmd("--config", str(cfg1), "--doctor", "--json").stdout)
+assert doc1["quarantine"]["corrupted_count"] == 0, doc1["quarantine"]
+assert not any("corrupted session" in w for w in doc1["warnings"]), doc1["warnings"]
+prev1 = json.loads(run_cmd("--restore", sess1.name, "--dry-run", "--json").stdout)
+assert prev1["healthy"] is True and prev1["problem_record_count"] == 0, prev1
+assert prev1["records"][0]["status"] == "would_restore" and prev1["counts"]["would_restore"] == 1, prev1
+prev1_txt = run_cmd("--restore", sess1.name, "--dry-run").stdout
+assert f"would restore  {orig1}" in prev1_txt, prev1_txt
+
+run_cmd("--restore", sess1.name, rc=0)
+assert not sess1.exists() and not base.exists()
+assert (orig1 / "a.txt").read_text(encoding="utf-8") == "alpha\n"
+assert (orig1 / "sub/b.txt").read_text(encoding="utf-8") == "beta\n"
+assert (orig1 / "c.txt").read_text(encoding="utf-8") == "gamma\n"
+assert (orig1 / "sub/dangling").is_symlink() and os.readlink(orig1 / "sub/dangling") == "/nonexistent-pa-target"
+assert (orig1 / "fresh.txt").read_text(encoding="utf-8") == "keep-fresh\n"
+
+# 2. Existing original leaf path: verified absent leaves still restore while the
+#    conflicting leaf and existing file remain untouched (even with --backup-conflicts),
+#    the pending-aged row remains with manual-inspection error and exit 1, and
+#    retrying after clearing the collision completes restore and retires the session.
+reset_quarantine()
+orig2 = make_aged_target(
+    "pa_exist",
+    {"ok1.txt": "ok-one\n", "nested/ok2.txt": "ok-two\n", "clash.txt": "staged-clash\n"},
+    fresh_files=[("fresh.txt", "live-fresh\n")],
+)
+cfg2 = work / "pa_2.conf"
+cfg2.write_text(f"safe|PA Exist|{orig2}|existing leaf conflict|5||\n", encoding="utf-8")
+sess2 = run_kill_after_all_moves(cfg2, orig2, total_moves=3)
+(orig2 / "clash.txt").write_text("new-live-clash\n", encoding="utf-8")
+
+inv2 = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert inv2["corrupted_count"] == 1 and inv2["sessions"][0]["healthy"] is False, inv2
+assert inv2["sessions"][0]["problem_record_count"] == 1, inv2
+doc2 = json.loads(run_cmd("--config", str(cfg2), "--doctor", "--json").stdout)
+assert doc2["quarantine"]["corrupted_count"] == 1, doc2["quarantine"]
+assert any("corrupted session" in w for w in doc2["warnings"]), doc2["warnings"]
+prev2 = json.loads(run_cmd("--restore", sess2.name, "--dry-run", "--backup-conflicts", "--json").stdout)
+assert prev2["healthy"] is False and prev2["records"][0]["status"] == "conflict", prev2
+prev2_txt = run_cmd("--restore", sess2.name, "--dry-run")
+assert f"conflict  {orig2}" in prev2_txt.stdout and "manual inspection" in prev2_txt.stderr, prev2_txt
+
+r2 = run_cmd("--restore", sess2.name, "--backup-conflicts", rc=1)
+assert "manual inspection" in r2.stderr, r2.stderr
+assert (orig2 / "ok1.txt").read_text(encoding="utf-8") == "ok-one\n"
+assert (orig2 / "nested/ok2.txt").read_text(encoding="utf-8") == "ok-two\n"
+assert (orig2 / "fresh.txt").read_text(encoding="utf-8") == "live-fresh\n"
+assert (orig2 / "clash.txt").read_text(encoding="utf-8") == "new-live-clash\n"
+assert not list(orig2.glob("*.pre-restore-*"))
+assert (sess2 / "0_PA_Exist/clash.txt").read_text(encoding="utf-8") == "staged-clash\n"
+assert not (sess2 / "0_PA_Exist/ok1.txt").exists() and not (sess2 / "0_PA_Exist/nested/ok2.txt").exists()
+assert "pending-aged|0_PA_Exist|" in (sess2 / "quarantine.meta").read_text(encoding="utf-8")
+
+# Resolve conflict and retry -> retires staging, row, and session cleanly.
+(orig2 / "clash.txt").unlink()
+inv2b = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert inv2b["corrupted_count"] == 0 and inv2b["sessions"][0]["healthy"] is True, inv2b
+run_cmd("--restore", sess2.name, rc=0)
+assert (orig2 / "clash.txt").read_text(encoding="utf-8") == "staged-clash\n"
+assert not sess2.exists() and not base.exists()
+
+# 3. Mismatched-identity leaf and unrecorded extra leaf in staging alongside a
+#    verified leaf and a healthy sibling full record: verified leaf and sibling
+#    restore, sibling is reconciled out of quarantine.meta, while mismatched and
+#    unrecorded leaves stay in staging with the pending-aged row and exit 1.
+reset_quarantine()
+orig3 = make_aged_target(
+    "pa_mismatch",
+    {"good.txt": "good-leaf\n", "tampered.txt": "orig-tamper\n"},
+    fresh_files=[("fresh.txt", "keep3\n")],
+)
+cfg3 = work / "pa_3.conf"
+cfg3.write_text(f"safe|PA Mismatch|{orig3}|mismatched and extra leaf|5||\n", encoding="utf-8")
+sess3 = run_kill_after_all_moves(cfg3, orig3, total_moves=2)
+stage3 = sess3 / "0_PA_Mismatch"
+# Replace tampered.txt with a new inode having identical byte length and mtime.
+(stage3 / "tampered.txt").unlink()
+(stage3 / "tampered.txt").write_text("evil-tamper\n", encoding="utf-8")
+os.utime(stage3 / "tampered.txt", (1, 1))
+# Inject an unrecorded extra leaf in staging.
+(stage3 / "unrecorded.txt").write_text("injected\n", encoding="utf-8")
+# Add a healthy sibling full record to verify partial metadata reconciliation.
+sib3_orig = home / "pa_sibling_full"
+(sess3 / "1_Sibling").write_text("sibling-ok\n", encoding="utf-8")
+with (sess3 / "quarantine.meta").open("a", encoding="utf-8") as fh:
+    fh.write(f"full|1_Sibling|{sib3_orig}|false|{uid}|{gid}\n")
+
+inv3 = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert inv3["corrupted_count"] == 1 and inv3["sessions"][0]["problem_record_count"] == 1, inv3
+r3 = run_cmd("--restore", sess3.name, rc=1)
+assert "manual inspection" in r3.stderr, r3.stderr
+assert (orig3 / "good.txt").read_text(encoding="utf-8") == "good-leaf\n"
+assert sib3_orig.read_text(encoding="utf-8") == "sibling-ok\n"
+assert not (orig3 / "tampered.txt").exists() and not (orig3 / "unrecorded.txt").exists()
+assert (stage3 / "tampered.txt").read_text(encoding="utf-8") == "evil-tamper\n"
+assert (stage3 / "unrecorded.txt").read_text(encoding="utf-8") == "injected\n"
+meta3_after = (sess3 / "quarantine.meta").read_text(encoding="utf-8")
+assert "pending-aged|0_PA_Mismatch|" in meta3_after and "1_Sibling" not in meta3_after, meta3_after
+
+# 4. Mid-restore claim swap on a 3-part pending-aged leaf stops publication of
+#    the swapped leaf while still restoring the clean sibling leaf.
+reset_quarantine()
+orig4 = make_aged_target(
+    "pa_swap",
+    {"clean.txt": "clean-4\n", "raced.txt": "raced-4\n"},
+    fresh_files=[("fresh.txt", "keep4\n")],
+)
+cfg4 = work / "pa_4.conf"
+cfg4.write_text(f"safe|PA Swap|{orig4}|mid-restore leaf swap|5||\n", encoding="utf-8")
+sess4 = run_kill_after_all_moves(cfg4, orig4, total_moves=2)
+stage4 = sess4 / "0_PA_Swap"
+aside4 = home / "pa_swap_aside"
+flag4 = work / "pa_swap_fired"
+swap4_body = f"""
+if [[ ! -e "{flag4}" && "${{@: -2:1}}" == "{stage4}/raced.txt" ]]; then
+  touch "{flag4}"
+  "{real_mv}" -T -- "{stage4}/raced.txt" "{aside4}"
+  printf 'swapped-evil\\n' > "{stage4}/raced.txt"
+fi
+"""
+mv4 = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* ]]; then
+{swap4_body}
+fi
+exec "{real_mv}" "$@"
+""")
+py4 = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+{swap4_body}
+fi
+exec "{real_py}" "$@"
+""")
+try:
+    r4 = run_cmd("--restore", sess4.name, rc=1)
+finally:
+    mv4.unlink(missing_ok=True)
+    py4.unlink(missing_ok=True)
+assert flag4.exists() and "manual inspection" in r4.stderr, r4.stderr
+assert (orig4 / "clean.txt").read_text(encoding="utf-8") == "clean-4\n"
+assert not (orig4 / "raced.txt").exists()
+assert aside4.read_text(encoding="utf-8") == "raced-4\n"
+assert (stage4 / "raced.txt").read_text(encoding="utf-8") == "swapped-evil\n"
+assert not list(sess4.glob(".pending-claim.*")), list(sess4.iterdir())
+assert "pending-aged|0_PA_Swap|" in (sess4 / "quarantine.meta").read_text(encoding="utf-8")
+aside4.unlink()
+
+# 5. Blocking symlink intermediate component at orig/sub blocks sub/blocked.txt
+#    without following the symlink or backing it up, while clean top-level leaf restores.
+reset_quarantine()
+orig5 = make_aged_target(
+    "pa_symdir",
+    {"top.txt": "top-5\n", "sub/blocked.txt": "blocked-5\n"},
+    fresh_files=[("fresh.txt", "keep5\n")],
+)
+cfg5 = work / "pa_5.conf"
+cfg5.write_text(f"safe|PA Symdir|{orig5}|symlink intermediate|5||\n", encoding="utf-8")
+sess5 = run_kill_after_all_moves(cfg5, orig5, total_moves=2)
+ext5 = home / "pa_ext5"
+ext5.mkdir()
+(orig5 / "sub").rmdir()
+(orig5 / "sub").symlink_to(ext5)
+r5 = run_cmd("--restore", sess5.name, "--backup-conflicts", rc=1)
+assert "manual inspection" in r5.stderr, r5.stderr
+assert (orig5 / "top.txt").read_text(encoding="utf-8") == "top-5\n"
+assert (orig5 / "sub").is_symlink() and not (ext5 / "blocked.txt").exists()
+assert (sess5 / "0_PA_Symdir/sub/blocked.txt").read_text(encoding="utf-8") == "blocked-5\n"
+assert not list(orig5.glob("*.pre-restore-*"))
+
+# 6. A pending-aged|...|manual row is never partially restored even when staged
+#    leaves match the sidecar manifest and original paths are absent; a corrupted
+#    sidecar (digest mismatch), missing sidecar, or symlinked sidecar also refuses
+#    all leaves without falling back to whole-directory restore.
+reset_quarantine()
+orig6 = make_aged_target("pa_manual", {"ok.txt": "ok-6\n"}, fresh_files=[("fresh.txt", "keep6\n")])
+cfg6 = work / "pa_6.conf"
+cfg6.write_text(f"safe|PA Manual|{orig6}|manual flag guard|5||\n", encoding="utf-8")
+sess6 = run_kill_after_all_moves(cfg6, orig6, total_moves=1)
+meta6_orig = (sess6 / "quarantine.meta").read_text(encoding="utf-8").rstrip("\n")
+sidecar6 = sess6 / ".aged-manifest.0_PA_Manual"
+assert sidecar6.is_file() and not sidecar6.is_symlink(), list(sess6.iterdir())
+sidecar6_orig = sidecar6.read_bytes()
+parts6 = meta6_orig.split("|")
+id_parts6 = parts6[6].split("/")
+assert len(id_parts6) == 3 and id_parts6[2] == "manifest", id_parts6
+
+(sess6 / "quarantine.meta").write_text(meta6_orig + "|manual\n", encoding="utf-8")
+r6 = run_cmd("--restore", sess6.name, rc=1)
+assert "manual inspection" in r6.stderr and not (orig6 / "ok.txt").exists()
+assert (sess6 / "0_PA_Manual/ok.txt").read_text(encoding="utf-8") == "ok-6\n"
+
+# Corrupt the sidecar manifest bytes while removing |manual -> digest mismatch refuses all leaves.
+(sess6 / "quarantine.meta").write_text(meta6_orig + "\n", encoding="utf-8")
+sidecar6.write_bytes(b"corrupted" + sidecar6_orig)
+inv6 = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert inv6["corrupted_count"] == 1 and inv6["sessions"][0]["healthy"] is False, inv6
+assert inv6["sessions"][0]["unrecorded_entry_count"] == 0, inv6
+r6b = run_cmd("--restore", sess6.name, rc=1)
+assert "manual inspection" in r6b.stderr and not (orig6 / "ok.txt").exists()
+assert (sess6 / "0_PA_Manual/ok.txt").read_text(encoding="utf-8") == "ok-6\n"
+
+# A well-formed sidecar with one extra record parses cleanly and still matches
+# ok.txt, so only the digest check can refuse it.
+rec6 = sidecar6_orig.split(b"\0")[0]
+ghost6 = rec6.rsplit(b":", 1)[0] + b":./ghost.txt\0"
+sidecar6.write_bytes(sidecar6_orig + ghost6)
+r6g = run_cmd("--restore", sess6.name, rc=1)
+assert "manual inspection" in r6g.stderr and not (orig6 / "ok.txt").exists(), r6g.stderr
+assert (sess6 / "0_PA_Manual/ok.txt").read_text(encoding="utf-8") == "ok-6\n"
+
+# Missing sidecar (even if orig6 itself is absent!) -> manual inspection, never whole-directory restore.
+sidecar6.unlink()
+inv6c = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert inv6c["corrupted_count"] == 1 and inv6c["sessions"][0]["healthy"] is False, inv6c
+orig6_aside = orig6.with_name(orig6.name + ".aside")
+orig6.rename(orig6_aside)
+r6c = run_cmd("--restore", sess6.name, rc=1)
+assert "manual inspection" in r6c.stderr and not orig6.exists(), r6c.stderr
+assert (sess6 / "0_PA_Manual/ok.txt").read_text(encoding="utf-8") == "ok-6\n"
+orig6_aside.rename(orig6)
+
+# A FIFO in place of the sidecar is refused at once instead of blocking the run.
+os.mkfifo(sidecar6)
+inv6f = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert inv6f["sessions"][0]["healthy"] is False, inv6f
+r6f = run_cmd("--restore", sess6.name, rc=1)
+assert "manual inspection" in r6f.stderr and not (orig6 / "ok.txt").exists(), r6f.stderr
+sidecar6.unlink()
+
+# Symlinked sidecar pointing to valid bytes -> refused (O_NOFOLLOW) and counted as unrecorded.
+sidecar6_real = work / "pa6_sidecar_outside"
+sidecar6_real.write_bytes(sidecar6_orig)
+sidecar6.symlink_to(sidecar6_real)
+inv6d = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert inv6d["corrupted_count"] == 1 and inv6d["sessions"][0]["healthy"] is False, inv6d
+assert inv6d["sessions"][0]["unrecorded_entry_count"] == 1, inv6d
+r6d = run_cmd("--restore", sess6.name, rc=1)
+assert "manual inspection" in r6d.stderr and not (orig6 / "ok.txt").exists()
+assert (sess6 / "0_PA_Manual/ok.txt").read_text(encoding="utf-8") == "ok-6\n"
+sidecar6_real.unlink()
+
+# 7. Special filename characters (|, :, space, newline) in aged leaf paths survive
+#    manifest recording, audit, and per-leaf restore cleanly.
+reset_quarantine()
+weird_rel = "sub/a|b:c d\ne.txt"
+orig7 = make_aged_target(
+    "pa_weird",
+    {weird_rel: "weird-payload\n"},
+    fresh_files=[("fresh.txt", "keep7\n")],
+)
+cfg7 = work / "pa_7.conf"
+cfg7.write_text(f"safe|PA Weird|{orig7}|special chars leaf|5||\n", encoding="utf-8")
+sess7 = run_kill_after_all_moves(cfg7, orig7, total_moves=1)
+inv7 = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert inv7["corrupted_count"] == 0 and inv7["sessions"][0]["healthy"] is True, inv7
+run_cmd("--restore", sess7.name, rc=0)
+assert (orig7 / weird_rel).read_text(encoding="utf-8") == "weird-payload\n"
+assert not sess7.exists() and not base.exists()
+
+# 8. No-Python fallback (HIDE_PYTHON=yes) records per-leaf manifest and restores
+#    verified staged leaves file by file cleanly.
+reset_quarantine()
+orig8 = make_aged_target(
+    "pa_nopy",
+    {"one.txt": "nopy-one\n", "two.txt": "nopy-two\n"},
+    fresh_files=[("fresh.txt", "keep8\n")],
+)
+cfg8 = work / "pa_8.conf"
+cfg8.write_text(f"safe|PA NoPy|{orig8}|no-python pending aged|5||\n", encoding="utf-8")
+hide_py8 = work / "pa_hide_py.env"
+hide_py8.write_text(
+    'command() {\n'
+    '  if [[ "$*" == "-v python3" ]]; then return 1; fi\n'
+    '  builtin command "$@"\n'
+    '}\n'
+    'python3() { return 127; }\n',
+    encoding="utf-8",
+)
+sess8 = run_interrupted_aged(cfg8, orig8, kill_after_moves=1, extra_env={"BASH_ENV": str(hide_py8)})
+run_cmd("--restore", sess8.name, rc=0, extra_env={"BASH_ENV": str(hide_py8)})
+assert (orig8 / "one.txt").read_text(encoding="utf-8") == "nopy-one\n"
+assert (orig8 / "two.txt").read_text(encoding="utf-8") == "nopy-two\n"
+assert (orig8 / "fresh.txt").read_text(encoding="utf-8") == "keep8\n"
+assert not sess8.exists() and not base.exists()
+
+# 9. Privileged (use_sudo=true) interrupted aged quarantine: --restore --no-sudo
+#    refuses without touching files, while privileged --restore recovers staged
+#    leaves and retires staging cleanly.
+if os.geteuid() != 0:
+    reset_quarantine()
+    orig9 = make_aged_target(
+        "pa_priv",
+        {"sub/p1.txt": "priv-1\n", "p2.txt": "priv-2\n"},
+        fresh_files=[("fresh.txt", "keep9\n")],
+    )
+    orig9.chmod(0)
+    cfg9 = work / "pa_9.conf"
+    cfg9.write_text(f"safe|PA Priv|{orig9}|privileged interrupted aged|5||\n", encoding="utf-8")
+    try:
+        sess9 = run_interrupted_aged(
+            cfg9, orig9, kill_after_moves=1,
+            extra_env={"MOCK_SUDO_UNLOCK_PATH": str(orig9)},
+        )
+        staged9_before = [p.relative_to(sess9 / "0_PA_Priv") for p in (sess9 / "0_PA_Priv").rglob("*") if not p.is_dir()]
+        assert len(staged9_before) == 1, staged9_before
+        staged9_rel = staged9_before[0]
+        # --no-sudo must refuse without restoring anything.
+        r9_ns = run_cmd("--restore", sess9.name, "--no-sudo", rc=1)
+        assert "manual inspection" in r9_ns.stderr, r9_ns.stderr
+        assert sess9.exists()
+        assert (sess9 / "0_PA_Priv" / staged9_rel).exists(), staged9_rel
+        orig9.chmod(0o700)
+        assert not (orig9 / staged9_rel).exists() and not (orig9 / staged9_rel).is_symlink(), staged9_rel
+        orig9.chmod(0)
+        # Real privileged restore recovers staged leaf and retires session cleanly.
+        run_cmd("--restore", sess9.name, rc=0, extra_env={"MOCK_SUDO_UNLOCK_PATH": str(orig9)})
+        assert not sess9.exists() and not base.exists()
+    finally:
+        orig9.chmod(0o700)
+    assert (orig9 / "sub/p1.txt").read_text(encoding="utf-8") == "priv-1\n"
+    assert (orig9 / "p2.txt").read_text(encoding="utf-8") == "priv-2\n"
+    assert (orig9 / "fresh.txt").read_text(encoding="utf-8") == "keep9\n"
+
+# 10. Interrupted aged quarantine killed before the first leaf moves (0 staged
+#     leaves, empty staging directory): audit is healthy and --restore retires
+#     the empty staging directory, pending-aged row, and session cleanly.
+reset_quarantine()
+orig10 = make_aged_target("pa_empty_stage", {"a.txt": "stay-a\n", "b.txt": "stay-b\n"})
+cfg10 = work / "pa_10.conf"
+cfg10.write_text(f"safe|PA Empty Stage|{orig10}|killed before first move|5||\n", encoding="utf-8")
+sess10 = run_interrupted_aged(cfg10, orig10, kill_after_moves=0)
+assert not any(p for p in (sess10 / "0_PA_Empty_Stage").rglob("*") if not p.is_dir())
+inv10 = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert inv10["corrupted_count"] == 0 and inv10["sessions"][0]["healthy"] is True, inv10
+run_cmd("--restore", sess10.name, rc=0)
+assert not sess10.exists() and not base.exists()
+assert (orig10 / "a.txt").read_text(encoding="utf-8") == "stay-a\n"
+assert (orig10 / "b.txt").read_text(encoding="utf-8") == "stay-b\n"
+
+# 11. Inconclusive destination lookup on one leaf (chmod 000 intermediate subdir)
+#     alongside a clean leaf (and a known conflict leaf): audit flags unhealthy,
+#     purge refuses as incomplete (rc 2 takes precedence over rc 1), while
+#     --restore still recovers the verified leaf and retains the rest with exit 1.
+if os.geteuid() != 0:
+    reset_quarantine()
+    orig11 = make_aged_target(
+        "pa_inconclusive",
+        {"open.txt": "open-11\n", "clash.txt": "clash-11\n", "locked/hidden.txt": "hidden-11\n"},
+        fresh_files=[("fresh.txt", "keep11\n")],
+    )
+    cfg11 = work / "pa_11.conf"
+    cfg11.write_text(f"safe|PA Inconclusive|{orig11}|inconclusive lookup|5||\n", encoding="utf-8")
+    sess11 = run_kill_after_all_moves(cfg11, orig11, total_moves=3)
+    (orig11 / "clash.txt").write_text("live-clash-11\n", encoding="utf-8")
+    (orig11 / "locked").chmod(0)
+    try:
+        inv11 = json.loads(run_cmd("--list-sessions", "--json").stdout)
+        assert inv11["corrupted_count"] == 1 and inv11["sessions"][0]["healthy"] is False, inv11
+        purge11 = run_cmd("--purge-sessions", "all", "--force", rc=1)
+        assert "incomplete" in purge11.stderr, purge11.stderr
+        assert sess11.exists()
+        r11 = run_cmd("--restore", sess11.name, rc=1)
+        assert "manual inspection" in r11.stderr, r11.stderr
+        assert (orig11 / "open.txt").read_text(encoding="utf-8") == "open-11\n"
+        assert (orig11 / "clash.txt").read_text(encoding="utf-8") == "live-clash-11\n"
+        assert (sess11 / "0_PA_Inconclusive/locked/hidden.txt").read_text(encoding="utf-8") == "hidden-11\n"
+        assert (sess11 / "0_PA_Inconclusive/clash.txt").read_text(encoding="utf-8") == "clash-11\n"
+        assert "pending-aged|0_PA_Inconclusive|" in (sess11 / "quarantine.meta").read_text(encoding="utf-8")
+    finally:
+        (orig11 / "locked").chmod(0o700)
+
+# 12. Special file (FIFO) injected into staging alongside a verified leaf:
+#     verified leaf still restores while FIFO and pending-aged row remain with exit 1.
+reset_quarantine()
+orig12 = make_aged_target("pa_fifo", {"ok.txt": "ok-12\n"}, fresh_files=[("fresh.txt", "keep12\n")])
+cfg12 = work / "pa_12.conf"
+cfg12.write_text(f"safe|PA Fifo|{orig12}|fifo in staging|5||\n", encoding="utf-8")
+sess12 = run_kill_after_all_moves(cfg12, orig12, total_moves=1)
+os.mkfifo(sess12 / "0_PA_Fifo/pipe.fifo")
+inv12 = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert inv12["corrupted_count"] == 1 and inv12["sessions"][0]["healthy"] is False, inv12
+r12 = run_cmd("--restore", sess12.name, rc=1)
+assert "manual inspection" in r12.stderr, r12.stderr
+assert (orig12 / "ok.txt").read_text(encoding="utf-8") == "ok-12\n"
+assert not (orig12 / "pipe.fifo").exists()
+assert (sess12 / "0_PA_Fifo/pipe.fifo").is_fifo()
+assert "pending-aged|0_PA_Fifo|" in (sess12 / "quarantine.meta").read_text(encoding="utf-8")
+
+# 13. SIGKILL after a leaf was moved into the single .pending-claim.<hex> dir
+#     but before publish: the next --restore must never lose the leaf's relative
+#     path (keeps claim dir + claim row + original row + sidecar with manual
+#     inspection and exit 1), and --doctor / --list-sessions stay consistent.
+reset_quarantine()
+orig13 = make_aged_target(
+    "pa_kill_claim",
+    {"sub/important.txt": "precious-13\n", "other.txt": "other-13\n"},
+    fresh_files=[("fresh.txt", "keep13\n")],
+)
+cfg13 = work / "pa_13.conf"
+cfg13.write_text(f"safe|PA KillClaim|{orig13}|kill between claim and publish|5||\n", encoding="utf-8")
+sess13 = run_kill_after_all_moves(cfg13, orig13, total_moves=2)
+kill13_body = f"""
+if [[ $# -ge 2 ]]; then
+  src="${{@: -2:1}}"
+  dst="${{@: -1}}"
+  if [[ "$src" == "{sess13}/.pending-claim."*"/sub/important.txt" && "$dst" == "{orig13}/sub/important.txt" ]]; then
+    kill -KILL "$CLEANER_TEST_PID"
+    exit 1
+  fi
+fi
+"""
+mv13 = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* ]]; then
+{kill13_body}
+fi
+exec "{real_mv}" "$@"
+""")
+py13 = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+{kill13_body}
+fi
+exec "{real_py}" "$@"
+""")
+try:
+    run_cmd("--restore", sess13.name, rc=-signal.SIGKILL)
+finally:
+    mv13.unlink(missing_ok=True)
+    py13.unlink(missing_ok=True)
+    wait_lock_released()
+
+claims13 = list(sess13.glob(".pending-claim.*"))
+assert len(claims13) == 1 and claims13[0].is_dir(), list(sess13.iterdir())
+claim13_dir = claims13[0]
+assert (claim13_dir / "sub/important.txt").read_text(encoding="utf-8") == "precious-13\n"
+assert not (orig13 / "sub/important.txt").exists()
+assert (sess13 / ".aged-manifest.0_PA_KillClaim").is_file()
+meta13_killed = (sess13 / "quarantine.meta").read_text(encoding="utf-8")
+assert "pending-aged|0_PA_KillClaim|" in meta13_killed, meta13_killed
+assert f"pending-aged|{claim13_dir.name}|{orig13}|false|{uid}|{gid}|" in meta13_killed, meta13_killed
+assert "/manifest:0_PA_KillClaim|manual" in meta13_killed, meta13_killed
+
+inv13_a = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert inv13_a["corrupted_count"] == 1 and inv13_a["sessions"][0]["healthy"] is False, inv13_a
+assert inv13_a["sessions"][0]["unrecorded_entry_count"] == 0, inv13_a
+assert inv13_a["sessions"][0]["problem_record_count"] == 2, inv13_a
+doc13_a = json.loads(run_cmd("--config", str(cfg13), "--doctor", "--json").stdout)
+assert doc13_a["quarantine"]["corrupted_count"] == 1, doc13_a["quarantine"]
+
+r13_next = run_cmd("--restore", sess13.name, rc=1)
+assert "manual inspection" in r13_next.stderr, r13_next.stderr
+# Claimed leaf keeps its exact relative path, claim row, original row, and sidecar.
+assert (claim13_dir / "sub/important.txt").read_text(encoding="utf-8") == "precious-13\n"
+assert (sess13 / ".aged-manifest.0_PA_KillClaim").is_file()
+meta13_after = (sess13 / "quarantine.meta").read_text(encoding="utf-8")
+assert "pending-aged|0_PA_KillClaim|" in meta13_after, meta13_after
+assert f"pending-aged|{claim13_dir.name}|" in meta13_after and "|manual" in meta13_after, meta13_after
+inv13_b = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert inv13_b["corrupted_count"] == 1 and inv13_b["sessions"][0]["healthy"] is False, inv13_b
+assert inv13_b["sessions"][0]["unrecorded_entry_count"] == 0, inv13_b
+doc13_b = json.loads(run_cmd("--config", str(cfg13), "--doctor", "--json").stdout)
+assert doc13_b["quarantine"]["corrupted_count"] == 1, doc13_b["quarantine"]
+
+# 14. 2000-leaf aged target: quarantine.meta row stays bounded (sidecar manifest,
+#     no inline payload), and a full leaf-by-leaf restore performs a constant
+#     number of quarantine.meta rewrites independent of leaf count.
+reset_quarantine()
+orig14 = make_aged_target(
+    "pa_scale",
+    {f"f{i:04d}.txt": f"v{i}\n" for i in range(2000)},
+    fresh_files=[("fresh.txt", "keep14\n")],
+)
+cfg14 = work / "pa_14.conf"
+cfg14.write_text(f"safe|PA Scale|{orig14}|2000-leaf scale test|5||\n", encoding="utf-8")
+# Kill right after all 2000 moves complete, when _verify_aged_staged_leaves runs sha256sum.
+sha14_stub = stub("sha256sum", f"""
+kill -KILL "$CLEANER_TEST_PID"
+exit 1
+""")
+try:
+    run_cmd("--config", str(cfg14), "--clean", "--trash", "--force",
+            rc=-signal.SIGKILL, timeout=120)
+finally:
+    sha14_stub.unlink(missing_ok=True)
+    wait_lock_released()
+
+sess14, = base.iterdir()
+meta14_lines = (sess14 / "quarantine.meta").read_text(encoding="utf-8").splitlines()
+assert len(meta14_lines) == 1, meta14_lines
+assert len(meta14_lines[0]) < 512, (len(meta14_lines[0]), meta14_lines[0][:200])
+assert meta14_lines[0].endswith("/manifest"), meta14_lines[0]
+assert (sess14 / ".aged-manifest.0_PA_Scale").is_file()
+staged14_cnt = sum(1 for _ in (sess14 / "0_PA_Scale").iterdir())
+assert staged14_cnt == 2000, staged14_cnt
+
+inv14 = json.loads(run_cmd("--list-sessions", "--json", timeout=60).stdout)
+assert inv14["corrupted_count"] == 0 and inv14["sessions"][0]["healthy"] is True, inv14
+assert inv14["sessions"][0]["unrecorded_entry_count"] == 0, inv14
+
+mktemp14_log = work / "pa_14_mktemp.log"
+mktemp14_log.write_text("", encoding="utf-8")
+mktemp14_stub = stub("mktemp", f"""
+out=$("{real_mktemp}" "$@")
+if [[ "$out" == *".restore-meta."* ]]; then
+  printf '%s\\n' "$out" >> "{mktemp14_log}"
+fi
+printf '%s\\n' "$out"
+""")
+try:
+    run_cmd("--restore", sess14.name, rc=0, timeout=120)
+finally:
+    mktemp14_stub.unlink(missing_ok=True)
+
+rewrites14 = [ln for ln in mktemp14_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+# Constant: 1 write to add the single claim row + 1 write to retire both rows together.
+assert len(rewrites14) == 2, rewrites14
+assert not sess14.exists() and not base.exists()
+assert (orig14 / "f0000.txt").read_text(encoding="utf-8") == "v0\n"
+assert (orig14 / "f1999.txt").read_text(encoding="utf-8") == "v1999\n"
+assert (orig14 / "fresh.txt").read_text(encoding="utf-8") == "keep14\n"
+assert sum(1 for _ in orig14.iterdir()) == 2001
+
+# 15. Privileged prune symlink race (single sudo step) and missing ancestors
+#     above clean_orig recorded for deepest-first privileged chown (findings 2a, 3b).
+if os.geteuid() != 0:
+    reset_quarantine()
+    orig15 = make_aged_target(
+        "pa_priv_prune",
+        {"a/b/leaf.txt": "priv-prune-15\n"},
+        fresh_files=[("fresh.txt", "keep15\n")],
+    )
+    orig15.chmod(0)
+    cfg15 = work / "pa_15.conf"
+    cfg15.write_text(f"safe|PA PrivPrune|{orig15}|privileged prune symlink guard|5||\n", encoding="utf-8")
+    try:
+        sess15 = run_kill_after_all_moves(
+            cfg15, orig15, total_moves=1,
+            extra_env={"MOCK_SUDO_UNLOCK_PATH": str(orig15)},
+        )
+        orig15.chmod(0o700)
+        (orig15 / "a/b").rmdir()
+        (orig15 / "a").rmdir()
+        outside15 = home / "pa_outside15"
+        (outside15 / "b").mkdir(parents=True)
+        flag15 = work / "pa_15_swapped"
+        sudo15_log = work / "pa_15_sudo.log"
+        sudo15_log.write_text("", encoding="utf-8")
+        # Intercept privileged publish of a/b/leaf.txt: swap orig15/a -> symlink to outside15, fail publish.
+        py15 = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+  src="${{@: -2:1}}"
+  dst="${{@: -1}}"
+  if [[ ! -e "{flag15}" && "$src" == "{sess15}/.pending-claim."*"/a/b/leaf.txt" && "$dst" == "{orig15}/a/b/leaf.txt" ]]; then
+    touch "{flag15}"
+    "{real_mv}" -T -- "{orig15}/a" "{orig15}/a.real"
+    ln -s "{outside15}" "{orig15}/a"
+    exit 1
+  fi
+fi
+exec "{real_py}" "$@"
+""")
+        try:
+            r15 = run_cmd("--restore", sess15.name, rc=1, extra_env={"MOCK_SUDO_LOG": str(sudo15_log)})
+        finally:
+            py15.unlink(missing_ok=True)
+        assert flag15.exists() and "manual inspection" in r15.stderr, r15.stderr
+        assert (outside15 / "b").is_dir(), "privileged prune followed symlink and removed outside dir!"
+        assert (orig15 / "a").is_symlink() and (orig15 / "a.real/b").is_dir()
+        assert (sess15 / "0_PA_PrivPrune/a/b/leaf.txt").read_text(encoding="utf-8") == "priv-prune-15\n"
+        prune_sudo_lines = [ln for ln in sudo15_log.read_text(encoding="utf-8").splitlines() if "rmdir --" in ln]
+        assert len(prune_sudo_lines) == 1, prune_sudo_lines
+    finally:
+        orig15.chmod(0o700)
+
+    # 15b. Missing ancestors above clean_orig are recorded and chowned deepest-first.
+    reset_quarantine()
+    anc_parent15 = home / "pa_anc_root"
+    if anc_parent15.exists():
+        shutil.rmtree(anc_parent15)
+    orig15b = make_aged_target(
+        "pa_anc_root/m1/m2",
+        {"sub/item.txt": "anc-15b\n"},
+    )
+    orig15b.chmod(0)
+    cfg15b = work / "pa_15b.conf"
+    cfg15b.write_text(f"safe|PA Anc|{orig15b}|missing ancestors above orig|5||\n", encoding="utf-8")
+    try:
+        sess15b = run_kill_after_all_moves(
+            cfg15b, orig15b, total_moves=1,
+            extra_env={"MOCK_SUDO_UNLOCK_PATH": str(orig15b)},
+        )
+        orig15b.chmod(0o700)
+        shutil.rmtree(anc_parent15 / "m1")
+        sudo15b_log = work / "pa_15b_sudo.log"
+        sudo15b_log.write_text("", encoding="utf-8")
+        run_cmd("--restore", sess15b.name, rc=0, extra_env={"MOCK_SUDO_LOG": str(sudo15b_log)})
+        assert not sess15b.exists() and not base.exists()
+        assert (orig15b / "sub/item.txt").read_text(encoding="utf-8") == "anc-15b\n"
+        chown_lines = [ln for ln in sudo15b_log.read_text(encoding="utf-8").splitlines() if "chown -h" in ln and "for d in" in ln]
+        assert len(chown_lines) == 1, chown_lines
+        cl = chown_lines[0]
+        p_sub = str(orig15b / "sub")
+        p_m2 = str(orig15b)
+        p_m1 = str(anc_parent15 / "m1")
+        assert cl.split()[-3:] == [p_sub, p_m2, p_m1], cl
+    finally:
+        if orig15b.exists():
+            orig15b.chmod(0o700)
+
+# 16. Failed final metadata write keeps BOTH original row and claim row (plus
+#     sidecar) and exits 1 (finding 3a).
+reset_quarantine()
+orig16 = make_aged_target("pa_meta_fail", {"one.txt": "meta-16\n"}, fresh_files=[("fresh.txt", "keep16\n")])
+cfg16 = work / "pa_16.conf"
+cfg16.write_text(f"safe|PA MetaFail|{orig16}|final metadata write failure|5||\n", encoding="utf-8")
+sess16 = run_kill_after_all_moves(cfg16, orig16, total_moves=1)
+mk16_cnt = work / "pa_16_mk_cnt"
+mk16_cnt.write_text("0\n", encoding="utf-8")
+mk16_stub = stub("mktemp", f"""
+if [[ "$*" == *".restore-meta."* ]]; then
+  n=$(( $(cat "{mk16_cnt}") + 1 ))
+  printf '%s\\n' "$n" > "{mk16_cnt}"
+  if (( n >= 2 )); then
+    exit 1
+  fi
+fi
+exec "{real_mktemp}" "$@"
+""")
+try:
+    r16 = run_cmd("--restore", sess16.name, rc=1)
+finally:
+    mk16_stub.unlink(missing_ok=True)
+assert "manual inspection" in r16.stderr, r16.stderr
+assert (orig16 / "one.txt").read_text(encoding="utf-8") == "meta-16\n"
+assert sess16.exists() and (sess16 / ".aged-manifest.0_PA_MetaFail").is_file()
+meta16_after = (sess16 / "quarantine.meta").read_text(encoding="utf-8")
+assert "pending-aged|0_PA_MetaFail|" in meta16_after, meta16_after
+assert "pending-aged|.pending-claim." in meta16_after and "/manifest:0_PA_MetaFail|manual" in meta16_after, meta16_after
+
+# 17. Vanished last matching aged file before manifest write leaves no unrecorded
+#     empty staging dir or orphaned sidecar (finding 3d).
+reset_quarantine()
+orig17 = make_aged_target("pa_vanish", {"only.txt": "vanish-17\n"})
+cfg17 = work / "pa_17.conf"
+cfg17.write_text(f"safe|PA Vanish|{orig17}|vanished last file|5||\n", encoding="utf-8")
+find17_stub = stub("find", f"""
+if [[ "$*" == *"{orig17}"* && "$*" == *'%d:%i:%.9W:%f:%s:%.9Y:%n'* ]]; then
+  rm -f -- "{orig17}/only.txt"
+fi
+exec "{real_find}" "$@"
+""")
+try:
+    run_cmd("--config", str(cfg17), "--clean", "--trash", "--force", rc=1)
+finally:
+    find17_stub.unlink(missing_ok=True)
+if base.exists():
+    leftover17 = [p.name for s in base.iterdir() if s.is_dir() for p in s.iterdir() if p.name not in ("quarantine.meta",)]
+    assert not leftover17, leftover17
+l17 = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert l17["corrupted_count"] == 0, l17
+for s17 in l17["sessions"]:
+    assert s17["unrecorded_entry_count"] == 0, s17
+PENDING_AGED_LEAVES_PY
+  echo -e "${RED}FAIL: Restore Recovers Pending Aged Leaves File By File failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: interrupted pending-aged rows recover verified leaves file by file and retain ambiguous leaves for manual inspection.${NC}"

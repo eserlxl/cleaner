@@ -4560,7 +4560,7 @@ quarantine_unrecorded_entry_count() {
       break
     fi
     [[ -n "${ref_seen[$entry]+set}" ]] || count=$((count + 1))
-  done < <(print0_with_status find "$session" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) -printf '%f\0' 2>/dev/null)
+  done < <(print0_with_status find "$session" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) ! \( -name '.aged-manifest.*' -type f \) -printf '%f\0' 2>/dev/null)
   if (( read_rc > 128 )) || [[ "$stream_rc" != 0 ]]; then
     echo "Error: Failed to enumerate quarantine entries in '$session'." >&2
     return 1
@@ -4733,6 +4733,27 @@ index_pending_collisions() {
   done
 }
 
+# Index active .pending-claim.* rows so a pending-aged row (or its sidecar) is
+# never retired while a claim row or claim directory for it remains.
+index_pending_claims() {
+  local -n _pcl_rows="$1"
+  local line trimmed_line="" type rel orig identity _sc="" _orig_rel=""
+  for line in "${_pcl_rows[@]}"; do
+    trim_to trimmed_line "$line"
+    [[ -z "$trimmed_line" || "$trimmed_line" == \#* ]] && continue
+    IFS='|' read -r type rel orig _ _ _ identity <<< "$line" || return 1
+    trim_to type "${type:-}"
+    trim_to rel "${rel:-}"
+    if [[ "$type" == pending-aged && "$rel" == .pending-claim.* ]]; then
+      [[ -n "$orig" ]] && pending_aged_claimed_orig["$orig"]=1
+      if _pending_aged_sidecar_name "$rel" "${identity:-}" _sc _orig_rel \
+         && [[ -n "$_orig_rel" && "$_orig_rel" != "$rel" ]]; then
+        pending_aged_claimed_rel["$_orig_rel"]=1
+      fi
+    fi
+  done
+}
+
 # A successful walk must cover every directory, including bind mounts checked
 # separately via mountinfo. Never follow leaf links to test readability.
 pending_tree_readable() {
@@ -4752,6 +4773,289 @@ aged_leaf_identity() {
     | LC_ALL=C sort -z | sha256sum) || return 1
   digest=${digest%% *}
   [[ "$digest" =~ ^[0123456789abcdef]{64}$ ]] && printf '%s' "$digest"
+}
+
+# True when REL is a valid single-component staging root name for an aged
+# manifest sidecar (.aged-manifest.<rel>).
+_pending_aged_valid_rel() {
+  local rel="$1"
+  [[ -n "$rel" && "$rel" != */* && "$rel" != "." && "$rel" != ".." \
+     && "$rel" != "quarantine.meta" && "$rel" != ".hold" && "$rel" != .aged-manifest.* ]]
+}
+
+# Derive the session-root sidecar filename (.aged-manifest.<orig_rel>) from a
+# pending-aged row's REL and IDENTITY (with or without a trailing |manual).
+# Sets OUT_SIDECAR (and optional OUT_ORIG_REL) and returns 0 when the row uses
+# a sidecar manifest; returns 1 for legacy 2-part or identity-less rows.
+_pending_aged_sidecar_name() {
+  local rel="$1" identity="$2"
+  local -n _pas_sidecar="$3"
+  local base_id="${identity%|manual}" root="" rest="" digest="" marker="" orig_rel=""
+  _pas_sidecar=""
+  [[ -n "$base_id" && "$base_id" == */* ]] || return 1
+  root="${base_id%%/*}"
+  rest="${base_id#*/}"
+  [[ "$root" =~ ^[0-9]+:[0-9]+:-?[0-9]+([.][0-9]+)?$ \
+     && "$root" != *:0 && "$root" != *:0.000000000 ]] || return 1
+  [[ "$rest" == */* ]] || return 1
+  digest="${rest%%/*}"
+  marker="${rest#*/}"
+  [[ "$digest" =~ ^[0123456789abcdef]{64}$ && "$marker" != */* ]] || return 1
+  if [[ "$marker" == "manifest" ]]; then
+    orig_rel="$rel"
+  elif [[ "$marker" == manifest:?* ]]; then
+    orig_rel="${marker#manifest:}"
+  else
+    return 1
+  fi
+  _pending_aged_valid_rel "$orig_rel" || return 1
+  _pas_sidecar=".aged-manifest.${orig_rel}"
+  if [[ -n "${4:-}" ]]; then
+    local -n _pas_orig_rel="$4"
+    _pas_orig_rel="$orig_rel"
+  fi
+  return 0
+}
+
+# Remove an aged manifest sidecar (.aged-manifest.<rel>) through the pinned
+# session descriptor, refusing symlinks or non-regular entries.
+_unlink_aged_manifest() {
+  local session_dir="$1" mname="$2"
+  [[ "$mname" == .aged-manifest.?* && "$mname" != */* ]] || return 1
+  if _quarantine_path_in_pinned_session "$session_dir" \
+     && [[ -n "${_QUARANTINE_BASE_FD:-}" && -n "${_QUARANTINE_SESSION_FD:-}" \
+           && "${_QUARANTINE_PROC_FD_OK:-false}" == true ]]; then
+    if command -v python3 >/dev/null 2>&1; then
+      python3 -IBS -c "$_QUARANTINE_SESSION_PY" unlink-manifest \
+        "$_QUARANTINE_BASE_ID" "$_QUARANTINE_SESSION_ID" "$_QUARANTINE_SESSION_NAME" "$mname" \
+        9>&- 8>&-
+      return
+    fi
+    _quarantine_session_identity_ok || return 1
+    local pinned_m="/proc/self/fd/$_QUARANTINE_SESSION_FD/$mname"
+    if [[ ! -e "$pinned_m" && ! -L "$pinned_m" ]]; then
+      return 0
+    fi
+    [[ ! -L "$pinned_m" && -f "$pinned_m" ]] || return 1
+    rm -f -- "$pinned_m" 6<&- 9>&- 8>&- || return 1
+    sync -- "/proc/self/fd/$_QUARANTINE_SESSION_FD" 6<&- 9>&- 8>&- || return 1
+    return 0
+  fi
+  return 1
+}
+
+# Single walk of ROOT matching find predicates: write and fsync the sorted
+# NUL-delimited stat stream ("%d:%i:%.9W:%f:%s:%.9Y:%n\0") to the sidecar file
+# .aged-manifest.<Q_REL> through the pinned session descriptor, setting
+# AGED_MANIFEST_DIGEST to its SHA-256 hex digest. Fails (and leaves no sidecar)
+# when no leaves match or any write/sync step fails.
+_write_aged_manifest() {
+  local access="$1" root="$2" q_rel="$3" stat_leaves="" mname="" digest="" rc=0
+  shift 3
+  AGED_MANIFEST_DIGEST=""
+  _pending_aged_valid_rel "$q_rel" || return 1
+  mname=".aged-manifest.${q_rel}"
+  quarantine_dir_safe false "$QUARANTINE_DIR" || return 1
+  [[ -n "${_QUARANTINE_BASE_FD:-}" && -n "${_QUARANTINE_SESSION_FD:-}" \
+     && "${_QUARANTINE_PROC_FD_OK:-false}" == true ]] || return 1
+  _quarantine_path_in_pinned_session "$QUARANTINE_DIR" || return 1
+  # shellcheck disable=SC2016
+  stat_leaves='root=$1; shift; cd -- "$root" || exit 1; LC_ALL=C stat --printf="%d:%i:%.9W:%f:%s:%.9Y:%n\0" -- "${@/#"$root"/.}"'
+  if command -v python3 >/dev/null 2>&1; then
+    digest=$(
+      with_sudo "$access" find -P "$root" -xdev -mindepth 1 "$@" -exec bash -c "$stat_leaves" _ "$root" {} + \
+        | LC_ALL=C sort -z 9>&- 8>&- 7<&- 6<&- \
+        | python3 -IBS -c "$_QUARANTINE_SESSION_PY" write-manifest \
+            "$_QUARANTINE_BASE_ID" "$_QUARANTINE_SESSION_ID" "$_QUARANTINE_SESSION_NAME" "$mname" \
+            9>&- 8>&-
+    ) || rc=$?
+    if [[ "$rc" -ne 0 || ! "$digest" =~ ^[0123456789abcdef]{64}$ ]]; then
+      _unlink_aged_manifest "$QUARANTINE_DIR" "$mname" 2>/dev/null || true
+      return 1
+    fi
+    AGED_MANIFEST_DIGEST="$digest"
+    return 0
+  fi
+  local pinned_m="/proc/self/fd/$_QUARANTINE_SESSION_FD/$mname"
+  if [[ -e "$pinned_m" || -L "$pinned_m" ]]; then
+    return 1
+  fi
+  (
+    umask 077
+    set -C
+    exec 3>"$pinned_m"
+    exec 9>&- 8>&- 7<&- 6<&-
+    with_sudo "$access" find -P "$root" -xdev -mindepth 1 "$@" -exec bash -c "$stat_leaves" _ "$root" {} + \
+      | LC_ALL=C sort -z >&3
+  ) || rc=$?
+  if [[ "$rc" -ne 0 ]] || ! _quarantine_session_identity_ok \
+     || [[ -L "$pinned_m" || ! -f "$pinned_m" || ! -s "$pinned_m" ]]; then
+    _unlink_aged_manifest "$QUARANTINE_DIR" "$mname" 2>/dev/null || true
+    return 1
+  fi
+  if ! digest=$(LC_ALL=C sha256sum -- "$pinned_m" 6<&- 9>&- 8>&- 2>/dev/null) \
+     || ! sync -- "$pinned_m" 6<&- 9>&- 8>&- \
+     || ! sync -- "/proc/self/fd/$_QUARANTINE_SESSION_FD" 6<&- 9>&- 8>&-; then
+    _unlink_aged_manifest "$QUARANTINE_DIR" "$mname" 2>/dev/null || true
+    return 1
+  fi
+  digest=${digest%% *}
+  if [[ ! "$digest" =~ ^[0123456789abcdef]{64}$ ]]; then
+    _unlink_aged_manifest "$QUARANTINE_DIR" "$mname" 2>/dev/null || true
+    return 1
+  fi
+  AGED_MANIFEST_DIGEST="$digest"
+  return 0
+}
+
+# Parse a non-manual pending-aged identity into:
+#   mode: "legacy" (<root_id>/<64-hex-digest>) or "manifest" (<root_id>/<64-hex-digest>/manifest)
+#   root_id, digest, marker
+_pending_aged_parse_identity() {
+  local identity="$1"
+  local -n _pap_mode="$2" _pap_root="$3" _pap_digest="$4" _pap_marker="$5"
+  local rest=""
+  _pap_mode=""; _pap_root=""; _pap_digest=""; _pap_marker=""
+  [[ -n "$identity" && "$identity" != *'|manual' && "$identity" == */* ]] || return 1
+  _pap_root="${identity%%/*}"
+  rest="${identity#*/}"
+  [[ "$_pap_root" =~ ^[0-9]+:[0-9]+:-?[0-9]+([.][0-9]+)?$ \
+     && "$_pap_root" != *:0 && "$_pap_root" != *:0.000000000 ]] || return 1
+  if [[ "$rest" != */* ]]; then
+    [[ "$rest" =~ ^[0123456789abcdef]{64}$ ]] || return 1
+    _pap_mode="legacy"
+    _pap_digest="$rest"
+    return 0
+  fi
+  _pap_digest="${rest%%/*}"
+  _pap_marker="${rest#*/}"
+  [[ "$_pap_marker" == "manifest" && "$_pap_digest" =~ ^[0123456789abcdef]{64}$ ]] || return 1
+  _pap_mode="manifest"
+  return 0
+}
+
+_pending_aged_has_manifest() {
+  local mode="" root="" digest="" marker=""
+  _pending_aged_parse_identity "$1" mode root digest marker && [[ "$mode" == manifest ]]
+}
+
+# Stream the raw NUL-delimited sidecar manifest bytes to stdout after verifying
+# that the sidecar is a non-symlink regular file whose SHA-256 matches DIGEST.
+# Exit codes: 0 verified, 3 unreadable (permission denied), 1 missing/mismatch/invalid.
+_pending_aged_stream_manifest() {
+  local session="$1" mname="$2" digest="$3" pinned=false sidecar="" actual=""
+  [[ "$mname" == .aged-manifest.?* && "$mname" != */* \
+     && "$digest" =~ ^[0123456789abcdef]{64}$ ]] || return 1
+  if _quarantine_path_in_pinned_session "$session" \
+     && [[ -n "${_QUARANTINE_BASE_FD:-}" && -n "${_QUARANTINE_SESSION_FD:-}" \
+           && "${_QUARANTINE_PROC_FD_OK:-false}" == true ]]; then
+    pinned=true
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    if [[ "$pinned" == true ]]; then
+      python3 -IBS -c "$_QUARANTINE_SESSION_PY" read-manifest \
+        "$_QUARANTINE_BASE_ID" "$_QUARANTINE_SESSION_ID" "$_QUARANTINE_SESSION_NAME" "$mname" "$digest" \
+        9>&- 8>&-
+      return
+    fi
+    python3 -IBS -c "$_QUARANTINE_SESSION_PY" read-manifest-path \
+      "$session/$mname" "$digest" 9>&- 8>&- 7<&- 6<&-
+    return
+  fi
+  if [[ "$pinned" == true ]]; then
+    _quarantine_session_identity_ok || return 1
+    sidecar="/proc/self/fd/$_QUARANTINE_SESSION_FD/$mname"
+  else
+    sidecar="$session/$mname"
+  fi
+  if [[ -L "$sidecar" || ! -f "$sidecar" ]]; then
+    return 1
+  fi
+  if [[ ! -r "$sidecar" ]]; then
+    return 3
+  fi
+  if [[ ! -s "$sidecar" ]]; then
+    return 1
+  fi
+  exec 3>&1
+  if [[ "$pinned" == true ]]; then
+    actual=$({ cat -- "$sidecar" 6<&- 9>&- 8>&- | tee -- /dev/fd/3 6<&- 7<&- 9>&- 8>&- | sha256sum 6<&- 7<&- 9>&- 8>&-; } 2>/dev/null) || { exec 3>&-; return 1; }
+  else
+    actual=$({ cat -- "$sidecar" 6<&- 7<&- 9>&- 8>&- | tee -- /dev/fd/3 6<&- 7<&- 9>&- 8>&- | sha256sum 6<&- 7<&- 9>&- 8>&-; } 2>/dev/null) || { exec 3>&-; return 1; }
+  fi
+  exec 3>&-
+  actual=${actual%% *}
+  [[ "$actual" == "$digest" ]]
+}
+
+# Verify a pending-aged sidecar manifest (.aged-manifest.<REL>) in SESSION
+# against DIGEST and decode its sorted NUL-delimited
+# "%d:%i:%.9W:%f:%s:%.9Y:./<rel>\0" records into the caller's associative array
+# (rel_path -> "%d:%i:%.9W:%f:%s:%.9Y").
+# Return codes: 0 ok, 2 unreadable sidecar (incomplete inventory), 1 missing/invalid/mismatch.
+_pending_aged_decode_manifest() {
+  local session="$1" rel="$2" digest="$3"
+  local -n _pad_leaves="$4"
+  local mname="" rec="" read_rc=0 stream_rc="" extra="" parse_ok=true
+  local rest="" l_dev="" l_ino="" l_btime="" l_mode="" l_size="" l_mtime="" l_stat="" l_rel="" l_ftype=0
+  local stat_re='^[0-9]+:[0-9]+:-?[0-9]+([.][0-9]+)?:[0-9a-fA-F]+:[0-9]+:-?[0-9]+([.][0-9]+)?$'
+  _pad_leaves=()
+  _pending_aged_valid_rel "$rel" || return 1
+  [[ "$digest" =~ ^[0123456789abcdef]{64}$ ]] || return 1
+  mname=".aged-manifest.${rel}"
+
+  while read_rc=0; IFS= read -r -d '' rec || read_rc=$?; (( read_rc == 0 )); do
+    if [[ -z "$rec" ]]; then
+      IFS= read -r -d '' stream_rc || { read_rc=$?; stream_rc=""; }
+      if IFS= read -r -d '' extra; then
+        parse_ok=false
+      fi
+      break
+    fi
+    rest="$rec"
+    [[ "$rest" == *:* ]] || { parse_ok=false; continue; }
+    l_dev=${rest%%:*}; rest=${rest#*:}
+    [[ "$rest" == *:* ]] || { parse_ok=false; continue; }
+    l_ino=${rest%%:*}; rest=${rest#*:}
+    [[ "$rest" == *:* ]] || { parse_ok=false; continue; }
+    l_btime=${rest%%:*}; rest=${rest#*:}
+    [[ "$rest" == *:* ]] || { parse_ok=false; continue; }
+    l_mode=${rest%%:*}; rest=${rest#*:}
+    [[ "$rest" == *:* ]] || { parse_ok=false; continue; }
+    l_size=${rest%%:*}; rest=${rest#*:}
+    [[ "$rest" == *:* ]] || { parse_ok=false; continue; }
+    l_mtime=${rest%%:*}; rest=${rest#*:}
+    l_stat="${l_dev}:${l_ino}:${l_btime}:${l_mode}:${l_size}:${l_mtime}"
+    if [[ ! "$l_stat" =~ $stat_re ]] || [[ "$l_btime" == 0 || "$l_btime" == 0.000000000 ]]; then
+      parse_ok=false; continue
+    fi
+    l_ftype=$(( 16#$l_mode & 0xf000 ))
+    if (( l_ftype != 0x8000 && l_ftype != 0xa000 )); then
+      parse_ok=false; continue
+    fi
+    if [[ "$rest" != ./?* ]]; then
+      parse_ok=false; continue
+    fi
+    l_rel=${rest#./}
+    if [[ -z "$l_rel" || "$l_rel" == /* || "$l_rel" == */ || "$l_rel" == *//* \
+          || "$l_rel" == "." || "$l_rel" == ./* || "$l_rel" == */. || "$l_rel" == */./* \
+          || "$l_rel" == ".." || "$l_rel" == ../* || "$l_rel" == */.. || "$l_rel" == */../* ]]; then
+      parse_ok=false; continue
+    fi
+    if [[ -n "${_pad_leaves[$l_rel]+set}" ]]; then
+      parse_ok=false; continue
+    fi
+    _pad_leaves["$l_rel"]="$l_stat"
+  done < <(print0_with_status _pending_aged_stream_manifest "$session" "$mname" "$digest")
+  if [[ "$parse_ok" == true && "$stream_rc" == 3 ]]; then
+    _pad_leaves=()
+    return 2
+  fi
+  if [[ "$parse_ok" != true ]] || (( read_rc > 128 )) || [[ "$stream_rc" != 0 ]] || (( ${#_pad_leaves[@]} == 0 )); then
+    _pad_leaves=()
+    return 1
+  fi
+  return 0
 }
 
 # Validate a pre-move and post-move leaf stat tuple ("%d:%i:%.9W:%f:%s:%.9Y")
@@ -4889,11 +5193,174 @@ pending_file_identity() {
   with_sudo "$1" env LC_ALL=C stat -c '%d:%i:%.9W' -- "$2"
 }
 
+# 0 writable, 1 read-only / not writable, 2 inconclusive.
+_pending_dir_writable() {
+  local access="$1" privileged="$2" dir="$3" options=""
+  if [[ "$privileged" == false ]]; then
+    [[ -w "$dir" && -x "$dir" ]] && return 0
+    return 1
+  fi
+  # Both the mount and its superblock must allow writes, even for root.
+  # An open directory identifies the visible mount even on stacked bind mounts.
+  # shellcheck disable=SC2016
+  options=$(with_sudo "$access" sh -c 'exec awk "$2" /proc/self/fdinfo/0 /proc/self/mountinfo < "${1%/}/."' _ "$dir" \
+    '$1 == "mnt_id:" {id=$2} NF >= 10 && $1 == id {split($6,m,","); split($NF,s,","); print m[1],s[1]}') || return 2
+  case "$options" in
+    "rw rw") return 0 ;;
+    "ro rw"|"rw ro"|"ro ro") return 1 ;;
+    *) return 2 ;;
+  esac
+}
+
+# Cached wrapper around _pending_dir_writable using caller's associative array.
+_pending_dir_writable_cached() {
+  local access="$1" privileged="$2" dir="$3" rc=0
+  local -n _pdwc_cache="$4"
+  if [[ -n "${_pdwc_cache[$dir]+set}" ]]; then
+    return "${_pdwc_cache[$dir]}"
+  fi
+  _pending_dir_writable "$access" "$privileged" "$dir" || rc=$?
+  _pdwc_cache["$dir"]="$rc"
+  return "$rc"
+}
+
+# Inspect destination leaf path CLEAN_ORIG/FILE_REL for a pending-aged row.
+# Sets PENDING_LEAF_NEAREST_DIR on rc 0. Optional ORIG_NEAREST_DIR (precomputed
+# when orig_rc == 1) and DIR_OK_CACHE avoid redundant per-leaf probes.
+# Return codes: 0 destination absent and nearest existing parent writable,
+#               1 known conflict (dest exists, symlink/non-dir intermediate, unwritable parent),
+#               2 inconclusive lookup or mount check.
+_pending_aged_leaf_dest_state() {
+  local access="$1" privileged="$2" clean_orig="$3" orig_rc="$4" file_rel="$5" cache_name="$6"
+  local orig_nearest="${7:-}" dir_ok_name="${8:-}"
+  local parent="" p_rc=0 w_rc=0 cur="" rel_dir="" part="" comp_rc=0 leaf_rc=0
+  local -A _pald_dummy_ok=()
+  local -n _pald_ok="${dir_ok_name:-_pald_dummy_ok}"
+  PENDING_LEAF_NEAREST_DIR=""
+  if [[ "$orig_rc" -eq 1 ]]; then
+    if [[ -n "$orig_nearest" ]]; then
+      _pending_dir_writable_cached "$access" "$privileged" "$orig_nearest" "$cache_name" || w_rc=$?
+      [[ "$w_rc" -eq 0 ]] || return "$w_rc"
+      PENDING_LEAF_NEAREST_DIR="$orig_nearest"
+      return 0
+    fi
+    parent="${clean_orig%/*}"
+    while [[ -n "$parent" ]]; do
+      p_rc=0
+      path_lookup_status "$access" "$parent" || p_rc=$?
+      if [[ "$p_rc" -eq 0 ]]; then
+        break
+      elif [[ "$p_rc" -eq 2 ]]; then
+        return 2
+      fi
+      parent="${parent%/*}"
+    done
+    _pending_dir_writable_cached "$access" "$privileged" "${parent:-/}" "$cache_name" || w_rc=$?
+    [[ "$w_rc" -eq 0 ]] || return "$w_rc"
+    PENDING_LEAF_NEAREST_DIR="${parent:-/}"
+    return 0
+  fi
+
+  if [[ "$access" == false ]]; then
+    cur="$clean_orig"
+    if [[ "$file_rel" == */* ]]; then
+      rel_dir="${file_rel%/*}"
+      while [[ -n "$rel_dir" ]]; do
+        if [[ "$rel_dir" == */* ]]; then
+          part="${rel_dir%%/*}"
+          rel_dir="${rel_dir#*/}"
+        else
+          part="$rel_dir"
+          rel_dir=""
+        fi
+        [[ -n "$part" && "$part" != "." && "$part" != ".." ]] || return 1
+        if [[ "$EUID" -ne 0 && ! -x "$cur" ]]; then
+          return 2
+        fi
+        cur="$cur/$part"
+        if [[ -n "${_pald_ok[$cur]+set}" ]]; then
+          continue
+        fi
+        if [[ -L "$cur" ]]; then
+          return 1
+        elif [[ -d "$cur" ]]; then
+          _pald_ok["$cur"]=1
+          continue
+        elif [[ -e "$cur" ]]; then
+          return 1
+        else
+          parent="${cur%/*}"
+          _pending_dir_writable_cached false "$privileged" "${parent:-/}" "$cache_name" || w_rc=$?
+          [[ "$w_rc" -eq 0 ]] || return "$w_rc"
+          PENDING_LEAF_NEAREST_DIR="${parent:-/}"
+          return 0
+        fi
+      done
+    fi
+    if [[ "$EUID" -ne 0 && ! -x "$cur" ]]; then
+      return 2
+    fi
+    if [[ -e "$clean_orig/$file_rel" || -L "$clean_orig/$file_rel" ]]; then
+      return 1
+    fi
+    _pending_dir_writable_cached false "$privileged" "$cur" "$cache_name" || w_rc=$?
+    [[ "$w_rc" -eq 0 ]] || return "$w_rc"
+    PENDING_LEAF_NEAREST_DIR="$cur"
+    return 0
+  fi
+
+  cur="$clean_orig"
+  if [[ "$file_rel" == */* ]]; then
+    rel_dir="${file_rel%/*}"
+    while [[ -n "$rel_dir" ]]; do
+      if [[ "$rel_dir" == */* ]]; then
+        part="${rel_dir%%/*}"
+        rel_dir="${rel_dir#*/}"
+      else
+        part="$rel_dir"
+        rel_dir=""
+      fi
+      [[ -n "$part" && "$part" != "." && "$part" != ".." ]] || return 1
+      cur="$cur/$part"
+      if [[ -n "${_pald_ok[$cur]+set}" ]]; then
+        continue
+      fi
+      comp_rc=0
+      path_lookup_status "$access" "$cur" || comp_rc=$?
+      if [[ "$comp_rc" -eq 2 ]]; then
+        return 2
+      elif [[ "$comp_rc" -eq 1 ]]; then
+        parent="${cur%/*}"
+        _pending_dir_writable_cached "$access" "$privileged" "${parent:-/}" "$cache_name" || w_rc=$?
+        [[ "$w_rc" -eq 0 ]] || return "$w_rc"
+        PENDING_LEAF_NEAREST_DIR="${parent:-/}"
+        return 0
+      fi
+      path_is_real_dir "$access" "$cur" || return 1
+      _pald_ok["$cur"]=1
+    done
+  fi
+
+  leaf_rc=0
+  path_lookup_status "$access" "$clean_orig/$file_rel" || leaf_rc=$?
+  if [[ "$leaf_rc" -eq 2 ]]; then
+    return 2
+  elif [[ "$leaf_rc" -eq 0 ]]; then
+    return 1
+  fi
+  _pending_dir_writable_cached "$access" "$privileged" "$cur" "$cache_name" || w_rc=$?
+  [[ "$w_rc" -eq 0 ]] || return "$w_rc"
+  PENDING_LEAF_NEAREST_DIR="$cur"
+  return 0
+}
+
 # 0 restorable, 1 known conflict/missing payload, 2 incomplete inventory.
-# Both existing roots of an aged move are ambiguous even if some leaves moved.
+# Non-manual pending-aged rows with a per-leaf manifest are evaluated leaf by leaf.
 pending_restore_state() {
   local access="$1" session="$2" type="$3" rel="$4" orig="$5" privileged="$6"
-  local identity="$7" src="$session/$rel" src_rc=0 orig_rc=0 kinds actual leaves parent
+  local identity="$7" src="$session/$rel" src_rc=0 orig_rc=0 kinds actual leaves parent w_rc=0
+  local pa_mode="" pa_root="" pa_digest="" pa_marker=""
+  local -A dir_write_cache=() dir_ok_cache=()
   [[ "$rel" != */* && "$orig" != / && "$orig" != */ && "$orig" != *//* && "$orig" != */./* && "$orig" != */. \
      && "$orig" != "$session" && "$orig" != "$session/"* ]] || return 2
   check_tree_mounts "$access" "$session" >/dev/null || return 2
@@ -4905,6 +5372,123 @@ pending_restore_state() {
   fi
   [[ "$src_rc" == 0 ]] || return 1
   pending_tree_readable "$access" "$src" || return 2
+
+  if [[ "$type" == pending-aged ]] && _pending_aged_parse_identity "$identity" pa_mode pa_root pa_digest pa_marker \
+     && [[ "$pa_mode" == manifest ]]; then
+    path_is_real_dir "$access" "$src" || return 1
+    local orig_nearest="" p_rc=0 dec_rc=0
+    if [[ "$orig_rc" -eq 0 ]]; then
+      path_is_real_dir "$access" "$orig" || return 1
+      check_tree_mounts "$access" "$orig" contents >/dev/null || return 2
+    else
+      check_tree_mounts "$access" "$orig" >/dev/null || return 2
+      parent="${orig%/*}"
+      while [[ -n "$parent" ]]; do
+        p_rc=0
+        path_lookup_status "$access" "$parent" || p_rc=$?
+        if [[ "$p_rc" -eq 0 ]]; then
+          break
+        elif [[ "$p_rc" -eq 2 ]]; then
+          return 2
+        fi
+        parent="${parent%/*}"
+      done
+      orig_nearest="${parent:-/}"
+      _pending_dir_writable_cached "$access" "$privileged" "$orig_nearest" dir_write_cache || w_rc=$?
+      [[ "$w_rc" -eq 0 ]] || return "$w_rc"
+    fi
+    _pending_dir_writable_cached "$access" "$privileged" "$session" dir_write_cache || w_rc=$?
+    [[ "$w_rc" -eq 0 ]] || return "$w_rc"
+    actual=$(pending_file_identity "$access" "$src") || return 2
+    [[ "$actual" =~ ^[0-9]+:[0-9]+:-?[0-9]+([.][0-9]+)?$ ]] || return 2
+    [[ "$pa_root" == "$actual" && "$actual" != *:0 && "$actual" != *:0.000000000 ]] || return 1
+    local -A recorded_leaves=()
+    _pending_aged_decode_manifest "$session" "$rel" "$pa_digest" recorded_leaves || dec_rc=$?
+    if [[ "$dec_rc" -eq 2 ]]; then
+      return 2
+    elif [[ "$dec_rc" -ne 0 ]]; then
+      return 1
+    fi
+
+    local rec="" file_rel="" entry_links="" entry_id="" l_dev="" l_ino="" l_btime="" l_mode="" l_size="" l_mtime="" l_ftype=0
+    local rest="" dest_rc=0 has_ambiguous=false has_incomplete=false stream_rc="" read_rc=0
+    local unwritable_src="" PENDING_LEAF_NEAREST_DIR="" stat_leaves=""
+    if [[ "$privileged" == false ]]; then
+      unwritable_src=$(exec 9>&- 8>&- 7<&- 6<&-; find -P "$src" -xdev -type d \( ! -writable -o ! -executable \) -printf x -quit 2>/dev/null) || return 2
+      [[ -z "$unwritable_src" ]] || has_ambiguous=true
+    fi
+    # Batch lstat over all staged leaves (one find -exec stat {} + for the target).
+    # shellcheck disable=SC2016
+    stat_leaves='root=$1; shift; cd -- "$root" || exit 1; LC_ALL=C stat --printf="%d:%i:%.9W:%f:%s:%.9Y:%h:%n\0" -- "${@/#"$root"/.}"'
+    while read_rc=0; IFS= read -r -d '' rec || read_rc=$?; (( read_rc == 0 )); do
+      if [[ -z "$rec" ]]; then
+        IFS= read -r -d '' stream_rc || { read_rc=$?; stream_rc=""; }
+        break
+      fi
+      rest="$rec"
+      [[ "$rest" == *:* ]] || { has_incomplete=true; continue; }
+      l_dev=${rest%%:*}; rest=${rest#*:}
+      [[ "$rest" == *:* ]] || { has_incomplete=true; continue; }
+      l_ino=${rest%%:*}; rest=${rest#*:}
+      [[ "$rest" == *:* ]] || { has_incomplete=true; continue; }
+      l_btime=${rest%%:*}; rest=${rest#*:}
+      [[ "$rest" == *:* ]] || { has_incomplete=true; continue; }
+      l_mode=${rest%%:*}; rest=${rest#*:}
+      [[ "$rest" == *:* ]] || { has_incomplete=true; continue; }
+      l_size=${rest%%:*}; rest=${rest#*:}
+      [[ "$rest" == *:* ]] || { has_incomplete=true; continue; }
+      l_mtime=${rest%%:*}; rest=${rest#*:}
+      [[ "$rest" == *:* ]] || { has_incomplete=true; continue; }
+      entry_links=${rest%%:*}; rest=${rest#*:}
+      if [[ "$rest" != ./?* ]]; then
+        has_ambiguous=true
+        continue
+      fi
+      file_rel="${rest#./}"
+      if [[ -z "$file_rel" || "$file_rel" == /* || "$file_rel" == */ || "$file_rel" == *//* \
+            || "$file_rel" == "." || "$file_rel" == ./* || "$file_rel" == */. || "$file_rel" == */./* \
+            || "$file_rel" == ".." || "$file_rel" == ../* || "$file_rel" == */.. || "$file_rel" == */../* ]]; then
+        has_ambiguous=true
+        continue
+      fi
+      entry_id="${l_dev}:${l_ino}:${l_btime}:${l_mode}:${l_size}:${l_mtime}"
+      if [[ ! "$l_mode" =~ ^[0-9a-fA-F]+$ ]]; then
+        has_incomplete=true
+        continue
+      fi
+      l_ftype=$(( 16#$l_mode & 0xf000 ))
+      if (( l_ftype != 0x8000 && l_ftype != 0xa000 )); then
+        has_ambiguous=true
+        continue
+      fi
+      if [[ -z "${recorded_leaves[$file_rel]+set}" || "${recorded_leaves[$file_rel]}" != "$entry_id" ]]; then
+        has_ambiguous=true
+        continue
+      fi
+      if [[ "$privileged" == true && "$entry_links" != 1 ]]; then
+        has_ambiguous=true
+        continue
+      fi
+      dest_rc=0
+      _pending_aged_leaf_dest_state "$access" "$privileged" "$orig" "$orig_rc" "$file_rel" dir_write_cache "$orig_nearest" dir_ok_cache || dest_rc=$?
+      if [[ "$dest_rc" -eq 2 ]]; then
+        has_incomplete=true
+      elif [[ "$dest_rc" -ne 0 ]]; then
+        has_ambiguous=true
+      fi
+    done < <(print0_with_status with_sudo "$access" find -P "$src" -xdev -mindepth 1 ! -type d -exec bash -c "$stat_leaves" _ "$src" {} +)
+    if (( read_rc > 128 )) || [[ "$stream_rc" != 0 ]]; then
+      return 2
+    fi
+    if [[ "$has_incomplete" == true ]]; then
+      return 2
+    fi
+    if [[ "$has_ambiguous" == true ]]; then
+      return 1
+    fi
+    return 0
+  fi
+
   [[ "$orig_rc" == 1 ]] || return 1
   check_tree_mounts "$access" "$orig" >/dev/null || return 2
   parent=${orig%/*}
@@ -4913,24 +5497,10 @@ pending_restore_state() {
     [[ $? == 1 ]] || return 2
     parent=${parent%/*}
   done
-  if [[ "$privileged" == false ]]; then
-    [[ -w "${parent:-/}" && -x "${parent:-/}" && -w "$session" && -x "$session" ]] || return 1
-  else
-    # Both the mount and its superblock must allow writes, even for root,
-    # for both the destination parent and the staging session directory.
-    # An open directory identifies the visible mount even on stacked bind mounts.
-    local dir options
-    for dir in "${parent:-/}" "$session"; do
-      # shellcheck disable=SC2016
-      options=$(with_sudo "$access" sh -c 'exec awk "$2" /proc/self/fdinfo/0 /proc/self/mountinfo < "${1%/}/."' _ "$dir" \
-        '$1 == "mnt_id:" {id=$2} NF >= 10 && $1 == id {split($6,m,","); split($NF,s,","); print m[1],s[1]}') || return 2
-      case "$options" in
-        "rw rw") ;;
-        "ro rw"|"rw ro"|"ro ro") return 1 ;;
-        *) return 2 ;;
-      esac
-    done
-  fi
+  _pending_dir_writable_cached "$access" "$privileged" "${parent:-/}" dir_write_cache || w_rc=$?
+  [[ "$w_rc" -eq 0 ]] || return "$w_rc"
+  _pending_dir_writable_cached "$access" "$privileged" "$session" dir_write_cache || w_rc=$?
+  [[ "$w_rc" -eq 0 ]] || return "$w_rc"
   # A legacy row without identity, or a move known to have failed, cannot
   # authenticate a staging entry just because the original later disappeared.
   [[ -n "$identity" && "$identity" != *'|manual' ]] || return 1
@@ -4968,7 +5538,7 @@ quarantine_session_problem_count() {
   local session="$1" meta="$1/quarantine.meta" meta_line trimmed_line="" payload=""
   local -a records=()
   local canon_session="" allow_leaf=false root pending_rc incomplete=false valid
-  local -A pending_collisions=()
+  local -A pending_collisions=() pending_aged_claimed_rel=() pending_aged_claimed_orig=()
   local type rel_path original_path use_sudo uid gid identity src clean_orig count=0 active=0
   local RESTORE_RECORD_ERROR="" RESTORE_ANCESTOR_CONFLICT="" RESTORE_SRC_CONFLICT=""
   if ! canon_session=$(canonicalize_physical "$session" 2>/dev/null); then
@@ -4984,7 +5554,7 @@ quarantine_session_problem_count() {
     return 0
   fi
   if [[ -f "$meta" ]]; then
-    if ! read_quarantine_metadata "$meta" records 2>/dev/null || ! index_pending_collisions records; then
+    if ! read_quarantine_metadata "$meta" records 2>/dev/null || ! index_pending_collisions records || ! index_pending_claims records; then
       printf '1\n'
       if [[ "${2:-}" == purge ]]; then
         echo "Error: Failed to read quarantine metadata '$meta'." >&2
@@ -5023,7 +5593,9 @@ quarantine_session_problem_count() {
         pending_rc=2 # The mapping cannot name two safe paths to inventory.
       fi
       [[ "$pending_rc" != 2 ]] || incomplete=true
-      if [[ "$valid" != true || "$pending_rc" != 0 || ( -n "$root" && -n "${pending_collisions[$root]+set}" ) ]]; then
+      if [[ "$valid" != true || "$pending_rc" != 0 || ( -n "$root" && -n "${pending_collisions[$root]+set}" ) ]] \
+         || { [[ "$type" == pending-aged && "$rel_path" != .pending-claim.* ]] \
+              && [[ -n "${pending_aged_claimed_rel[$rel_path]+set}" || -n "${pending_aged_claimed_orig[$original_path]+set}" ]]; }; then
         count=$((count + 1))
       fi
       continue
@@ -5072,7 +5644,7 @@ quarantine_session_problem_count() {
     count=$((count + 1))
   done
   if (( active == 0 )) && ! cleaner_lock_held_by_other; then
-    if ! payload=$(find "$session" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) -print -quit 2>/dev/null) \
+    if ! payload=$(find "$session" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) ! \( -name '.aged-manifest.*' -type f \) -print -quit 2>/dev/null) \
        || [[ -n "$payload" ]]; then
       count=$((count + 1))
     fi
@@ -5472,14 +6044,14 @@ _purge_quarantine_session_dir() {
   prepare_tree_removal false "$session_dir" "" purge || return 2
 
   local entry="" stream_rc="" read_rc=0 payload_failed=false
-  local -a payload_entries=()
+  local -a payload_entries=() manifest_entries=()
   while read_rc=0; IFS= read -r -d '' entry || read_rc=$?; (( read_rc == 0 )); do
     if [[ -z "$entry" ]]; then
       IFS= read -r -d '' stream_rc || { read_rc=$?; stream_rc=""; }
       break
     fi
     payload_entries+=("$entry")
-  done < <(print0_with_status find -P "$session_dir" -mindepth 1 -maxdepth 1 ! -name quarantine.meta -print0 2>/dev/null)
+  done < <(print0_with_status find -P "$session_dir" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name '.aged-manifest.*' -type f \) -print0 2>/dev/null)
   [[ "$read_rc" -le 128 && "$stream_rc" == 0 ]] || return 2
 
   for entry in "${payload_entries[@]}"; do
@@ -5492,6 +6064,19 @@ _purge_quarantine_session_dir() {
   if [[ -e "$session_dir/quarantine.meta" || -L "$session_dir/quarantine.meta" ]]; then
     rm -rf --one-file-system -- "$session_dir/quarantine.meta" || return 1
   fi
+  stream_rc=""
+  read_rc=0
+  while read_rc=0; IFS= read -r -d '' entry || read_rc=$?; (( read_rc == 0 )); do
+    if [[ -z "$entry" ]]; then
+      IFS= read -r -d '' stream_rc || { read_rc=$?; stream_rc=""; }
+      break
+    fi
+    manifest_entries+=("$entry")
+  done < <(print0_with_status find -P "$session_dir" -mindepth 1 -maxdepth 1 -name '.aged-manifest.*' -type f -print0 2>/dev/null)
+  [[ "$read_rc" -le 128 && "$stream_rc" == 0 ]] || return 2
+  for entry in "${manifest_entries[@]}"; do
+    rm -f -- "$entry" || return 1
+  done
   rmdir -- "$session_dir"
 }
 
@@ -6172,7 +6757,7 @@ partial_copy_still_in_source() {
 
 # Shared Python 3 helper for pinning the physical quarantine base and session
 # directory by O_DIRECTORY|O_NOFOLLOW descriptors across metadata staging,
-# atomic replacement, and safe non-recursive session retirement.
+# sidecar manifest I/O, atomic replacement, and safe non-recursive retirement.
 # Subcommands:
 #   pin-base BASE_PHYS
 #   check-base-fd BASE_ID BASE_PHYS [PROC_OK]           (fd 6 = base_fd)
@@ -6180,11 +6765,15 @@ partial_copy_still_in_source() {
 #   pin-session BASE_ID SESSION_NAME                    (fd 6 = base_fd)
 #   check-session-fd BASE_ID SESS_ID NAME PATH [PROC_OK] (fd 6 = base_fd, fd 7 = sess_fd)
 #   stage-meta BASE_ID SESS_ID NAME LINE                (fd 6 = base_fd, fd 7 = sess_fd)
+#   write-manifest BASE_ID SESS_ID NAME MANIFEST_NAME   (fd 6 = base_fd, fd 7 = sess_fd)
+#   read-manifest BASE_ID SESS_ID NAME MANIFEST_NAME DIGEST (fd 6 = base_fd, fd 7 = sess_fd)
+#   read-manifest-path PATH DIGEST
+#   unlink-manifest BASE_ID SESS_ID NAME MANIFEST_NAME  (fd 6 = base_fd, fd 7 = sess_fd)
 #   replace-meta BASE_ID SESS_ID NAME TMP_ID SRC DST    (fd 6 = base_fd, fd 7 = sess_fd)
 #   retire-session BASE_ID SESS_ID NAME                 (fd 6 = base_fd, fd 7 = sess_fd)
 #   rmdir-base BASE_ID BASE_PHYS                        (fd 6 = base_fd)
 # shellcheck disable=SC2016,SC2089
-readonly _QUARANTINE_SESSION_PY='import ctypes, errno, os, secrets, signal, stat, sys
+readonly _QUARANTINE_SESSION_PY='import ctypes, errno, hashlib, os, secrets, signal, stat, sys
 def _parse_id(text):
   parts = text.split(":")
   if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
@@ -6192,6 +6781,29 @@ def _parse_id(text):
   return int(parts[0]), int(parts[1])
 def _valid_name(name):
   return bool(name) and b"/" not in name and b"\x00" not in name and name not in (b".", b"..")
+def _is_aged_manifest_name(name):
+  return _valid_name(name) and name.startswith(b".aged-manifest.") and len(name) > len(b".aged-manifest.")
+def _is_known_meta(name):
+  return name in (b"quarantine.meta", b".hold") or _is_aged_manifest_name(name)
+def _is_hex64(text):
+  return len(text) == 64 and all(c in "0123456789abcdef" for c in text)
+def _read_checked_manifest_fd(mfd, exp_digest):
+  mst = os.fstat(mfd)
+  if not stat.S_ISREG(mst.st_mode):
+    return None
+  h = hashlib.sha256()
+  buf = bytearray()
+  while True:
+    chunk = os.read(mfd, 65536)
+    if not chunk:
+      break
+    h.update(chunk)
+    buf.extend(chunk)
+  if not buf or buf[0] == 0 or buf[-1] != 0 or b"\x00\x00" in buf:
+    return None
+  if h.hexdigest() != exp_digest:
+    return None
+  return buf
 def _open_dir_walk(path, require_ro_leaf=False):
   if not path.startswith(b"/"):
     raise OSError(errno.EINVAL, "path must be absolute")
@@ -6411,6 +7023,8 @@ def _main():
       exp_sess = _parse_id(args[2])
       name = os.fsencode(args[3])
       data = os.fsencode(args[4])
+      if not data:
+        sys.exit(1)
       bst, sst = _verify_pinned(exp_base, exp_sess, name)
       if bst is None or sst is None:
         sys.exit(1)
@@ -6428,6 +7042,131 @@ def _main():
         os.fsync(mfd)
       finally:
         os.close(mfd)
+      os.fsync(7)
+      sys.exit(0)
+    except (OSError, ValueError):
+      sys.exit(1)
+  if cmd == "write-manifest" and len(args) == 5:
+    mname = None
+    created = False
+    mfd = -1
+    try:
+      exp_base = _parse_id(args[1])
+      exp_sess = _parse_id(args[2])
+      name = os.fsencode(args[3])
+      mname = os.fsencode(args[4])
+      if not _is_aged_manifest_name(mname):
+        sys.exit(1)
+      bst, sst = _verify_pinned(exp_base, exp_sess, name)
+      if bst is None or sst is None:
+        sys.exit(1)
+      mfd = os.open(mname, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=7)
+      created = True
+      mst = os.fstat(mfd)
+      if not stat.S_ISREG(mst.st_mode):
+        raise OSError(errno.EINVAL, "not regular")
+      h = hashlib.sha256()
+      total = 0
+      last_byte = None
+      while True:
+        chunk = sys.stdin.buffer.read(65536)
+        if not chunk:
+          break
+        h.update(chunk)
+        total += len(chunk)
+        last_byte = chunk[-1]
+        view = memoryview(chunk)
+        while view:
+          written = os.write(mfd, view)
+          if written <= 0:
+            raise OSError(errno.EIO, "short write")
+          view = view[written:]
+      if total == 0 or last_byte != 0:
+        raise ValueError("empty or unterminated manifest")
+      os.fsync(mfd)
+      os.close(mfd)
+      mfd = -1
+      os.fsync(7)
+      sys.stdout.write(h.hexdigest())
+      sys.exit(0)
+    except (OSError, ValueError):
+      if mfd >= 0:
+        try:
+          os.close(mfd)
+        except OSError:
+          pass
+      if created and mname is not None:
+        try:
+          os.unlink(mname, dir_fd=7)
+        except OSError:
+          pass
+      sys.exit(1)
+  if cmd == "read-manifest" and len(args) == 6:
+    try:
+      exp_base = _parse_id(args[1])
+      exp_sess = _parse_id(args[2])
+      name = os.fsencode(args[3])
+      mname = os.fsencode(args[4])
+      exp_digest = args[5]
+      if not _is_aged_manifest_name(mname) or not _is_hex64(exp_digest):
+        sys.exit(1)
+      bst, sst = _verify_pinned(exp_base, exp_sess, name)
+      if bst is None or sst is None:
+        sys.exit(1)
+      try:
+        mfd = os.open(mname, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0), dir_fd=7)
+      except PermissionError:
+        sys.exit(3)
+      try:
+        buf = _read_checked_manifest_fd(mfd, exp_digest)
+      finally:
+        os.close(mfd)
+      if buf is None:
+        sys.exit(1)
+      sys.stdout.buffer.write(buf)
+      sys.stdout.buffer.flush()
+      sys.exit(0)
+    except (OSError, ValueError):
+      sys.exit(1)
+  if cmd == "read-manifest-path" and len(args) == 3:
+    try:
+      mpath = os.fsencode(args[1])
+      exp_digest = args[2]
+      if not mpath or not _is_hex64(exp_digest):
+        sys.exit(1)
+      try:
+        mfd = os.open(mpath, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0))
+      except PermissionError:
+        sys.exit(3)
+      try:
+        buf = _read_checked_manifest_fd(mfd, exp_digest)
+      finally:
+        os.close(mfd)
+      if buf is None:
+        sys.exit(1)
+      sys.stdout.buffer.write(buf)
+      sys.stdout.buffer.flush()
+      sys.exit(0)
+    except (OSError, ValueError):
+      sys.exit(1)
+  if cmd == "unlink-manifest" and len(args) == 5:
+    try:
+      exp_base = _parse_id(args[1])
+      exp_sess = _parse_id(args[2])
+      name = os.fsencode(args[3])
+      mname = os.fsencode(args[4])
+      if not _is_aged_manifest_name(mname):
+        sys.exit(1)
+      bst, sst = _verify_pinned(exp_base, exp_sess, name)
+      if bst is None or sst is None:
+        sys.exit(1)
+      try:
+        est = os.lstat(mname, dir_fd=7)
+      except FileNotFoundError:
+        sys.exit(0)
+      if not stat.S_ISREG(est.st_mode):
+        sys.exit(1)
+      os.unlink(mname, dir_fd=7)
       os.fsync(7)
       sys.exit(0)
     except (OSError, ValueError):
@@ -6480,7 +7219,7 @@ def _main():
         sys.exit(4)
       entries = [os.fsencode(n) for n in os.listdir(7)]
       for entry in entries:
-        if entry not in (b"quarantine.meta", b".hold"):
+        if not _is_known_meta(entry):
           sys.stdout.buffer.write(entry)
           sys.exit(2)
         est = os.lstat(entry, dir_fd=7)
@@ -6589,18 +7328,19 @@ def _main():
       sigset = {signal.SIGINT, signal.SIGTERM}
       stashed = []
       retired = False
+      known_order = [k for k in (b"quarantine.meta", b".hold") if k in entries]
+      known_order.extend(sorted(e for e in entries if _is_aged_manifest_name(e)))
       signal.pthread_sigmask(signal.SIG_BLOCK, sigset)
       try:
-        for known in (b"quarantine.meta", b".hold"):
-          if known in entries:
-            rec, ok_type = stash_known(known)
-            if rec is not None:
-              stashed.append(rec)
-            if not ok_type:
-              restore_stashed(stashed)
-              stashed.clear()
-              sys.stdout.buffer.write(known)
-              sys.exit(2)
+        for known in known_order:
+          rec, ok_type = stash_known(known)
+          if rec is not None:
+            stashed.append(rec)
+          if not ok_type:
+            restore_stashed(stashed)
+            stashed.clear()
+            sys.stdout.buffer.write(known)
+            sys.exit(2)
         try:
           cur2 = os.lstat(name, dir_fd=6)
         except OSError:
@@ -6620,7 +7360,7 @@ def _main():
             try:
               for rem in os.listdir(7):
                 rem_b = os.fsencode(rem)
-                if rem_b not in (b"quarantine.meta", b".hold"):
+                if not _is_known_meta(rem_b):
                   sys.stdout.buffer.write(rem_b)
                   break
             except OSError:
@@ -8484,7 +9224,8 @@ _cleanup_pending_claim() {
   local claim_rc=0
   path_lookup_status "$access" "$claim_path" || claim_rc=$?
   if [[ "$claim_rc" -eq 0 && "$try_rollback" == true ]]; then
-    if quarantine_dir_safe "$access" "$restore_dir"; then
+    if quarantine_dir_safe "$access" "$restore_dir" \
+       && ! restore_source_conflict "$access" "$restore_dir" "$src_path" true; then
       _move_payload_noreplace "$access" "$claim_path" "$src_path" || true
     fi
     claim_rc=0
@@ -8493,6 +9234,822 @@ _cleanup_pending_claim() {
   if [[ "$claim_rc" -eq 1 ]] && ! restore_ancestor_conflict "$access" "$claim_path"; then
     _remove_pending_claim_row "$meta_file" "$claim_record" || true
   fi
+}
+
+# Remove one or more exact rows from META_FILE in a single atomic metadata write.
+_remove_pending_rows() {
+  local meta_file="$1"
+  shift
+  local -a targets=("$@") rows=() out_rows=()
+  local -a removed=()
+  local line="" i=0 matched=false any_removed=false
+  (( ${#targets[@]} > 0 )) || return 0
+  for i in "${!targets[@]}"; do
+    removed[i]=false
+  done
+  read_quarantine_metadata "$meta_file" rows || return 1
+  for line in "${rows[@]}"; do
+    matched=false
+    for i in "${!targets[@]}"; do
+      if [[ "${removed[i]}" == false && "$line" == "${targets[i]}" ]]; then
+        removed[i]=true
+        matched=true
+        any_removed=true
+        break
+      fi
+    done
+    [[ "$matched" == true ]] || out_rows+=("$line")
+  done
+  [[ "$any_removed" == true ]] || return 0
+  write_quarantine_metadata "$meta_file" true "${out_rows[@]}"
+}
+
+# Pure-bash /proc/self/mountinfo check (0 external processes) for physical paths
+# whose ancestors have already been verified symlink-free. Fails closed if
+# /proc/self/mountinfo is unreadable or malformed.
+# Args: LEAF_IS_LINK DEST_FILE [EXTRA_DIRS...]
+_mountinfo_paths_clean_local() {
+  local leaf_is_link="$1" dest_file="$2"
+  shift 2
+  local -a extra_dirs=("$@") _mf=()
+  local _mline="" _mp="" _mcount=0 _d="" _parent=""
+  [[ -r /proc/self/mountinfo ]] || return 1
+  if [[ "$leaf_is_link" == true && -n "$dest_file" ]]; then
+    _parent="${dest_file%/*}"
+    [[ -n "$_parent" ]] || _parent="/"
+  fi
+  while IFS= read -r _mline; do
+    IFS=' ' read -r -a _mf <<< "$_mline"
+    (( ${#_mf[@]} >= 9 )) && [[ "$_mline" == *" - "* && "${_mf[4]}" == /* ]] || return 1
+    _mcount=$((_mcount + 1))
+    printf -v _mp '%b' "${_mf[4]}"
+    if [[ -n "$dest_file" ]]; then
+      if [[ "$leaf_is_link" == true ]]; then
+        if [[ "$_mp" == "${_parent%/}/"* ]]; then
+          return 1
+        fi
+      elif [[ "$_mp" == "$dest_file" || "$_mp" == "$dest_file/"* ]]; then
+        return 1
+      fi
+    fi
+    for _d in "${extra_dirs[@]}"; do
+      [[ -n "$_d" ]] || continue
+      if [[ "$_mp" == "$_d" || "$_mp" == "$_d/"* ]]; then
+        return 1
+      fi
+    done
+  done < /proc/self/mountinfo
+  (( _mcount > 0 ))
+}
+
+# Clean up newly created empty directories for a single failed leaf, deepest first,
+# refusing symlinks, non-directories, or mount points. Never touches existing dirs.
+# For privileged restores, all ancestor, type, mount, and rmdir checks run in one
+# root step (mirroring chown_created_dirs_deepest_first).
+_prune_pending_leaf_dirs() {
+  local access="$1" _ppl_dir="" _ppl_slashes="" _ppl_level=0 _ppl_max=0 _ppl_i=0 _ppl_script=""
+  local -n _ppl_dirs="$2"
+  local -a _ppl_valid=() _ppl_depths=() _ppl_sorted=()
+  local RESTORE_ANCESTOR_CONFLICT=""
+  for _ppl_dir in "${_ppl_dirs[@]}"; do
+    while [[ ${#_ppl_dir} -gt 1 && "$_ppl_dir" == */ ]]; do _ppl_dir=${_ppl_dir%/}; done
+    [[ -n "$_ppl_dir" && "$_ppl_dir" == /?* ]] || continue
+    _ppl_valid+=("$_ppl_dir")
+    _ppl_slashes="${_ppl_dir//[!\/]/}"
+    _ppl_depths+=("${#_ppl_slashes}")
+    (( ${#_ppl_slashes} > _ppl_max )) && _ppl_max=${#_ppl_slashes}
+  done
+  [[ ${#_ppl_valid[@]} -gt 0 ]] || return 0
+  for (( _ppl_level = _ppl_max; _ppl_level >= 0; _ppl_level-- )); do
+    for _ppl_i in "${!_ppl_valid[@]}"; do
+      if (( _ppl_depths[_ppl_i] == _ppl_level )); then
+        _ppl_sorted+=("${_ppl_valid[_ppl_i]}")
+      fi
+    done
+  done
+  if [[ "$access" == true ]]; then
+    # Single root pass: verify mountinfo, ancestors, dir type, and run rmdir.
+    # shellcheck disable=SC2016
+    {
+      _ppl_script='[[ -r /proc/self/mountinfo ]] || exit 1; mps=(); '
+      _ppl_script+='while IFS= read -r ml; do IFS=" " read -r -a mf <<< "$ml"; '
+      _ppl_script+='(( ${#mf[@]} >= 9 )) && [[ "$ml" == *" - "* && "${mf[4]}" == /* ]] || exit 1; '
+      _ppl_script+='printf -v mp "%b" "${mf[4]}"; mps+=("$mp"); done < /proc/self/mountinfo; '
+      _ppl_script+='(( ${#mps[@]} > 0 )) || exit 1; '
+      _ppl_script+='for d in "$@"; do while [[ ${#d} -gt 1 && "$d" == */ ]]; do d=${d%/}; done; '
+      _ppl_script+='[[ -n "$d" && "$d" == /?* && ! -L "$d" && -d "$d" ]] || continue; '
+      _ppl_script+='cur=$d; bad=0; '
+      _ppl_script+='while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
+      _ppl_script+='if [[ -L "$cur" || ! -d "$cur" ]]; then bad=1; break; fi; done; '
+      _ppl_script+='(( bad == 0 )) || continue; '
+      _ppl_script+='for mp in "${mps[@]}"; do if [[ "$mp" == "$d" || "$mp" == "$d/"* ]]; then bad=1; break; fi; done; '
+      _ppl_script+='(( bad == 0 )) || continue; '
+      _ppl_script+='[[ ! -L "$d" && -d "$d" ]] || continue; '
+      _ppl_script+='rmdir -- "$d" 2>/dev/null || true; done'
+    }
+    with_sudo true bash -c "$_ppl_script" _ "${_ppl_sorted[@]}" 2>/dev/null || true
+    return 0
+  fi
+  for _ppl_dir in "${_ppl_sorted[@]}"; do
+    if ! restore_ancestor_conflict false "$_ppl_dir" \
+       && [[ ! -L "$_ppl_dir" && -d "$_ppl_dir" ]] \
+       && _mountinfo_paths_clean_local false "" "$_ppl_dir"; then
+      rmdir -- "$_ppl_dir" 2>/dev/null || true
+    fi
+  done
+}
+
+# Create every missing directory component from / down to CLEAN_ORIG (including
+# missing ancestors above CLEAN_ORIG) and any missing intermediate directories
+# for FILE_REL one component at a time (no mkdir -p), recording EVERY newly
+# created directory into OUT_CREATED_ARR. On failure, prunes created dirs.
+_restore_pending_mkdir_chain() {
+  local access="$1" clean_orig="$2" file_rel="$3"
+  local -n _rpm_created="$4"
+  local target_dir="$clean_orig" rest="" cur="" part=""
+  _rpm_created=()
+  [[ -n "$clean_orig" && "$clean_orig" == /?* ]] || return 1
+  if [[ "$file_rel" == */* ]]; then
+    target_dir="$clean_orig/${file_rel%/*}"
+  fi
+  rest="${target_dir#/}"
+  cur=""
+  while [[ -n "$rest" ]]; do
+    if [[ "$rest" == */* ]]; then
+      part="${rest%%/*}"
+      rest="${rest#*/}"
+    else
+      part="$rest"
+      rest=""
+    fi
+    [[ -n "$part" && "$part" != "." ]] || continue
+    if [[ "$part" == ".." ]]; then
+      _prune_pending_leaf_dirs "$access" _rpm_created
+      _rpm_created=()
+      return 1
+    fi
+    cur="$cur/$part"
+    if [[ "$access" == true ]]; then
+      local comp_rc=0
+      path_lookup_status true "$cur" || comp_rc=$?
+      if [[ "$comp_rc" -eq 0 ]]; then
+        if ! path_is_real_dir true "$cur"; then
+          _prune_pending_leaf_dirs true _rpm_created
+          _rpm_created=()
+          return 1
+        fi
+        continue
+      elif [[ "$comp_rc" -eq 2 ]]; then
+        _prune_pending_leaf_dirs true _rpm_created
+        _rpm_created=()
+        return 1
+      fi
+      if ! with_sudo true bash -c 'umask 077; mkdir -- "$1"' _ "$cur" 2>/dev/null; then
+        _prune_pending_leaf_dirs true _rpm_created
+        _rpm_created=()
+        return 1
+      fi
+      _rpm_created+=("$cur")
+    else
+      if [[ -L "$cur" ]]; then
+        _prune_pending_leaf_dirs false _rpm_created
+        _rpm_created=()
+        return 1
+      elif [[ -d "$cur" ]]; then
+        continue
+      elif [[ -e "$cur" ]]; then
+        _prune_pending_leaf_dirs false _rpm_created
+        _rpm_created=()
+        return 1
+      fi
+      if ! (umask 077; mkdir -- "$cur") 2>/dev/null; then
+        _prune_pending_leaf_dirs false _rpm_created
+        _rpm_created=()
+        return 1
+      fi
+      _rpm_created+=("$cur")
+    fi
+  done
+  return 0
+}
+
+# Roll back one claimed leaf from CLAIM_LEAF back to LEAF_SRC without replacement.
+# Returns 0 only when CLAIM_LEAF is confirmed absent afterwards.
+_rollback_pending_aged_claim_leaf() {
+  local access="$1" restore_dir="$2" claim_leaf="$3" leaf_src="$4"
+  local claim_rc=0
+  path_lookup_status "$access" "$claim_leaf" || claim_rc=$?
+  if [[ "$claim_rc" -eq 0 ]]; then
+    if quarantine_dir_safe "$access" "$restore_dir" \
+       && ! restore_source_conflict "$access" "$restore_dir" "$leaf_src" true \
+       && ! restore_source_conflict "$access" "$restore_dir" "$claim_leaf" true; then
+      _move_payload_noreplace "$access" "$claim_leaf" "$leaf_src" || true
+    fi
+    claim_rc=0
+    path_lookup_status "$access" "$claim_leaf" || claim_rc=$?
+  fi
+  [[ "$claim_rc" -eq 1 ]] && ! restore_ancestor_conflict "$access" "$claim_leaf"
+}
+
+# Privileged pending-aged leaf step 1 (one root call inside lock supervisor):
+# verify pinned base/session/staging/claim identities, create any nested dir chain
+# inside CLAIM_DIR, move LEAF_SRC -> CLAIM_LEAF without replacement, verify the
+# claimed leaf's exact stat identity and single hard link, verify destination
+# ancestors, create missing destination directories (including ancestors above
+# CLEAN_ORIG), and confirm DEST_FILE is absent. Populates OUT_CREATED_ARR.
+# Exit codes: 0 ready to publish, 20 EEXIST at claim_leaf, 21 claim move failed,
+#             22 claimed leaf identity/link mismatch, 23 dest conflict/mkdir failed,
+#             24 pre-claim destination conflict (nothing moved).
+_restore_pending_aged_claim_and_prep_privileged() {
+  local restore_dir="$1" src_path="$2" leaf_src="$3" claim_dir="$4" claim_leaf="$5"
+  local clean_orig="$6" file_rel="$7" dest_file="$8"
+  local expected_root_id="$9" expected_claim_id="${10}" expected_stat="${11}"
+  local -n _rpacp_created="${12}"
+  local q_base="${_QUARANTINE_BASE_PHYS:-}" q_base_id="${_QUARANTINE_BASE_ID:-}"
+  local q_sess="${_QUARANTINE_SESSION_PATH:-}" q_sess_id="${_QUARANTINE_SESSION_ID:-}"
+  local check_pin=false script="" py_q="" helper_defs=""
+  local tag="" val="" stream_rc="" read_rc=0
+  _rpacp_created=()
+
+  if _quarantine_path_in_pinned_session "$restore_dir" \
+     && [[ -n "$q_base" && "$q_base_id" =~ ^[0-9]+:[0-9]+$ \
+           && -n "$q_sess" && "$q_sess_id" =~ ^[0-9]+:[0-9]+$ ]]; then
+    check_pin=true
+  fi
+  # shellcheck disable=SC2016
+  {
+    script='restore_dir=$1; src_path=$2; leaf_src=$3; claim_dir=$4; claim_leaf=$5; '
+    script+='clean_orig=$6; file_rel=$7; dest_file=$8; exp_root=$9; exp_claim=${10}; exp_stat=${11}; '
+    script+='q_base=${12}; q_base_id=${13}; q_sess=${14}; q_sess_id=${15}; '
+    script+='target_dir=$clean_orig; [[ "$file_rel" == */* ]] && target_dir="$clean_orig/${file_rel%/*}"; '
+    script+='rest=${target_dir#/}; cur=""; parent_exists=true; '
+    script+='while [[ -n "$rest" ]]; do if [[ "$rest" == */* ]]; then part=${rest%%/*}; rest=${rest#*/}; else part=$rest; rest=""; fi; '
+    script+='[[ -n "$part" && "$part" != "." ]] || continue; [[ "$part" != ".." ]] || exit 24; '
+    script+='cur="$cur/$part"; if [[ -L "$cur" ]]; then exit 24; elif [[ -d "$cur" ]]; then continue; '
+    script+='elif [[ -e "$cur" ]]; then exit 24; else parent_exists=false; break; fi; done; '
+    script+='if [[ "$parent_exists" == true && ( -e "$dest_file" || -L "$dest_file" ) ]]; then exit 24; fi; '
+    script+='for p in "$leaf_src" "$claim_dir"; do cur=$p; '
+    script+='while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
+    script+='[[ ! -L "$cur" && -d "$cur" ]] || exit 21; done; done; '
+    script+='[[ ! -L "$src_path" && -d "$src_path" && ! -L "$claim_dir" && -d "$claim_dir" ]] || exit 21; '
+    if [[ "$check_pin" == true ]]; then
+      script+='[[ ! -L "$q_base" && -d "$q_base" && ! -L "$q_sess" && -d "$q_sess" ]] || exit 21; '
+      script+='mapfile -t _ids < <(LC_ALL=C stat -c "%d:%i:%.9W" -- "$q_base" "$q_sess" "$src_path" "$claim_dir" 2>/dev/null) || exit 21; '
+      script+='(( ${#_ids[@]} == 4 )) || exit 21; '
+      script+='[[ "${_ids[0]%:*}" == "$q_base_id" && "${_ids[1]%:*}" == "$q_sess_id" ]] || exit 21; '
+      script+='[[ "${_ids[2]}" == "$exp_root" && "${_ids[3]}" == "$exp_claim" ]] || exit 21; '
+    else
+      script+='mapfile -t _ids < <(LC_ALL=C stat -c "%d:%i:%.9W" -- "$src_path" "$claim_dir" 2>/dev/null) || exit 21; '
+      script+='(( ${#_ids[@]} == 2 )) || exit 21; '
+      script+='[[ "${_ids[0]}" == "$exp_root" && "${_ids[1]}" == "$exp_claim" ]] || exit 21; '
+    fi
+    script+='umask 077; '
+    script+='if [[ "$file_rel" == */* ]]; then cur=$claim_dir; rest=${file_rel%/*}; '
+    script+='while [[ -n "$rest" ]]; do if [[ "$rest" == */* ]]; then part=${rest%%/*}; rest=${rest#*/}; else part=$rest; rest=""; fi; '
+    script+='[[ -n "$part" && "$part" != "." && "$part" != ".." ]] || exit 21; '
+    script+='cur="$cur/$part"; if [[ -L "$cur" ]]; then exit 21; elif [[ -d "$cur" ]]; then continue; '
+    script+='elif [[ -e "$cur" ]]; then exit 21; else mkdir -- "$cur" || exit 21; fi; done; fi; '
+    script+='if [[ -e "$claim_leaf" || -L "$claim_leaf" ]]; then exit 20; fi; '
+    if _sudo_has_python3; then
+      py_q="'${_PAYLOAD_MOVE_PY_ONELINE//\'/\'\\\'\'}'"
+      if [[ "$check_pin" == true ]]; then
+        script+="mv_rc=0; python3 -IBS -c ${py_q} --pin-dir \"\$q_base=\$q_base_id\" --pin-dir \"\$q_sess=\$q_sess_id\" -- \"\$leaf_src\" \"\$claim_leaf\" || mv_rc=\$?; "
+      else
+        script+="mv_rc=0; python3 -IBS -c ${py_q} -- \"\$leaf_src\" \"\$claim_leaf\" || mv_rc=\$?; "
+      fi
+    else
+      helper_defs=$(declare -f _mv_lacks_no_copy _mv_noreplace_rename_only _payload_rename_same_fs _payload_stage_cleanup_local _payload_root_dir_chain_safe _payload_move_shell_fallback)
+      script="$helper_defs"$'\n'"$script"'trap true INT TERM; mv_rc=0; _payload_move_shell_fallback "$leaf_src" "$claim_leaf" "" "" || mv_rc=$?; '
+    fi
+    script+='if [[ "$mv_rc" -eq 2 ]]; then exit 20; elif [[ "$mv_rc" -ne 0 ]]; then exit 21; fi; '
+    script+='[[ ! -e "$leaf_src" && ! -L "$leaf_src" ]] || exit 22; '
+    script+='cstat=$(LC_ALL=C stat --printf="%d:%i:%.9W:%f:%s:%.9Y:%h" -- "$claim_leaf" 2>/dev/null) || exit 22; '
+    script+='clinks=${cstat##*:}; cid=${cstat%:*}; '
+    script+='[[ "$cid" == "$exp_stat" && "$clinks" == 1 ]] || exit 22; '
+    script+='rest=${target_dir#/}; cur=""; '
+    script+='while [[ -n "$rest" ]]; do if [[ "$rest" == */* ]]; then part=${rest%%/*}; rest=${rest#*/}; else part=$rest; rest=""; fi; '
+    script+='[[ -n "$part" && "$part" != "." ]] || continue; '
+    script+='[[ "$part" != ".." ]] || exit 23; '
+    script+='cur="$cur/$part"; '
+    script+='if [[ -L "$cur" ]]; then exit 23; elif [[ -d "$cur" ]]; then continue; '
+    script+='elif [[ -e "$cur" ]]; then exit 23; else mkdir -- "$cur" 2>/dev/null || exit 23; printf "C\0%s\0" "$cur"; fi; done; '
+    script+='if [[ -e "$dest_file" || -L "$dest_file" ]]; then exit 23; fi; exit 0'
+  }
+  while read_rc=0; IFS= read -r -d '' tag || read_rc=$?; (( read_rc == 0 )); do
+    if [[ -z "$tag" ]]; then
+      IFS= read -r -d '' stream_rc || { read_rc=$?; stream_rc=""; }
+      break
+    fi
+    IFS= read -r -d '' val || { read_rc=$?; break; }
+    if [[ "$tag" == C ]]; then
+      _rpacp_created+=("$val")
+    fi
+  done < <(
+    exec 8>&- 7<&- 6<&-
+    trap : INT TERM HUP QUIT
+    print0_with_status with_sudo true bash -c "$script" _ \
+      "$restore_dir" "$src_path" "$leaf_src" "$claim_dir" "$claim_leaf" \
+      "$clean_orig" "$file_rel" "$dest_file" \
+      "$expected_root_id" "$expected_claim_id" "$expected_stat" \
+      "$q_base" "$q_base_id" "$q_sess" "$q_sess_id"
+  )
+  [[ "$read_rc" -le 128 && "$stream_rc" =~ ^[[:digit:]]+$ ]] || return 21
+  return "$stream_rc"
+}
+
+# Privileged pending-aged leaf step 2 (one root call inside lock supervisor):
+# verify pinned ids & dest ancestors, publish CLAIM_LEAF -> DEST_FILE with
+# expected source (st_dev, st_ino), run post-publish safety and mountinfo check
+# (over DEST_FILE and any CREATED_DIRS), and chown -h the published leaf.
+# Exit codes: 0 published+verified+chowned, 30 failed before publish,
+#             31 published but post-publish safety/mount check failed (do not chown dirs).
+_restore_pending_aged_publish_privileged() {
+  local restore_dir="$1" claim_dir="$2" claim_leaf="$3" dest_file="$4"
+  local expected_claim_id="$5" leaf_dev_ino="$6" leaf_is_link="$7" uid_gid="$8"
+  shift 8
+  local -a created_dirs=("$@")
+  local q_base="${_QUARANTINE_BASE_PHYS:-}" q_base_id="${_QUARANTINE_BASE_ID:-}"
+  local q_sess="${_QUARANTINE_SESSION_PATH:-}" q_sess_id="${_QUARANTINE_SESSION_ID:-}"
+  local check_pin=false script="" py_q="" helper_defs=""
+
+  if _quarantine_path_in_pinned_session "$restore_dir" \
+     && [[ -n "$q_base" && "$q_base_id" =~ ^[0-9]+:[0-9]+$ \
+           && -n "$q_sess" && "$q_sess_id" =~ ^[0-9]+:[0-9]+$ ]]; then
+    check_pin=true
+  fi
+  # shellcheck disable=SC2016
+  {
+    script='claim_dir=$1; claim_leaf=$2; dest_file=$3; exp_claim=$4; leaf_id=$5; is_link=$6; owner=$7; '
+    script+='q_base=$8; q_base_id=$9; q_sess=${10}; q_sess_id=${11}; shift 11; '
+    script+='[[ ! -L "$claim_dir" && -d "$claim_dir" ]] || exit 30; '
+    if [[ "$check_pin" == true ]]; then
+      script+='[[ ! -L "$q_base" && -d "$q_base" && ! -L "$q_sess" && -d "$q_sess" ]] || exit 30; '
+      script+='mapfile -t _ids < <(LC_ALL=C stat -c "%d:%i:%.9W" -- "$q_base" "$q_sess" "$claim_dir" 2>/dev/null) || exit 30; '
+      script+='(( ${#_ids[@]} == 3 )) || exit 30; '
+      script+='[[ "${_ids[0]%:*}" == "$q_base_id" && "${_ids[1]%:*}" == "$q_sess_id" && "${_ids[2]}" == "$exp_claim" ]] || exit 30; '
+    else
+      script+='[[ "$(LC_ALL=C stat -c "%d:%i:%.9W" -- "$claim_dir" 2>/dev/null)" == "$exp_claim" ]] || exit 30; '
+    fi
+    script+='for p in "$claim_leaf" "$dest_file"; do cur=$p; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
+    script+='[[ ! -L "$cur" && -d "$cur" ]] || exit 30; done; done; '
+    script+='[[ ! -e "$dest_file" && ! -L "$dest_file" ]] || exit 30; '
+    if _sudo_has_python3; then
+      py_q="'${_PAYLOAD_MOVE_PY_ONELINE//\'/\'\\\'\'}'"
+      if [[ "$check_pin" == true ]]; then
+        script+="mv_rc=0; python3 -IBS -c ${py_q} --pin-dir \"\$q_base=\$q_base_id\" --pin-dir \"\$q_sess=\$q_sess_id\" --expect-src-id \"\$leaf_id\" -- \"\$claim_leaf\" \"\$dest_file\" || mv_rc=\$?; "
+      else
+        script+="mv_rc=0; python3 -IBS -c ${py_q} --expect-src-id \"\$leaf_id\" -- \"\$claim_leaf\" \"\$dest_file\" || mv_rc=\$?; "
+      fi
+    else
+      helper_defs=$(declare -f _mv_lacks_no_copy _mv_noreplace_rename_only _payload_rename_same_fs _payload_stage_cleanup_local _payload_root_dir_chain_safe _payload_move_shell_fallback)
+      script="$helper_defs"$'\n'"$script"'trap true INT TERM; mv_rc=0; _payload_move_shell_fallback "$claim_leaf" "$dest_file" "" "$leaf_id" || mv_rc=$?; '
+    fi
+    script+='[[ "$mv_rc" -eq 0 ]] || exit 30; '
+    script+='[[ ! -e "$claim_leaf" && ! -L "$claim_leaf" && ( -e "$dest_file" || -L "$dest_file" ) ]] || exit 30; '
+    script+='cur=$dest_file; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
+    script+='[[ ! -L "$cur" && -d "$cur" ]] || exit 31; done; '
+    script+='if [[ "$is_link" != true && -L "$dest_file" ]]; then exit 31; fi; '
+    script+='[[ -r /proc/self/mountinfo ]] || exit 31; mc=0; '
+    script+='dparent=${dest_file%/*}; [[ -n "$dparent" ]] || dparent=/; '
+    script+='while IFS= read -r ml; do IFS=" " read -r -a mf <<< "$ml"; '
+    script+='(( ${#mf[@]} >= 9 )) && [[ "$ml" == *" - "* && "${mf[4]}" == /* ]] || exit 31; mc=$((mc + 1)); '
+    script+='printf -v mp "%b" "${mf[4]}"; '
+    script+='if [[ "$is_link" == true ]]; then [[ "$mp" != "${dparent%/}/"* ]] || exit 31; '
+    script+='else [[ "$mp" != "$dest_file" && "$mp" != "$dest_file/"* ]] || exit 31; fi; '
+    script+='for cd in "$@"; do [[ -n "$cd" ]] || continue; '
+    script+='[[ "$mp" != "$cd" && "$mp" != "$cd/"* ]] || exit 31; done; '
+    script+='done < /proc/self/mountinfo; (( mc > 0 )) || exit 31; '
+    script+='links=$(LC_ALL=C stat -c "%h" -- "$dest_file" 2>/dev/null) || links=""; '
+    script+='if [[ "$links" == 1 ]]; then chown -h "$owner" -- "$dest_file" 2>/dev/null || true; fi; exit 0'
+  }
+  (
+    exec 8>&- 7<&- 6<&-
+    trap : INT TERM HUP QUIT
+    local sup_rc=0
+    with_sudo true bash -c "$script" _ \
+      "$claim_dir" "$claim_leaf" "$dest_file" "$expected_claim_id" "$leaf_dev_ino" "$leaf_is_link" "$uid_gid" \
+      "$q_base" "$q_base_id" "$q_sess" "$q_sess_id" "${created_dirs[@]}" || sup_rc=$?
+    exit "$sup_rc"
+  )
+}
+
+# Restore a non-manual pending-aged row with a sidecar per-leaf manifest leaf by
+# leaf: allocate at most ONE temporary .pending-claim.<hex> directory + claim row
+# per target (never reading/rewriting quarantine.meta per leaf), move each verified
+# staged leaf into the claim dir at its relative path, re-verify it there, and
+# publish it. Retire claim dir, staging dir, both rows (one metadata write), and
+# sidecar together only once neither holds leaves; otherwise keep what remains.
+# Returns 0 only when the row and sidecar have been retired in place; 1 otherwise.
+_restore_pending_aged_leaves() {
+  local access="$1" restore_dir="$2" meta_file="$3" rel_path="$4" src_path="$5"
+  local original_path="$6" use_sudo="$7" uid="$8" gid="$9" identity="${10}" meta_line="${11}"
+  local pa_mode="" pa_root="" pa_digest="" pa_marker=""
+  local orig_rc=0 src_rc=0 w_rc=0 p_rc=0 actual="" orig_nearest="" parent=""
+  local same_fs_orig=false src_dev="" orig_dev=""
+  # shellcheck disable=SC2034  # dir_write_cache and dir_ok_cache are accessed via nameref
+  local -A recorded_leaves=() dir_write_cache=() dir_ok_cache=() claim_dir_ok=()
+  local -a staged_recs=() aged_new_dirs=() leaf_created_dirs=()
+  local rec="" stream_rc="" read_rc=0 has_ambiguous=false stat_leaves=""
+  local claim_created=false claim_rel="" claim_dir="" claim_dir_id="" claim_record=""
+  local claim_has_leftovers=false
+
+  [[ "$rel_path" != */* && "$original_path" != / && "$original_path" != */ \
+     && "$original_path" != *//* && "$original_path" != */./* && "$original_path" != */. \
+     && "$original_path" != "$restore_dir" && "$original_path" != "$restore_dir/"* ]] || return 1
+  _pending_aged_parse_identity "$identity" pa_mode pa_root pa_digest pa_marker || return 1
+  [[ "$pa_mode" == manifest && "$pa_marker" == manifest ]] || return 1
+  check_tree_mounts "$access" "$restore_dir" >&2 || return 1
+  quarantine_dir_safe "$access" "$restore_dir" || return 1
+  path_lookup_status "$access" "$original_path" || orig_rc=$?
+  path_lookup_status "$access" "$src_path" || src_rc=$?
+  [[ "$orig_rc" != 2 && "$src_rc" != 2 ]] || return 1
+  if restore_source_conflict "$access" "$restore_dir" "$src_path" false \
+     || restore_ancestor_conflict "$access" "$original_path"; then
+    return 1
+  fi
+  [[ "$src_rc" -eq 0 ]] || return 1
+  path_is_real_dir "$access" "$src_path" || return 1
+  pending_tree_readable "$access" "$src_path" || return 1
+  if [[ "$orig_rc" -eq 0 ]]; then
+    path_is_real_dir "$access" "$original_path" || return 1
+    check_tree_mounts "$access" "$original_path" contents >&2 || return 1
+    orig_nearest="$original_path"
+  else
+    check_tree_mounts "$access" "$original_path" >&2 || return 1
+    parent="${original_path%/*}"
+    while [[ -n "$parent" ]]; do
+      p_rc=0
+      path_lookup_status "$access" "$parent" || p_rc=$?
+      if [[ "$p_rc" -eq 0 ]]; then
+        break
+      elif [[ "$p_rc" -eq 2 ]]; then
+        return 1
+      fi
+      parent="${parent%/*}"
+    done
+    orig_nearest="${parent:-/}"
+  fi
+  _pending_dir_writable_cached "$access" "$use_sudo" "$restore_dir" dir_write_cache || w_rc=$?
+  [[ "$w_rc" -eq 0 ]] || return 1
+  _pending_dir_writable_cached "$access" "$use_sudo" "$orig_nearest" dir_write_cache || w_rc=$?
+  [[ "$w_rc" -eq 0 ]] || return 1
+  move_has_room "$src_path" "$access" "$orig_nearest" "$access" "" || return 1
+  if [[ "$access" == false ]]; then
+    src_dev=$(LC_ALL=C stat -c '%d' -- "$src_path" 9>&- 8>&- 7<&- 6<&- 2>/dev/null) || src_dev=""
+    orig_dev=$(LC_ALL=C stat -c '%d' -- "$orig_nearest" 9>&- 8>&- 7<&- 6<&- 2>/dev/null) || orig_dev=""
+    [[ -n "$src_dev" && "$src_dev" == "$orig_dev" ]] && same_fs_orig=true
+  fi
+  actual=$(pending_file_identity "$access" "$src_path") || return 1
+  [[ "$actual" =~ ^[0-9]+:[0-9]+:-?[0-9]+([.][0-9]+)?$ ]] || return 1
+  [[ "$pa_root" == "$actual" && "$actual" != *:0 && "$actual" != *:0.000000000 ]] || return 1
+  _pending_aged_decode_manifest "$restore_dir" "$rel_path" "$pa_digest" recorded_leaves || return 1
+
+  # Batch-enumerate and stat all staged non-directory entries once for the target.
+  # shellcheck disable=SC2016
+  stat_leaves='root=$1; shift; cd -- "$root" || exit 1; LC_ALL=C stat --printf="%d:%i:%.9W:%f:%s:%.9Y:%h:%n\0" -- "${@/#"$root"/.}"'
+  while read_rc=0; IFS= read -r -d '' rec || read_rc=$?; (( read_rc == 0 )); do
+    if [[ -z "$rec" ]]; then
+      IFS= read -r -d '' stream_rc || { read_rc=$?; stream_rc=""; }
+      break
+    fi
+    staged_recs+=("$rec")
+  done < <(print0_with_status with_sudo "$access" find -P "$src_path" -xdev -mindepth 1 ! -type d -exec bash -c "$stat_leaves" _ "$src_path" {} +)
+  if (( read_rc > 128 )) || [[ "$stream_rc" != 0 ]]; then
+    return 1
+  fi
+
+  local file_rel="" leaf_src="" leaf_src_parent="" dest_file="" claim_leaf=""
+  local entry_links="" entry_id="" l_dev="" l_ino="" l_btime="" l_mode="" l_size="" l_mtime=""
+  local rest="" l_ftype=0 leaf_is_link=false dest_rc=0
+  # shellcheck disable=SC2034  # set by _pending_aged_leaf_dest_state
+  local PENDING_LEAF_NEAREST_DIR=""
+  local claim_mv_rc=0 pub_mv_rc=0 claim_stat="" claim_id="" claim_uid="" claim_gid=""
+  local c_cur="" c_rest="" c_part="" c_ok=true prep_rc=0 pub_rc=0
+  local RESTORE_ANCESTOR_CONFLICT=""
+
+  for rec in "${staged_recs[@]}"; do
+    rest="$rec"
+    [[ "$rest" == *:* ]] || { has_ambiguous=true; continue; }
+    l_dev=${rest%%:*}; rest=${rest#*:}
+    [[ "$rest" == *:* ]] || { has_ambiguous=true; continue; }
+    l_ino=${rest%%:*}; rest=${rest#*:}
+    [[ "$rest" == *:* ]] || { has_ambiguous=true; continue; }
+    l_btime=${rest%%:*}; rest=${rest#*:}
+    [[ "$rest" == *:* ]] || { has_ambiguous=true; continue; }
+    l_mode=${rest%%:*}; rest=${rest#*:}
+    [[ "$rest" == *:* ]] || { has_ambiguous=true; continue; }
+    l_size=${rest%%:*}; rest=${rest#*:}
+    [[ "$rest" == *:* ]] || { has_ambiguous=true; continue; }
+    l_mtime=${rest%%:*}; rest=${rest#*:}
+    [[ "$rest" == *:* ]] || { has_ambiguous=true; continue; }
+    entry_links=${rest%%:*}; rest=${rest#*:}
+    if [[ "$rest" != ./?* ]]; then
+      has_ambiguous=true
+      continue
+    fi
+    file_rel="${rest#./}"
+    if [[ -z "$file_rel" || "$file_rel" == /* || "$file_rel" == */ || "$file_rel" == *//* \
+          || "$file_rel" == "." || "$file_rel" == ./* || "$file_rel" == */. || "$file_rel" == */./* \
+          || "$file_rel" == ".." || "$file_rel" == ../* || "$file_rel" == */.. || "$file_rel" == */../* ]]; then
+      has_ambiguous=true
+      continue
+    fi
+    entry_id="${l_dev}:${l_ino}:${l_btime}:${l_mode}:${l_size}:${l_mtime}"
+    if [[ ! "$l_mode" =~ ^[0-9a-fA-F]+$ ]]; then
+      has_ambiguous=true
+      continue
+    fi
+    l_ftype=$(( 16#$l_mode & 0xf000 ))
+    if (( l_ftype != 0x8000 && l_ftype != 0xa000 )); then
+      has_ambiguous=true
+      continue
+    fi
+    if [[ -z "${recorded_leaves[$file_rel]+set}" || "${recorded_leaves[$file_rel]}" != "$entry_id" ]]; then
+      has_ambiguous=true
+      continue
+    fi
+    if [[ "$use_sudo" == true && "$entry_links" != 1 ]]; then
+      has_ambiguous=true
+      continue
+    fi
+    leaf_src="$src_path/$file_rel"
+    if [[ "$use_sudo" == false ]]; then
+      leaf_src_parent="${leaf_src%/*}"
+      if [[ ! -w "$leaf_src_parent" || ! -x "$leaf_src_parent" ]]; then
+        has_ambiguous=true
+        continue
+      fi
+    fi
+    if [[ "$access" == false ]]; then
+      dest_rc=0
+      _pending_aged_leaf_dest_state false "$use_sudo" "$original_path" "$orig_rc" "$file_rel" dir_write_cache "$orig_nearest" dir_ok_cache || dest_rc=$?
+      if [[ "$dest_rc" -ne 0 ]]; then
+        has_ambiguous=true
+        continue
+      fi
+    fi
+
+    # Lazily create ONE claim directory and ONE claim row for the entire target.
+    if [[ "$claim_created" == false ]]; then
+      if [[ "${_QUARANTINE_PROC_FD_OK:-false}" != true || -z "${_QUARANTINE_SESSION_FD:-}" ]] \
+         || ! _allocate_pending_claim_rel "$access" "$restore_dir" "$meta_file" claim_rel; then
+        has_ambiguous=true
+        break
+      fi
+      claim_dir="$restore_dir/$claim_rel"
+      if ! mkdir -m 700 -- "/proc/self/fd/$_QUARANTINE_SESSION_FD/$claim_rel" 6<&- 9>&- 8>&- 2>/dev/null; then
+        has_ambiguous=true
+        break
+      fi
+      if ! claim_dir_id=$(pending_file_identity false "$claim_dir") \
+         || [[ ! "$claim_dir_id" =~ ^[0-9]+:[0-9]+:-?[0-9]+([.][0-9]+)?$ \
+               || "$claim_dir_id" == *:0 || "$claim_dir_id" == *:0.000000000 ]]; then
+        rmdir -- "/proc/self/fd/$_QUARANTINE_SESSION_FD/$claim_rel" 6<&- 9>&- 8>&- 2>/dev/null || true
+        has_ambiguous=true
+        break
+      fi
+      claim_record="pending-aged|${claim_rel}|${original_path}|${use_sudo}|${uid}|${gid}|${claim_dir_id}/${pa_digest}/manifest:${rel_path}|manual"
+      if ! _record_pending_claim_row "$meta_file" "$claim_record"; then
+        rmdir -- "/proc/self/fd/$_QUARANTINE_SESSION_FD/$claim_rel" 6<&- 9>&- 8>&- 2>/dev/null || true
+        has_ambiguous=true
+        break
+      fi
+      claim_created=true
+    fi
+
+    dest_file="$original_path/$file_rel"
+    claim_leaf="$claim_dir/$file_rel"
+    leaf_is_link=false
+    (( l_ftype == 0xa000 )) && leaf_is_link=true
+    leaf_created_dirs=()
+
+    if [[ "$access" == true ]]; then
+      prep_rc=0
+      _restore_pending_aged_claim_and_prep_privileged \
+        "$restore_dir" "$src_path" "$leaf_src" "$claim_dir" "$claim_leaf" \
+        "$original_path" "$file_rel" "$dest_file" \
+        "$pa_root" "$claim_dir_id" "$entry_id" leaf_created_dirs || prep_rc=$?
+      if [[ "$prep_rc" -ne 0 ]]; then
+        has_ambiguous=true
+        [[ ${#leaf_created_dirs[@]} -gt 0 ]] && _prune_pending_leaf_dirs true leaf_created_dirs
+        if [[ "$prep_rc" -ne 20 && "$prep_rc" -ne 24 ]]; then
+          if ! _rollback_pending_aged_claim_leaf true "$restore_dir" "$claim_leaf" "$leaf_src"; then
+            claim_has_leftovers=true
+          fi
+        fi
+        continue
+      fi
+      pub_rc=0
+      _restore_pending_aged_publish_privileged \
+        "$restore_dir" "$claim_dir" "$claim_leaf" "$dest_file" \
+        "$claim_dir_id" "${l_dev}:${l_ino}" "$leaf_is_link" "$uid:$gid" \
+        "${leaf_created_dirs[@]}" || pub_rc=$?
+      if [[ "$pub_rc" -eq 0 ]]; then
+        if [[ ${#leaf_created_dirs[@]} -gt 0 ]]; then
+          aged_new_dirs+=("${leaf_created_dirs[@]}")
+        fi
+        orig_rc=0
+      elif [[ "$pub_rc" -eq 31 ]]; then
+        # Published, but post-publish safety/mount check failed: do not chown created dirs.
+        has_ambiguous=true
+      else
+        has_ambiguous=true
+        [[ ${#leaf_created_dirs[@]} -gt 0 ]] && _prune_pending_leaf_dirs true leaf_created_dirs
+        if ! _rollback_pending_aged_claim_leaf true "$restore_dir" "$claim_leaf" "$leaf_src"; then
+          claim_has_leftovers=true
+        fi
+      fi
+      continue
+    fi
+
+    # Unprivileged leaf path (no per-leaf quarantine.meta I/O).
+    if [[ "$file_rel" == */* ]]; then
+      c_cur="$claim_dir"
+      c_rest="${file_rel%/*}"
+      c_ok=true
+      while [[ -n "$c_rest" ]]; do
+        if [[ "$c_rest" == */* ]]; then
+          c_part="${c_rest%%/*}"
+          c_rest="${c_rest#*/}"
+        else
+          c_part="$c_rest"
+          c_rest=""
+        fi
+        c_cur="$c_cur/$c_part"
+        if [[ -n "${claim_dir_ok[$c_cur]+set}" ]]; then
+          continue
+        fi
+        if [[ -L "$c_cur" ]]; then
+          c_ok=false; break
+        elif [[ -d "$c_cur" ]]; then
+          claim_dir_ok["$c_cur"]=1
+        elif [[ -e "$c_cur" ]]; then
+          c_ok=false; break
+        else
+          if ! (umask 077; mkdir -- "$c_cur") 2>/dev/null; then
+            c_ok=false; break
+          fi
+          claim_dir_ok["$c_cur"]=1
+        fi
+      done
+      if [[ "$c_ok" != true ]]; then
+        has_ambiguous=true
+        continue
+      fi
+    fi
+
+    claim_mv_rc=0
+    _move_payload_noreplace false "$leaf_src" "$claim_leaf" || claim_mv_rc=$?
+    if [[ "$claim_mv_rc" -ne 0 || -e "$leaf_src" || -L "$leaf_src" || ( ! -e "$claim_leaf" && ! -L "$claim_leaf" ) ]]; then
+      has_ambiguous=true
+      if [[ "$claim_mv_rc" -ne 2 ]]; then
+        if ! _rollback_pending_aged_claim_leaf false "$restore_dir" "$claim_leaf" "$leaf_src"; then
+          claim_has_leftovers=true
+        fi
+      fi
+      continue
+    fi
+
+    if ! claim_stat=$(LC_ALL=C stat --printf='%d:%i:%.9W:%f:%s:%.9Y:%u:%g' -- "$claim_leaf" 9>&- 8>&- 7<&- 6<&- 2>/dev/null); then
+      has_ambiguous=true
+      if ! _rollback_pending_aged_claim_leaf false "$restore_dir" "$claim_leaf" "$leaf_src"; then
+        claim_has_leftovers=true
+      fi
+      continue
+    fi
+    claim_gid="${claim_stat##*:}"
+    rest="${claim_stat%:*}"
+    claim_uid="${rest##*:}"
+    claim_id="${rest%:*}"
+    if [[ "$claim_id" != "$entry_id" ]]; then
+      has_ambiguous=true
+      if ! _rollback_pending_aged_claim_leaf false "$restore_dir" "$claim_leaf" "$leaf_src"; then
+        claim_has_leftovers=true
+      fi
+      continue
+    fi
+
+    if [[ "$orig_rc" -eq 0 && "$file_rel" != */* ]]; then
+      if [[ -L "$original_path" || ! -d "$original_path" || -e "$dest_file" || -L "$dest_file" ]]; then
+        has_ambiguous=true
+        if ! _rollback_pending_aged_claim_leaf false "$restore_dir" "$claim_leaf" "$leaf_src"; then
+          claim_has_leftovers=true
+        fi
+        continue
+      fi
+    else
+      if ! _restore_pending_mkdir_chain false "$original_path" "$file_rel" leaf_created_dirs \
+         || [[ -e "$dest_file" || -L "$dest_file" ]]; then
+        has_ambiguous=true
+        [[ ${#leaf_created_dirs[@]} -gt 0 ]] && _prune_pending_leaf_dirs false leaf_created_dirs
+        if ! _rollback_pending_aged_claim_leaf false "$restore_dir" "$claim_leaf" "$leaf_src"; then
+          claim_has_leftovers=true
+        fi
+        continue
+      fi
+    fi
+
+    pub_mv_rc=0
+    _move_payload_noreplace false "$claim_leaf" "$dest_file" "" "${l_dev}:${l_ino}" || pub_mv_rc=$?
+    if [[ "$pub_mv_rc" -ne 0 || -e "$claim_leaf" || -L "$claim_leaf" || ( ! -e "$dest_file" && ! -L "$dest_file" ) ]]; then
+      has_ambiguous=true
+      [[ ${#leaf_created_dirs[@]} -gt 0 ]] && _prune_pending_leaf_dirs false leaf_created_dirs
+      if ! _rollback_pending_aged_claim_leaf false "$restore_dir" "$claim_leaf" "$leaf_src"; then
+        claim_has_leftovers=true
+      fi
+      continue
+    fi
+
+    if restore_ancestor_conflict false "$dest_file" \
+       || { [[ "$leaf_is_link" != true ]] && [[ -L "$dest_file" ]]; } \
+       || ! _mountinfo_paths_clean_local "$leaf_is_link" "$dest_file" "${leaf_created_dirs[@]}" \
+       || { [[ ${#leaf_created_dirs[@]} -gt 0 ]] && ! check_tree_mounts false "${leaf_created_dirs[0]}" >&2; }; then
+      # Post-publish safety/mount check failed: do not append created dirs for chown.
+      has_ambiguous=true
+      continue
+    fi
+
+    if [[ ${#leaf_created_dirs[@]} -gt 0 ]]; then
+      aged_new_dirs+=("${leaf_created_dirs[@]}")
+    fi
+    orig_rc=0
+
+    if [[ "$same_fs_orig" != true || "$claim_uid:$claim_gid" != "$uid:$gid" ]]; then
+      restore_chown_leaf false "$uid:$gid" "$dest_file"
+    fi
+  done
+
+  if [[ ${#aged_new_dirs[@]} -gt 0 ]]; then
+    chown_created_dirs_deepest_first "$access" "$uid:$gid" "${aged_new_dirs[@]}"
+  fi
+
+  # Re-verify session safety and mounts once right before final retirement.
+  local session_ok=true remaining_claim="" remaining_src="" cur_root_id="" cur_claim_id=""
+  if ! quarantine_dir_safe "$access" "$restore_dir" \
+     || ! check_tree_mounts "$access" "$restore_dir" >&2; then
+    session_ok=false
+  fi
+
+  if [[ "$claim_created" == true ]]; then
+    local claim_empty=false
+    if [[ "$session_ok" == true && "$claim_has_leftovers" == false ]] \
+       && ! restore_source_conflict "$access" "$restore_dir" "$claim_dir" false \
+       && cur_claim_id=$(pending_file_identity "$access" "$claim_dir") \
+       && [[ "$cur_claim_id" == "$claim_dir_id" ]] \
+       && remaining_claim=$(with_sudo "$access" find -P "$claim_dir" -xdev -mindepth 1 ! -type d -print -quit 2>/dev/null) \
+       && [[ -z "$remaining_claim" ]]; then
+      claim_empty=true
+    fi
+    if [[ "$claim_empty" != true ]]; then
+      # Keep both claim row + claim dir + original row + staging + sidecar.
+      return 1
+    fi
+    if [[ "$has_ambiguous" == false ]] \
+       && ! restore_source_conflict "$access" "$restore_dir" "$src_path" false \
+       && cur_root_id=$(pending_file_identity "$access" "$src_path") \
+       && [[ "$cur_root_id" == "$pa_root" ]] \
+       && remaining_src=$(with_sudo "$access" find -P "$src_path" -xdev -mindepth 1 ! -type d -print -quit 2>/dev/null) \
+       && [[ -z "$remaining_src" ]]; then
+      if [[ "$access" == true ]]; then
+        _retire_aged_staging_privileged "$claim_dir" || return 1
+        _retire_aged_staging_privileged "$src_path" || return 1
+      else
+        retire_aged_staging "$claim_dir" || return 1
+        retire_aged_staging "$src_path" || return 1
+      fi
+      # One atomic metadata write retires both the claim row and the original row.
+      _remove_pending_rows "$meta_file" "$meta_line" "$claim_record" || return 1
+      _unlink_aged_manifest "$restore_dir" ".aged-manifest.${rel_path}" || return 1
+      return 0
+    fi
+    # Staging still has ambiguous leaves, while the claim dir is verified empty:
+    # retire only the empty claim dir and its claim row; keep original row & sidecar.
+    if [[ "$access" == true ]]; then
+      _retire_aged_staging_privileged "$claim_dir" || return 1
+    else
+      retire_aged_staging "$claim_dir" || return 1
+    fi
+    _remove_pending_rows "$meta_file" "$claim_record" || return 1
+    return 1
+  fi
+
+  # No claim dir was created (0 eligible leaves moved, e.g. empty staging dir).
+  [[ "$session_ok" == true && "$has_ambiguous" == false ]] || return 1
+  if restore_source_conflict "$access" "$restore_dir" "$src_path" false \
+     || ! cur_root_id=$(pending_file_identity "$access" "$src_path") \
+     || [[ "$cur_root_id" != "$pa_root" ]] \
+     || ! remaining_src=$(with_sudo "$access" find -P "$src_path" -xdev -mindepth 1 ! -type d -print -quit 2>/dev/null) \
+     || [[ -n "$remaining_src" ]]; then
+    return 1
+  fi
+  if [[ "$access" == true ]]; then
+    _retire_aged_staging_privileged "$src_path" || return 1
+  else
+    retire_aged_staging "$src_path" || return 1
+  fi
+  _remove_pending_rows "$meta_file" "$meta_line" || return 1
+  _unlink_aged_manifest "$restore_dir" ".aged-manifest.${rel_path}" || return 1
+  return 0
 }
 
 # Claim a verified staged pending payload under a recorded temporary name in
@@ -8798,9 +10355,11 @@ write_quarantine_metadata() {
 }
 
 # Publish once, only if the snapshot contains every synced row exactly once.
+# Retire aged manifest sidecars only after the updated metadata is published.
 compact_quarantine_metadata() {
   local meta="$QUARANTINE_DIR/quarantine.meta" line i val
-  local -a rows=() out_rows=()
+  local c_type="" c_rel="" c_id="" c_mname=""
+  local -a rows=() out_rows=() retire_manifests=()
   local -A seen=()
   quarantine_dir_safe false "$QUARANTINE_DIR" && [[ -f "$meta" && ! -L "$meta" ]] || return 1
   read_quarantine_metadata "$meta" rows || return 1
@@ -8811,12 +10370,23 @@ compact_quarantine_metadata() {
       seen["$line"]=1
       val=${quarantine_row_updates[$line]}
       [[ -n "$val" ]] && out_rows+=("$val")
+      if [[ "$line" == pending-aged\|* && "$val" != pending-aged\|* ]]; then
+        IFS='|' read -r c_type c_rel _ _ _ _ c_id <<< "$line" || return 1
+        trim_to c_type "${c_type:-}"
+        trim_to c_rel "${c_rel:-}"
+        if [[ "$c_type" == pending-aged ]] && _pending_aged_sidecar_name "$c_rel" "${c_id:-}" c_mname; then
+          retire_manifests+=("$c_mname")
+        fi
+      fi
     else
       out_rows+=("$line")
     fi
   done
   (( ${#seen[@]} == ${#quarantine_row_updates[@]} )) || return 1
-  write_quarantine_metadata "$meta" true "${out_rows[@]}"
+  write_quarantine_metadata "$meta" true "${out_rows[@]}" || return 1
+  for c_mname in "${retire_manifests[@]}"; do
+    _unlink_aged_manifest "$QUARANTINE_DIR" "$c_mname" || return 1
+  done
 }
 
 # A completed checkpoint authorizes only empty-directory removal, never payload.
@@ -8899,10 +10469,11 @@ set_session_hold() {
 validate_restore_record() {
   local rel_path="$1" original_path="$2" use_sudo="$3" uid="$4" gid="$5"
   local type="${6:-}" raw_line="${7:-}"
-  local top_rel="${rel_path%%/*}" pipes sep_count
+  local top_rel="${rel_path%%/*}" sep_count
+  local -a _vr_parts=()
   RESTORE_RECORD_ERROR=""
-  pipes="${raw_line//[^|]/}"
-  sep_count=${#pipes}
+  IFS='|' read -r -a _vr_parts <<< "${raw_line}x"
+  sep_count=$(( ${#_vr_parts[@]} - 1 ))
   if [[ "$type" == pending-full || "$type" == pending-aged ]]; then
     if (( sep_count > 7 )) || { (( sep_count == 7 )) && [[ "${raw_line##*|}" != "manual" ]]; }; then
       RESTORE_RECORD_ERROR="surplus fields ($((sep_count + 1)) fields)"
@@ -8913,7 +10484,7 @@ validate_restore_record() {
     return 1
   fi
   if [[ -z "$rel_path" || "$rel_path" == /* \
-        || "$top_rel" == "quarantine.meta" || "$top_rel" == ".hold" \
+        || "$top_rel" == "quarantine.meta" || "$top_rel" == ".hold" || "$top_rel" == .aged-manifest.* \
         || "$rel_path" == "." || "$rel_path" == ./* || "$rel_path" == */. || "$rel_path" == */./* \
         || "$rel_path" == ".." || "$rel_path" == ../* || "$rel_path" == */.. || "$rel_path" == */../* ]]; then
     RESTORE_RECORD_ERROR="invalid relative path '$rel_path'"
@@ -9101,7 +10672,9 @@ _retire_pinned_quarantine_session() {
     local extra="" tmp_meta="" tmp_hold="" use_nocopy=false
     local tmp_meta_init_id="" tmp_hold_init_id=""
     local meta_mv_started=false hold_mv_started=false retired=false
-    if ! extra=$(find "$sess_root" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) -printf '%f' -quit 2>/dev/null); then
+    local -a man_names=() man_stashed_names=() man_tmps=() man_init_ids=() man_started=()
+    local man_entry="" man_stream_rc="" man_read_rc=0 man_i=0 man_tmp="" man_init_id="" man_sess_f=""
+    if ! extra=$(find "$sess_root" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) ! \( -name '.aged-manifest.*' -type f \) -printf '%f' -quit 2>/dev/null); then
       exit 3
     fi
     if [[ -n "$extra" ]]; then
@@ -9115,6 +10688,16 @@ _retire_pinned_quarantine_session() {
     if [[ -L "$sess_hold" || ( -e "$sess_hold" && ! -f "$sess_hold" ) ]]; then
       printf '%s' ".hold"
       exit 2
+    fi
+    while man_read_rc=0; IFS= read -r -d '' man_entry || man_read_rc=$?; (( man_read_rc == 0 )); do
+      if [[ -z "$man_entry" ]]; then
+        IFS= read -r -d '' man_stream_rc || { man_read_rc=$?; man_stream_rc=""; }
+        break
+      fi
+      man_names+=("$man_entry")
+    done < <(print0_with_status find "$sess_root" -mindepth 1 -maxdepth 1 -name '.aged-manifest.*' -type f -printf '%f\0' 2>/dev/null)
+    if (( man_read_rc > 128 )) || [[ "$man_stream_rc" != 0 ]]; then
+      exit 3
     fi
     ! _mv_lacks_no_copy && use_nocopy=true
     _fb_restore_one() {
@@ -9148,11 +10731,23 @@ _retire_pinned_quarantine_session() {
       fi
       return 0
     }
+    _fb_discard_stashed() {
+      local idx=0
+      for (( idx = ${#man_tmps[@]} - 1; idx >= 0; idx-- )); do
+        [[ -z "${man_tmps[idx]}" ]] || rm -f -- "${man_tmps[idx]}" 2>/dev/null || true
+      done
+      [[ -z "$tmp_hold" ]] || rm -f -- "$tmp_hold" 2>/dev/null || true
+      [[ -z "$tmp_meta" ]] || rm -f -- "$tmp_meta" 2>/dev/null || true
+    }
     _fb_restore_stashed() {
-      local restore_rc=0
+      local restore_rc=0 idx=0
       trap '' INT TERM
       _fb_restore_one "$tmp_meta" "$tmp_meta_init_id" "$meta_mv_started" "$sess_meta" "quarantine.meta" || restore_rc=1
       _fb_restore_one "$tmp_hold" "$tmp_hold_init_id" "$hold_mv_started" "$sess_hold" ".hold" || restore_rc=1
+      for idx in "${!man_tmps[@]}"; do
+        _fb_restore_one "${man_tmps[idx]}" "${man_init_ids[idx]}" "${man_started[idx]}" \
+          "/proc/self/fd/$_QUARANTINE_SESSION_FD/${man_stashed_names[idx]}" "${man_stashed_names[idx]}" || restore_rc=1
+      done
       return "$restore_rc"
     }
     # shellcheck disable=SC2329  # invoked via INT/TERM traps below
@@ -9160,14 +10755,12 @@ _retire_pinned_quarantine_session() {
       local sig_rc="$1" sig_nlink=""
       trap '' INT TERM
       if [[ "$retired" == true ]]; then
-        [[ -z "$tmp_hold" ]] || rm -f -- "$tmp_hold" 2>/dev/null || true
-        [[ -z "$tmp_meta" ]] || rm -f -- "$tmp_meta" 2>/dev/null || true
+        _fb_discard_stashed
         exit 0
       fi
       sig_nlink=$(LC_ALL=C stat -c '%h' -- - <&"$_QUARANTINE_SESSION_FD" 2>/dev/null) || sig_nlink=""
       if [[ "$sig_nlink" == "0" ]]; then
-        [[ -z "$tmp_hold" ]] || rm -f -- "$tmp_hold" 2>/dev/null || true
-        [[ -z "$tmp_meta" ]] || rm -f -- "$tmp_meta" 2>/dev/null || true
+        _fb_discard_stashed
         exit 0
       fi
       _fb_restore_stashed || true
@@ -9213,6 +10806,39 @@ _retire_pinned_quarantine_session() {
         exit 3
       fi
     fi
+    for man_i in "${!man_names[@]}"; do
+      man_sess_f="/proc/self/fd/$_QUARANTINE_SESSION_FD/${man_names[man_i]}"
+      if [[ -L "$man_sess_f" || ( -e "$man_sess_f" && ! -f "$man_sess_f" ) ]]; then
+        _fb_restore_stashed || true
+        printf '%s' "${man_names[man_i]}"
+        exit 2
+      fi
+      [[ -f "$man_sess_f" ]] || continue
+      man_tmp=$(mktemp "$base_fd_dir/.restore-meta.XXXXXX") || man_tmp=""
+      if [[ -z "$man_tmp" ]]; then
+        _fb_restore_stashed || true
+        exit 3
+      fi
+      man_stashed_names+=("${man_names[man_i]}")
+      man_tmps+=("$man_tmp")
+      man_init_id=$(LC_ALL=C stat -c '%d:%i' -- "$man_tmp" 2>/dev/null) || man_init_id=""
+      man_init_ids+=("$man_init_id")
+      man_started+=(false)
+      if [[ -z "$man_init_id" ]]; then
+        _fb_restore_stashed || true
+        exit 3
+      fi
+      man_started[${#man_started[@]}-1]=true
+      if [[ "$use_nocopy" == true ]]; then
+        if ! mv --no-copy -fT -- "$man_sess_f" "$man_tmp" 2>/dev/null; then
+          _fb_restore_stashed || true
+          exit 3
+        fi
+      elif ! mv -fT -- "$man_sess_f" "$man_tmp" 2>/dev/null; then
+        _fb_restore_stashed || true
+        exit 3
+      fi
+    done
     local cur_entry_id="" cur_nlink=""
     cur_entry_id=$(LC_ALL=C stat -c '%d:%i' -- "$sess_entry" 2>/dev/null) || cur_entry_id=""
     if [[ -L "$sess_entry" || ! -d "$sess_entry" || "$cur_entry_id" != "$_QUARANTINE_SESSION_ID" ]] \
@@ -9228,12 +10854,11 @@ _retire_pinned_quarantine_session() {
       fi
       trap '' INT TERM
       retired=true
-      [[ -z "$tmp_hold" ]] || rm -f -- "$tmp_hold" 2>/dev/null || true
-      [[ -z "$tmp_meta" ]] || rm -f -- "$tmp_meta" 2>/dev/null || true
+      _fb_discard_stashed
       exit 0
     fi
     _fb_restore_stashed || true
-    extra=$(find "$sess_root" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) -printf '%f' -quit 2>/dev/null || true)
+    extra=$(find "$sess_root" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) ! \( -name '.aged-manifest.*' -type f \) -printf '%f' -quit 2>/dev/null || true)
     if [[ -n "$extra" ]]; then
       printf '%s' "$extra"
       exit 2
@@ -9380,9 +11005,11 @@ restore_quarantine() {
   local RESTORE_RECORD_ERROR="" RESTORE_SRC_CONFLICT="" RESTORE_ANCESTOR_CONFLICT=""
   local pending_status root access identity durable=false reconcile_key=""
   local -a records=()
-  local -A pending_collisions=()
+  local -A pending_collisions=() pending_aged_claimed_rel=() pending_aged_claimed_orig=()
+  local pending_aged_retired_any=false
   read_quarantine_metadata "$meta_file" records || return 1
   index_pending_collisions records || return 1
+  index_pending_claims records || return 1
   if metadata_has_pending records; then durable=true; fi
   local overall_success=true
   local matched_any=false
@@ -9461,24 +11088,47 @@ restore_quarantine() {
     if [[ "$type" == pending-full || "$type" == pending-aged || ( -n "$root" && -n "${pending_collisions[$root]+set}" ) ]]; then
       pending_status=conflict
       access=false
-      if [[ -z "${pending_collisions[$root]+set}" ]]; then
+      local pending_aged_manifest=false has_active_claim=false
+      if [[ "$type" == pending-aged && "$rel_path" != .pending-claim.* ]] \
+         && { [[ -n "${pending_aged_claimed_rel[$rel_path]+set}" || -n "${pending_aged_claimed_orig[$original_path]+set}" ]]; }; then
+        has_active_claim=true
+      fi
+      if [[ "$type" == pending-aged && "$has_active_claim" != true && -z "${pending_collisions[$root]+set}" ]] \
+         && _pending_aged_has_manifest "$identity"; then
+        pending_aged_manifest=true
+      fi
+      if [[ "$has_active_claim" != true && -z "${pending_collisions[$root]+set}" ]]; then
         if [[ "$DRY_RUN_EXPLICIT" != true && "$use_sudo" == true ]] && ensure_sudo; then access=true; fi
-        if pending_restore_state "$access" "$restore_dir" "$type" "$rel_path" "$original_path" "$use_sudo" "$identity"; then
-          pending_status="would restore"
-          if [[ "$use_sudo" == true && "$access" == false && ( "$DRY_RUN_EXPLICIT" != true || "$NO_SUDO" == true ) ]]; then
-            pending_status="requires root"
+        if [[ "$DRY_RUN_EXPLICIT" == true || "$pending_aged_manifest" != true ]]; then
+          if pending_restore_state "$access" "$restore_dir" "$type" "$rel_path" "$original_path" "$use_sudo" "$identity"; then
+            pending_status="would restore"
+            if [[ "$use_sudo" == true && "$access" == false && ( "$DRY_RUN_EXPLICIT" != true || "$NO_SUDO" == true ) ]]; then
+              pending_status="requires root"
+            fi
           fi
         fi
       fi
       if [[ "$DRY_RUN_EXPLICIT" != true ]]; then
         local RESTORE_PENDING_CLAIM_LEFT=""
-        if [[ "$pending_status" == "would restore" ]] \
-           && _restore_pending_payload "$access" "$restore_dir" "$meta_file" "$type" "$rel_path" "$src_path" "$original_path" "$use_sudo" "$uid" "$gid" "$identity"; then
+        local pending_restored=false retired_in_place=false
+        if [[ "$pending_aged_manifest" == true && ( "$use_sudo" != true || "$access" == true ) ]]; then
+          if _restore_pending_aged_leaves "$access" "$restore_dir" "$meta_file" "$rel_path" "$src_path" "$original_path" "$use_sudo" "$uid" "$gid" "$identity" "$meta_line"; then
+            pending_restored=true
+            retired_in_place=true
+            pending_aged_retired_any=true
+          fi
+        elif [[ "$pending_status" == "would restore" ]] \
+             && _restore_pending_payload "$access" "$restore_dir" "$meta_file" "$type" "$rel_path" "$src_path" "$original_path" "$use_sudo" "$uid" "$gid" "$identity"; then
           chown_unshared_tree "$access" "$uid:$gid" "$original_path" 2>/dev/null || true
-          reconcile_key="rec:$meta_line"
+          pending_restored=true
+        fi
+        if [[ -n "$RESTORE_PENDING_CLAIM_LEFT" ]]; then
+          reconcile_key="rec:$RESTORE_PENDING_CLAIM_LEFT"
           restored["$reconcile_key"]=$(( ${restored[$reconcile_key]:-0} + 1 ))
-          if [[ -n "$RESTORE_PENDING_CLAIM_LEFT" ]]; then
-            reconcile_key="rec:$RESTORE_PENDING_CLAIM_LEFT"
+        fi
+        if [[ "$pending_restored" == true ]]; then
+          if [[ "$retired_in_place" != true ]]; then
+            reconcile_key="rec:$meta_line"
             restored["$reconcile_key"]=$(( ${restored[$reconcile_key]:-0} + 1 ))
           fi
           log_restore_outcome "$restore_dir" "$original_path" success
@@ -10327,24 +11977,66 @@ restore_quarantine() {
   # after a partial failure as well as --only: successful sibling restores have
   # already moved out and must not poison a later retry as missing sources.
   local -a retained=()
-  if [[ ( "$overall_success" != true || -n "${RESTORE_ONLY:-}" ) && ${#restored[@]} -gt 0 ]]; then
-    local line reconcile_trimmed=""
+  if [[ ( "$overall_success" != true || -n "${RESTORE_ONLY:-}" ) && ( ${#restored[@]} -gt 0 || "$pending_aged_retired_any" == true ) ]]; then
+    local line reconcile_trimmed="" rec_type="" rec_rel="" rec_orig="" rec_id=""
+    local need_meta_rewrite=false
+    local -A kept_claim_rel=() kept_claim_orig=()
     read_quarantine_metadata "$meta_file" records || return 1
     metadata_has_pending records && durable=true
+    # First identify any .pending-claim.* row whose claim path still exists on disk
+    # (or is not marked restored) so neither it nor its parent row is dropped.
+    for line in "${records[@]}"; do
+      trim_to reconcile_trimmed "$line"
+      [[ -z "$reconcile_trimmed" || "$reconcile_trimmed" == \#* ]] && continue
+      IFS='|' read -r rec_type rec_rel rec_orig _ _ _ rec_id <<< "$line" || return 1
+      trim_to rec_type "${rec_type:-}"
+      trim_to rec_rel "${rec_rel:-}"
+      if [[ ( "$rec_type" == pending-aged || "$rec_type" == pending-full ) && "$rec_rel" == .pending-claim.* ]]; then
+        reconcile_key="rec:$line"
+        if (( ${restored[$reconcile_key]:-0} == 0 )) || [[ -e "$restore_dir/$rec_rel" || -L "$restore_dir/$rec_rel" ]]; then
+          [[ -n "$rec_orig" ]] && kept_claim_orig["$rec_orig"]=1
+          local _kc_sc="" _kc_orig_rel=""
+          if _pending_aged_sidecar_name "$rec_rel" "${rec_id:-}" _kc_sc _kc_orig_rel \
+             && [[ -n "$_kc_orig_rel" && "$_kc_orig_rel" != "$rec_rel" ]]; then
+            kept_claim_rel["$_kc_orig_rel"]=1
+          fi
+        fi
+      fi
+    done
     for line in "${records[@]}"; do
       trim_to reconcile_trimmed "$line"
       [[ -z "$reconcile_trimmed" || "$reconcile_trimmed" == \#* ]] && continue
       reconcile_key="rec:$line"
       if (( ${restored[$reconcile_key]:-0} > 0 )); then
+        IFS='|' read -r rec_type rec_rel rec_orig _ <<< "$line" || return 1
+        trim_to rec_type "${rec_type:-}"
+        trim_to rec_rel "${rec_rel:-}"
+        # Never drop a claim row whose claim path still exists, or a pending-aged
+        # row while a claim row/dir for it remains.
+        if [[ ( "$rec_type" == pending-aged || "$rec_type" == pending-full ) && "$rec_rel" == .pending-claim.* \
+              && ( -e "$restore_dir/$rec_rel" || -L "$restore_dir/$rec_rel" ) ]]; then
+          retained+=("$line")
+          overall_success=false
+          continue
+        fi
+        if [[ "$rec_type" == pending-aged && "$rec_rel" != .pending-claim.* ]] \
+           && { [[ -n "${kept_claim_rel[$rec_rel]+set}" || -n "${kept_claim_orig[$rec_orig]+set}" ]]; }; then
+          retained+=("$line")
+          overall_success=false
+          continue
+        fi
         restored["$reconcile_key"]=$(( ${restored[$reconcile_key]} - 1 ))
+        need_meta_rewrite=true
       else
         retained+=("$line")
       fi
     done
 
-    if ! write_quarantine_metadata "$meta_file" "$durable" "${retained[@]}"; then
-      echo "${RED}Error: Failed to reconcile restore metadata; recovery records have been kept.${NC}" >&2
-      overall_success=false
+    if [[ "$need_meta_rewrite" == true ]]; then
+      if ! write_quarantine_metadata "$meta_file" "$durable" "${retained[@]}"; then
+        echo "${RED}Error: Failed to reconcile restore metadata; recovery records have been kept.${NC}" >&2
+        overall_success=false
+      fi
     fi
   fi
 
@@ -10365,7 +12057,7 @@ restore_quarantine() {
       exit 1
     fi
     local remaining_path=""
-    if ! remaining_path=$(find "$restore_dir" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) -print -quit 2>/dev/null); then
+    if ! remaining_path=$(find "$restore_dir" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) ! \( -name '.aged-manifest.*' -type f \) -print -quit 2>/dev/null); then
       reset_session_mtime "$restore_dir" "$session_mtime"
       echo "${RED}Error: Unable to verify quarantine session contents. The session and metadata have been kept for recovery at '$restore_dir'.${NC}" >&2
       _unpin_quarantine_session
@@ -14798,9 +16490,10 @@ for i in "${!parsed_names[@]}"; do
 
     status_echo "  Moving ${YELLOW}$name${NC} to quarantine..."
 
-    # The index is unique within the session. Add the readable suffix only if it fits in bytes.
+    # The index is unique within the session. Add the readable suffix only if it
+    # fits in bytes alongside any .aged-manifest.<rel> sidecar prefix (15 bytes).
     q_rel="$i"
-    if (LC_ALL=C; (( ${#i} + 1 + ${#name} <= quarantine_name_max ))); then
+    if (LC_ALL=C; (( ${#i} + 1 + ${#name} + 15 <= quarantine_name_max ))); then
       q_rel+="_$(printf '%s' "$name" | tr '/[:space:]' '__')"
     fi
     q_target="$QUARANTINE_DIR/$q_rel"
@@ -14871,15 +16564,25 @@ for i in "${!parsed_names[@]}"; do
                   success=false
                   break
                 fi
+                AGED_MANIFEST_DIGEST=""
                 if ! quarantine_dir_safe false "$QUARANTINE_DIR" \
                    || [[ "${_QUARANTINE_PROC_FD_OK:-false}" != true ]] \
-                   || ! mkdir -m 700 -- "/proc/self/fd/$_QUARANTINE_SESSION_FD/$q_rel" 6<&- 9>&- 8>&- \
-                   || ! root_id=$(pending_file_identity false "$q_target") \
-                   || ! leaf_id=$(aged_leaf_identity "$use_sudo" "$path" "${EXCLUDE_FIND_ARGS[@]}" "${file_match_args[@]}"); then
+                   || ! _write_aged_manifest "$use_sudo" "$path" "$q_rel" "${EXCLUDE_FIND_ARGS[@]}" "${file_match_args[@]}"; then
                   success=false
                   break
                 fi
-                aged_identity="$root_id/$leaf_id"
+                if ! mkdir -m 700 -- "/proc/self/fd/$_QUARANTINE_SESSION_FD/$q_rel" 6<&- 9>&- 8>&-; then
+                  _unlink_aged_manifest "$QUARANTINE_DIR" ".aged-manifest.${q_rel}" 2>/dev/null || true
+                  success=false
+                  break
+                fi
+                if ! root_id=$(pending_file_identity false "$q_target"); then
+                  rmdir -- "/proc/self/fd/$_QUARANTINE_SESSION_FD/$q_rel" 6<&- 9>&- 8>&- 2>/dev/null || true
+                  _unlink_aged_manifest "$QUARANTINE_DIR" ".aged-manifest.${q_rel}" 2>/dev/null || true
+                  success=false
+                  break
+                fi
+                aged_identity="${root_id}/${AGED_MANIFEST_DIGEST}/manifest"
                 if ! stage_quarantine_mapping "$aged_record" "$aged_identity"; then
                   success=false
                   break

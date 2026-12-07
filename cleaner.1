@@ -2274,11 +2274,12 @@ or
 .TP
 .B \-\-restore \fISESSION\fR
 Restore files from a quarantine session (latest or a timestamp).
-Cleanup writes and syncs a pending mapping before moving a whole or aged target, and verifies staged aged leaf names and identities against the leaves actually moved before promoting a pending-aged row to aged (retaining the pending row for manual inspection on mismatch).
-After an interruption, restore returns a pending payload only when its staging
+Cleanup writes and syncs a pending mapping before moving a whole or aged target (writing and fsyncing per-leaf relative paths and pre-move identities to a .aged-manifest.<rel> sidecar in the pinned session authenticated by SHA-256 digest in field 7 before creating staging for aged targets), and verifies staged aged leaf names and identities against the leaves actually moved before promoting a pending-aged row to aged (retaining the pending row and sidecar for manual inspection on mismatch).
+After an interruption, restore returns a pending-full payload (or a legacy pending-aged row without per-leaf identities) only when its staging
 name is unique, its identity matches the mapping, the tree can be inspected
 safely and lookup confirms that the recorded original path is absent.
-Before publishing a pending payload at the original path, restore records a
+For a non-manual pending-aged row referencing a .aged-manifest.<rel> sidecar, restore, preview, and session audit verify the sidecar against the recorded SHA-256 digest and process staged entries leaf by leaf even while the original directory still exists: restore creates one temporary .pending-claim.* directory and manual claim row per target (no per-leaf quarantine.meta rewrites), moves each verified staged leaf whose original leaf path is absent into the claim directory at its relative path, re-verifies it, and publishes it, retiring claim, staging, both rows, and the sidecar together once empty; a missing or mismatching sidecar, an unresolved claim row/directory, or any ambiguous leaf (existing original leaf path, mismatched or unrecorded identity, special file, or unsafe intermediate path) keeps the remaining entries, sidecar, and pending-aged row(s) for manual inspection with exit 1.
+Before publishing a pending-full or legacy pending-aged payload at the original path, restore records a
 temporary
 .B .pending\-claim.*
 manual row in
@@ -2290,18 +2291,18 @@ replacement when possible (otherwise kept recorded), both files remain intact,
 and the pending mapping is retained.
 The destination mount must be writable even for privileged moves.
 Unprivileged restore also requires write and search access to the staging parent
-and the nearest existing destination directory. For an aged target, restore checks the staged
-leaves against the selection recorded before the move.
-When a check fails, an older pending row lacks identity information, or two or more active records claim the same staging root (including ancestor/descendant staging paths),
-restore keeps the mapping and all copies for manual inspection and exits 1, including with
+and the nearest existing destination directory.
+When a check fails, a pending row is marked manual, an older pending row lacks identity information, or two or more active records claim the same staging root (including ancestor/descendant staging paths),
+restore keeps the mapping and all remaining copies for manual inspection and exits 1, including with
 .BR \-\-backup\-conflicts
 or a
 .BR \-\-only / \-\-only\-exact
 selector.
 Restore rejects a record whose relative payload path has
-.B quarantine.meta
+.BR quarantine.meta ,
+.BR .hold ,
 or
-.B .hold
+.B .aged\-manifest.*
 as its first component, or that carries surplus
 .B |
 separators (more than five on non-pending records, including a trailing separator creating an empty seventh field, or more than six on pending rows unless a seventh separator introduces an exact
