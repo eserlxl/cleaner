@@ -10054,23 +10054,49 @@ _restore_pending_aged_leaves() {
   return 0
 }
 
+# Resolve the nearest existing ancestor of DIR (defaulting to /), failing
+# closed if lookup is inconclusive. Mirrors pending_restore_state.
+_pending_nearest_existing_ancestor() {
+  local access="$1" probe="${2:-/}"
+  local -n _pnea_out="$3"
+  local p_rc=0
+  [[ "$probe" == /* ]] || return 1
+  while [[ ${#probe} -gt 1 && "$probe" == */ ]]; do probe="${probe%/}"; done
+  while [[ -n "$probe" && "$probe" != "/" ]]; do
+    p_rc=0
+    path_lookup_status "$access" "$probe" || p_rc=$?
+    if [[ "$p_rc" -eq 0 ]]; then
+      _pnea_out="$probe"
+      return 0
+    elif [[ "$p_rc" -eq 2 ]]; then
+      return 1
+    fi
+    probe="${probe%/*}"
+  done
+  _pnea_out="/"
+  return 0
+}
+
 # Claim a verified staged pending payload under a recorded temporary name in
 # the pinned session, verify the claimed object's identity against the pending
-# record, and publish it at ORIGINAL_PATH only when verified. On mismatch or
-# failure, never publish to ORIGINAL_PATH, roll the claimed entry back without
-# replacement when possible, and retain the pending mapping.
+# record, create any missing destination parent directories only after
+# post-claim verification succeeds, and publish it at ORIGINAL_PATH only when
+# verified. On mismatch or failure, never publish to ORIGINAL_PATH, prune any
+# newly created empty destination parent directories, roll the claimed entry
+# back without replacement when possible, and retain the pending mapping.
 _restore_pending_payload() {
   local access="$1" restore_dir="$2" meta_file="$3" type="$4" rel_path="$5"
   local src_path="$6" original_path="$7" use_sudo="$8" uid="$9" gid="${10}" identity="${11}"
-  local parent="${original_path%/*}"
+  local parent="${original_path%/*}" nearest_parent=""
   local claim_rel="" claim_path="" claim_record="" root_id="" expect_src_id=""
   local claim_mv_rc=0 pub_mv_rc=0
+  local -a created_dirs=()
   RESTORE_PENDING_CLAIM_LEFT=""
 
-  _restore_mkdir_components "$access" "${parent:-/}" || return 1
-  move_has_room "$src_path" "$access" "${parent:-/}" "$access" "" || return 1
-  pending_restore_state "$access" "$restore_dir" "$type" "$rel_path" "$original_path" "$use_sudo" "$identity" || return 1
   quarantine_dir_safe "$access" "$restore_dir" || return 1
+  pending_restore_state "$access" "$restore_dir" "$type" "$rel_path" "$original_path" "$use_sudo" "$identity" || return 1
+  _pending_nearest_existing_ancestor "$access" "${parent:-/}" nearest_parent || return 1
+  move_has_room "$src_path" "$access" "$nearest_parent" "$access" "" || return 1
 
   _allocate_pending_claim_rel "$access" "$restore_dir" "$meta_file" claim_rel || return 1
   claim_path="$restore_dir/$claim_rel"
@@ -10087,21 +10113,38 @@ _restore_pending_payload() {
 
   if ! quarantine_dir_safe "$access" "$restore_dir" \
      || ! pending_restore_state "$access" "$restore_dir" "$type" "$claim_rel" "$original_path" "$use_sudo" "$identity" \
-     || ! move_has_room "$claim_path" "$access" "${parent:-/}" "$access" ""; then
+     || ! _pending_nearest_existing_ancestor "$access" "${parent:-/}" nearest_parent \
+     || ! move_has_room "$claim_path" "$access" "$nearest_parent" "$access" ""; then
     _cleanup_pending_claim "$access" "$restore_dir" "$meta_file" "$src_path" "$claim_path" "$claim_record"
     return 1
+  fi
+
+  if [[ -n "$parent" && "$parent" != "/" ]]; then
+    if ! _restore_pending_mkdir_chain "$access" "$parent" "" created_dirs; then
+      if [[ ${#created_dirs[@]} -gt 0 ]]; then
+        _prune_pending_leaf_dirs "$access" created_dirs
+      fi
+      _cleanup_pending_claim "$access" "$restore_dir" "$meta_file" "$src_path" "$claim_path" "$claim_record"
+      return 1
+    fi
   fi
 
   root_id="${identity%%/*}"
   expect_src_id="${root_id%:*}"
   move_pending_payload "$access" "$claim_path" "$original_path" "" "$expect_src_id" || pub_mv_rc=$?
   if [[ "$pub_mv_rc" -ne 0 ]]; then
+    if [[ ${#created_dirs[@]} -gt 0 ]]; then
+      _prune_pending_leaf_dirs "$access" created_dirs
+    fi
     _cleanup_pending_claim "$access" "$restore_dir" "$meta_file" "$src_path" "$claim_path" "$claim_record"
     return 1
   fi
 
   if ! _restore_cleanup_path_safe "$access" "$original_path" \
      || ! check_tree_mounts "$access" "$original_path" >&2; then
+    if [[ ${#created_dirs[@]} -gt 0 ]]; then
+      _prune_pending_leaf_dirs "$access" created_dirs
+    fi
     _cleanup_pending_claim "$access" "$restore_dir" "$meta_file" "$src_path" "$claim_path" "$claim_record"
     return 1
   fi

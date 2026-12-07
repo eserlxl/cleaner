@@ -9098,3 +9098,474 @@ SIGNAL_COMPACT_PY
   exit 1
 fi
 echo -e "${GREEN}PASS: cleanup signals compact settled quarantine metadata updates before unpinning while keeping in-flight targets unmarked pending-*.${NC}"
+
+echo -e "\n${BOLD}Test Case: Pending Restore Defers Destination Parent Creation Until Verified${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$MOCK_HOME" "$TEST_ENV_DIR" <<'PENDING_DEFER_MKDIR_PY'; then
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+cleaner, home, work = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+base = home / ".cache/linux-cleaner/quarantine"
+real_mv = shutil.which("mv")
+real_py = sys.executable
+real_stat = shutil.which("stat")
+real_df = shutil.which("df")
+real_mkdir = shutil.which("mkdir")
+env = dict(os.environ, HOME=str(home), PATH=f"{work}/bin:{os.environ['PATH']}", NO_COLOR="1")
+uid, gid = os.getuid(), os.getgid()
+owner = f"false|{uid}|{gid}"
+
+def run_cmd(*args, rc=0, extra_env=None):
+    run_env = env | (extra_env or {})
+    cmd = ["bash", "-c", 'export CLEANER_TEST_PID=$$; exec "$@"', "_", cleaner, *args]
+    p = subprocess.run(cmd, env=run_env, capture_output=True, text=True, timeout=30, check=False)
+    assert p.returncode == rc, (args, p.returncode, p.stdout, p.stderr)
+    return p
+
+def stub(name, script):
+    path = work / "bin" / name
+    path.write_text("#!/usr/bin/env bash\nset -eu\n" + script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+def reset_quarantine():
+    if base.exists():
+        shutil.rmtree(base)
+
+def file_id(path):
+    return subprocess.check_output(
+        ["stat", "-c", "%d:%i:%.9W", "--", str(path)],
+        env=env | {"LC_ALL": "C"}, text=True,
+    ).strip()
+
+def aged_leaf_id(root):
+    script = (
+        'root=$1; shift; cd -- "$root" || exit 1; '
+        'LC_ALL=C stat --printf="%d:%i:%.9W:%f:%s:%.9Y:%n\\0" -- "${@/#"$root"/.}"'
+    )
+    out = subprocess.check_output(
+        ["bash", "-c",
+         'find -P "$1" -xdev -mindepth 1 ! -type d -exec bash -c "$2" _ "$1" {} + | LC_ALL=C sort -z | sha256sum',
+         "_", str(root), script],
+        env=env | {"LC_ALL": "C"}, text=True,
+    )
+    return out.split()[0]
+
+# 1. Post-claim identity mismatch on pending-full with missing destination ancestors:
+#    neither missing_a nor missing_a/missing_b is created on disk.
+reset_quarantine()
+s1 = base / "2026-04-07_00-00-01"
+s1.mkdir(parents=True)
+s1_staged = s1 / "0_Pend"
+s1_staged.write_text("defer-orig-1\n", encoding="utf-8")
+s1_top = home / "defer_id_a"
+s1_orig = s1_top / "defer_id_b" / "orig_file"
+s1_aside = home / "defer_id_aside_1"
+s1_meta_rec = f"pending-full|0_Pend|{s1_orig}|{owner}|{file_id(s1_staged)}\n"
+(s1 / "quarantine.meta").write_text(s1_meta_rec, encoding="utf-8")
+s1_swapped = work / "d1_swapped"
+s1_parent_during_claim = work / "d1_parent_existed_at_claim"
+s1_swap_body = f"""
+if [[ ! -e "{s1_swapped}" && "${{@: -2:1}}" == "{s1_staged}" ]]; then
+  touch "{s1_swapped}"
+  if [[ -e "{s1_top}" ]]; then
+    touch "{s1_parent_during_claim}"
+  fi
+  "{real_mv}" -T -- "{s1_staged}" "{s1_aside}"
+  printf 'defer-tampered-1\\n' > "{s1_staged}"
+fi
+"""
+mv_s1 = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* ]]; then
+{s1_swap_body}
+fi
+exec "{real_mv}" "$@"
+""")
+py_s1 = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+{s1_swap_body}
+fi
+exec "{real_py}" "$@"
+""")
+try:
+    p1 = run_cmd("--restore", s1.name, rc=1)
+finally:
+    mv_s1.unlink(missing_ok=True)
+    py_s1.unlink(missing_ok=True)
+assert s1_swapped.exists() and "manual inspection" in p1.stderr, p1.stderr
+assert not s1_parent_during_claim.exists(), "destination parent was eagerly created before claim"
+assert not s1_top.exists(), "missing destination ancestor left behind after post-claim identity mismatch"
+assert s1_aside.read_text(encoding="utf-8") == "defer-orig-1\n"
+assert s1_staged.read_text(encoding="utf-8") == "defer-tampered-1\n"
+assert (s1 / "quarantine.meta").read_text(encoding="utf-8") == s1_meta_rec
+assert not list(s1.glob(".pending-claim.*")), list(s1.iterdir())
+s1_aside.unlink()
+
+# 2. Post-claim identity mismatch on legacy pending-aged (no manifest) with missing ancestors:
+#    no missing destination ancestors are created.
+reset_quarantine()
+s2 = base / "2026-04-07_00-00-02"
+s2_staged = s2 / "0_AgedLegacy"
+(s2_staged / "sub").mkdir(parents=True)
+s2_leaf = s2_staged / "sub" / "leaf.txt"
+s2_leaf.write_text("legacy-aged-orig\n", encoding="utf-8")
+s2_top = home / "defer_aged_a"
+s2_orig = s2_top / "defer_aged_b" / "orig_dir"
+s2_aside = home / "defer_aged_aside"
+s2_meta_rec = f"pending-aged|0_AgedLegacy|{s2_orig}|{owner}|{file_id(s2_staged)}/{aged_leaf_id(s2_staged)}\n"
+(s2 / "quarantine.meta").write_text(s2_meta_rec, encoding="utf-8")
+s2_swapped = work / "d2_swapped"
+s2_swap_body = f"""
+if [[ ! -e "{s2_swapped}" && "${{@: -2:1}}" == "{s2_staged}" ]]; then
+  touch "{s2_swapped}"
+  "{real_mv}" -T -- "{s2_leaf}" "{s2_aside}"
+  printf 'legacy-aged-tampered\\n' > "{s2_leaf}"
+fi
+"""
+mv_s2 = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* ]]; then
+{s2_swap_body}
+fi
+exec "{real_mv}" "$@"
+""")
+py_s2 = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+{s2_swap_body}
+fi
+exec "{real_py}" "$@"
+""")
+try:
+    p2 = run_cmd("--restore", s2.name, rc=1)
+finally:
+    mv_s2.unlink(missing_ok=True)
+    py_s2.unlink(missing_ok=True)
+assert s2_swapped.exists() and "manual inspection" in p2.stderr, p2.stderr
+assert not s2_top.exists(), "missing destination ancestor left behind after legacy pending-aged mismatch"
+assert s2_aside.read_text(encoding="utf-8") == "legacy-aged-orig\n"
+assert s2_leaf.read_text(encoding="utf-8") == "legacy-aged-tampered\n"
+assert (s2 / "quarantine.meta").read_text(encoding="utf-8") == s2_meta_rec
+assert not list(s2.glob(".pending-claim.*")), list(s2.iterdir())
+s2_aside.unlink()
+
+# 3. Pre-claim refusal via insufficient room (move_has_room on nearest existing ancestor):
+#    resolves $HOME as nearest existing ancestor, refuses before claim, creates no dirs.
+reset_quarantine()
+s3 = base / "2026-04-07_00-00-03"
+s3.mkdir(parents=True)
+s3_staged = s3 / "0_Room"
+s3_staged.write_text("payload-exceeds-one-byte\n", encoding="utf-8")
+s3_top = home / "defer_room_a"
+s3_orig = s3_top / "defer_room_b" / "orig_file"
+s3_meta_rec = f"pending-full|0_Room|{s3_orig}|{owner}|{file_id(s3_staged)}\n"
+(s3 / "quarantine.meta").write_text(s3_meta_rec, encoding="utf-8")
+s3_stat_hit = work / "d3_room_stat_hit"
+s3_df_hit = work / "d3_room_df_hit"
+stat_s3 = stub("stat", f"""
+if [[ "${{1:-}}" == "-c" && "${{2:-}}" == "%d %m" && "${{3:-}}" == "{home}" ]]; then
+  touch "{s3_stat_hit}"
+  printf '999999 /mock-dest\\n'
+  exit 0
+fi
+exec "{real_stat}" "$@"
+""")
+df_s3 = stub("df", f"""
+if [[ "$*" == *"-B1 --output=avail -- {home}"* ]]; then
+  touch "{s3_df_hit}"
+  printf 'Avail\\n1\\n'
+  exit 0
+fi
+exec "{real_df}" "$@"
+""")
+try:
+    p3 = run_cmd("--restore", s3.name, rc=1)
+finally:
+    stat_s3.unlink(missing_ok=True)
+    df_s3.unlink(missing_ok=True)
+assert s3_stat_hit.exists() and s3_df_hit.exists(), "move_has_room did not probe nearest existing ancestor"
+assert "manual inspection" in p3.stderr, p3.stderr
+assert not s3_top.exists(), "missing destination ancestor left behind after pre-claim insufficient room"
+assert s3_staged.read_text(encoding="utf-8") == "payload-exceeds-one-byte\n"
+assert (s3 / "quarantine.meta").read_text(encoding="utf-8") == s3_meta_rec
+assert not list(s3.glob(".pending-claim.*")), list(s3.iterdir())
+
+# 3b. Post-claim refusal via insufficient room (disk fills after claim, before deferred mkdir):
+#     first move_has_room passes, claim succeeds, second move_has_room fails on nearest existing
+#     ancestor -> claim rolls back and no missing destination ancestors are created.
+reset_quarantine()
+s3b = base / "2026-04-07_00-00-10"
+s3b.mkdir(parents=True)
+s3b_staged = s3b / "0_PostRoom"
+s3b_staged.write_text("post-claim-room-payload\n", encoding="utf-8")
+s3b_top = home / "defer_postroom_a"
+s3b_orig = s3b_top / "defer_postroom_b" / "orig_file"
+s3b_meta_rec = f"pending-full|0_PostRoom|{s3b_orig}|{owner}|{file_id(s3b_staged)}\n"
+(s3b / "quarantine.meta").write_text(s3b_meta_rec, encoding="utf-8")
+s3b_df_count = work / "d3b_df_count"
+stat_s3b = stub("stat", f"""
+if [[ "${{1:-}}" == "-c" && "${{2:-}}" == "%d %m" && "${{3:-}}" == "{home}" ]]; then
+  printf '999999 /mock-dest\\n'
+  exit 0
+fi
+exec "{real_stat}" "$@"
+""")
+df_s3b = stub("df", f"""
+if [[ "$*" == *"-B1 --output=avail -- {home}"* ]]; then
+  n=0
+  [[ -f "{s3b_df_count}" ]] && n=$(<"{s3b_df_count}")
+  n=$((n + 1))
+  printf '%d\\n' "$n" > "{s3b_df_count}"
+  if (( n == 1 )); then
+    printf 'Avail\\n999999999999\\n'
+  else
+    printf 'Avail\\n1\\n'
+  fi
+  exit 0
+fi
+exec "{real_df}" "$@"
+""")
+try:
+    p3b = run_cmd("--restore", s3b.name, rc=1)
+finally:
+    stat_s3b.unlink(missing_ok=True)
+    df_s3b.unlink(missing_ok=True)
+assert s3b_df_count.exists() and int(s3b_df_count.read_text(encoding="utf-8").strip()) == 2, s3b_df_count
+assert "manual inspection" in p3b.stderr, p3b.stderr
+assert not s3b_top.exists(), "missing destination ancestor left behind after post-claim insufficient room"
+assert s3b_staged.read_text(encoding="utf-8") == "post-claim-room-payload\n"
+assert (s3b / "quarantine.meta").read_text(encoding="utf-8") == s3b_meta_rec
+assert not list(s3b.glob(".pending-claim.*")), list(s3b.iterdir())
+
+# 4. Pre-claim refusal via late identity swap (passes caller check, fails inside _restore_pending_payload):
+#    refuses before claim or mkdir, leaving no newly created ancestors on disk.
+reset_quarantine()
+s4 = base / "2026-04-07_00-00-04"
+s4.mkdir(parents=True)
+s4_staged = s4 / "0_PreId"
+s4_staged.write_text("pre-claim-orig\n", encoding="utf-8")
+s4_top = home / "defer_preid_a"
+s4_orig = s4_top / "defer_preid_b" / "orig_file"
+s4_aside = home / "defer_preid_aside"
+s4_meta_rec = f"pending-full|0_PreId|{s4_orig}|{owner}|{file_id(s4_staged)}\n"
+(s4 / "quarantine.meta").write_text(s4_meta_rec, encoding="utf-8")
+s4_swapped = work / "d4_preid_swapped"
+stat_s4 = stub("stat", f"""
+if [[ ! -e "{s4_swapped}" && "${{1:-}}" == "-c" && "${{2:-}}" == "%d:%i:%.9W" && "${{3:-}}" == "--" && "${{4:-}}" == "{s4_staged}" ]]; then
+  out=$("{real_stat}" "$@")
+  touch "{s4_swapped}"
+  "{real_mv}" -T -- "{s4_staged}" "{s4_aside}"
+  printf 'pre-claim-tampered\\n' > "{s4_staged}"
+  printf '%s\\n' "$out"
+  exit 0
+fi
+exec "{real_stat}" "$@"
+""")
+try:
+    p4 = run_cmd("--restore", s4.name, rc=1)
+finally:
+    stat_s4.unlink(missing_ok=True)
+assert s4_swapped.exists() and "manual inspection" in p4.stderr, p4.stderr
+assert not s4_top.exists(), "missing destination ancestor left behind after pre-claim identity refusal"
+assert s4_aside.read_text(encoding="utf-8") == "pre-claim-orig\n"
+assert s4_staged.read_text(encoding="utf-8") == "pre-claim-tampered\n"
+assert (s4 / "quarantine.meta").read_text(encoding="utf-8") == s4_meta_rec
+assert not list(s4.glob(".pending-claim.*")), list(s4.iterdir())
+s4_aside.unlink()
+
+# 5. Partial parent creation failure (second component fails mkdir):
+#    first newly created component is pruned and pre-existing empty ancestor is preserved.
+reset_quarantine()
+s5 = base / "2026-04-07_00-00-05"
+s5.mkdir(parents=True)
+s5_staged = s5 / "0_MkFail"
+s5_staged.write_text("mkfail-payload\n", encoding="utf-8")
+s5_existing = home / "defer_existing_empty"
+s5_existing.mkdir()
+s5_top = s5_existing / "mkfail_a"
+s5_sub = s5_top / "mkfail_b"
+s5_orig = s5_sub / "orig_file"
+s5_meta_rec = f"pending-full|0_MkFail|{s5_orig}|{owner}|{file_id(s5_staged)}\n"
+(s5 / "quarantine.meta").write_text(s5_meta_rec, encoding="utf-8")
+s5_mk_hit = work / "d5_mkfail_hit"
+mkdir_s5 = stub("mkdir", f"""
+if [[ "${{!#}}" == "{s5_sub}" ]]; then
+  touch "{s5_mk_hit}"
+  exit 1
+fi
+exec "{real_mkdir}" "$@"
+""")
+try:
+    p5 = run_cmd("--restore", s5.name, rc=1)
+finally:
+    mkdir_s5.unlink(missing_ok=True)
+assert s5_mk_hit.exists() and "manual inspection" in p5.stderr, p5.stderr
+assert not s5_top.exists(), "partially created parent directory was not pruned on mkdir failure"
+assert s5_existing.is_dir(), "pre-existing empty ancestor directory was unexpectedly removed"
+assert s5_staged.read_text(encoding="utf-8") == "mkfail-payload\n"
+assert (s5 / "quarantine.meta").read_text(encoding="utf-8") == s5_meta_rec
+assert not list(s5.glob(".pending-claim.*")), list(s5.iterdir())
+
+# 6. Failed publication (mover failure after deferred parent creation):
+#    newly created empty ancestors are pruned, pre-existing empty ancestor survives, claim rolls back.
+reset_quarantine()
+s6 = base / "2026-04-07_00-00-06"
+s6.mkdir(parents=True)
+s6_staged = s6 / "0_PubFail"
+s6_staged.write_text("pubfail-payload\n", encoding="utf-8")
+s6_top = s5_existing / "pubfail_a"
+s6_sub = s6_top / "pubfail_b"
+s6_orig = s6_sub / "orig_file"
+s6_meta_rec = f"pending-full|0_PubFail|{s6_orig}|{owner}|{file_id(s6_staged)}\n"
+(s6 / "quarantine.meta").write_text(s6_meta_rec, encoding="utf-8")
+s6_pub_hit = work / "d6_pubfail_hit"
+s6_fail_body = f"""
+if [[ "${{@: -2:1}}" == "{s6}/.pending-claim."* && "${{!#}}" == "{s6_orig}" ]]; then
+  if [[ -d "{s6_sub}" ]]; then
+    touch "{s6_pub_hit}"
+  fi
+  exit 1
+fi
+"""
+mv_s6 = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* ]]; then
+{s6_fail_body}
+fi
+exec "{real_mv}" "$@"
+""")
+py_s6 = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+{s6_fail_body}
+fi
+exec "{real_py}" "$@"
+""")
+try:
+    p6 = run_cmd("--restore", s6.name, rc=1)
+finally:
+    mv_s6.unlink(missing_ok=True)
+    py_s6.unlink(missing_ok=True)
+assert s6_pub_hit.exists() and "manual inspection" in p6.stderr, p6.stderr
+assert not s6_top.exists(), "newly created empty destination ancestors were not pruned after failed publication"
+assert s5_existing.is_dir(), "pre-existing empty ancestor directory was unexpectedly removed"
+assert s6_staged.read_text(encoding="utf-8") == "pubfail-payload\n"
+assert (s6 / "quarantine.meta").read_text(encoding="utf-8") == s6_meta_rec
+assert not list(s6.glob(".pending-claim.*")), list(s6.iterdir())
+s5_existing.rmdir()
+
+# 7. Destination conflict right before publication (rival file created inside newly created parent):
+#    publication refuses with EEXIST, rival file survives intact, claim rolls back cleanly.
+reset_quarantine()
+s7 = base / "2026-04-07_00-00-07"
+s7.mkdir(parents=True)
+s7_staged = s7 / "0_PubConflict"
+s7_staged.write_text("pubconflict-payload\n", encoding="utf-8")
+s7_top = home / "defer_conflict_a"
+s7_orig = s7_top / "defer_conflict_b" / "orig_file"
+s7_meta_rec = f"pending-full|0_PubConflict|{s7_orig}|{owner}|{file_id(s7_staged)}\n"
+(s7 / "quarantine.meta").write_text(s7_meta_rec, encoding="utf-8")
+s7_rival_hit = work / "d7_rival_hit"
+s7_conflict_body = f"""
+if [[ ! -e "{s7_rival_hit}" && "${{@: -2:1}}" == "{s7}/.pending-claim."* && "${{!#}}" == "{s7_orig}" ]]; then
+  touch "{s7_rival_hit}"
+  printf 'rival-wins\\n' > "{s7_orig}"
+fi
+"""
+mv_s7 = stub("mv", f"""
+if [[ "$*" == *"--no-copy"* ]]; then
+{s7_conflict_body}
+fi
+exec "{real_mv}" "$@"
+""")
+py_s7 = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+{s7_conflict_body}
+fi
+exec "{real_py}" "$@"
+""")
+try:
+    p7 = run_cmd("--restore", s7.name, rc=1)
+finally:
+    mv_s7.unlink(missing_ok=True)
+    py_s7.unlink(missing_ok=True)
+assert s7_rival_hit.exists() and "manual inspection" in p7.stderr, p7.stderr
+assert s7_orig.read_text(encoding="utf-8") == "rival-wins\n"
+assert s7_staged.read_text(encoding="utf-8") == "pubconflict-payload\n"
+assert (s7 / "quarantine.meta").read_text(encoding="utf-8") == s7_meta_rec
+assert not list(s7.glob(".pending-claim.*")), list(s7.iterdir())
+shutil.rmtree(s7_top)
+
+# 8. Privileged (use_sudo=true) publication failure (--expect-src-id mismatch after deferred mkdir):
+#    prunes newly created empty directories via privileged single-pass prune and keeps pending row.
+if os.geteuid() != 0:
+    reset_quarantine()
+    s8 = base / "2026-04-07_00-00-08"
+    s8.mkdir(parents=True)
+    s8_staged = s8 / "0_PrivPubFail"
+    s8_staged.write_text("priv-pub-verified\n", encoding="utf-8")
+    s8_top = home / "defer_priv_a"
+    s8_sub = s8_top / "defer_priv_b"
+    s8_orig = s8_sub / "orig_priv"
+    s8_aside = home / "defer_priv_aside"
+    s8_meta_rec = f"pending-full|0_PrivPubFail|{s8_orig}|true|{uid}|{gid}|{file_id(s8_staged)}\n"
+    (s8 / "quarantine.meta").write_text(s8_meta_rec, encoding="utf-8")
+    s8_swapped = work / "d8_priv_swapped"
+    py_s8 = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && ! -e "{s8_swapped}" && "${{@: -2:1}}" == "{s8}/.pending-claim."* && "${{!#}}" == "{s8_orig}" ]]; then
+  if [[ -d "{s8_sub}" ]]; then
+    touch "{s8_swapped}"
+  fi
+  claim_src="${{@: -2:1}}"
+  "{real_mv}" -T -- "$claim_src" "{s8_aside}"
+  printf 'priv-pub-tampered\\n' > "$claim_src"
+fi
+exec "{real_py}" "$@"
+""")
+    try:
+        p8 = run_cmd("--restore", s8.name, rc=1)
+    finally:
+        py_s8.unlink(missing_ok=True)
+    assert s8_swapped.exists() and "manual inspection" in p8.stderr, p8.stderr
+    assert not s8_top.exists(), "privileged newly created destination ancestors were not pruned after failed publication"
+    assert s8_aside.read_text(encoding="utf-8") == "priv-pub-verified\n"
+    assert s8_staged.read_text(encoding="utf-8") == "priv-pub-tampered\n"
+    assert (s8 / "quarantine.meta").read_text(encoding="utf-8") == s8_meta_rec
+    assert not list(s8.glob(".pending-claim.*")), list(s8.iterdir())
+    s8_aside.unlink()
+
+# 9. Positive control: valid pending-full, legacy pending-aged, and privileged pending-full
+#    restores with missing destination parent directories still create them (0700) and publish cleanly.
+reset_quarantine()
+s9 = base / "2026-04-07_00-00-09"
+s9_aged = s9 / "1_AgedOk"
+(s9_aged / "sub").mkdir(parents=True)
+s9_full = s9 / "0_FullOk"
+s9_full.write_text("ok-full-missing-parent\n", encoding="utf-8")
+(s9_aged / "sub" / "item.txt").write_text("ok-aged-missing-parent\n", encoding="utf-8")
+s9_full_orig = home / "defer_ok_full_a" / "defer_ok_full_b" / "orig_file"
+s9_aged_orig = home / "defer_ok_aged_a" / "defer_ok_aged_b" / "orig_dir"
+s9_rows = [
+    f"pending-full|0_FullOk|{s9_full_orig}|{owner}|{file_id(s9_full)}\n",
+    f"pending-aged|1_AgedOk|{s9_aged_orig}|{owner}|{file_id(s9_aged)}/{aged_leaf_id(s9_aged)}\n",
+]
+s9_priv_orig = home / "defer_ok_priv_a" / "defer_ok_priv_b" / "orig_priv"
+if os.geteuid() != 0:
+    s9_priv = s9 / "2_PrivOk"
+    s9_priv.write_text("ok-priv-missing-parent\n", encoding="utf-8")
+    s9_rows.append(f"pending-full|2_PrivOk|{s9_priv_orig}|true|{uid}|{gid}|{file_id(s9_priv)}\n")
+(s9 / "quarantine.meta").write_text("".join(s9_rows), encoding="utf-8")
+run_cmd("--restore", s9.name, rc=0)
+assert s9_full_orig.read_text(encoding="utf-8") == "ok-full-missing-parent\n"
+assert (s9_aged_orig / "sub" / "item.txt").read_text(encoding="utf-8") == "ok-aged-missing-parent\n"
+assert (s9_full_orig.parent.stat().st_mode & 0o777) == 0o700
+assert (s9_aged_orig.parent.stat().st_mode & 0o777) == 0o700
+if os.geteuid() != 0:
+    assert s9_priv_orig.read_text(encoding="utf-8") == "ok-priv-missing-parent\n"
+    assert (s9_priv_orig.parent.stat().st_mode & 0o777) == 0o700
+assert not s9.exists() and not base.exists()
+PENDING_DEFER_MKDIR_PY
+  echo -e "${RED}FAIL: Pending Restore Defers Destination Parent Creation Until Verified failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: pending restore defers destination parent creation until claimed identity is verified and prunes newly created empty parents on failure.${NC}"
