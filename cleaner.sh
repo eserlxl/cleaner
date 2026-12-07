@@ -6385,9 +6385,14 @@ purge_quarantine_sessions() {
 # then count retention keeps at most the newest N. A failed purge sets OPERATION_FAILED.
 apply_trash_retention() {
   if [[ -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" || -n "$TRASH_KEEP_LATEST" ]]; then
-    local failed=false
+    local failed=false provisional_report
     # Keep the target counts or skip reason if purge is killed before it returns.
-    write_last_report_file $'Result: incomplete (retention pending)\nTarget result: '"${RESULT_REPORT_TEXT#Result: }"
+    if [[ "$RESULT_REPORT_TEXT" == $'Result: incomplete (quarantine metadata)\n'* ]]; then
+      provisional_report=$'Result: incomplete (quarantine metadata; retention pending)\n'"${RESULT_REPORT_TEXT#*$'\n'}"
+    else
+      provisional_report=$'Result: incomplete (retention pending)\nTarget result: '"${RESULT_REPORT_TEXT#Result: }"
+    fi
+    write_last_report_file "$provisional_report" provisional
     if [[ -n "$TRASH_KEEP_DAYS" ]]; then
       if ! purge_quarantine_sessions "older-than:$TRASH_KEEP_DAYS"; then
         failed=true
@@ -13642,6 +13647,7 @@ write_preview_metrics() {
 write_last_report_file() {
   local state_dir report_file tmp body failed_name
   local result_text="${1:-${RESULT_REPORT_TEXT:-}}"
+  local report_state="${2:-final}"
   if ! state_dir=$(_xdg_dir XDG_STATE_HOME "$HOME/.local/state" && printf '.'); then
     echo "Warning: could not resolve the cleanup report directory." >&2
     return 0
@@ -13691,7 +13697,7 @@ write_last_report_file() {
     return 0
   fi
   # Only a saved final result may be printed by --json; never an older run's report.
-  [[ -n "$result_text" && "$result_text" != "Result: incomplete"* ]] && LAST_REPORT_WRITTEN=true
+  [[ -n "$result_text" && "$report_state" == final ]] && LAST_REPORT_WRITTEN=true
   return 0
 }
 
@@ -16337,7 +16343,7 @@ fi
 # Save a provisional report before mutating targets so a SIGKILLed or power-lost
 # run is not hidden by the previous run's success report.
 RESULT_REPORT_TEXT="Result: incomplete (started $(date '+%Y-%m-%dT%H:%M:%S'))"
-write_last_report_file
+write_last_report_file "$RESULT_REPORT_TEXT" provisional
 status_echo "${BOLD}Starting cleanup...${NC}"
 total_deleted_bytes=0
 total_action_bytes=0

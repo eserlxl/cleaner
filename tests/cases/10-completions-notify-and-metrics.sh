@@ -2154,6 +2154,224 @@ assert comp_gauges['linux_cleaner_reclaimed_bytes{kind="permanent"}'] == "0", co
 assert "# TYPE linux_cleaner_last_run_duration_seconds gauge" in comp_lines, comp_lines
 assert comp_gauges["linux_cleaner_last_run_duration_seconds"] == str(rep["elapsed_seconds"]), (comp_lines, rep)
 
+# 1b-1e. Compaction-failure --clean --trash --force --json parity (standalone,
+#        with --trash-keep-days provisional snapshot, and on SIGTERM) plus silent
+#        stdout when exiting after provisional started / retention-pending writes.
+def write_compaction_fail_stubs():
+    py_stub.write_text(
+        f'#!/usr/bin/env bash\nif [[ "${{!#}}" == */quarantine.meta ]]; then exit 1; fi\nexec "{real_py}" "$@"\n',
+        encoding="utf-8",
+    )
+    py_stub.chmod(0o755)
+    mv_stub.write_text(
+        f'#!/usr/bin/env bash\nif [[ "${{!#}}" == */quarantine.meta ]]; then exit 1; fi\nexec "{real_mv}" "$@"\n',
+        encoding="utf-8",
+    )
+    mv_stub.chmod(0o755)
+
+def run_report_json(env_override=None):
+    r_j = subprocess.run(
+        [str(cleaner), "--report", "--json"],
+        env=base_env | (env_override or {}),
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+    )
+    assert r_j.returncode == 0 and r_j.stderr == "", r_j
+    return r_j.stdout
+
+def run_with_pid(args, env_override=None):
+    return subprocess.run(
+        ["bash", "-c", 'export CLEANER_TEST_PID=$$; exec "$@"', "_", str(cleaner), *args],
+        env=base_env | (env_override or {}),
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+    )
+
+q_base_comp = home / ".cache/linux-cleaner/quarantine"
+report_file = state / "linux-cleaner/last-report.txt"
+
+# 1b. Standalone compaction-failure --clean --trash --force --json.
+shutil.rmtree(q_base_comp, ignore_errors=True)
+for d in (t1, t2, skip_git, fail_uv):
+    d.mkdir(parents=True, exist_ok=True)
+(t1 / "a.bin").write_bytes(b"A" * 65536)
+(t2 / "b.bin").write_bytes(b"B" * 1024)
+(skip_git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+write_compaction_fail_stubs()
+uv_stub.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+uv_stub.chmod(0o755)
+try:
+    r_comp_json = subprocess.run(
+        [str(cleaner), "--config", str(comp_conf), "--clean", "--trash", "--force", "--json"],
+        env=base_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+    )
+finally:
+    py_stub.unlink(missing_ok=True)
+    mv_stub.unlink(missing_ok=True)
+    uv_stub.unlink(missing_ok=True)
+
+assert r_comp_json.returncode == 1, r_comp_json
+assert r_comp_json.stdout.count("\n") == 1 and r_comp_json.stdout.startswith("{") and r_comp_json.stdout.endswith("}\n"), r_comp_json
+rep_comp_json = run_report_json()
+assert r_comp_json.stdout == rep_comp_json, (r_comp_json.stdout, rep_comp_json)
+d_comp = json.loads(r_comp_json.stdout)
+assert d_comp["result"] == "incomplete" and d_comp["target_result"] == "completed", d_comp
+assert (d_comp["cleaned"], d_comp["skipped"], d_comp["failed"]) == (2, 1, 1), d_comp
+assert d_comp["failed_target_ids"] == ["failuv"], d_comp
+assert d_comp["quarantined_bytes"] > 0 and d_comp["permanent_bytes"] == 0, d_comp
+assert isinstance(d_comp["elapsed_seconds"], int) and d_comp["elapsed_seconds"] >= 0, d_comp
+assert d_comp["retention_failed"] is None and d_comp["interrupted"] is None, d_comp
+saved_comp = report_file.read_text(encoding="utf-8")
+assert "Result: incomplete (quarantine metadata)\n" in saved_comp, saved_comp
+assert sum(1 for ln in saved_comp.splitlines() if ln.startswith("Target result: ")) == 1, saved_comp
+
+# 1c. Compaction failure with --trash-keep-days --json: provisional snapshot keeps
+#     one Target result: line during retention, and final stdout matches --report --json.
+shutil.rmtree(q_base_comp, ignore_errors=True)
+old_sess = q_base_comp / "2020-01-01_00-00-00"
+old_sess.mkdir(parents=True)
+(old_sess / "0_old").write_text("old\n", encoding="utf-8")
+(old_sess / "quarantine.meta").write_text(f"full|0_old|{home / 'old_orig'}|0:0\n", encoding="utf-8")
+os.utime(old_sess, (1577836800, 1577836800))
+
+t_ret = home / ".cache/mr_ret"
+t_ret.mkdir(parents=True, exist_ok=True)
+(t_ret / "r.bin").write_bytes(b"R" * 4096)
+ret_conf = root / "metrics-compaction-ret.conf"
+ret_conf.write_text(f"safe|RetT1|{t_ret}|ret t1|0||\n", encoding="utf-8")
+ret_snap = root / "compaction-retention-provisional.txt"
+ret_snap.unlink(missing_ok=True)
+ret_hook = root / "compaction-ret-hook.sh"
+ret_hook.write_text(
+    'if [[ $$ == "${CLEANER_TEST_PID:-}" ]]; then\n'
+    '  set -T\n'
+    f'  trap \'if [[ ${{FUNCNAME[0]:-}} == purge_quarantine_sessions && ! -e "{ret_snap}" ]]; then cp -- "{report_file}" "{ret_snap}"; fi\' DEBUG\n'
+    'fi\n',
+    encoding="utf-8",
+)
+write_compaction_fail_stubs()
+try:
+    r_ret_json = run_with_pid(
+        ["--config", str(ret_conf), "--clean", "--trash", "--force", "--trash-keep-days", "7", "--json"],
+        {"BASH_ENV": str(ret_hook)},
+    )
+finally:
+    py_stub.unlink(missing_ok=True)
+    mv_stub.unlink(missing_ok=True)
+
+assert r_ret_json.returncode == 1, r_ret_json
+assert ret_snap.is_file(), "provisional retention report was not snapshotted"
+snap_text = ret_snap.read_text(encoding="utf-8")
+assert "Result: incomplete (quarantine metadata; retention pending)\n" in snap_text, snap_text
+snap_tr_lines = [ln for ln in snap_text.splitlines() if ln.startswith("Target result: ")]
+assert len(snap_tr_lines) == 1 and snap_tr_lines[0].startswith("Target result: cleaned=1 skipped=0 failed=0 elapsed="), snap_text
+snap_state = root / "compaction-snap-state"
+(snap_state / "linux-cleaner").mkdir(parents=True, exist_ok=True)
+(snap_state / "linux-cleaner/last-report.txt").write_text(snap_text, encoding="utf-8")
+d_snap = json.loads(run_report_json({"XDG_STATE_HOME": str(snap_state)}))
+assert d_snap["result"] == "incomplete" and d_snap["target_result"] == "completed", d_snap
+assert (d_snap["cleaned"], d_snap["skipped"], d_snap["failed"]) == (1, 0, 0), d_snap
+assert d_snap["retention_failed"] is None and d_snap["quarantined_bytes"] > 0 and d_snap["permanent_bytes"] == 0, d_snap
+r_snap_health = subprocess.run(
+    [str(cleaner), "--report", "--check-health", "60"],
+    env=base_env | {"XDG_STATE_HOME": str(snap_state)},
+    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+)
+assert r_snap_health.returncode == 1 and "cleanup did not finish (killed or still running)" in r_snap_health.stderr, r_snap_health
+
+assert r_ret_json.stdout.count("\n") == 1 and r_ret_json.stdout.startswith("{") and r_ret_json.stdout.endswith("}\n"), r_ret_json
+rep_ret_json = run_report_json()
+assert r_ret_json.stdout == rep_ret_json, (r_ret_json.stdout, rep_ret_json)
+d_ret = json.loads(r_ret_json.stdout)
+assert d_ret["result"] == "incomplete" and d_ret["target_result"] == "completed", d_ret
+assert (d_ret["cleaned"], d_ret["skipped"], d_ret["failed"]) == (1, 0, 0), d_ret
+assert d_ret["retention_failed"] is False and d_ret["interrupted"] is None, d_ret
+assert d_ret["quarantined_bytes"] == d_snap["quarantined_bytes"] and d_ret["permanent_bytes"] == 0, (d_ret, d_snap)
+assert not old_sess.exists(), "expired session should have been purged by --trash-keep-days"
+
+# 1d. SIGTERM compaction-failure --clean --trash --force --json (signal-time compaction).
+shutil.rmtree(q_base_comp, ignore_errors=True)
+t_sig1 = home / ".cache/mr_sig1"
+t_sig_uv = home / ".cache/mr_sig_uv"
+for d in (t_sig1, t_sig_uv):
+    d.mkdir(parents=True, exist_ok=True)
+(t_sig1 / "s.bin").write_bytes(b"S" * 8192)
+(t_sig_uv / "u.bin").write_bytes(b"U" * 1024)
+sig_conf = root / "metrics-compaction-sig.conf"
+sig_conf.write_text(
+    f"safe|SigT1|{t_sig1}|sig t1|0||\n"
+    f"safe|SigUV|{t_sig_uv}|sig uv|0||action:uv_cache_prune\n",
+    encoding="utf-8",
+)
+write_compaction_fail_stubs()
+uv_stub.write_text('#!/usr/bin/env bash\nkill -TERM "$CLEANER_TEST_PID"\nexit 0\n', encoding="utf-8")
+uv_stub.chmod(0o755)
+try:
+    r_sig_json = run_with_pid(
+        ["--config", str(sig_conf), "--clean", "--trash", "--force", "--json"],
+    )
+finally:
+    py_stub.unlink(missing_ok=True)
+    mv_stub.unlink(missing_ok=True)
+    uv_stub.unlink(missing_ok=True)
+
+assert r_sig_json.returncode == 143, r_sig_json
+assert r_sig_json.stdout.count("\n") == 1 and r_sig_json.stdout.startswith("{") and r_sig_json.stdout.endswith("}\n"), r_sig_json
+rep_sig_json = run_report_json()
+assert r_sig_json.stdout == rep_sig_json, (r_sig_json.stdout, rep_sig_json)
+d_sig = json.loads(r_sig_json.stdout)
+assert d_sig["result"] == "incomplete" and d_sig["target_result"] == "completed", d_sig
+assert d_sig["interrupted"] == "SIGTERM" and (d_sig["cleaned"], d_sig["skipped"], d_sig["failed"]) == (1, 0, 0), d_sig
+assert d_sig["quarantined_bytes"] > 0 and d_sig["permanent_bytes"] == 0, d_sig
+saved_sig = report_file.read_text(encoding="utf-8")
+assert "Result: incomplete (quarantine metadata)\n" in saved_sig, saved_sig
+assert "Interrupted: SIGTERM before all targets finished\n" in saved_sig, saved_sig
+assert sum(1 for ln in saved_sig.splitlines() if ln.startswith("Target result: ")) == 1, saved_sig
+
+# 1e. Provisional started and retention-pending writes still emit no stdout JSON
+#     when the run exits before save_last_cleanup_report.
+t_prov = home / ".cache/mr_prov"
+prov_conf = root / "metrics-provisional.conf"
+prov_conf.write_text(f"safe|ProvT1|{t_prov}|prov t1|0||\n", encoding="utf-8")
+
+# 1e-i. Early exit after provisional started write (symlinked quarantine base).
+shutil.rmtree(q_base_comp, ignore_errors=True)
+q_symlink_target = root / "q-symlink-target"
+q_symlink_target.mkdir(parents=True, exist_ok=True)
+q_base_comp.parent.mkdir(parents=True, exist_ok=True)
+q_base_comp.symlink_to(q_symlink_target)
+t_prov.mkdir(parents=True, exist_ok=True)
+(t_prov / "p.bin").write_bytes(b"P" * 2048)
+try:
+    r_prov_started = subprocess.run(
+        [str(cleaner), "--config", str(prov_conf), "--clean", "--trash", "--force", "--json"],
+        env=base_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+    )
+finally:
+    if q_base_comp.is_symlink():
+        q_base_comp.unlink()
+assert r_prov_started.returncode == 1 and r_prov_started.stdout == "", r_prov_started
+assert "Result: incomplete (started " in report_file.read_text(encoding="utf-8"), report_file.read_text(encoding="utf-8")
+
+# 1e-ii. Early exit after provisional retention-pending write (exit inside purge).
+shutil.rmtree(q_base_comp, ignore_errors=True)
+t_prov.mkdir(parents=True, exist_ok=True)
+(t_prov / "p.bin").write_bytes(b"P" * 2048)
+prov_ret_hook = root / "provisional-ret-exit-hook.sh"
+prov_ret_hook.write_text(
+    'if [[ $$ == "${CLEANER_TEST_PID:-}" ]]; then\n'
+    '  set -T\n'
+    '  trap \'if [[ ${FUNCNAME[0]:-} == purge_quarantine_sessions ]]; then exit 1; fi\' DEBUG\n'
+    'fi\n',
+    encoding="utf-8",
+)
+r_prov_ret = run_with_pid(
+    ["--config", str(prov_conf), "--clean", "--trash", "--force", "--trash-keep-days", "7", "--json"],
+    {"BASH_ENV": str(prov_ret_hook)},
+)
+assert r_prov_ret.returncode == 1 and r_prov_ret.stdout == "", r_prov_ret
+saved_prov_ret = report_file.read_text(encoding="utf-8")
+assert "Result: incomplete (retention pending)\n" in saved_prov_ret, saved_prov_ret
+assert "Target result: cleaned=1 skipped=0 failed=0 elapsed=" in saved_prov_ret, saved_prov_ret
+
 # 2. Standalone write_cleanup_metrics extraction: exact Target result: elapsed=7s,
 #    incomplete with failed=0, early-abort without Target result:, and precedence.
 source = cleaner.read_text(encoding="utf-8")
