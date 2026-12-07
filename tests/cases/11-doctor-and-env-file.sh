@@ -1857,6 +1857,341 @@ then
 fi
 echo -e "${GREEN}PASS: permanent aged and excluded targets skip cleanly on zero cleanup matches, preserve empty subdirs, still clean partial matches, and fail on find errors.${NC}"
 
+echo -e "\n${BOLD}Test Case: Vanished Permanent Targets Skip Consistently In delete_path_full And prepare_tree_removal${NC}"
+setup_mock_env
+van_dpf_report="$XDG_STATE_HOME/linux-cleaner/last-report.txt"
+van_dpf_bash=$(command -v bash)
+van_dpf_realpath=$(command -v realpath)
+
+# 1. Whole-target (age=0) permanent target vanishing after post-confirmation recheck into delete_path_full.
+van_dpf_whole_dir="$MOCK_HOME/.cache/vanish_whole_dfull"
+mkdir -p "$van_dpf_whole_dir"
+printf '%16384s' '' > "$van_dpf_whole_dir/data.bin"
+cat > "$TEST_ENV_DIR/van_dpf_whole.conf" <<'EOF'
+safe|Vanish Whole DFull|$HOME/.cache/vanish_whole_dfull|whole target vanishes after outer recheck|0||
+EOF
+rm -f "$van_dpf_report"
+cat > "$TEST_ENV_DIR/bin/realpath" <<EOF
+#!$van_dpf_bash
+if [[ "\${1:-}" == "-m" && "\${!#}" == "$van_dpf_whole_dir" && -f "$van_dpf_report" ]]; then
+  if [[ ! -f "$TEST_ENV_DIR/van_dpf_whole.seen_mounts" ]]; then
+    : > "$TEST_ENV_DIR/van_dpf_whole.seen_mounts"
+  elif [[ ! -f "$TEST_ENV_DIR/van_dpf_whole.fired" ]]; then
+    : > "$TEST_ENV_DIR/van_dpf_whole.fired"
+    rm -rf -- "$van_dpf_whole_dir"
+  fi
+fi
+exec "$van_dpf_realpath" "\$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin/realpath"
+if ! run_test_case "Late Vanish Whole Target In delete_path_full" 0 "van_dpf_whole.log" \
+       --config "$TEST_ENV_DIR/van_dpf_whole.conf" --clean --force --no-sudo --log "$MOCK_HOME/van_dpf_whole_op.log" --log-format json \
+   || ! run_test_case "Late Vanish Whole Target Report JSON" 0 "van_dpf_whole_report.json" \
+       --report --json; then
+  rm -f "$TEST_ENV_DIR/bin/realpath"
+  exit 1
+fi
+rm -f "$TEST_ENV_DIR/bin/realpath"
+if [[ ! -f "$TEST_ENV_DIR/van_dpf_whole.fired" ]] \
+   || ! grep -qF "Cleaning Vanish Whole DFull at '$van_dpf_whole_dir'..." "$TEST_ENV_DIR/van_dpf_whole.log" \
+   || ! grep -qF '[SKIP] Vanish Whole DFull: skipped: target no longer exists.' "$TEST_ENV_DIR/van_dpf_whole.log" \
+   || ! grep -q '^Result: cleaned=0 skipped=1 failed=0 ' "$TEST_ENV_DIR/van_dpf_whole.log" \
+   || ! grep -qF 'Accounted bytes: quarantined=0 permanent=0' "$TEST_ENV_DIR/van_dpf_whole.log" \
+   || [[ -s "$MOCK_HOME/van_dpf_whole_op.log" ]] \
+   || ! python3 - "$TEST_ENV_DIR/van_dpf_whole_report.json" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1]))
+assert rep["cleaned"] == 0 and rep["skipped"] == 1 and rep["failed"] == 0, rep
+assert rep["permanent_bytes"] == 0 and rep["quarantined_bytes"] == 0, rep
+PY
+then
+  echo -e "${RED}FAIL: late vanish of whole-target age=0 in delete_path_full did not skip cleanly.${NC}"
+  cat "$TEST_ENV_DIR/van_dpf_whole.log" "$TEST_ENV_DIR/van_dpf_whole_report.json" "$MOCK_HOME/van_dpf_whole_op.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 2. Single-file aged (age>0) permanent target vanishing after post-confirmation recheck into delete_path_full.
+van_dpf_aged_file="$MOCK_HOME/.cache/vanish_aged_single.bin"
+printf '%32768s' '' > "$van_dpf_aged_file"
+touch -d "10 days ago" "$van_dpf_aged_file"
+cat > "$TEST_ENV_DIR/van_dpf_aged.conf" <<'EOF'
+safe|Vanish Aged Single|$HOME/.cache/vanish_aged_single.bin|single aged file vanishes after outer recheck|5||
+EOF
+rm -f "$van_dpf_report"
+cat > "$TEST_ENV_DIR/bin/realpath" <<EOF
+#!$van_dpf_bash
+if [[ "\${1:-}" == "-m" && "\${!#}" == "$van_dpf_aged_file" && -f "$van_dpf_report" ]]; then
+  if [[ ! -f "$TEST_ENV_DIR/van_dpf_aged.seen_mounts" ]]; then
+    : > "$TEST_ENV_DIR/van_dpf_aged.seen_mounts"
+  elif [[ ! -f "$TEST_ENV_DIR/van_dpf_aged.fired" ]]; then
+    : > "$TEST_ENV_DIR/van_dpf_aged.fired"
+    rm -f -- "$van_dpf_aged_file"
+  fi
+fi
+exec "$van_dpf_realpath" "\$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin/realpath"
+if ! run_test_case "Late Vanish Aged Single File In delete_path_full" 0 "van_dpf_aged.log" \
+       --config "$TEST_ENV_DIR/van_dpf_aged.conf" --clean --force --no-sudo --log "$MOCK_HOME/van_dpf_aged_op.log" --log-format json \
+   || ! run_test_case "Late Vanish Aged Single File Report JSON" 0 "van_dpf_aged_report.json" \
+       --report --json; then
+  rm -f "$TEST_ENV_DIR/bin/realpath"
+  exit 1
+fi
+rm -f "$TEST_ENV_DIR/bin/realpath"
+if [[ ! -f "$TEST_ENV_DIR/van_dpf_aged.fired" ]] \
+   || ! grep -qF "Cleaning Vanish Aged Single at '$van_dpf_aged_file'..." "$TEST_ENV_DIR/van_dpf_aged.log" \
+   || ! grep -qF '[SKIP] Vanish Aged Single: skipped: target no longer exists.' "$TEST_ENV_DIR/van_dpf_aged.log" \
+   || ! grep -q '^Result: cleaned=0 skipped=1 failed=0 ' "$TEST_ENV_DIR/van_dpf_aged.log" \
+   || ! grep -qF 'Accounted bytes: quarantined=0 permanent=0' "$TEST_ENV_DIR/van_dpf_aged.log" \
+   || [[ -s "$MOCK_HOME/van_dpf_aged_op.log" ]] \
+   || ! python3 - "$TEST_ENV_DIR/van_dpf_aged_report.json" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1]))
+assert rep["cleaned"] == 0 and rep["skipped"] == 1 and rep["failed"] == 0, rep
+assert rep["permanent_bytes"] == 0 and rep["quarantined_bytes"] == 0, rep
+PY
+then
+  echo -e "${RED}FAIL: late vanish of single-file aged target in delete_path_full did not skip cleanly.${NC}"
+  cat "$TEST_ENV_DIR/van_dpf_aged.log" "$TEST_ENV_DIR/van_dpf_aged_report.json" "$MOCK_HOME/van_dpf_aged_op.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 3. Single-file excluded (age=0 with --exclude) permanent target vanishing after post-confirmation recheck into delete_path_full.
+van_dpf_excl_file="$MOCK_HOME/.cache/vanish_excl_single.tmp"
+printf '%8192s' '' > "$van_dpf_excl_file"
+cat > "$TEST_ENV_DIR/van_dpf_excl.conf" <<'EOF'
+safe|Vanish Excl Single|$HOME/.cache/vanish_excl_single.tmp|single excluded-mode file vanishes after outer recheck|0||
+EOF
+rm -f "$van_dpf_report"
+cat > "$TEST_ENV_DIR/bin/realpath" <<EOF
+#!$van_dpf_bash
+if [[ "\${1:-}" == "-m" && "\${!#}" == "$van_dpf_excl_file" && -f "$van_dpf_report" ]]; then
+  if [[ ! -f "$TEST_ENV_DIR/van_dpf_excl.seen_mounts" ]]; then
+    : > "$TEST_ENV_DIR/van_dpf_excl.seen_mounts"
+  elif [[ ! -f "$TEST_ENV_DIR/van_dpf_excl.fired" ]]; then
+    : > "$TEST_ENV_DIR/van_dpf_excl.fired"
+    rm -f -- "$van_dpf_excl_file"
+  fi
+fi
+exec "$van_dpf_realpath" "\$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin/realpath"
+if ! run_test_case "Late Vanish Excluded Single File In delete_path_full" 0 "van_dpf_excl.log" \
+       --config "$TEST_ENV_DIR/van_dpf_excl.conf" --exclude '*.keep' --clean --force --no-sudo --log "$MOCK_HOME/van_dpf_excl_op.log" --log-format json \
+   || ! run_test_case "Late Vanish Excluded Single File Report JSON" 0 "van_dpf_excl_report.json" \
+       --report --json; then
+  rm -f "$TEST_ENV_DIR/bin/realpath"
+  exit 1
+fi
+rm -f "$TEST_ENV_DIR/bin/realpath"
+if [[ ! -f "$TEST_ENV_DIR/van_dpf_excl.fired" ]] \
+   || ! grep -qF "Cleaning Vanish Excl Single at '$van_dpf_excl_file'..." "$TEST_ENV_DIR/van_dpf_excl.log" \
+   || ! grep -qF '[SKIP] Vanish Excl Single: skipped: target no longer exists.' "$TEST_ENV_DIR/van_dpf_excl.log" \
+   || ! grep -q '^Result: cleaned=0 skipped=1 failed=0 ' "$TEST_ENV_DIR/van_dpf_excl.log" \
+   || ! grep -qF 'Accounted bytes: quarantined=0 permanent=0' "$TEST_ENV_DIR/van_dpf_excl.log" \
+   || [[ -s "$MOCK_HOME/van_dpf_excl_op.log" ]] \
+   || ! python3 - "$TEST_ENV_DIR/van_dpf_excl_report.json" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1]))
+assert rep["cleaned"] == 0 and rep["skipped"] == 1 and rep["failed"] == 0, rep
+assert rep["permanent_bytes"] == 0 and rep["quarantined_bytes"] == 0, rep
+PY
+then
+  echo -e "${RED}FAIL: late vanish of single-file excluded target in delete_path_full did not skip cleanly.${NC}"
+  cat "$TEST_ENV_DIR/van_dpf_excl.log" "$TEST_ENV_DIR/van_dpf_excl_report.json" "$MOCK_HOME/van_dpf_excl_op.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 4. Unprivileged directory vanishing between prepare_tree_removal's -d check and its identity check.
+van_dpf_prep_dir="$MOCK_HOME/.cache/vanish_prep_tree"
+mkdir -p "$van_dpf_prep_dir"
+printf '%8192s' '' > "$van_dpf_prep_dir/payload.bin"
+cat > "$TEST_ENV_DIR/van_dpf_prep.conf" <<'EOF'
+safe|Vanish Prep Dir|$HOME/.cache/vanish_prep_tree|dir vanishes between -d and identity check in prepare_tree_removal|0||
+EOF
+rm -f "$van_dpf_report" "$TEST_ENV_DIR/van_dpf_prep.calls"
+cat > "$TEST_ENV_DIR/bin/bash" <<EOF
+#!$van_dpf_bash
+if [[ "\${1:-}" == "-c" && "\${3:-}" == "_" && "\${4:-}" == "$van_dpf_prep_dir" && -f "$van_dpf_report" ]]; then
+  printf 'call\n' >> "$TEST_ENV_DIR/van_dpf_prep.calls"
+  if [[ ! -f "$TEST_ENV_DIR/van_dpf_prep.seen_outer" ]]; then
+    : > "$TEST_ENV_DIR/van_dpf_prep.seen_outer"
+  elif [[ ! -f "$TEST_ENV_DIR/van_dpf_prep.fired" ]]; then
+    : > "$TEST_ENV_DIR/van_dpf_prep.fired"
+    rm -rf -- "$van_dpf_prep_dir"
+  fi
+fi
+exec "$van_dpf_bash" "\$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin/bash"
+if ! run_test_case "Unprivileged Dir Vanish In prepare_tree_removal" 0 "van_dpf_prep.log" \
+       --config "$TEST_ENV_DIR/van_dpf_prep.conf" --clean --force --no-sudo --log "$MOCK_HOME/van_dpf_prep_op.log" --log-format json \
+   || ! run_test_case "Unprivileged Dir Vanish In prepare_tree_removal Report JSON" 0 "van_dpf_prep_report.json" \
+       --report --json; then
+  rm -f "$TEST_ENV_DIR/bin/bash"
+  exit 1
+fi
+rm -f "$TEST_ENV_DIR/bin/bash"
+if [[ ! -f "$TEST_ENV_DIR/van_dpf_prep.fired" ]] \
+   || [[ "$(wc -l < "$TEST_ENV_DIR/van_dpf_prep.calls")" -ne 3 ]] \
+   || grep -qF 'Refusing to change permissions under' "$TEST_ENV_DIR/van_dpf_prep.log" \
+   || ! grep -qF '[SKIP] Vanish Prep Dir: skipped: target no longer exists.' "$TEST_ENV_DIR/van_dpf_prep.log" \
+   || ! grep -q '^Result: cleaned=0 skipped=1 failed=0 ' "$TEST_ENV_DIR/van_dpf_prep.log" \
+   || ! grep -qF 'Accounted bytes: quarantined=0 permanent=0' "$TEST_ENV_DIR/van_dpf_prep.log" \
+   || [[ -s "$MOCK_HOME/van_dpf_prep_op.log" ]] \
+   || ! python3 - "$TEST_ENV_DIR/van_dpf_prep_report.json" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1]))
+assert rep["cleaned"] == 0 and rep["skipped"] == 1 and rep["failed"] == 0, rep
+assert rep["permanent_bytes"] == 0 and rep["quarantined_bytes"] == 0, rep
+PY
+then
+  echo -e "${RED}FAIL: unprivileged directory vanish at prepare_tree_removal did not exit 0 as a clean skip.${NC}"
+  cat "$TEST_ENV_DIR/van_dpf_prep.log" "$TEST_ENV_DIR/van_dpf_prep_report.json" "$MOCK_HOME/van_dpf_prep_op.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 5a. Negative control: directory swapped for a symlink (rc=1) at prepare_tree_removal's identity check still refuses with exit 1.
+van_dpf_sym_dir="$MOCK_HOME/.cache/prep_swap_sym"
+van_dpf_sym_canary="$OUTSIDE_DIR/prep_swap_sym_canary"
+van_dpf_sym_saved="$TEST_ENV_DIR/prep_swap_sym_saved"
+mkdir -p "$van_dpf_sym_dir" "$van_dpf_sym_canary"
+printf 'keep-canary\n' > "$van_dpf_sym_canary/secret.txt"
+printf '%4096s' '' > "$van_dpf_sym_dir/orig.bin"
+chmod 0555 "$van_dpf_sym_canary"
+cat > "$TEST_ENV_DIR/van_dpf_sym.conf" <<'EOF'
+safe|Prep Swap Sym|$HOME/.cache/prep_swap_sym|dir swapped for symlink in prepare_tree_removal|0||
+EOF
+rm -f "$van_dpf_report"
+cat > "$TEST_ENV_DIR/bin/bash" <<EOF
+#!$van_dpf_bash
+if [[ "\${1:-}" == "-c" && "\${3:-}" == "_" && "\${4:-}" == "$van_dpf_sym_dir" && -f "$van_dpf_report" ]]; then
+  if [[ ! -f "$TEST_ENV_DIR/van_dpf_sym.seen_outer" ]]; then
+    : > "$TEST_ENV_DIR/van_dpf_sym.seen_outer"
+  elif [[ ! -f "$TEST_ENV_DIR/van_dpf_sym.fired" ]]; then
+    : > "$TEST_ENV_DIR/van_dpf_sym.fired"
+    mv -- "$van_dpf_sym_dir" "$van_dpf_sym_saved"
+    ln -s "$van_dpf_sym_canary" "$van_dpf_sym_dir"
+  fi
+fi
+exec "$van_dpf_bash" "\$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin/bash"
+van_dpf_sym_ok=true
+run_test_case "Prepare Tree Removal Refuses Symlink Swap" 1 "van_dpf_sym.log" \
+  --config "$TEST_ENV_DIR/van_dpf_sym.conf" --clean --force --no-sudo --log "$MOCK_HOME/van_dpf_sym_op.log" --log-format json || van_dpf_sym_ok=false
+rm -f "$TEST_ENV_DIR/bin/bash"
+van_dpf_sym_mode=$(stat -c '%a' -- "$van_dpf_sym_canary" 2>/dev/null || true)
+chmod 0755 "$van_dpf_sym_canary" 2>/dev/null || true
+if [[ "$van_dpf_sym_ok" != true ]] \
+   || [[ ! -f "$TEST_ENV_DIR/van_dpf_sym.fired" ]] \
+   || [[ "$van_dpf_sym_mode" != "555" ]] \
+   || ! grep -qxF 'keep-canary' "$van_dpf_sym_canary/secret.txt" \
+   || [[ ! -f "$van_dpf_sym_saved/orig.bin" ]] \
+   || ! grep -qF "Error: Refusing to change permissions under '$van_dpf_sym_dir': path changed since analysis." "$TEST_ENV_DIR/van_dpf_sym.log" \
+   || grep -qF 'skipped: target no longer exists.' "$TEST_ENV_DIR/van_dpf_sym.log" \
+   || ! grep -q '^Result: cleaned=0 skipped=0 failed=1 ' "$TEST_ENV_DIR/van_dpf_sym.log" \
+   || ! grep -qF '"outcome":"failed"' "$MOCK_HOME/van_dpf_sym_op.log" \
+   || grep -qF '"outcome":"success"' "$MOCK_HOME/van_dpf_sym_op.log"; then
+  echo -e "${RED}FAIL: prepare_tree_removal did not refuse a directory swapped for a symlink.${NC}"
+  cat "$TEST_ENV_DIR/van_dpf_sym.log" "$MOCK_HOME/van_dpf_sym_op.log" 2>/dev/null || true
+  exit 1
+fi
+rm -f "$van_dpf_sym_dir"
+
+# 5b. Negative control: absent directory behind a symlinked ancestor (rc=1) at prepare_tree_removal still refuses with exit 1.
+van_dpf_anc_dir="$MOCK_HOME/.cache/prep_swap_anc"
+van_dpf_anc_canary="$OUTSIDE_DIR/prep_swap_anc_canary"
+van_dpf_anc_saved="$TEST_ENV_DIR/prep_swap_anc_saved_cache"
+mkdir -p "$van_dpf_anc_dir" "$van_dpf_anc_canary"
+printf '%4096s' '' > "$van_dpf_anc_dir/orig.bin"
+cat > "$TEST_ENV_DIR/van_dpf_anc.conf" <<'EOF'
+safe|Prep Swap Anc|$HOME/.cache/prep_swap_anc|ancestor swapped for symlink in prepare_tree_removal|0||
+EOF
+rm -f "$van_dpf_report"
+cat > "$TEST_ENV_DIR/bin/bash" <<EOF
+#!$van_dpf_bash
+if [[ "\${1:-}" == "-c" && "\${3:-}" == "_" && "\${4:-}" == "$van_dpf_anc_dir" && -f "$van_dpf_report" ]]; then
+  if [[ ! -f "$TEST_ENV_DIR/van_dpf_anc.seen_outer" ]]; then
+    : > "$TEST_ENV_DIR/van_dpf_anc.seen_outer"
+  elif [[ ! -f "$TEST_ENV_DIR/van_dpf_anc.fired" ]]; then
+    : > "$TEST_ENV_DIR/van_dpf_anc.fired"
+    mv -- "$MOCK_HOME/.cache" "$van_dpf_anc_saved"
+    ln -s "$van_dpf_anc_canary" "$MOCK_HOME/.cache"
+  fi
+fi
+exec "$van_dpf_bash" "\$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin/bash"
+van_dpf_anc_ok=true
+run_test_case "Prepare Tree Removal Refuses Symlinked Ancestor" 1 "van_dpf_anc.log" \
+  --config "$TEST_ENV_DIR/van_dpf_anc.conf" --clean --force --no-sudo --log "$MOCK_HOME/van_dpf_anc_op.log" --log-format json || van_dpf_anc_ok=false
+rm -f "$TEST_ENV_DIR/bin/bash"
+if [[ -L "$MOCK_HOME/.cache" && -d "$van_dpf_anc_saved" ]]; then
+  rm -f "$MOCK_HOME/.cache"
+  mv -- "$van_dpf_anc_saved" "$MOCK_HOME/.cache"
+fi
+if [[ "$van_dpf_anc_ok" != true ]] \
+   || [[ ! -f "$TEST_ENV_DIR/van_dpf_anc.fired" ]] \
+   || [[ ! -f "$van_dpf_anc_dir/orig.bin" ]] \
+   || ! grep -qF "Error: Refusing to change permissions under '$van_dpf_anc_dir': path changed since analysis." "$TEST_ENV_DIR/van_dpf_anc.log" \
+   || grep -qF 'skipped: target no longer exists.' "$TEST_ENV_DIR/van_dpf_anc.log" \
+   || ! grep -q '^Result: cleaned=0 skipped=0 failed=1 ' "$TEST_ENV_DIR/van_dpf_anc.log" \
+   || ! grep -qF '"outcome":"failed"' "$MOCK_HOME/van_dpf_anc_op.log" \
+   || grep -qF '"outcome":"success"' "$MOCK_HOME/van_dpf_anc_op.log"; then
+  echo -e "${RED}FAIL: prepare_tree_removal did not refuse a directory absent behind a symlinked ancestor.${NC}"
+  cat "$TEST_ENV_DIR/van_dpf_anc.log" "$MOCK_HOME/van_dpf_anc_op.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 5c. Negative control: directory replaced with a different inode (rc=3) at prepare_tree_removal still refuses with exit 1.
+van_dpf_ino_dir="$MOCK_HOME/.cache/prep_swap_ino"
+van_dpf_ino_saved="$TEST_ENV_DIR/prep_swap_ino_saved"
+mkdir -p "$van_dpf_ino_dir"
+printf '%4096s' '' > "$van_dpf_ino_dir/orig.bin"
+cat > "$TEST_ENV_DIR/van_dpf_ino.conf" <<'EOF'
+safe|Prep Swap Inode|$HOME/.cache/prep_swap_ino|dir replaced with different inode in prepare_tree_removal|0||
+EOF
+rm -f "$van_dpf_report"
+cat > "$TEST_ENV_DIR/bin/bash" <<EOF
+#!$van_dpf_bash
+if [[ "\${1:-}" == "-c" && "\${3:-}" == "_" && "\${4:-}" == "$van_dpf_ino_dir" && -f "$van_dpf_report" ]]; then
+  if [[ ! -f "$TEST_ENV_DIR/van_dpf_ino.seen_outer" ]]; then
+    : > "$TEST_ENV_DIR/van_dpf_ino.seen_outer"
+  elif [[ ! -f "$TEST_ENV_DIR/van_dpf_ino.fired" ]]; then
+    : > "$TEST_ENV_DIR/van_dpf_ino.fired"
+    mv -- "$van_dpf_ino_dir" "$van_dpf_ino_saved"
+    mkdir -p "$van_dpf_ino_dir"
+    printf 'replacement-inode\n' > "$van_dpf_ino_dir/new.txt"
+    chmod 0555 "$van_dpf_ino_dir"
+  fi
+fi
+exec "$van_dpf_bash" "\$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin/bash"
+van_dpf_ino_ok=true
+run_test_case "Prepare Tree Removal Refuses Replaced Inode" 1 "van_dpf_ino.log" \
+  --config "$TEST_ENV_DIR/van_dpf_ino.conf" --clean --force --no-sudo --log "$MOCK_HOME/van_dpf_ino_op.log" --log-format json || van_dpf_ino_ok=false
+rm -f "$TEST_ENV_DIR/bin/bash"
+van_dpf_ino_mode=$(stat -c '%a' -- "$van_dpf_ino_dir" 2>/dev/null || true)
+chmod 0755 "$van_dpf_ino_dir" 2>/dev/null || true
+if [[ "$van_dpf_ino_ok" != true ]] \
+   || [[ ! -f "$TEST_ENV_DIR/van_dpf_ino.fired" ]] \
+   || [[ "$van_dpf_ino_mode" != "555" ]] \
+   || ! grep -qxF 'replacement-inode' "$van_dpf_ino_dir/new.txt" \
+   || [[ ! -f "$van_dpf_ino_saved/orig.bin" ]] \
+   || ! grep -qF "Error: Refusing to change permissions under '$van_dpf_ino_dir': path changed since analysis." "$TEST_ENV_DIR/van_dpf_ino.log" \
+   || grep -qF 'skipped: target no longer exists.' "$TEST_ENV_DIR/van_dpf_ino.log" \
+   || ! grep -q '^Result: cleaned=0 skipped=0 failed=1 ' "$TEST_ENV_DIR/van_dpf_ino.log" \
+   || ! grep -qF '"outcome":"failed"' "$MOCK_HOME/van_dpf_ino_op.log" \
+   || grep -qF '"outcome":"success"' "$MOCK_HOME/van_dpf_ino_op.log"; then
+  echo -e "${RED}FAIL: prepare_tree_removal did not refuse a directory replaced with a different inode.${NC}"
+  cat "$TEST_ENV_DIR/van_dpf_ino.log" "$MOCK_HOME/van_dpf_ino_op.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: vanished permanent targets skip consistently in delete_path_full and prepare_tree_removal while symlink and inode swaps still refuse.${NC}"
+
 echo -e "\n${BOLD}Test Case: Quarantine Named Symlink Refusal, Restore Latest Enumeration Error, and Symlinked Quarantine Metrics${NC}"
 setup_mock_env
 q_sym_base="$MOCK_HOME/.cache/linux-cleaner/quarantine"

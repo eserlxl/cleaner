@@ -6030,12 +6030,18 @@ check_cleanup_mounts() {
 # Check before unlocking anything, including during failed-copy cleanup.
 # Unprivileged rm needs user-owned directories to be readable and writable.
 prepare_tree_removal() {
-  local use_sudo="$1" dir="$2" planned_identity="${3:-}"
+  local use_sudo="$1" dir="$2" planned_identity="${3:-}" path_rc=0
   check_tree_mounts "$use_sudo" "$dir" >&2 || return 1
   [[ "$use_sudo" != true && ! -L "$dir" && -d "$dir" ]] || return 0
-  if [[ -n "$planned_identity" ]] && ! cleanup_target_path_unchanged false "$dir" "$planned_identity"; then
-    printf "  %sError: Refusing to change permissions under '%s': path changed since analysis.%s\n" "$RED" "$dir" "$NC" >&2
-    return 1
+  if [[ -n "$planned_identity" ]]; then
+    cleanup_target_path_unchanged false "$dir" "$planned_identity" || path_rc=$?
+    if [[ "$path_rc" -eq 2 ]]; then
+      return 0
+    fi
+    if [[ "$path_rc" -ne 0 ]]; then
+      printf "  %sError: Refusing to change permissions under '%s': path changed since analysis.%s\n" "$RED" "$dir" "$NC" >&2
+      return 1
+    fi
   fi
   find -P "$dir" -xdev -type d -user "$(id -u)" ! -perm -u+rwx \
     -exec chmod u+rwx -- {} \; 2>/dev/null || [[ "${4:-}" != purge ]]
@@ -10333,7 +10339,9 @@ delete_path_full() {
   fi
   cleanup_target_path_unchanged "$use_sudo" "$target" "$planned_identity" || path_rc=$?
   if [[ "$path_rc" -eq 2 ]]; then
-    # Already absent with clean ancestors: no-op success, matching rm -rf.
+    # Already absent with clean ancestors: skip cleanly with 0 accounted bytes.
+    status_echo "  [${YELLOW}SKIP${NC}] $label: skipped: target no longer exists."
+    target_skipped=true
     return 0
   fi
   if [[ "$path_rc" -ne 0 ]]; then
@@ -16379,6 +16387,7 @@ trap 'handle_cleanup_signal SIGTERM 143' TERM
 for i in "${!parsed_names[@]}"; do
   name="${parsed_names[$i]}"
   target_failed=false
+  target_skipped=false
   path="${parsed_paths[$i]}"
   size="${parsed_sizes[$i]}"
   exists="${parsed_exists[$i]}"
@@ -17094,6 +17103,11 @@ for i in "${!parsed_names[@]}"; do
       # Full folder/file deletion
       delete_path_full "$path" "$name" "$use_sudo" "$size" "$planned_identity"
     fi
+  fi
+
+  if [[ "$target_skipped" == true ]]; then
+    result_skipped=$((result_skipped + 1))
+    continue
   fi
 
   # Log the quarantine/delete outcome for this target (opt-in; the predefined
