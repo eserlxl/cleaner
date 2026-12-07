@@ -17069,7 +17069,13 @@ for i in "${!parsed_names[@]}"; do
           printf "  %sError: Refusing to clean '%s'%s: path changed since analysis.%s\n" "$RED" "$path" "$via" "$NC" >&2
           OPERATION_FAILED=true
           target_failed=true
-        elif with_sudo "$use_sudo" find "$path" -xdev -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" \( -type f -o -type l \) "${find_mtime_args[@]}" -delete; then
+        elif deleted_count=$(exec 9>&- 8>&- 7<&- 6<&-; with_sudo "$use_sudo" find "$path" -xdev -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" \( -type f -o -type l \) "${find_mtime_args[@]}" -printf x -delete | wc -c); then
+          deleted_count=${deleted_count//[[:space:]]/}
+          if [[ "$deleted_count" == 0 ]]; then
+            status_echo "  [${YELLOW}SKIP${NC}] $name: no queued files still match."
+            result_skipped=$((result_skipped + 1))
+            continue
+          fi
           if check_tree_mounts "$use_sudo" "$path" contents >&2 \
              && cleanup_target_path_unchanged "$use_sudo" "$path" "$planned_identity"; then
             with_sudo "$use_sudo" find "$path" -xdev -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" -type d -empty -delete 2>/dev/null || true

@@ -1615,6 +1615,248 @@ AGED_PRUNE_FIND
   echo -e "${GREEN}PASS: permanent aged cleanup treats empty-directory pruning as best-effort while failing on unsearchable subdirectories.${NC}"
 fi
 
+echo -e "\n${BOLD}Test Case: Permanent Aged And Excluded Targets Skip When Zero Files Match In Cleanup Loop${NC}"
+setup_mock_env
+
+# 1. Permanent aged target whose sole eligible file vanishes before the cleanup loop's find
+#    skips cleanly, preserves pre-existing empty subdirectories, credits 0 bytes, and logs no success.
+perm_zm_van_dir="$MOCK_HOME/.cache/perm_aged_vanish"
+mkdir -p "$perm_zm_van_dir/preexisting_empty" "$perm_zm_van_dir/sub"
+printf '%4096s' '' > "$perm_zm_van_dir/sub/old.bin"
+touch -d "10 days ago" "$perm_zm_van_dir/sub/old.bin"
+cat > "$TEST_ENV_DIR/perm_zm_van.conf" <<'EOF'
+safe|Perm Aged Vanish|$HOME/.cache/perm_aged_vanish|aged target vanishes before cleanup find|5||
+EOF
+cat > "$TEST_ENV_DIR/bin/find" <<'PERM_ZM_VAN_FIND'
+#!/usr/bin/env bash
+if [[ "${!#}" == -delete && "$*" != *"-type d -empty"* && "$1" -ef "$HOME/.cache/perm_aged_vanish" && ! -e "$TEST_ENV_DIR/perm_zm_van.fired" ]]; then
+  : > "$TEST_ENV_DIR/perm_zm_van.fired"
+  rm -f -- "$1/sub/old.bin"
+fi
+real_find=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v find)
+exec "$real_find" "$@"
+PERM_ZM_VAN_FIND
+chmod +x "$TEST_ENV_DIR/bin/find"
+if ! run_test_case "Permanent Aged Vanish Skips Cleanly" 0 "perm_zm_van.log" \
+       --config "$TEST_ENV_DIR/perm_zm_van.conf" --clean --force --no-sudo --log "$MOCK_HOME/perm_zm_van_op.log" \
+   || ! run_test_case "Permanent Aged Vanish Report JSON" 0 "perm_zm_van_report.json" \
+       --report --json; then
+  rm -f "$TEST_ENV_DIR/bin/find"
+  exit 1
+fi
+rm -f "$TEST_ENV_DIR/bin/find"
+if [[ ! -f "$TEST_ENV_DIR/perm_zm_van.fired" ]] \
+   || [[ ! -d "$perm_zm_van_dir/preexisting_empty" ]] \
+   || [[ ! -d "$perm_zm_van_dir/sub" ]] \
+   || ! grep -qF '[SKIP] Perm Aged Vanish: no queued files still match.' "$TEST_ENV_DIR/perm_zm_van.log" \
+   || ! grep -q '^Result: cleaned=0 skipped=1 failed=0 ' "$TEST_ENV_DIR/perm_zm_van.log" \
+   || ! grep -qF 'Accounted bytes: quarantined=0 permanent=0' "$TEST_ENV_DIR/perm_zm_van.log" \
+   || [[ -s "$MOCK_HOME/perm_zm_van_op.log" ]] \
+   || ! python3 - "$TEST_ENV_DIR/perm_zm_van_report.json" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1]))
+assert rep["cleaned"] == 0 and rep["skipped"] == 1 and rep["failed"] == 0, rep
+assert rep["permanent_bytes"] == 0 and rep["quarantined_bytes"] == 0, rep
+PY
+then
+  echo -e "${RED}FAIL: permanent aged vanish did not skip cleanly and preserve empty subdirs.${NC}"
+  cat "$TEST_ENV_DIR/perm_zm_van.log" "$TEST_ENV_DIR/perm_zm_van_report.json" "$MOCK_HOME/perm_zm_van_op.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 2. Permanent aged target whose sole eligible file refreshes (becomes newer) before the cleanup loop's find
+#    skips cleanly, preserves pre-existing empty subdirectories and the refreshed file, credits 0 bytes, and logs no success.
+perm_zm_ref_dir="$MOCK_HOME/.cache/perm_aged_refresh"
+mkdir -p "$perm_zm_ref_dir/preexisting_empty" "$perm_zm_ref_dir/sub"
+printf 'refresh-sentinel-%4079s' '' > "$perm_zm_ref_dir/sub/old.bin"
+touch -d "10 days ago" "$perm_zm_ref_dir/sub/old.bin"
+cat > "$TEST_ENV_DIR/perm_zm_ref.conf" <<'EOF'
+safe|Perm Aged Refresh|$HOME/.cache/perm_aged_refresh|aged target refreshes before cleanup find|5||
+EOF
+cat > "$TEST_ENV_DIR/bin/find" <<'PERM_ZM_REF_FIND'
+#!/usr/bin/env bash
+if [[ "${!#}" == -delete && "$*" != *"-type d -empty"* && "$1" -ef "$HOME/.cache/perm_aged_refresh" && ! -e "$TEST_ENV_DIR/perm_zm_ref.fired" ]]; then
+  : > "$TEST_ENV_DIR/perm_zm_ref.fired"
+  touch -- "$1/sub/old.bin"
+fi
+real_find=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v find)
+exec "$real_find" "$@"
+PERM_ZM_REF_FIND
+chmod +x "$TEST_ENV_DIR/bin/find"
+if ! run_test_case "Permanent Aged Refresh Skips Cleanly" 0 "perm_zm_ref.log" \
+       --config "$TEST_ENV_DIR/perm_zm_ref.conf" --clean --force --no-sudo --log "$MOCK_HOME/perm_zm_ref_op.log" \
+   || ! run_test_case "Permanent Aged Refresh Report JSON" 0 "perm_zm_ref_report.json" \
+       --report --json; then
+  rm -f "$TEST_ENV_DIR/bin/find"
+  exit 1
+fi
+rm -f "$TEST_ENV_DIR/bin/find"
+if [[ ! -f "$TEST_ENV_DIR/perm_zm_ref.fired" ]] \
+   || [[ ! -d "$perm_zm_ref_dir/preexisting_empty" ]] \
+   || [[ ! -f "$perm_zm_ref_dir/sub/old.bin" ]] \
+   || ! grep -qF 'refresh-sentinel-' "$perm_zm_ref_dir/sub/old.bin" \
+   || ! grep -qF '[SKIP] Perm Aged Refresh: no queued files still match.' "$TEST_ENV_DIR/perm_zm_ref.log" \
+   || ! grep -q '^Result: cleaned=0 skipped=1 failed=0 ' "$TEST_ENV_DIR/perm_zm_ref.log" \
+   || ! grep -qF 'Accounted bytes: quarantined=0 permanent=0' "$TEST_ENV_DIR/perm_zm_ref.log" \
+   || [[ -s "$MOCK_HOME/perm_zm_ref_op.log" ]] \
+   || ! python3 - "$TEST_ENV_DIR/perm_zm_ref_report.json" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1]))
+assert rep["cleaned"] == 0 and rep["skipped"] == 1 and rep["failed"] == 0, rep
+assert rep["permanent_bytes"] == 0 and rep["quarantined_bytes"] == 0, rep
+PY
+then
+  echo -e "${RED}FAIL: permanent aged refresh did not skip cleanly and preserve empty subdirs and refreshed file.${NC}"
+  cat "$TEST_ENV_DIR/perm_zm_ref.log" "$TEST_ENV_DIR/perm_zm_ref_report.json" "$MOCK_HOME/perm_zm_ref_op.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 3. Permanent excluded target (age=0 with --exclude) whose sole eligible file vanishes before the cleanup loop's find
+#    skips cleanly, preserves pre-existing empty subdirectories and excluded files, credits 0 bytes, and logs no success.
+perm_zm_exc_dir="$MOCK_HOME/.cache/perm_excl_vanish"
+mkdir -p "$perm_zm_exc_dir/preexisting_empty" "$perm_zm_exc_dir/sub"
+printf 'keep-me\n' > "$perm_zm_exc_dir/sub/keep.keep"
+printf '%4096s' '' > "$perm_zm_exc_dir/sub/gone.tmp"
+cat > "$TEST_ENV_DIR/perm_zm_exc.conf" <<'EOF'
+safe|Perm Excluded Vanish|$HOME/.cache/perm_excl_vanish|excluded target vanishes before cleanup find|0||
+EOF
+cat > "$TEST_ENV_DIR/bin/find" <<'PERM_ZM_EXC_FIND'
+#!/usr/bin/env bash
+if [[ "${!#}" == -delete && "$*" != *"-type d -empty"* && "$1" -ef "$HOME/.cache/perm_excl_vanish" && ! -e "$TEST_ENV_DIR/perm_zm_exc.fired" ]]; then
+  : > "$TEST_ENV_DIR/perm_zm_exc.fired"
+  rm -f -- "$1/sub/gone.tmp"
+fi
+real_find=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v find)
+exec "$real_find" "$@"
+PERM_ZM_EXC_FIND
+chmod +x "$TEST_ENV_DIR/bin/find"
+if ! run_test_case "Permanent Excluded Vanish Skips Cleanly" 0 "perm_zm_exc.log" \
+       --config "$TEST_ENV_DIR/perm_zm_exc.conf" --exclude '*.keep' --clean --force --no-sudo --log "$MOCK_HOME/perm_zm_exc_op.log" \
+   || ! run_test_case "Permanent Excluded Vanish Report JSON" 0 "perm_zm_exc_report.json" \
+       --report --json; then
+  rm -f "$TEST_ENV_DIR/bin/find"
+  exit 1
+fi
+rm -f "$TEST_ENV_DIR/bin/find"
+if [[ ! -f "$TEST_ENV_DIR/perm_zm_exc.fired" ]] \
+   || [[ ! -d "$perm_zm_exc_dir/preexisting_empty" ]] \
+   || [[ ! -f "$perm_zm_exc_dir/sub/keep.keep" ]] \
+   || ! grep -qxF 'keep-me' "$perm_zm_exc_dir/sub/keep.keep" \
+   || ! grep -qF '[SKIP] Perm Excluded Vanish: no queued files still match.' "$TEST_ENV_DIR/perm_zm_exc.log" \
+   || ! grep -q '^Result: cleaned=0 skipped=1 failed=0 ' "$TEST_ENV_DIR/perm_zm_exc.log" \
+   || ! grep -qF 'Accounted bytes: quarantined=0 permanent=0' "$TEST_ENV_DIR/perm_zm_exc.log" \
+   || [[ -s "$MOCK_HOME/perm_zm_exc_op.log" ]] \
+   || ! python3 - "$TEST_ENV_DIR/perm_zm_exc_report.json" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1]))
+assert rep["cleaned"] == 0 and rep["skipped"] == 1 and rep["failed"] == 0, rep
+assert rep["permanent_bytes"] == 0 and rep["quarantined_bytes"] == 0, rep
+PY
+then
+  echo -e "${RED}FAIL: permanent excluded vanish did not skip cleanly and preserve empty subdirs and excluded file.${NC}"
+  cat "$TEST_ENV_DIR/perm_zm_exc.log" "$TEST_ENV_DIR/perm_zm_exc_report.json" "$MOCK_HOME/perm_zm_exc_op.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 4. Positive control: when one eligible file refreshes but another still matches and is deleted,
+#    empty directories are still pruned, bytes are credited, and outcome=success is logged.
+perm_zm_part_dir="$MOCK_HOME/.cache/perm_aged_partial"
+mkdir -p "$perm_zm_part_dir/preexisting_empty" "$perm_zm_part_dir/emptied_sub" "$perm_zm_part_dir/kept_sub"
+printf '%2048s' '' > "$perm_zm_part_dir/emptied_sub/old1.bin"
+printf 'stay-fresh-%2037s' '' > "$perm_zm_part_dir/kept_sub/old2.bin"
+touch -d "10 days ago" "$perm_zm_part_dir/emptied_sub/old1.bin" "$perm_zm_part_dir/kept_sub/old2.bin"
+cat > "$TEST_ENV_DIR/perm_zm_part.conf" <<'EOF'
+safe|Perm Aged Partial Clean|$HOME/.cache/perm_aged_partial|one aged file refreshes while another deletes|5||
+EOF
+cat > "$TEST_ENV_DIR/bin/find" <<'PERM_ZM_PART_FIND'
+#!/usr/bin/env bash
+if [[ "${!#}" == -delete && "$*" != *"-type d -empty"* && "$1" -ef "$HOME/.cache/perm_aged_partial" && ! -e "$TEST_ENV_DIR/perm_zm_part.fired" ]]; then
+  : > "$TEST_ENV_DIR/perm_zm_part.fired"
+  touch -- "$1/kept_sub/old2.bin"
+fi
+real_find=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v find)
+exec "$real_find" "$@"
+PERM_ZM_PART_FIND
+chmod +x "$TEST_ENV_DIR/bin/find"
+if ! run_test_case "Permanent Aged Partial Match Still Cleans" 0 "perm_zm_part.log" \
+       --config "$TEST_ENV_DIR/perm_zm_part.conf" --clean --force --no-sudo --log "$MOCK_HOME/perm_zm_part_op.log" \
+   || ! run_test_case "Permanent Aged Partial Match Report JSON" 0 "perm_zm_part_report.json" \
+       --report --json; then
+  rm -f "$TEST_ENV_DIR/bin/find"
+  exit 1
+fi
+rm -f "$TEST_ENV_DIR/bin/find"
+if [[ ! -f "$TEST_ENV_DIR/perm_zm_part.fired" ]] \
+   || [[ -e "$perm_zm_part_dir/emptied_sub" ]] \
+   || [[ -e "$perm_zm_part_dir/preexisting_empty" ]] \
+   || [[ ! -f "$perm_zm_part_dir/kept_sub/old2.bin" ]] \
+   || ! grep -qF 'stay-fresh-' "$perm_zm_part_dir/kept_sub/old2.bin" \
+   || grep -qF 'no queued files still match.' "$TEST_ENV_DIR/perm_zm_part.log" \
+   || ! grep -q '^Result: cleaned=1 skipped=0 failed=0 ' "$TEST_ENV_DIR/perm_zm_part.log" \
+   || ! grep -qF 'outcome=success' "$MOCK_HOME/perm_zm_part_op.log" \
+   || ! python3 - "$TEST_ENV_DIR/perm_zm_part_report.json" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1]))
+assert rep["cleaned"] == 1 and rep["skipped"] == 0 and rep["failed"] == 0, rep
+assert rep["permanent_bytes"] == 4096 and rep["quarantined_bytes"] == 0, rep
+PY
+then
+  echo -e "${RED}FAIL: permanent aged partial match did not prune empty dirs, preserve refreshed file, and credit bytes.${NC}"
+  cat "$TEST_ENV_DIR/perm_zm_part.log" "$TEST_ENV_DIR/perm_zm_part_report.json" "$MOCK_HOME/perm_zm_part_op.log" 2>/dev/null || true
+  exit 1
+fi
+
+# 5. Negative control: when the cleanup loop's find exits non-zero after matching zero files,
+#    the target still fails (failed=1, outcome=failed), skips empty-dir pruning, and preserves files.
+perm_zm_err_dir="$MOCK_HOME/.cache/perm_aged_find_err"
+mkdir -p "$perm_zm_err_dir/preexisting_empty" "$perm_zm_err_dir/sub"
+printf 'err-sentinel-%4083s' '' > "$perm_zm_err_dir/sub/old.bin"
+touch -d "10 days ago" "$perm_zm_err_dir/sub/old.bin"
+cat > "$TEST_ENV_DIR/perm_zm_err.conf" <<'EOF'
+safe|Perm Aged Find Error|$HOME/.cache/perm_aged_find_err|delete find exits non-zero with zero matches|5||
+EOF
+cat > "$TEST_ENV_DIR/bin/find" <<'PERM_ZM_ERR_FIND'
+#!/usr/bin/env bash
+if [[ "${!#}" == -delete && "$*" != *"-type d -empty"* && "$1" -ef "$HOME/.cache/perm_aged_find_err" && ! -e "$TEST_ENV_DIR/perm_zm_err.fired" ]]; then
+  : > "$TEST_ENV_DIR/perm_zm_err.fired"
+  echo "find: simulated delete scan error" >&2
+  exit 1
+fi
+real_find=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v find)
+exec "$real_find" "$@"
+PERM_ZM_ERR_FIND
+chmod +x "$TEST_ENV_DIR/bin/find"
+if ! run_test_case "Permanent Aged Zero-Match Find Error Fails" 1 "perm_zm_err.log" \
+       --config "$TEST_ENV_DIR/perm_zm_err.conf" --clean --force --no-sudo --log "$MOCK_HOME/perm_zm_err_op.log" \
+   || ! run_test_case "Permanent Aged Zero-Match Find Error Report JSON" 0 "perm_zm_err_report.json" \
+       --report --json; then
+  rm -f "$TEST_ENV_DIR/bin/find"
+  exit 1
+fi
+rm -f "$TEST_ENV_DIR/bin/find"
+if [[ ! -f "$TEST_ENV_DIR/perm_zm_err.fired" ]] \
+   || [[ ! -d "$perm_zm_err_dir/preexisting_empty" ]] \
+   || [[ ! -f "$perm_zm_err_dir/sub/old.bin" ]] \
+   || ! grep -qF 'err-sentinel-' "$perm_zm_err_dir/sub/old.bin" \
+   || grep -qF 'no queued files still match.' "$TEST_ENV_DIR/perm_zm_err.log" \
+   || ! grep -qF 'Failed to completely clean aged/filtered files' "$TEST_ENV_DIR/perm_zm_err.log" \
+   || ! grep -q '^Result: cleaned=0 skipped=0 failed=1 ' "$TEST_ENV_DIR/perm_zm_err.log" \
+   || ! grep -qF 'Accounted bytes: quarantined=0 permanent=0' "$TEST_ENV_DIR/perm_zm_err.log" \
+   || ! grep -qF 'outcome=failed' "$MOCK_HOME/perm_zm_err_op.log" \
+   || grep -qF 'outcome=success' "$MOCK_HOME/perm_zm_err_op.log" \
+   || ! python3 - "$TEST_ENV_DIR/perm_zm_err_report.json" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1]))
+assert rep["cleaned"] == 0 and rep["skipped"] == 0 and rep["failed"] == 1, rep
+assert rep["permanent_bytes"] == 0 and rep["quarantined_bytes"] == 0, rep
+PY
+then
+  echo -e "${RED}FAIL: permanent aged zero-match find error did not fail cleanup and log outcome=failed.${NC}"
+  cat "$TEST_ENV_DIR/perm_zm_err.log" "$TEST_ENV_DIR/perm_zm_err_report.json" "$MOCK_HOME/perm_zm_err_op.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: permanent aged and excluded targets skip cleanly on zero cleanup matches, preserve empty subdirs, still clean partial matches, and fail on find errors.${NC}"
+
 echo -e "\n${BOLD}Test Case: Quarantine Named Symlink Refusal, Restore Latest Enumeration Error, and Symlinked Quarantine Metrics${NC}"
 setup_mock_env
 q_sym_base="$MOCK_HOME/.cache/linux-cleaner/quarantine"
