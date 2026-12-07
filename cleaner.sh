@@ -4560,7 +4560,7 @@ quarantine_unrecorded_entry_count() {
       break
     fi
     [[ -n "${ref_seen[$entry]+set}" ]] || count=$((count + 1))
-  done < <(print0_with_status find "$session" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) ! \( -name '.aged-manifest.*' -type f \) -printf '%f\0' 2>/dev/null)
+  done < <(print0_with_status find "$session" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) ! \( -name '.aged-manifest.?*' -type f \) -printf '%f\0' 2>/dev/null)
   if (( read_rc > 128 )) || [[ "$stream_rc" != 0 ]]; then
     echo "Error: Failed to enumerate quarantine entries in '$session'." >&2
     return 1
@@ -5644,7 +5644,7 @@ quarantine_session_problem_count() {
     count=$((count + 1))
   done
   if (( active == 0 )) && ! cleaner_lock_held_by_other; then
-    if ! payload=$(find "$session" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) ! \( -name '.aged-manifest.*' -type f \) -print -quit 2>/dev/null) \
+    if ! payload=$(find "$session" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) ! \( -name '.aged-manifest.?*' -type f \) -print -quit 2>/dev/null) \
        || [[ -n "$payload" ]]; then
       count=$((count + 1))
     fi
@@ -6051,7 +6051,7 @@ _purge_quarantine_session_dir() {
       break
     fi
     payload_entries+=("$entry")
-  done < <(print0_with_status find -P "$session_dir" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name '.aged-manifest.*' -type f \) -print0 2>/dev/null)
+  done < <(print0_with_status find -P "$session_dir" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name '.aged-manifest.?*' -type f \) -print0 2>/dev/null)
   [[ "$read_rc" -le 128 && "$stream_rc" == 0 ]] || return 2
 
   for entry in "${payload_entries[@]}"; do
@@ -6072,7 +6072,7 @@ _purge_quarantine_session_dir() {
       break
     fi
     manifest_entries+=("$entry")
-  done < <(print0_with_status find -P "$session_dir" -mindepth 1 -maxdepth 1 -name '.aged-manifest.*' -type f -print0 2>/dev/null)
+  done < <(print0_with_status find -P "$session_dir" -mindepth 1 -maxdepth 1 -name '.aged-manifest.?*' -type f -print0 2>/dev/null)
   [[ "$read_rc" -le 128 && "$stream_rc" == 0 ]] || return 2
   for entry in "${manifest_entries[@]}"; do
     rm -f -- "$entry" || return 1
@@ -10677,7 +10677,7 @@ _retire_pinned_quarantine_session() {
     local meta_mv_started=false hold_mv_started=false retired=false
     local -a man_names=() man_stashed_names=() man_tmps=() man_init_ids=() man_started=()
     local man_entry="" man_stream_rc="" man_read_rc=0 man_i=0 man_tmp="" man_init_id="" man_sess_f=""
-    if ! extra=$(find "$sess_root" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) ! \( -name '.aged-manifest.*' -type f \) -printf '%f' -quit 2>/dev/null); then
+    if ! extra=$(find "$sess_root" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) ! \( -name '.aged-manifest.?*' -type f \) -printf '%f' -quit 2>/dev/null); then
       exit 3
     fi
     if [[ -n "$extra" ]]; then
@@ -10698,7 +10698,7 @@ _retire_pinned_quarantine_session() {
         break
       fi
       man_names+=("$man_entry")
-    done < <(print0_with_status find "$sess_root" -mindepth 1 -maxdepth 1 -name '.aged-manifest.*' -type f -printf '%f\0' 2>/dev/null)
+    done < <(print0_with_status find "$sess_root" -mindepth 1 -maxdepth 1 -name '.aged-manifest.?*' -type f -printf '%f\0' 2>/dev/null)
     if (( man_read_rc > 128 )) || [[ "$man_stream_rc" != 0 ]]; then
       exit 3
     fi
@@ -10861,7 +10861,7 @@ _retire_pinned_quarantine_session() {
       exit 0
     fi
     _fb_restore_stashed || true
-    extra=$(find "$sess_root" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) ! \( -name '.aged-manifest.*' -type f \) -printf '%f' -quit 2>/dev/null || true)
+    extra=$(find "$sess_root" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) ! \( -name '.aged-manifest.?*' -type f \) -printf '%f' -quit 2>/dev/null || true)
     if [[ -n "$extra" ]]; then
       printf '%s' "$extra"
       exit 2
@@ -12060,7 +12060,7 @@ restore_quarantine() {
       exit 1
     fi
     local remaining_path=""
-    if ! remaining_path=$(find "$restore_dir" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) ! \( -name '.aged-manifest.*' -type f \) -print -quit 2>/dev/null); then
+    if ! remaining_path=$(find "$restore_dir" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) ! \( -name '.aged-manifest.?*' -type f \) -print -quit 2>/dev/null); then
       reset_session_mtime "$restore_dir" "$session_mtime"
       echo "${RED}Error: Unable to verify quarantine session contents. The session and metadata have been kept for recovery at '$restore_dir'.${NC}" >&2
       _unpin_quarantine_session

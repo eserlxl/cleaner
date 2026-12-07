@@ -8438,3 +8438,272 @@ PENDING_AGED_LEAVES_PY
   exit 1
 fi
 echo -e "${GREEN}PASS: interrupted pending-aged rows recover verified leaves file by file and retain ambiguous leaves for manual inspection.${NC}"
+
+echo -e "\n${BOLD}Test Case: Stray Dot-Aged-Manifest Regular File Counted And Preserved${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$MOCK_HOME" "$TEST_ENV_DIR" <<'STRAY_AGED_MANIFEST_PY'; then
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+cleaner, home, work = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+base = home / ".cache/linux-cleaner/quarantine"
+real_find = shutil.which("find")
+real_rm = shutil.which("rm")
+real_mktemp = shutil.which("mktemp")
+real_py = sys.executable
+env = dict(os.environ, HOME=str(home), PATH=f"{work}/bin:{os.environ['PATH']}", NO_COLOR="1")
+uid, gid = os.getuid(), os.getgid()
+
+hide_py = work / "stray_am_hide_py.env"
+hide_py.write_text(
+    'command() {\n'
+    '  if [[ "$*" == "-v python3" ]]; then return 1; fi\n'
+    '  builtin command "$@"\n'
+    '}\n'
+    'python3() { return 127; }\n',
+    encoding="utf-8",
+)
+
+def run_cmd(*args, rc=0, extra_env=None, timeout=30):
+    run_env = dict(env)
+    if extra_env:
+        run_env.update(extra_env)
+    p = subprocess.run([cleaner, *args], env=run_env, capture_output=True, text=True, timeout=timeout, check=False)
+    assert p.returncode == rc, (args, p.returncode, p.stdout, p.stderr)
+    return p
+
+def stub(name, script):
+    path = work / "bin" / name
+    path.write_text("#!/usr/bin/env bash\nset -eu\n" + script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+def reset_quarantine():
+    if base.exists():
+        shutil.rmtree(base)
+
+def seed_full_session(ts, tag, stray_name=None, stray_text="stray-payload\n"):
+    reset_quarantine()
+    orig = home / f"stray_am_{tag}"
+    if orig.exists():
+        shutil.rmtree(orig)
+    sess = base / ts
+    staged = sess / f"0_{tag}"
+    staged.mkdir(parents=True)
+    (staged / "item.txt").write_text(f"payload-{tag}\n", encoding="utf-8")
+    meta_text = f"full|0_{tag}|{orig}|false|{uid}|{gid}\n"
+    (sess / "quarantine.meta").write_text(meta_text, encoding="utf-8")
+    stray = None
+    if stray_name is not None:
+        stray = sess / stray_name
+        stray.write_text(stray_text, encoding="utf-8")
+    return orig, sess, stray, meta_text
+
+# 1. Pre-existing stray '.aged-manifest.' regular file with a valid recorded entry:
+#    counted as unrecorded by --list-sessions and --restore --dry-run, blocks
+#    retirement, and survives untouched both with Python 3 and without Python 3.
+for mode, extra in (("python3", None), ("no_python3", {"BASH_ENV": str(hide_py)})):
+    orig, sess, stray, meta_text = seed_full_session("2026-05-01_00-00-01", f"pre_{mode}", ".aged-manifest.", f"keep-{mode}\n")
+    stray_ino = stray.lstat().st_ino
+
+    inv_json = json.loads(run_cmd("--list-sessions", "--json", extra_env=extra).stdout)
+    assert len(inv_json["sessions"]) == 1, inv_json
+    assert inv_json["sessions"][0]["unrecorded_entry_count"] == 1, inv_json
+    assert inv_json["sessions"][0]["problem_record_count"] == 0 and inv_json["sessions"][0]["healthy"] is True, inv_json
+    assert inv_json["corrupted_count"] == 0, inv_json
+
+    inv_human = run_cmd("--list-sessions", extra_env=extra).stdout
+    assert "Unrecorded entries: 1" in inv_human, inv_human
+
+    dr_json = json.loads(run_cmd("--restore", sess.name, "--dry-run", "--json", extra_env=extra).stdout)
+    assert dr_json["unrecorded_entry_count"] == 1, dr_json
+    assert dr_json["problem_record_count"] == 0 and dr_json["healthy"] is True, dr_json
+    assert dr_json["counts"]["would_restore"] == 1, dr_json
+
+    dr_human = run_cmd("--restore", sess.name, "--dry-run", extra_env=extra).stdout
+    assert "1 unrecorded quarantine payload entry(s)" in dr_human, dr_human
+
+    retire_called = work / f"stray_am_retire_{mode}.marker"
+    retire_called.unlink(missing_ok=True)
+    py_guard = None
+    if mode == "python3":
+        py_guard = stub("python3", f"""
+if [[ "${{1:-}}" == "-IBS" && "${{2:-}}" == "-c" && "${{@: -4:1}}" == "retire-session" ]]; then
+  : > "{retire_called}"
+fi
+exec "{real_py}" "$@"
+""")
+    try:
+        res = run_cmd("--restore", sess.name, rc=1, extra_env=extra)
+    finally:
+        if py_guard is not None:
+            py_guard.unlink(missing_ok=True)
+    assert not retire_called.exists(), "restore_quarantine pre-retirement scan must reject '.aged-manifest.' before calling retire-session"
+    assert "Unrecorded quarantine payload remains" in res.stderr and ".aged-manifest." in res.stderr, res.stderr
+    assert "Restoration complete!" not in res.stdout, res.stdout
+    assert (orig / "item.txt").read_text(encoding="utf-8") == f"payload-pre_{mode}\n"
+    assert sess.is_dir()
+    assert stray.is_file() and not stray.is_symlink()
+    assert stray.read_text(encoding="utf-8") == f"keep-{mode}\n"
+    assert stray.lstat().st_ino == stray_ino
+    assert (sess / "quarantine.meta").read_text(encoding="utf-8") == meta_text
+    assert not list(base.glob(".restore-meta.*")), list(base.glob(".restore-meta.*"))
+
+# 2. Record-less session (empty quarantine.meta) holding only a stray '.aged-manifest.'
+#    regular file: audited as unrecorded AND corrupted (problem_record_count == 1),
+#    and preserved by --restore with and without Python 3.
+for mode, extra in (("python3", None), ("no_python3", {"BASH_ENV": str(hide_py)})):
+    reset_quarantine()
+    sess_empty = base / "2026-05-01_00-00-02"
+    sess_empty.mkdir(parents=True)
+    (sess_empty / "quarantine.meta").write_text("", encoding="utf-8")
+    stray_empty = sess_empty / ".aged-manifest."
+    stray_empty.write_text(f"orphan-{mode}\n", encoding="utf-8")
+    stray_empty_ino = stray_empty.lstat().st_ino
+
+    inv_e = json.loads(run_cmd("--list-sessions", "--json", extra_env=extra).stdout)
+    assert len(inv_e["sessions"]) == 1, inv_e
+    assert inv_e["sessions"][0]["unrecorded_entry_count"] == 1, inv_e
+    assert inv_e["sessions"][0]["problem_record_count"] == 1, inv_e
+    assert inv_e["sessions"][0]["healthy"] is False and inv_e["corrupted_count"] == 1, inv_e
+
+    dr_e = json.loads(run_cmd("--restore", sess_empty.name, "--dry-run", "--json", extra_env=extra).stdout)
+    assert dr_e["unrecorded_entry_count"] == 1, dr_e
+    assert dr_e["problem_record_count"] == 1 and dr_e["healthy"] is False, dr_e
+
+    res_e = run_cmd("--restore", sess_empty.name, rc=1, extra_env=extra)
+    assert "Unrecorded quarantine payload remains" in res_e.stderr and ".aged-manifest." in res_e.stderr, res_e.stderr
+    assert sess_empty.is_dir() and stray_empty.is_file() and not stray_empty.is_symlink()
+    assert stray_empty.read_text(encoding="utf-8") == f"orphan-{mode}\n"
+    assert stray_empty.lstat().st_ino == stray_empty_ino
+    assert (sess_empty / "quarantine.meta").is_file()
+
+# 3a. No-Python retirement fallback pre-stash scan: a late '.aged-manifest.' arriving
+#     after restore_quarantine's pre-check blocks retirement and survives untouched.
+orig_3a, sess_3a, _, meta_3a = seed_full_session("2026-05-01_00-00-03", "late_pre")
+meta_3a_ino = (sess_3a / "quarantine.meta").lstat().st_ino
+marker_3a = work / "stray_am_3a.marker"
+marker_3a.unlink(missing_ok=True)
+stash_3a = work / "stray_am_3a_stash.marker"
+stash_3a.unlink(missing_ok=True)
+find_3a = stub("find", f"""
+"{real_find}" "$@" || exit $?
+if [[ "${{1:-}}" == "{sess_3a}" && "$*" == *"-mindepth 1 -maxdepth 1 ! -name quarantine.meta"*"-print -quit"* && ! -e "{marker_3a}" ]]; then
+  : > "{marker_3a}"
+  printf 'late-pre-retire\\n' > "{sess_3a}/.aged-manifest."
+fi
+""")
+mktemp_3a = stub("mktemp", f"""
+if [[ "$*" == *".restore-meta."* ]]; then
+  : > "{stash_3a}"
+fi
+exec "{real_mktemp}" "$@"
+""")
+try:
+    res_3a = run_cmd("--restore", sess_3a.name, rc=1, extra_env={"BASH_ENV": str(hide_py)})
+finally:
+    find_3a.unlink(missing_ok=True)
+    mktemp_3a.unlink(missing_ok=True)
+assert marker_3a.exists()
+assert not stash_3a.exists(), "no-Python fallback initial scan must reject '.aged-manifest.' before stashing quarantine.meta"
+assert "Unrecorded quarantine payload remains" in res_3a.stderr and ".aged-manifest." in res_3a.stderr, res_3a.stderr
+assert "Restoration complete!" not in res_3a.stdout, res_3a.stdout
+assert (orig_3a / "item.txt").read_text(encoding="utf-8") == "payload-late_pre\n"
+assert (sess_3a / ".aged-manifest.").read_text(encoding="utf-8") == "late-pre-retire\n"
+assert (sess_3a / "quarantine.meta").read_text(encoding="utf-8") == meta_3a
+assert (sess_3a / "quarantine.meta").lstat().st_ino == meta_3a_ino
+assert not list(base.glob(".restore-meta.*")), list(base.glob(".restore-meta.*"))
+
+# 3b. No-Python retirement fallback mid-retirement race: a late '.aged-manifest.'
+#     arriving after _retire_pinned_quarantine_session's initial extra scan must NOT
+#     be stashed/discarded as a manifest sidecar; rmdir fails, quarantine.meta is
+#     restored, and '.aged-manifest.' is reported as unrecorded and preserved.
+orig_3b, sess_3b, _, meta_3b = seed_full_session("2026-05-01_00-00-04", "late_mid")
+meta_3b_ino = (sess_3b / "quarantine.meta").lstat().st_ino
+marker_3b = work / "stray_am_3b.marker"
+marker_3b.unlink(missing_ok=True)
+find_3b = stub("find", f"""
+"{real_find}" "$@" || exit $?
+if [[ "${{1:-}}" == /proc/self/fd/*/. && "$*" == *"-mindepth 1 -maxdepth 1 ! -name quarantine.meta"*"-printf %f -quit"* && ! -e "{marker_3b}" ]]; then
+  : > "{marker_3b}"
+  printf 'late-mid-retire\\n' > "{sess_3b}/.aged-manifest."
+fi
+""")
+try:
+    res_3b = run_cmd("--restore", sess_3b.name, rc=1, extra_env={"BASH_ENV": str(hide_py)})
+finally:
+    find_3b.unlink(missing_ok=True)
+assert marker_3b.exists()
+assert "Unrecorded quarantine payload remains" in res_3b.stderr and ".aged-manifest." in res_3b.stderr, res_3b.stderr
+assert "Restoration complete!" not in res_3b.stdout, res_3b.stdout
+assert (orig_3b / "item.txt").read_text(encoding="utf-8") == "payload-late_mid\n"
+assert (sess_3b / ".aged-manifest.").read_text(encoding="utf-8") == "late-mid-retire\n"
+assert (sess_3b / "quarantine.meta").read_text(encoding="utf-8") == meta_3b
+assert (sess_3b / "quarantine.meta").lstat().st_ino == meta_3b_ino
+assert not list(base.glob(".restore-meta.*")), list(base.glob(".restore-meta.*"))
+
+# 4. Purge ordering: '.aged-manifest.' is deleted in the payload phase BEFORE
+#    quarantine.meta, so a failed deletion of '.aged-manifest.' keeps quarantine.meta.
+_, sess_p, stray_p, meta_p = seed_full_session("2026-05-01_00-00-05", "purge_ord", ".aged-manifest.", "purge-stray\n")
+rm_p_marker = work / "stray_am_rm.marker"
+rm_p_marker.unlink(missing_ok=True)
+rm_p_stub = stub("rm", f"""
+if [[ $# -ge 1 && "${{!#}}" == "{stray_p}" ]]; then
+  : > "{rm_p_marker}"
+  exit 1
+fi
+exec "{real_rm}" "$@"
+""")
+try:
+    run_cmd("--purge-sessions", sess_p.name, "--force", rc=1)
+finally:
+    rm_p_stub.unlink(missing_ok=True)
+assert rm_p_marker.exists()
+assert (sess_p / "quarantine.meta").read_text(encoding="utf-8") == meta_p
+assert stray_p.read_text(encoding="utf-8") == "purge-stray\n"
+run_cmd("--purge-sessions", sess_p.name, "--force", rc=0)
+assert not sess_p.exists()
+
+# 4b. Purge post-metadata manifest phase: a late '.aged-manifest.' appearing
+#     after quarantine.meta is removed must NOT be deleted as a manifest sidecar.
+_, sess_p2, _, _ = seed_full_session("2026-05-01_00-00-07", "purge_late")
+rm_p2_marker = work / "stray_am_rm2.marker"
+rm_p2_marker.unlink(missing_ok=True)
+rm_p2_stub = stub("rm", f"""
+"{real_rm}" "$@" || exit $?
+if [[ $# -ge 1 && "${{!#}}" == "{sess_p2}/quarantine.meta" && ! -e "{rm_p2_marker}" ]]; then
+  : > "{rm_p2_marker}"
+  printf 'purge-late-stray\\n' > "{sess_p2}/.aged-manifest."
+fi
+""")
+try:
+    run_cmd("--purge-sessions", sess_p2.name, "--force", rc=1)
+finally:
+    rm_p2_stub.unlink(missing_ok=True)
+assert rm_p2_marker.exists()
+assert (sess_p2 / ".aged-manifest.").read_text(encoding="utf-8") == "purge-late-stray\n"
+run_cmd("--purge-sessions", sess_p2.name, "--force", rc=0)
+assert not sess_p2.exists()
+
+# 5. Positive control: a regular '.aged-manifest.<rel>' sidecar with a non-empty
+#    suffix is still treated as metadata and cleanly retired with and without Python 3.
+for mode, extra in (("python3", None), ("no_python3", {"BASH_ENV": str(hide_py)})):
+    orig_ok, sess_ok, _, _ = seed_full_session(
+        "2026-05-01_00-00-06", f"valid_{mode}", f".aged-manifest.0_valid_{mode}", "valid-sidecar\n"
+    )
+    inv_ok = json.loads(run_cmd("--list-sessions", "--json", extra_env=extra).stdout)
+    assert inv_ok["sessions"][0]["unrecorded_entry_count"] == 0 and inv_ok["sessions"][0]["healthy"] is True, inv_ok
+    dr_ok = json.loads(run_cmd("--restore", sess_ok.name, "--dry-run", "--json", extra_env=extra).stdout)
+    assert dr_ok["unrecorded_entry_count"] == 0 and dr_ok["healthy"] is True, dr_ok
+    run_cmd("--restore", sess_ok.name, rc=0, extra_env=extra)
+    assert (orig_ok / "item.txt").read_text(encoding="utf-8") == f"payload-valid_{mode}\n"
+    assert not sess_ok.exists() and not base.exists()
+STRAY_AGED_MANIFEST_PY
+  echo -e "${RED}FAIL: Stray Dot-Aged-Manifest Regular File Counted And Preserved failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: stray .aged-manifest. regular files are counted as unrecorded payload, keep metadata on purge error, and survive restore with and without Python 3.${NC}"
