@@ -6593,12 +6593,14 @@ _restore_cleanup_path_safe() {
 # Verify every ancestor of DIR and create missing components one by one with
 # umask 077 and mkdir -- (no mkdir -p), refusing any symlink or non-directory
 # component. Returns 0 on success (setting RESTORE_MKDIR_CREATED=true iff DIR
-# itself was newly created), 2 on symlink/non-directory conflict (setting
-# RESTORE_ANCESTOR_CONFLICT), or 1 on other mkdir failure.
+# itself was newly created and populating RESTORE_MKDIR_CREATED_DIRS with every
+# newly created component in creation order), 2 on symlink/non-directory
+# conflict (setting RESTORE_ANCESTOR_CONFLICT), or 1 on other mkdir failure.
 _restore_mkdir_components() {
-  local use_sudo="$1" target="" out="" rc=0
+  local use_sudo="$1" target=""
   RESTORE_ANCESTOR_CONFLICT=""
   RESTORE_MKDIR_CREATED=false
+  RESTORE_MKDIR_CREATED_DIRS=()
   strip_trailing_slashes_to target "$2"
   if [[ -z "$target" || "$target" != /* ]]; then
     RESTORE_ANCESTOR_CONFLICT="$2"
@@ -6608,16 +6610,34 @@ _restore_mkdir_components() {
   if [[ "$use_sudo" == true ]]; then
     # One root process checks all ancestors and creates missing components
     # without following symlinks (single line so MOCK_SUDO_LOG stays 1 line/call).
+    local tag="" val="" stream_rc="" read_rc=0 created_last=false
     # shellcheck disable=SC2016
-    out=$(with_sudo true bash -c 'umask 077; target=$1; rest=${target#/}; cur=""; created=0; while [[ -n "$rest" ]]; do if [[ "$rest" == */* ]]; then comp=${rest%%/*}; rest=${rest#*/}; else comp=$rest; rest=""; fi; [[ -n "$comp" && "$comp" != "." ]] || continue; if [[ "$comp" == ".." ]]; then printf "%s." "$target"; exit 2; fi; cur="$cur/$comp"; if [[ -L "$cur" ]]; then printf "%s." "$cur"; exit 2; elif [[ -d "$cur" ]]; then created=0; elif [[ -e "$cur" ]]; then printf "%s." "$cur"; exit 2; else if ! mkdir -- "$cur"; then if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then printf "%s." "$cur"; exit 2; fi; exit 1; fi; created=1; fi; done; if [[ "$created" -eq 1 ]]; then printf "created"; fi; exit 0' _ "$target") || rc=$?
-    if [[ "$rc" -eq 0 ]]; then
-      [[ "$out" == "created" ]] && RESTORE_MKDIR_CREATED=true
-      return 0
-    elif [[ "$rc" -eq 2 ]]; then
-      RESTORE_ANCESTOR_CONFLICT="${out%.}"
-      [[ -n "$RESTORE_ANCESTOR_CONFLICT" ]] || RESTORE_ANCESTOR_CONFLICT="$target"
-      return 2
+    while read_rc=0; IFS= read -r -d '' tag || read_rc=$?; (( read_rc == 0 )); do
+      if [[ -z "$tag" ]]; then
+        IFS= read -r -d '' stream_rc || { read_rc=$?; stream_rc=""; }
+        break
+      fi
+      IFS= read -r -d '' val || { read_rc=$?; break; }
+      case "$tag" in
+        C) RESTORE_MKDIR_CREATED_DIRS+=("$val") ;;
+        L) created_last=true ;;
+        X) RESTORE_ANCESTOR_CONFLICT="$val" ;;
+      esac
+    done < <(
+      exec 9>&- 8>&- 7<&- 6<&-
+      print0_with_status with_sudo true bash -c 'umask 077; target=$1; rest=${target#/}; cur=""; created=0; while [[ -n "$rest" ]]; do if [[ "$rest" == */* ]]; then comp=${rest%%/*}; rest=${rest#*/}; else comp=$rest; rest=""; fi; [[ -n "$comp" && "$comp" != "." ]] || continue; if [[ "$comp" == ".." ]]; then printf "X\0%s\0" "$target"; exit 2; fi; cur="$cur/$comp"; if [[ -L "$cur" ]]; then printf "X\0%s\0" "$cur"; exit 2; elif [[ -d "$cur" ]]; then created=0; elif [[ -e "$cur" ]]; then printf "X\0%s\0" "$cur"; exit 2; else if ! mkdir -- "$cur"; then if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then printf "X\0%s\0" "$cur"; exit 2; fi; exit 1; fi; printf "C\0%s\0" "$cur"; created=1; fi; done; if [[ "$created" -eq 1 ]]; then printf "L\0%s\0" "1"; fi; exit 0' _ "$target"
+    )
+    if [[ "$read_rc" -le 128 && "$stream_rc" =~ ^[[:digit:]]+$ ]]; then
+      if [[ "$stream_rc" -eq 0 ]]; then
+        [[ "$created_last" == true ]] && RESTORE_MKDIR_CREATED=true
+        return 0
+      elif [[ "$stream_rc" -eq 2 ]]; then
+        RESTORE_MKDIR_CREATED_DIRS=()
+        [[ -n "$RESTORE_ANCESTOR_CONFLICT" ]] || RESTORE_ANCESTOR_CONFLICT="$target"
+        return 2
+      fi
     fi
+    RESTORE_MKDIR_CREATED_DIRS=()
     return 1
   fi
 
@@ -6633,25 +6653,31 @@ _restore_mkdir_components() {
     [[ -n "$comp" && "$comp" != "." ]] || continue
     if [[ "$comp" == ".." ]]; then
       RESTORE_ANCESTOR_CONFLICT="$target"
+      RESTORE_MKDIR_CREATED_DIRS=()
       return 2
     fi
     cur="$cur/$comp"
     if [[ -L "$cur" ]]; then
       RESTORE_ANCESTOR_CONFLICT="$cur"
+      RESTORE_MKDIR_CREATED_DIRS=()
       return 2
     elif [[ -d "$cur" ]]; then
       created=0
     elif [[ -e "$cur" ]]; then
       RESTORE_ANCESTOR_CONFLICT="$cur"
+      RESTORE_MKDIR_CREATED_DIRS=()
       return 2
     else
       if ! (umask 077; mkdir -- "$cur"); then
         if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then
           RESTORE_ANCESTOR_CONFLICT="$cur"
+          RESTORE_MKDIR_CREATED_DIRS=()
           return 2
         fi
+        RESTORE_MKDIR_CREATED_DIRS=()
         return 1
       fi
+      RESTORE_MKDIR_CREATED_DIRS+=("$cur")
       created=1
     fi
   done
@@ -10165,6 +10191,7 @@ _restore_pending_payload() {
   local claim_mv_rc=0 pub_mv_rc=0
   local -a created_dirs=()
   RESTORE_PENDING_CLAIM_LEFT=""
+  RESTORE_PENDING_CREATED_DIRS=()
 
   quarantine_dir_safe "$access" "$restore_dir" || return 1
   pending_restore_state "$access" "$restore_dir" "$type" "$rel_path" "$original_path" "$use_sudo" "$identity" || return 1
@@ -10225,6 +10252,7 @@ _restore_pending_payload() {
   if ! _remove_pending_claim_row "$meta_file" "$claim_record"; then
     RESTORE_PENDING_CLAIM_LEFT="$claim_record"
   fi
+  RESTORE_PENDING_CREATED_DIRS=("${created_dirs[@]}")
   return 0
 }
 
@@ -11334,6 +11362,7 @@ restore_quarantine() {
       fi
       if [[ "$DRY_RUN_EXPLICIT" != true ]]; then
         local RESTORE_PENDING_CLAIM_LEFT=""
+        local -a RESTORE_PENDING_CREATED_DIRS=()
         local pending_restored=false retired_in_place=false
         if [[ "$pending_aged_manifest" == true && ( "$use_sudo" != true || "$access" == true ) ]]; then
           if _restore_pending_aged_leaves "$access" "$restore_dir" "$meta_file" "$rel_path" "$src_path" "$original_path" "$use_sudo" "$uid" "$gid" "$identity" "$meta_line"; then
@@ -11344,6 +11373,9 @@ restore_quarantine() {
         elif [[ "$pending_status" == "would restore" ]] \
              && _restore_pending_payload "$access" "$restore_dir" "$meta_file" "$type" "$rel_path" "$src_path" "$original_path" "$use_sudo" "$uid" "$gid" "$identity"; then
           chown_unshared_tree "$access" "$uid:$gid" "$original_path" 2>/dev/null || true
+          if [[ ( "$access" == true || "$EUID" -eq 0 ) && ${#RESTORE_PENDING_CREATED_DIRS[@]} -gt 0 ]]; then
+            chown_created_dirs_deepest_first "$access" "$uid:$gid" "${RESTORE_PENDING_CREATED_DIRS[@]}"
+          fi
           pending_restored=true
         fi
         if [[ -n "$RESTORE_PENDING_CLAIM_LEFT" ]]; then
@@ -11654,6 +11686,7 @@ restore_quarantine() {
       # Create missing parent components one by one without mkdir -p so a swapped
       # symlinked ancestor cannot redirect directory creation.
       local full_parent="" full_mkdir_rc=0 RESTORE_MKDIR_CREATED=false
+      local -a RESTORE_MKDIR_CREATED_DIRS=()
       full_parent="${clean_full_orig%/*}"
       [[ -n "$full_parent" ]] || full_parent="/"
       _restore_mkdir_components "$use_sudo" "$full_parent" || full_mkdir_rc=$?
@@ -11684,6 +11717,9 @@ restore_quarantine() {
           if ! restore_ancestor_conflict "$use_sudo" "$clean_full_orig" \
              && ! with_sudo "$use_sudo" test -L "$clean_full_orig"; then
             chown_unshared_tree "$use_sudo" "$uid:$gid" "$clean_full_orig" 2>/dev/null || true
+            if [[ ( "$use_sudo" == true || "$EUID" -eq 0 ) && ${#RESTORE_MKDIR_CREATED_DIRS[@]} -gt 0 ]]; then
+              chown_created_dirs_deepest_first "$use_sudo" "$uid:$gid" "${RESTORE_MKDIR_CREATED_DIRS[@]}"
+            fi
           fi
         else
           move_rc=$?
@@ -11758,8 +11794,8 @@ restore_quarantine() {
         fi
         aged_root_backup="$RESTORE_BACKUP_PATH"
       fi
-      local aged_root_created=false RESTORE_MKDIR_CREATED=false aged_root_mkdir_rc=0
-      local -a aged_new_dirs=()
+      local RESTORE_MKDIR_CREATED=false aged_root_mkdir_rc=0 aged_restored_any=false
+      local -a RESTORE_MKDIR_CREATED_DIRS=() aged_new_dirs=()
       _restore_mkdir_components "$use_sudo" "$clean_aged_orig" || aged_root_mkdir_rc=$?
       if [[ "$aged_root_mkdir_rc" -ne 0 ]]; then
         success=false
@@ -11776,8 +11812,11 @@ restore_quarantine() {
           fi
         fi
       else
-        aged_root_created="$RESTORE_MKDIR_CREATED"
-        [[ "$aged_root_created" == true ]] && aged_new_dirs+=("$clean_aged_orig")
+        if [[ ${#RESTORE_MKDIR_CREATED_DIRS[@]} -gt 0 ]]; then
+          aged_new_dirs+=("${RESTORE_MKDIR_CREATED_DIRS[@]}")
+        elif [[ "$RESTORE_MKDIR_CREATED" == true ]]; then
+          aged_new_dirs+=("$clean_aged_orig")
+        fi
         if ! move_has_room "$src_path" "$use_sudo" "$clean_aged_orig" "$use_sudo" ""; then
           echo "${RED}Error: Not enough free space to restore '$original_path' (needs $(format_bytes "$MOVE_NEED_BYTES"), $(format_bytes "$MOVE_AVAIL_BYTES") free); kept in quarantine.${NC}" >&2
           success=false
@@ -11899,6 +11938,7 @@ restore_quarantine() {
                 continue
               fi
               if _restore_move_noreplace true "$file" "$dest_file" payload; then
+                aged_restored_any=true
                 restore_chown_leaf true "$uid:$gid" "$dest_file"
               else
                 move_rc=$?
@@ -12035,6 +12075,7 @@ restore_quarantine() {
                 continue
               fi
               if _restore_move_noreplace false "$file" "$dest_file" payload; then
+                aged_restored_any=true
                 restore_chown_leaf false "$uid:$gid" "$dest_file"
               else
                 move_rc=$?
@@ -12080,7 +12121,7 @@ restore_quarantine() {
               fi
             fi
           fi
-          if [[ ${#aged_new_dirs[@]} -gt 0 ]]; then
+          if [[ ( "$aged_restored_any" == true || "$success" == true ) && ${#aged_new_dirs[@]} -gt 0 ]]; then
             chown_created_dirs_deepest_first "$use_sudo" "$uid:$gid" "${aged_new_dirs[@]}"
           fi
         fi

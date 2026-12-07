@@ -4321,3 +4321,228 @@ if [[ "$pin_f6e_rc" -ne 0 ]] \
   exit 1
 fi
 echo -e "${GREEN}PASS: quarantine and restore pin session identity across staging, moves, compaction, selection, and non-recursive retirement.${NC}"
+
+# Privileged full and aged restores with missing multi-level destination parent
+# directories must chown every newly created parent deepest-first only after the
+# payload is published and chowned, leave pre-existing ancestors untouched, skip
+# parent chown on failed restores, refuse mid-restore ancestor symlink swaps, and
+# keep single-line MOCK_SUDO_LOG entries with zero extra parent chown when parents exist.
+echo -e "\n${BOLD}Test Case: Privileged Restore Chowns Newly Created Destination Parent Directories${NC}"
+setup_mock_env
+mp_uid=33
+mp_gid=33
+# (a) Privileged full and aged restores with multi-level missing parents.
+mp_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-04-10_00-00-01"
+mp_exist_full="$MOCK_HOME/mp_exist_full"
+mp_exist_aged="$MOCK_HOME/mp_exist_aged"
+mp_full_a="$mp_exist_full/miss_full_a"
+mp_full_b="$mp_full_a/miss_full_b"
+mp_full_target="$mp_full_b/target_full"
+mp_aged_a="$mp_exist_aged/miss_aged_a"
+mp_aged_b="$mp_aged_a/miss_aged_b"
+mp_aged_target="$mp_aged_b/target_aged"
+mkdir -p "$mp_session/0_FullDir/sub" "$mp_session/1_AgedDir/sub" "$mp_exist_full" "$mp_exist_aged"
+printf 'mp-full-payload\n' > "$mp_session/0_FullDir/sub/payload.txt"
+printf 'mp-aged-leaf\n' > "$mp_session/1_AgedDir/sub/leaf.txt"
+cat > "$mp_session/quarantine.meta" <<EOF
+full|0_FullDir|$mp_full_target|true|$mp_uid|$mp_gid
+aged|1_AgedDir|$mp_aged_target|true|$mp_uid|$mp_gid
+EOF
+mp_sudo_log="$TEST_ENV_DIR/mp_ok_sudo.log"
+mp_chown_log="$TEST_ENV_DIR/mp_ok_chown.log"
+: > "$mp_sudo_log"
+: > "$mp_chown_log"
+cat > "$TEST_ENV_DIR/bin/chown" <<'MP_CHOWN'
+#!/usr/bin/env bash
+if [[ -n "${MP_CHOWN_LOG:-}" ]]; then
+  printf '%s|%s\n' "$PWD" "$*" >> "$MP_CHOWN_LOG"
+fi
+exec /usr/bin/chown "$@"
+MP_CHOWN
+chmod +x "$TEST_ENV_DIR/bin/chown"
+export MOCK_SUDO_LOG="$mp_sudo_log"
+export MP_CHOWN_LOG="$mp_chown_log"
+mp_ok=true
+run_test_case "Privileged Full And Aged Restore Chowns Missing Parents" 0 "mp_ok_restore.log" \
+  --restore 2026-04-10_00-00-01 || mp_ok=false
+unset MOCK_SUDO_LOG MP_CHOWN_LOG
+if [[ "$mp_ok" != true ]] \
+   || ! grep -qx 'mp-full-payload' "$mp_full_target/sub/payload.txt" \
+   || ! grep -qx 'mp-aged-leaf' "$mp_aged_target/sub/leaf.txt" \
+   || [[ -e "$mp_session" ]] \
+   || [[ "$(stat -c %a "$mp_full_a")" != 700 ]] \
+   || [[ "$(stat -c %a "$mp_full_b")" != 700 ]] \
+   || [[ "$(stat -c %a "$mp_aged_a")" != 700 ]] \
+   || [[ "$(stat -c %a "$mp_aged_b")" != 700 ]] \
+   || [[ "$(stat -c %a "$mp_aged_target")" != 700 ]] \
+   || [[ "$(stat -c %a "$mp_aged_target/sub")" != 700 ]] \
+   || ! python3 - "$mp_chown_log" "$mp_sudo_log" "$MOCK_HOME" \
+        "$mp_exist_full" "$mp_full_a" "$mp_full_b" "$mp_full_target" \
+        "$mp_exist_aged" "$mp_aged_a" "$mp_aged_b" "$mp_aged_target" <<'MP_OK_PY'; then
+import os, sys
+chown_log, sudo_log, home = sys.argv[1:4]
+exist_full, full_a, full_b, full_target = sys.argv[4:8]
+exist_aged, aged_a, aged_b, aged_target = sys.argv[8:12]
+
+entries = []
+for raw in open(chown_log, encoding="utf-8").read().splitlines():
+    cwd, args = raw.split("|", 1)
+    toks = args.split()
+    assert toks[0] == "-h", raw
+    target = toks[-1]
+    resolved = os.path.normpath(os.path.join(cwd, target)) if not os.path.isabs(target) else os.path.normpath(target)
+    entries.append((resolved, args))
+
+paths = [p for p, _ in entries]
+for untouched in (home, exist_full, exist_aged):
+    assert untouched not in paths, (untouched, entries)
+
+# Full restore: payload chowned first, then miss_full_b before miss_full_a.
+p_full_file = paths.index(os.path.normpath(os.path.join(full_target, "sub/payload.txt")))
+p_full_sub = paths.index(os.path.normpath(os.path.join(full_target, "sub")))
+p_full_tgt = paths.index(os.path.normpath(full_target))
+p_full_b = paths.index(os.path.normpath(full_b))
+p_full_a = paths.index(os.path.normpath(full_a))
+assert p_full_file < p_full_sub < p_full_tgt < p_full_b < p_full_a, (p_full_file, p_full_sub, p_full_tgt, p_full_b, p_full_a, entries)
+assert entries[p_full_b][1] == f"-h 33:33 -- {full_b}", entries[p_full_b]
+assert entries[p_full_a][1] == f"-h 33:33 -- {full_a}", entries[p_full_a]
+
+# Aged restore: leaf chowned first, then sub < target < miss_aged_b < miss_aged_a.
+p_aged_leaf = paths.index(os.path.normpath(os.path.join(aged_target, "sub/leaf.txt")))
+p_aged_sub = paths.index(os.path.normpath(os.path.join(aged_target, "sub")))
+p_aged_tgt = paths.index(os.path.normpath(aged_target))
+p_aged_b = paths.index(os.path.normpath(aged_b))
+p_aged_a = paths.index(os.path.normpath(aged_a))
+assert p_aged_leaf < p_aged_sub < p_aged_tgt < p_aged_b < p_aged_a, (p_aged_leaf, p_aged_sub, p_aged_tgt, p_aged_b, p_aged_a, entries)
+assert entries[p_aged_b][1] == f"-h 33:33 -- {aged_b}", entries[p_aged_b]
+assert entries[p_aged_a][1] == f"-h 33:33 -- {aged_a}", entries[p_aged_a]
+
+# _restore_mkdir_components stays a single-line sudo invocation in MOCK_SUDO_LOG.
+sudo_lines = open(sudo_log, encoding="utf-8").read().splitlines()
+mkdir_lines = [ln for ln in sudo_lines if ln.startswith("bash -c umask 077; target=$1;")]
+assert len(mkdir_lines) == 2, mkdir_lines
+MP_OK_PY
+  echo -e "${RED}FAIL: privileged full/aged restore did not chown missing parents deepest-first after payload chown.${NC}"
+  cat "$TEST_ENV_DIR/mp_ok_restore.log" "$mp_chown_log" "$mp_sudo_log" 2>/dev/null || true
+  rm -f "$TEST_ENV_DIR/bin/chown"
+  exit 1
+fi
+
+# (b) Failed privileged full and aged restores must never chown newly created parent directories.
+mp_fail_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-04-10_00-00-02"
+mp_fail_exist="$MOCK_HOME/mp_fail_exist"
+mp_fail_full="$mp_fail_exist/miss_ff_a/miss_ff_b/target_ff"
+mp_fail_aged="$mp_fail_exist/miss_af_a/miss_af_b/target_af"
+mkdir -p "$mp_fail_session/0_FailFull" "$mp_fail_session/1_FailAged/sub" "$mp_fail_exist"
+printf 'fail-full\n' > "$mp_fail_session/0_FailFull/item.txt"
+printf 'fail-aged\n' > "$mp_fail_session/1_FailAged/sub/leaf.txt"
+cat > "$mp_fail_session/quarantine.meta" <<EOF
+full|0_FailFull|$mp_fail_full|true|$mp_uid|$mp_gid
+aged|1_FailAged|$mp_fail_aged|true|$mp_uid|$mp_gid
+EOF
+mp_fail_chown_log="$TEST_ENV_DIR/mp_fail_chown.log"
+: > "$mp_fail_chown_log"
+cat > "$TEST_ENV_DIR/bin/python3" <<'MP_FAIL_PY'
+#!/usr/bin/env bash
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+  exit 1
+fi
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+MP_FAIL_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
+export MP_CHOWN_LOG="$mp_fail_chown_log"
+mp_fail_ok=true
+run_test_case "Failed Privileged Full And Aged Restore Skips Parent Chown" 1 "mp_fail_restore.log" \
+  --restore 2026-04-10_00-00-02 || mp_fail_ok=false
+unset MP_CHOWN_LOG
+rm -f "$TEST_ENV_DIR/bin/python3"
+if [[ "$mp_fail_ok" != true ]] \
+   || [[ -s "$mp_fail_chown_log" ]] \
+   || ! grep -qx 'fail-full' "$mp_fail_session/0_FailFull/item.txt" \
+   || ! grep -qx 'fail-aged' "$mp_fail_session/1_FailAged/sub/leaf.txt"; then
+  echo -e "${RED}FAIL: failed privileged full/aged restore chowned directories or lost staged payload.${NC}"
+  cat "$TEST_ENV_DIR/mp_fail_restore.log" "$mp_fail_chown_log" 2>/dev/null || true
+  rm -f "$TEST_ENV_DIR/bin/chown"
+  exit 1
+fi
+
+# (c) Ancestor-symlink swap between payload chown and parent chown on privileged
+# full restore must refuse to chown directories inside the swapped canary tree.
+mp_swap_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-04-10_00-00-03"
+mp_swap_exist="$MOCK_HOME/mp_swap_exist"
+mp_swap_canary="$OUTSIDE_DIR/mp_swap_canary"
+mp_swap_a="$mp_swap_exist/miss_s_a"
+mp_swap_b="$mp_swap_a/miss_s_b"
+mp_swap_target="$mp_swap_b/target_s"
+mkdir -p "$mp_swap_session/0_SwapFull" "$mp_swap_exist" "$mp_swap_canary/miss_s_a/miss_s_b"
+printf 'swap-full-payload\n' > "$mp_swap_session/0_SwapFull/item.txt"
+printf 'canary-secret\n' > "$mp_swap_canary/miss_s_a/miss_s_b/secret.txt"
+printf 'full|0_SwapFull|%s|true|%s|%s\n' "$mp_swap_target" "$mp_uid" "$mp_gid" > "$mp_swap_session/quarantine.meta"
+mp_swap_chown_log="$TEST_ENV_DIR/mp_swap_chown.log"
+mp_swap_find_seen="$TEST_ENV_DIR/mp_swap_find_seen"
+mp_swap_done="$TEST_ENV_DIR/mp_swap_done"
+: > "$mp_swap_chown_log"
+rm -f "$mp_swap_find_seen" "$mp_swap_done"
+cat > "$TEST_ENV_DIR/mp_swap_hook.sh" <<'MP_SWAP_HOOK'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "find" && "$*" == *"target_s"* ]]; then
+  : > "$MP_SWAP_FIND_SEEN"
+elif [[ -e "$MP_SWAP_FIND_SEEN" && ! -e "$MP_SWAP_DONE" && "${1:-}" == "bash" && "$*" == *"chown -h"* ]]; then
+  : > "$MP_SWAP_DONE"
+  mv -T -- "$MP_SWAP_EXIST" "${MP_SWAP_EXIST}.aside"
+  ln -s -- "$MP_SWAP_CANARY" "$MP_SWAP_EXIST"
+fi
+MP_SWAP_HOOK
+chmod +x "$TEST_ENV_DIR/mp_swap_hook.sh"
+export MOCK_SUDO_BEFORE="$TEST_ENV_DIR/mp_swap_hook.sh"
+export MP_CHOWN_LOG="$mp_swap_chown_log"
+export MP_SWAP_FIND_SEEN="$mp_swap_find_seen"
+export MP_SWAP_DONE="$mp_swap_done"
+export MP_SWAP_EXIST="$mp_swap_exist"
+export MP_SWAP_CANARY="$mp_swap_canary"
+mp_swap_ok=true
+run_test_case "Privileged Full Parent Chown Refuses Swapped Ancestor" 0 "mp_swap_restore.log" \
+  --restore 2026-04-10_00-00-03 || mp_swap_ok=false
+unset MOCK_SUDO_BEFORE MP_CHOWN_LOG MP_SWAP_FIND_SEEN MP_SWAP_DONE MP_SWAP_EXIST MP_SWAP_CANARY
+if [[ "$mp_swap_ok" != true ]] \
+   || [[ ! -e "$mp_swap_done" ]] \
+   || [[ ! -L "$mp_swap_exist" ]] \
+   || ! grep -qx 'canary-secret' "$mp_swap_canary/miss_s_a/miss_s_b/secret.txt" \
+   || ! grep -qx 'swap-full-payload' "${mp_swap_exist}.aside/miss_s_a/miss_s_b/target_s/item.txt" \
+   || grep -qF -- "-h 33:33 -- $mp_swap_b" "$mp_swap_chown_log" \
+   || grep -qF -- "-h 33:33 -- $mp_swap_a" "$mp_swap_chown_log"; then
+  echo -e "${RED}FAIL: privileged full parent chown followed a swapped symlinked ancestor into the canary tree.${NC}"
+  cat "$TEST_ENV_DIR/mp_swap_restore.log" "$mp_swap_chown_log" 2>/dev/null || true
+  rm -f "$TEST_ENV_DIR/bin/chown"
+  exit 1
+fi
+
+# (d) Privileged full restore with pre-existing parent emits no extra parent
+# chown sudo call and keeps _restore_mkdir_components single-line in MOCK_SUDO_LOG.
+mp_ex_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-04-10_00-00-04"
+mp_ex_parent="$MOCK_HOME/mp_existing_parent"
+mkdir -p "$mp_ex_session/0_ExFull" "$mp_ex_parent"
+printf 'existing-parent-payload\n' > "$mp_ex_session/0_ExFull/item.txt"
+printf 'full|0_ExFull|%s/target_ex|true|%s|%s\n' "$mp_ex_parent" "$mp_uid" "$mp_gid" > "$mp_ex_session/quarantine.meta"
+mp_ex_sudo_log="$TEST_ENV_DIR/mp_ex_sudo.log"
+mp_ex_chown_log="$TEST_ENV_DIR/mp_ex_chown.log"
+: > "$mp_ex_sudo_log"
+: > "$mp_ex_chown_log"
+export MOCK_SUDO_LOG="$mp_ex_sudo_log"
+export MP_CHOWN_LOG="$mp_ex_chown_log"
+mp_ex_ok=true
+run_test_case "Privileged Full Restore Existing Parent Skips Extra Chown" 0 "mp_ex_restore.log" \
+  --restore 2026-04-10_00-00-04 || mp_ex_ok=false
+unset MOCK_SUDO_LOG MP_CHOWN_LOG
+rm -f "$TEST_ENV_DIR/bin/chown"
+if [[ "$mp_ex_ok" != true ]] \
+   || ! grep -qx 'existing-parent-payload' "$mp_ex_parent/target_ex/item.txt" \
+   || grep -qF 'for d in "$@"' "$mp_ex_sudo_log" \
+   || grep -qF -- " $mp_ex_parent" "$mp_ex_chown_log" \
+   || [[ "$(grep -c '^bash -c umask 077; target=' "$mp_ex_sudo_log" || true)" -ne 1 ]]; then
+  echo -e "${RED}FAIL: privileged full restore with existing parent emitted unexpected parent chown or multiline mkdir sudo call.${NC}"
+  cat "$TEST_ENV_DIR/mp_ex_restore.log" "$mp_ex_sudo_log" "$mp_ex_chown_log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: privileged full and aged restores chown newly created parents deepest-first after payload chown and honor failure, swap, and existing-parent guards.${NC}"

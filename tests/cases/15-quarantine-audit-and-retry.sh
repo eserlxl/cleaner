@@ -9120,6 +9120,7 @@ real_py = sys.executable
 real_stat = shutil.which("stat")
 real_df = shutil.which("df")
 real_mkdir = shutil.which("mkdir")
+real_chown = shutil.which("chown")
 env = dict(os.environ, HOME=str(home), PATH=f"{work}/bin:{os.environ['PATH']}", NO_COLOR="1")
 uid, gid = os.getuid(), os.getgid()
 owner = f"false|{uid}|{gid}"
@@ -9502,7 +9503,8 @@ assert not list(s7.glob(".pending-claim.*")), list(s7.iterdir())
 shutil.rmtree(s7_top)
 
 # 8. Privileged (use_sudo=true) publication failure (--expect-src-id mismatch after deferred mkdir):
-#    prunes newly created empty directories via privileged single-pass prune and keeps pending row.
+#    prunes newly created empty directories via privileged single-pass prune, keeps pending row,
+#    and emits zero chown calls on newly created parents or payload.
 if os.geteuid() != 0:
     reset_quarantine()
     s8 = base / "2026-04-07_00-00-08"
@@ -9516,6 +9518,12 @@ if os.geteuid() != 0:
     s8_meta_rec = f"pending-full|0_PrivPubFail|{s8_orig}|true|{uid}|{gid}|{file_id(s8_staged)}\n"
     (s8 / "quarantine.meta").write_text(s8_meta_rec, encoding="utf-8")
     s8_swapped = work / "d8_priv_swapped"
+    s8_chown_log = work / "d8_priv_chown.log"
+    s8_chown_log.write_text("", encoding="utf-8")
+    chown_s8 = stub("chown", f"""
+printf '%s|%s\\n' "$PWD" "$*" >> "{s8_chown_log}"
+exec "{real_chown}" "$@"
+""")
     py_s8 = stub("python3", f"""
 if [[ "$*" == *"# payload-move-noreplace"* && ! -e "{s8_swapped}" && "${{@: -2:1}}" == "{s8}/.pending-claim."* && "${{!#}}" == "{s8_orig}" ]]; then
   if [[ -d "{s8_sub}" ]]; then
@@ -9531,16 +9539,60 @@ exec "{real_py}" "$@"
         p8 = run_cmd("--restore", s8.name, rc=1)
     finally:
         py_s8.unlink(missing_ok=True)
+        chown_s8.unlink(missing_ok=True)
     assert s8_swapped.exists() and "manual inspection" in p8.stderr, p8.stderr
     assert not s8_top.exists(), "privileged newly created destination ancestors were not pruned after failed publication"
+    assert s8_chown_log.read_text(encoding="utf-8") == "", s8_chown_log.read_text(encoding="utf-8")
     assert s8_aside.read_text(encoding="utf-8") == "priv-pub-verified\n"
     assert s8_staged.read_text(encoding="utf-8") == "priv-pub-tampered\n"
     assert (s8 / "quarantine.meta").read_text(encoding="utf-8") == s8_meta_rec
     assert not list(s8.glob(".pending-claim.*")), list(s8.iterdir())
     s8_aside.unlink()
 
-# 9. Positive control: valid pending-full, legacy pending-aged, and privileged pending-full
-#    restores with missing destination parent directories still create them (0700) and publish cleanly.
+    # 8b. Privileged legacy pending-aged (no manifest) publication failure after deferred mkdir:
+    #     prunes newly created empty parents, keeps pending row, and emits zero chown calls.
+    reset_quarantine()
+    s8b = base / "2026-04-07_00-00-88"
+    s8b_staged = s8b / "0_PrivAgedFail"
+    (s8b_staged / "sub").mkdir(parents=True)
+    (s8b_staged / "sub" / "leaf.txt").write_text("priv-aged-verified\n", encoding="utf-8")
+    s8b_top = home / "defer_priv_aged_fail_a"
+    s8b_sub = s8b_top / "defer_priv_aged_fail_b"
+    s8b_orig = s8b_sub / "orig_priv_aged"
+    s8b_meta_rec = f"pending-aged|0_PrivAgedFail|{s8b_orig}|true|{uid}|{gid}|{file_id(s8b_staged)}/{aged_leaf_id(s8b_staged)}\n"
+    (s8b / "quarantine.meta").write_text(s8b_meta_rec, encoding="utf-8")
+    s8b_hit = work / "d8b_priv_aged_hit"
+    s8b_chown_log = work / "d8b_priv_aged_chown.log"
+    s8b_chown_log.write_text("", encoding="utf-8")
+    chown_s8b = stub("chown", f"""
+printf '%s|%s\\n' "$PWD" "$*" >> "{s8b_chown_log}"
+exec "{real_chown}" "$@"
+""")
+    py_s8b = stub("python3", f"""
+if [[ "$*" == *"# payload-move-noreplace"* && ! -e "{s8b_hit}" && "${{@: -2:1}}" == "{s8b}/.pending-claim."* && "${{!#}}" == "{s8b_orig}" ]]; then
+  if [[ -d "{s8b_sub}" ]]; then
+    touch "{s8b_hit}"
+  fi
+  exit 1
+fi
+exec "{real_py}" "$@"
+""")
+    try:
+        p8b = run_cmd("--restore", s8b.name, rc=1)
+    finally:
+        py_s8b.unlink(missing_ok=True)
+        chown_s8b.unlink(missing_ok=True)
+    assert s8b_hit.exists() and "manual inspection" in p8b.stderr, p8b.stderr
+    assert not s8b_top.exists(), "privileged legacy pending-aged parents were not pruned after failed publication"
+    assert s8b_chown_log.read_text(encoding="utf-8") == "", s8b_chown_log.read_text(encoding="utf-8")
+    assert (s8b_staged / "sub" / "leaf.txt").read_text(encoding="utf-8") == "priv-aged-verified\n"
+    assert (s8b / "quarantine.meta").read_text(encoding="utf-8") == s8b_meta_rec
+    assert not list(s8b.glob(".pending-claim.*")), list(s8b.iterdir())
+
+# 9. Positive control: valid pending-full, legacy pending-aged, and privileged pending-full /
+#    legacy pending-aged restores with missing destination parent directories create them (0700),
+#    publish cleanly, and for privileged records chown every newly created parent deepest-first
+#    after payload chown while leaving pre-existing ancestors untouched.
 reset_quarantine()
 s9 = base / "2026-04-07_00-00-09"
 s9_aged = s9 / "1_AgedOk"
@@ -9555,12 +9607,33 @@ s9_rows = [
     f"pending-aged|1_AgedOk|{s9_aged_orig}|{owner}|{file_id(s9_aged)}/{aged_leaf_id(s9_aged)}\n",
 ]
 s9_priv_orig = home / "defer_ok_priv_a" / "defer_ok_priv_b" / "orig_priv"
+s9_priv_exist = home / "defer_ok_priv_exist"
+s9_priv_aged_orig = s9_priv_exist / "defer_ok_pa_a" / "defer_ok_pa_b" / "orig_priv_aged"
+s9_chown_log = work / "d9_priv_chown.log"
+s9_chown_log.write_text("", encoding="utf-8")
+chown_s9 = None
 if os.geteuid() != 0:
+    s9_priv_exist.mkdir(parents=True, exist_ok=True)
     s9_priv = s9 / "2_PrivOk"
     s9_priv.write_text("ok-priv-missing-parent\n", encoding="utf-8")
     s9_rows.append(f"pending-full|2_PrivOk|{s9_priv_orig}|true|{uid}|{gid}|{file_id(s9_priv)}\n")
+    s9_priv_aged = s9 / "3_PrivAgedOk"
+    (s9_priv_aged / "sub").mkdir(parents=True)
+    (s9_priv_aged / "sub" / "leaf.txt").write_text("ok-priv-aged-missing-parent\n", encoding="utf-8")
+    s9_rows.append(
+        f"pending-aged|3_PrivAgedOk|{s9_priv_aged_orig}|true|{uid}|{gid}|"
+        f"{file_id(s9_priv_aged)}/{aged_leaf_id(s9_priv_aged)}\n"
+    )
+    chown_s9 = stub("chown", f"""
+printf '%s|%s\\n' "$PWD" "$*" >> "{s9_chown_log}"
+exec "{real_chown}" "$@"
+""")
 (s9 / "quarantine.meta").write_text("".join(s9_rows), encoding="utf-8")
-run_cmd("--restore", s9.name, rc=0)
+try:
+    run_cmd("--restore", s9.name, rc=0)
+finally:
+    if chown_s9 is not None:
+        chown_s9.unlink(missing_ok=True)
 assert s9_full_orig.read_text(encoding="utf-8") == "ok-full-missing-parent\n"
 assert (s9_aged_orig / "sub" / "item.txt").read_text(encoding="utf-8") == "ok-aged-missing-parent\n"
 assert (s9_full_orig.parent.stat().st_mode & 0o777) == 0o700
@@ -9568,6 +9641,37 @@ assert (s9_aged_orig.parent.stat().st_mode & 0o777) == 0o700
 if os.geteuid() != 0:
     assert s9_priv_orig.read_text(encoding="utf-8") == "ok-priv-missing-parent\n"
     assert (s9_priv_orig.parent.stat().st_mode & 0o777) == 0o700
+    assert (s9_priv_orig.parent.parent.stat().st_mode & 0o777) == 0o700
+    assert (s9_priv_aged_orig / "sub" / "leaf.txt").read_text(encoding="utf-8") == "ok-priv-aged-missing-parent\n"
+    assert (s9_priv_aged_orig.parent.stat().st_mode & 0o777) == 0o700
+    assert (s9_priv_aged_orig.parent.parent.stat().st_mode & 0o777) == 0o700
+    entries = []
+    for raw in s9_chown_log.read_text(encoding="utf-8").splitlines():
+        cwd, args = raw.split("|", 1)
+        toks = args.split()
+        assert toks[0] == "-h", raw
+        target = toks[-1]
+        resolved = os.path.normpath(os.path.join(cwd, target)) if not os.path.isabs(target) else os.path.normpath(target)
+        entries.append((resolved, args))
+    paths = [p for p, _ in entries]
+    for untouched in (str(home), str(s9_priv_exist)):
+        assert os.path.normpath(untouched) not in paths, (untouched, entries)
+    # Privileged pending-full: payload chown before defer_ok_priv_b before defer_ok_priv_a.
+    pf_pay = paths.index(os.path.normpath(str(s9_priv_orig)))
+    pf_b = paths.index(os.path.normpath(str(s9_priv_orig.parent)))
+    pf_a = paths.index(os.path.normpath(str(s9_priv_orig.parent.parent)))
+    assert pf_pay < pf_b < pf_a, (pf_pay, pf_b, pf_a, entries)
+    assert entries[pf_b][1] == f"-h {uid}:{gid} -- {s9_priv_orig.parent}", entries[pf_b]
+    assert entries[pf_a][1] == f"-h {uid}:{gid} -- {s9_priv_orig.parent.parent}", entries[pf_a]
+    # Privileged legacy pending-aged: payload tree chowned before defer_ok_pa_b before defer_ok_pa_a.
+    pa_leaf = paths.index(os.path.normpath(str(s9_priv_aged_orig / "sub" / "leaf.txt")))
+    pa_sub = paths.index(os.path.normpath(str(s9_priv_aged_orig / "sub")))
+    pa_root = paths.index(os.path.normpath(str(s9_priv_aged_orig)))
+    pa_b = paths.index(os.path.normpath(str(s9_priv_aged_orig.parent)))
+    pa_a = paths.index(os.path.normpath(str(s9_priv_aged_orig.parent.parent)))
+    assert pa_leaf < pa_sub < pa_root < pa_b < pa_a, (pa_leaf, pa_sub, pa_root, pa_b, pa_a, entries)
+    assert entries[pa_b][1] == f"-h {uid}:{gid} -- {s9_priv_aged_orig.parent}", entries[pa_b]
+    assert entries[pa_a][1] == f"-h {uid}:{gid} -- {s9_priv_aged_orig.parent.parent}", entries[pa_a]
 assert not s9.exists() and not base.exists()
 PENDING_DEFER_MKDIR_PY
   echo -e "${RED}FAIL: Pending Restore Defers Destination Parent Creation Until Verified failed.${NC}"

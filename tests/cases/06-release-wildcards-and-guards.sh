@@ -2278,9 +2278,9 @@ if [[ "$aged_restore_ok" != true ]] \
 fi
 echo -e "${GREEN}PASS: sudo-owned aged restore moves files through sudo and keeps conflicts quarantined.${NC}"
 
-# A privileged aged restore chowns every directory it creates at or below the
-# target root to the record's uid:gid, leaving existing directories and
-# ancestors above the target root untouched.
+# A privileged aged restore chowns every directory it creates (including
+# missing ancestors above the target root) to the record's uid:gid, leaving
+# pre-existing directories and ancestors untouched.
 setup_mock_env
 aged_own_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-02-03_00-00-00"
 aged_own_existing="$OUTSIDE_DIR/aged_own_existing"
@@ -2323,11 +2323,12 @@ if [[ "$aged_own_ok" != true ]] \
    || ! grep -qxF -- "chown -h 33:33 -- $aged_own_existing/kept/new_sub/deep" "$aged_own_sudo_log" \
    || ! grep -qxF -- "chown -h 33:33 -- $aged_own_existing/blocked" "$aged_own_sudo_log" \
    || ! grep -qxF -- "chown -h 33:33 -- $aged_own_existing/blocked/nested" "$aged_own_sudo_log" \
+   || ! grep -qxF -- "chown -h 33:33 -- $aged_own_missing_parent" "$aged_own_sudo_log" \
    || ! grep -qxF -- "chown -h 33:33 -- $aged_own_missing" "$aged_own_sudo_log" \
    || ! grep -qxF -- "chown -h 33:33 -- $aged_own_missing/sub" "$aged_own_sudo_log" \
    || awk -v p="$aged_own_existing" '$0 ~ /^chown / && substr($0, length($0) - length(p)) == " " p { found = 1 } END { exit !found }' "$aged_own_sudo_log" \
    || awk -v p="$aged_own_existing/kept" '$0 ~ /^chown / && substr($0, length($0) - length(p)) == " " p { found = 1 } END { exit !found }' "$aged_own_sudo_log" \
-   || awk -v p="$aged_own_missing_parent" '$0 ~ /^chown / && substr($0, length($0) - length(p)) == " " p { found = 1 } END { exit !found }' "$aged_own_sudo_log"; then
+   || awk -v p="$OUTSIDE_DIR" '$0 ~ /^chown / && substr($0, length($0) - length(p)) == " " p { found = 1 } END { exit !found }' "$aged_own_sudo_log"; then
   echo -e "${RED}FAIL: privileged aged restore did not chown recreated directories or touched existing directories.${NC}"
   cat "$TEST_ENV_DIR/aged_own_restore.log" "$aged_own_sudo_log" 2>/dev/null || true
   exit 1
@@ -2335,12 +2336,12 @@ fi
 # The recreated directories are handed to the owner only after every file is moved
 # (an earlier chown would let that user swap a child for a symlink under root's
 # writes), and deepest first, so each path still runs through root-owned parents.
-if ! python3 - "$aged_own_sudo_log" "$aged_own_existing" "$aged_own_missing" <<'AGED_OWN_ORDER_PY'; then
+if ! python3 - "$aged_own_sudo_log" "$aged_own_existing" "$aged_own_missing" "$aged_own_missing_parent" <<'AGED_OWN_ORDER_PY'; then
 import sys
-log, existing, missing = sys.argv[1], sys.argv[2], sys.argv[3]
+log, existing, missing, missing_parent = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 lines = open(log, encoding="utf-8").read().split("\n")
 created = [existing + "/kept/new_sub", existing + "/kept/new_sub/deep", existing + "/blocked",
-           existing + "/blocked/nested", missing, missing + "/sub"]
+           existing + "/blocked/nested", missing_parent, missing, missing + "/sub"]
 pos = {d: lines.index("chown -h 33:33 -- " + d) for d in created}
 def last_mv_into(root):
     return max(i for i, l in enumerate(lines) if l.startswith(("mv ", 'python3 -IBS -c exec("# payload-move-noreplace')) and l.split(" ")[-1].startswith(root))
@@ -2348,7 +2349,7 @@ for d, p in pos.items():
     root = existing if d.startswith(existing + "/") else missing
     assert p > last_mv_into(root), (d, p, last_mv_into(root))
 assert pos[existing + "/kept/new_sub/deep"] < pos[existing + "/kept/new_sub"], pos
-assert pos[missing + "/sub"] < pos[missing], pos
+assert pos[missing + "/sub"] < pos[missing] < pos[missing_parent], pos
 assert pos[existing + "/blocked/nested"] < pos[existing + "/blocked"], pos
 AGED_OWN_ORDER_PY
   echo -e "${RED}FAIL: privileged aged restore chowned a recreated directory before its files were moved, or a parent before its child.${NC}"
