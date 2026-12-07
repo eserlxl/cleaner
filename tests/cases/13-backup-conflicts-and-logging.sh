@@ -2203,3 +2203,60 @@ then
 fi
 echo -e "${GREEN}PASS: --log-format text|json and LINUX_CLEANER_LOG_FORMAT emit valid NDJSON, preserve default text output, rotate cleanly, and validate inputs.${NC}"
 
+
+# Privileged Restore Pins Both Parents: swap a user-owned parent for a symlink right before the
+# privileged Python mover starts (after every shell pre-check), once on the destination side and
+# once on the source (session) side. The mover opens both parent chains with O_NOFOLLOW, so it must
+# refuse: the canary trees stay untouched and the payload and mapping stay in quarantine.
+setup_mock_env
+pp_uid=$(id -u)
+pp_gid=$(id -g)
+cat > "$TEST_ENV_DIR/pp_hook.sh" <<'PP_HOOK'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "python3" && "$*" == *"# payload-move-noreplace"* && ! -e "$PP_SWAPPED" ]]; then
+  : > "$PP_SWAPPED"
+  mv -T -- "$PP_SWAP_DIR" "${PP_SWAP_DIR}.aside"
+  ln -s -- "$PP_CANARY" "$PP_SWAP_DIR"
+fi
+PP_HOOK
+chmod +x "$TEST_ENV_DIR/pp_hook.sh"
+for pp_side in dest src; do
+  pp_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2020-03-0${#pp_side}_00-00-00"
+  pp_canary="$OUTSIDE_DIR/pp_canary_$pp_side"
+  pp_parent="$MOCK_HOME/pp_parent_$pp_side"
+  mkdir -p "$pp_session/0_PinPayload" "$pp_canary" "$pp_parent"
+  printf 'pin-payload\n' > "$pp_session/0_PinPayload/item.txt"
+  printf 'full|0_PinPayload|%s/target|true|%s|%s\n' "$pp_parent" "$pp_uid" "$pp_gid" > "$pp_session/quarantine.meta"
+  if [[ "$pp_side" == dest ]]; then
+    pp_swap_dir="$pp_parent"
+  else
+    # Source side: the canary holds a decoy with the payload's name; root must not move it.
+    mkdir -p "$pp_canary/0_PinPayload"
+    printf 'root-decoy\n' > "$pp_canary/0_PinPayload/item.txt"
+    cp -p -- "$pp_session/quarantine.meta" "$pp_canary/quarantine.meta"
+    pp_swap_dir="$pp_session"
+  fi
+  pp_swapped="$TEST_ENV_DIR/pp_swapped_$pp_side"
+  rm -f "$pp_swapped"
+  export MOCK_SUDO_BEFORE="$TEST_ENV_DIR/pp_hook.sh" PP_SWAPPED="$pp_swapped" \
+    PP_SWAP_DIR="$pp_swap_dir" PP_CANARY="$pp_canary"
+  pp_ok=true
+  run_test_case "Privileged Restore Pins Both Parents ($pp_side)" 1 "pp_restore_$pp_side.log" \
+    --restore "${pp_session##*/}" || pp_ok=false
+  unset MOCK_SUDO_BEFORE PP_SWAPPED PP_SWAP_DIR PP_CANARY
+  pp_real_session="$pp_session"
+  [[ "$pp_side" == src ]] && pp_real_session="${pp_session}.aside"
+  if [[ "$pp_ok" != true || ! -e "$pp_swapped" ]] \
+     || [[ -e "$pp_canary/target" ]] \
+     || ! grep -qx 'pin-payload' "$pp_real_session/0_PinPayload/item.txt" \
+     || ! grep -q '^full|0_PinPayload|' "$pp_real_session/quarantine.meta" \
+     || { [[ "$pp_side" == src ]] && ! grep -qx 'root-decoy' "$pp_canary/0_PinPayload/item.txt"; } \
+     || { [[ "$pp_side" == src ]] && [[ -e "$pp_parent/target" ]]; } \
+     || { [[ "$pp_side" == dest ]] && [[ -e "${pp_parent}.aside/target" ]]; }; then
+    echo -e "${RED}FAIL: privileged restore followed a swapped $pp_side parent or lost the payload/mapping.${NC}"
+    cat "$TEST_ENV_DIR/pp_restore_$pp_side.log" 2>/dev/null || true
+    ls -la "$pp_canary" "$pp_parent" "${pp_parent}.aside" 2>/dev/null || true
+    exit 1
+  fi
+done
+echo -e "${GREEN}PASS: privileged restore refuses a symlink swapped in for the destination or source parent right before the mover runs.${NC}"
