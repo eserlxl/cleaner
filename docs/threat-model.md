@@ -36,7 +36,12 @@ cleaner re-verifies as root and refuses on any mismatch, keeping the data:
 - cleanup: the target must still resolve to the canonical path planned at analysis,
   with no symlink at the path or any ancestor, before `sudo rm`, `sudo find -delete` or
   a quarantine move;
-- quarantine: the session directory and every staging directory must be real
+- quarantine: the physical quarantine base and newly created `0700` session
+  directory are pinned by file descriptor (`O_DIRECTORY|O_NOFOLLOW`) so their
+  `(st_dev, st_ino)` cannot be reused and are re-verified across unprivileged and
+  `sudo` staging, move, chown, and metadata compaction steps; metadata staging and
+  atomic replacement operate through the pinned base and session descriptors when
+  Python 3 is available. The session directory and every staging directory must be real
   directories with no symlinked ancestor; new staging directories are created one by
   one without `mkdir -p`, files move via kernel no-replace rename (`renameat2` with
   `RENAME_NOREPLACE`) into destinations that must not exist, empty-staging cleanup
@@ -53,18 +58,30 @@ cleaner re-verifies as root and refuses on any mismatch, keeping the data:
   st_ino)` still matches), and after publication verifies the source's `(st_dev,
   st_ino)` via `fstatat` on the pinned source parent before removing the source
   through its file descriptor rather than by path.
-- restore: the quarantined source must stay inside its session with no symlinked
-  component (per file for aged records), `.` and `..` record components are refused,
-  and ownership changes require a safe destination ancestor chain and a single
-  hard link for each non-directory entry.
+- restore: the physical quarantine base is pinned and the selected session entry
+  is opened once with `O_DIRECTORY|O_NOFOLLOW` (without following leaf symlinks),
+  retaining its pinned `(st_dev, st_ino)` across unprivileged and `sudo` source
+  confinement checks, metadata rewrites, and session retirement; retirement removes
+  only `quarantine.meta` and `.hold` via the pinned session descriptor and removes
+  the session via `unlinkat(AT_REMOVEDIR)` / `rmdir` (never `rm -rf`) only while its
+  base entry still matches the pinned identity, restoring `quarantine.meta` if new
+  entries prevent removal. The quarantined source must stay inside its session with
+  no symlinked component (per file for aged records), `.` and `..` record components
+  are refused, and ownership changes require a safe destination ancestor chain and a
+  single hard link for each non-directory entry.
 
 Residual risk: Bash has no `openat`/`O_NOFOLLOW`, and the link-count check and
-`chown` are separate operations. Unprivileged same-filesystem payload moves (on
-filesystems allow-listed by destination magic number via `stat -f -c %t`) and the
-no-Python shell fallback both rename via GNU `mv --no-copy -vnT`; neither can detect
-a seccomp profile that blocks `renameat2` (where GNU `mv -n` silently falls back to
-racy `lstat` + `renameat`). Privileged moves keep the Python 3 mover when available;
-without Python 3, the shell fallback refuses cross-filesystem moves as `EUID 0` unless
+`chown` are separate operations. A move made with the invoking user's own rights
+(`use_sudo=false`, `EUID != 0`) crosses no privilege boundary — any process able to
+swap the session or plant a symlink in it could equally delete the payload and
+`quarantine.meta` directly — so unprivileged same-filesystem moves (on filesystems
+allow-listed by destination magic number via `stat -f -c %t`) skip descriptor walking
+and rename via GNU `mv --no-copy -vnT`, saving ~15 ms per file; privileged (`sudo`)
+and direct-root (`EUID == 0`) moves into or out of a pinned quarantine base or session
+walk pinned descriptors in the Python 3 mover when available. Neither the unprivileged
+fast path nor the no-Python shell fallback can detect a seccomp profile that blocks
+`renameat2` (where GNU `mv -n` silently falls back to racy `lstat` + `renameat`).
+Without Python 3, the shell fallback refuses cross-filesystem moves as `EUID 0` unless
 source, staging, and destination ancestors up to `/` are root-owned and not group- or
 other-writable. A rename or a new hard link can occur between
 the final check and the command it guards. Malware running as the user can

@@ -15,10 +15,20 @@ remaining files, FIFOs, symlinks, or other payload keep the record for recovery.
 Human and JSON inventories still show this layout as `aged`. Older cleaner versions
 do not understand the checkpoint; finish recovery with the version that created it.
 Metadata rewrites use private scratch files beside the session, outside its payload
-directory, and publish with a rename-only replacement (`mv --no-copy -fT`, or Python 3
-`os.replace` on GNU coreutils older than 9.2) so cross-device `EXDEV` never falls back
+directory, and publish with a rename-only replacement (`os.replace` via `renameat` on
+the pinned base and session descriptors when Python 3 is available, or `mv --no-copy -fT`
+without Python 3) so cross-device `EXDEV` never falls back
 to copying over `quarantine.meta` (failing closed while removing the scratch file and
-keeping the existing map intact). Process interruption preserves a complete old or new
+keeping the existing map intact). Both quarantine and `--restore` pin the physical
+quarantine base and open the session entry once with `O_DIRECTORY|O_NOFOLLOW` (never
+following a leaf symlink during restore selection), keeping the base and session
+`(st_dev, st_ino)` verified across privilege changes. Full-restore session retirement
+never removes recursively (`rm -rf`): it stashes only `quarantine.meta` and `.hold`
+through the pinned session descriptor, re-verifies the session's `(st_dev, st_ino)`
+in the pinned quarantine base, and removes the session via `unlinkat(AT_REMOVEDIR)`
+(`rmdir` in the no-Python fallback), restoring `quarantine.meta` (and `.hold`) and
+leaving the base entry intact if a late file prevents removal or the session identity
+changed. Process interruption preserves a complete old or new
 metadata file; this is not a power-loss durability guarantee. An interrupted rewrite can
 leave a `.restore-meta.*` scratch file in the quarantine base; it is not session payload,
 and the [session integrity audit](#session-integrity-audit) does not count it. Likewise, a

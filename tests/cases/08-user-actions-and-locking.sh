@@ -2517,6 +2517,32 @@ if [[ "$dest" == "$MOCK_RESTORE_SESSION/quarantine.meta" && "$MOCK_RESTORE_HOOK"
   kill -TERM "$PPID"
 fi
 CHECKPOINT_MV
+  cat > "$TEST_ENV_DIR/bin/python3" <<'CHECKPOINT_PY'
+#!/usr/bin/env bash
+src="${@: -2:1}" dest="${@: -1}"
+if [[ "$dest" == "$MOCK_RESTORE_SESSION/quarantine.meta" ]]; then
+  case "$MOCK_RESTORE_HOOK" in
+    before-marker|checkpoint-fail)
+      if grep -q '^aged-restored|0_First|' "$src"; then
+        [[ "$MOCK_RESTORE_HOOK" == before-marker ]] && kill -TERM "$PPID"
+        exit 1
+      fi
+      ;;
+    before-reconcile|reconcile-fail)
+      if ! grep -q '^aged-restored|' "$src"; then
+        [[ "$MOCK_RESTORE_HOOK" == before-reconcile ]] && kill -TERM "$PPID"
+        exit 1
+      fi
+      ;;
+  esac
+fi
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+"$real_py" "$@" || exit $?
+if [[ "$dest" == "$MOCK_RESTORE_SESSION/quarantine.meta" && "$MOCK_RESTORE_HOOK" == after-marker ]] \
+   && grep -q '^aged-restored|1_Second|' "$dest"; then
+  kill -TERM "$PPID"
+fi
+CHECKPOINT_PY
   cat > "$TEST_ENV_DIR/bin/find" <<'CHECKPOINT_FIND'
 #!/usr/bin/env bash
 real_find=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v find)
@@ -2527,7 +2553,7 @@ if [[ "$MOCK_RESTORE_HOOK" == after-root && "${1:-}" == "$MOCK_RESTORE_SESSION/0
 fi
 exec "$real_find" "$@"
 CHECKPOINT_FIND
-  chmod +x "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/find"
+  chmod +x "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/find"
 }
 
 for checkpoint_hook in after-root before-marker after-marker before-reconcile; do
@@ -2554,7 +2580,7 @@ for checkpoint_hook in after-root before-marker after-marker before-reconcile; d
       [[ ! -e "$checkpoint_session/0_First" ]] && grep -q '^aged-restored|0_First|' "$checkpoint_session/quarantine.meta" || exit 1
       ;;
   esac
-  rm -f "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/find"
+  rm -f "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/find"
   if ! run_test_case "Aged Restore Interrupted Retry ($checkpoint_hook)" 0 "checkpoint_retry.log" --restore latest \
      || ! grep -qx first "$checkpoint_first/item" || ! grep -qx second "$checkpoint_second/item" \
      || ! grep -qx sibling "$checkpoint_sibling" || [[ -e "$checkpoint_session" ]]; then
@@ -2580,7 +2606,7 @@ for checkpoint_hook in checkpoint-fail reconcile-fail; do
       && grep -q '^aged-restored|0_First|' "$checkpoint_session/quarantine.meta" \
       && [[ -f "$checkpoint_session/1_Second/item" && -f "$checkpoint_session/2_Sibling" ]] || exit 1
   fi
-  rm -f "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/find"
+  rm -f "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/find"
   if ! run_test_case "Aged Restore Metadata Failure Retry ($checkpoint_hook)" 0 "checkpoint_failure_retry.log" --restore latest \
      || [[ -e "$checkpoint_session" ]]; then
     exit 1

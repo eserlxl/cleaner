@@ -367,6 +367,13 @@ assert (aged / "sub/file").read_text() == "aged" and (aged / "link").is_symlink(
 second = home / "second"
 second.write_text("second copy")
 cfg.write_text(cfg.read_text() + f"safe|Second|{second}|second target|0||\n")
+py_comp = stub("python3", f"""
+if [[ "${{!#}}" == */quarantine.meta ]]; then
+  echo attempt >> "$TEST_ENV_DIR/compactions"
+  exit 1
+fi
+exec "{sys.executable}" "$@"
+""")
 mv = stub("mv", """
 if [[ "${!#}" == */quarantine.meta ]]; then
   echo attempt >> "$TEST_ENV_DIR/compactions"
@@ -376,6 +383,7 @@ exec /usr/bin/mv "$@"
 """)
 second_row = full_row("1_Second", second, file_id(second))
 assert "Result: incomplete (quarantine metadata)" in run("--config", cfg, "--trash", "--force", rc=1).stdout
+py_comp.unlink()
 mv.unlink()
 session, = base.iterdir()
 assert (work / "compactions").read_text() == "attempt\n"
@@ -985,6 +993,9 @@ py_mv = stub("python3", f"""
 meta="$HOME/.cache/linux-cleaner/quarantine/checkpoint/quarantine.meta"
 if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == */checkpoint/payload/file ]]; then
   printf '%s\\n' "$ROW_B" >> "$meta"
+elif [[ "${{!#}}" == "$meta" ]] && grep -q '^aged-restored|' "$meta"; then
+  cp -- "$meta" "$TEST_ENV_DIR/checkpoint"
+  printf '%s\\n' "$ROW_C" >> "$meta"
 fi
 """)
 mv = stub("mv", """
@@ -3390,6 +3401,8 @@ py_stub = stub("python3", f"""
 meta="{s_rec}/quarantine.meta"
 if [[ "$*" == *"# payload-move-noreplace"* && "${{@: -2:1}}" == "{s_rec}/payload/leaf" ]]; then
   printf '%s\\n%s\\n' "$ROW_B" "$ROW_C" >> "$meta"
+elif [[ "${{!#}}" == "$meta" ]] && grep -q '^aged-restored|' "$meta"; then
+  cp -- "$meta" "$TEST_ENV_DIR/rec_checkpoint"
 fi
 """)
 mv_stub = stub("mv", f"""

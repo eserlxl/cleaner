@@ -245,11 +245,19 @@ RETENTION_FAILED=false
 CLEANUP_METRICS_WRITTEN=false
 CLEANUP_METRICS_ARMED=false
 CLEANUP_EXIT_OK=false
-unset _PAYLOAD_MOVE_PY_ONELINE _SUDO_HAS_PYTHON3 _SUDO_MV_LACKS_NO_COPY QUARANTINE_STAGE_WARNED
+unset _PAYLOAD_MOVE_PY_ONELINE _QUARANTINE_SESSION_PY _SUDO_HAS_PYTHON3 _SUDO_MV_LACKS_NO_COPY QUARANTINE_STAGE_WARNED
 _QU_META_TMP=""
 _MV_LACKS_NO_COPY=""
 _SUDO_HAS_PYTHON3=""
 QUARANTINE_STAGE_WARNED=false
+_QUARANTINE_BASE_FD=""
+_QUARANTINE_BASE_ID=""
+_QUARANTINE_BASE_PHYS=""
+_QUARANTINE_SESSION_FD=""
+_QUARANTINE_SESSION_ID=""
+_QUARANTINE_SESSION_NAME=""
+_QUARANTINE_SESSION_PATH=""
+_QUARANTINE_PROC_FD_OK=false
 
 # Operation log (opt-in, OFF by default). Enable via --log or by setting the
 # LINUX_CLEANER_LOG environment variable. The log lives under $HOME (see the
@@ -740,15 +748,16 @@ journal_error_line() {
 # With timeout(1), send TERM after five seconds and KILL after one more second.
 run_desktop_helper() {
   if command -v timeout >/dev/null 2>&1; then
-    timeout --kill-after=1 5 "$@"
+    timeout --kill-after=1 5 "$@" 7<&- 6<&-
   else
-    "$@"
+    "$@" 7<&- 6<&-
   fi
 }
 
-# Keep notify-send's children from inheriting cleaner.lock or the JSON output fd.
+# Keep notify-send's children from inheriting cleaner.lock, the JSON output fd,
+# or pinned quarantine directory descriptors.
 _send_desktop_notification() {
-  run_desktop_helper notify-send "$@" >/dev/null 2>&1 9>&- 8>&- || true
+  run_desktop_helper notify-send "$@" >/dev/null 2>&1 9>&- 8>&- 7<&- 6<&- || true
 }
 
 # --json on a mutating cleanup run: print the saved report's --report --json object on
@@ -762,9 +771,26 @@ emit_cleanup_run_json() {
   ( show_last_report ) >&"$JSON_RESULT_FD" || true
 }
 
+_cleanup_qu_meta_tmp() {
+  if [[ -n "${_QU_META_TMP:-}" ]]; then
+    if [[ "${_QUARANTINE_PROC_FD_OK:-false}" == true && -n "${_QUARANTINE_BASE_FD:-}" \
+          && ( "$_QU_META_TMP" == "/proc/self/fd/$_QUARANTINE_BASE_FD/"* \
+               || ( -n "${_QUARANTINE_BASE_PHYS:-}" && "$_QU_META_TMP" == "$_QUARANTINE_BASE_PHYS/"* ) ) \
+          && "${_QU_META_TMP##*/}" != */* ]]; then
+      rm -f -- "/proc/self/fd/$_QUARANTINE_BASE_FD/${_QU_META_TMP##*/}" 2>/dev/null || true
+    elif [[ "$_QU_META_TMP" != /proc/self/fd/* ]]; then
+      rm -f -- "$_QU_META_TMP" 2>/dev/null || true
+    fi
+    _QU_META_TMP=""
+  fi
+}
+
 notify_failed_exit() {
   local status=$?
-  [[ -z "${_QU_META_TMP:-}" ]] || rm -f -- "$_QU_META_TMP" 2>/dev/null || true
+  _cleanup_qu_meta_tmp
+  if declare -F _unpin_quarantine_session >/dev/null 2>&1; then
+    _unpin_quarantine_session
+  fi
   emit_cleanup_run_json
   local unexpected_zero=false
   if [[ "$status" -eq 0 && "${CLEANUP_METRICS_ARMED:-false}" == true && "${CLEANUP_EXIT_OK:-false}" != true ]]; then
@@ -4480,12 +4506,29 @@ session_is_held() {
 # truncate a slow read. Pipefail also catches a read error after a valid prefix.
 read_quarantine_metadata() {
   local -n _qr_rows="$2"
-  local _qr_nuls
+  local _qr_nuls _qr_pinned=false
+  if [[ -n "${_QUARANTINE_SESSION_ID:-}" && "$1" == "${_QUARANTINE_SESSION_PATH:-}/quarantine.meta" ]]; then
+    _qr_pinned=true
+    if ! _quarantine_session_identity_ok \
+       || { [[ "${_QUARANTINE_PROC_FD_OK:-false}" == true && -n "${_QUARANTINE_SESSION_FD:-}" ]] \
+            && { [[ -L "/proc/self/fd/$_QUARANTINE_SESSION_FD/quarantine.meta" \
+                    || ! -f "/proc/self/fd/$_QUARANTINE_SESSION_FD/quarantine.meta" \
+                    || ! "/proc/self/fd/$_QUARANTINE_SESSION_FD/quarantine.meta" -ef "$1" ]]; }; }; then
+      _qr_rows=()
+      echo "Error: Failed to read quarantine metadata '$1'. The session needs manual inspection." >&2
+      return 1
+    fi
+  fi
   if [[ -f "$1" && ! -L "$1" ]] && mapfile -t _qr_rows < <(
     exec 3>&1
     _qr_nuls=$({ cat -- "$1" | tee -- /dev/fd/3 | LC_ALL=C tr -dc '\000' | wc -c; } 2>/dev/null) || exit 1
     [[ "$_qr_nuls" =~ ^[[:space:]]*0[[:space:]]*$ ]]
   ) && wait "$!"; then
+    if [[ "$_qr_pinned" == true ]] && ! _quarantine_session_identity_ok; then
+      _qr_rows=()
+      echo "Error: Failed to read quarantine metadata '$1'. The session needs manual inspection." >&2
+      return 1
+    fi
     return 0
   fi
   _qr_rows=()
@@ -5649,14 +5692,14 @@ apply_trash_retention() {
 
 # Run CMD directly, or through sudo when USE_SUDO (arg 1) is true. Every
 # privileged operation goes through here so it is written once, not twice.
-# Close cleaner.lock fd 9 so spawned external/privileged helpers cannot keep the lock held.
+# Close cleaner.lock (9), JSON output (8), and pinned quarantine fds (6, 7).
 with_sudo() {
   local use_sudo="$1"
   shift
   if [[ "$use_sudo" = true ]]; then
-    sudo "$@" 9>&- 8>&-
+    sudo "$@" 9>&- 8>&- 7<&- 6<&-
   else
-    "$@" 9>&- 8>&-
+    "$@" 9>&- 8>&- 7<&- 6<&-
   fi
 }
 
@@ -5783,6 +5826,17 @@ restore_source_conflict() {
     RESTORE_SRC_CONFLICT="$RESTORE_ANCESTOR_CONFLICT"
     return 0
   fi
+  if _quarantine_path_in_pinned_session "$clean_dir"; then
+    if [[ "$use_sudo" == true ]]; then
+      if ! quarantine_dir_safe true "$clean_dir"; then
+        RESTORE_SRC_CONFLICT="$clean_dir"
+        return 0
+      fi
+    elif ! _quarantine_session_identity_ok; then
+      RESTORE_SRC_CONFLICT="$clean_dir"
+      return 0
+    fi
+  fi
   if [[ "$allow_leaf_link" != true ]] && with_sudo "$use_sudo" test -L "$clean_src"; then
     RESTORE_SRC_CONFLICT="$clean_src"
     return 0
@@ -5884,9 +5938,12 @@ _restore_mkdir_components() {
 #   17 source link count is not verifiably one
 _aged_restore_prepare_privileged() {
   local restore_dir="$1" src_path="$2" file="$3" clean_aged_orig="$4" file_rel="$5" dest_file="$6"
-  local prep_tag="" prep_val="" prep_rc="" read_rc=0
+  local prep_tag="" prep_val="" prep_rc="" read_rc=0 pin_check=""
   RESTORE_PREP_CONFLICT=""
   AGED_PREP_CREATED=()
+  if _quarantine_path_in_pinned_session "$restore_dir"; then
+    pin_check="[[ -d \"\$clean_dir\" && ! -L \"\$clean_dir\" && \"\$(LC_ALL=C stat -c '%d:%i' -- \"\$clean_dir\" 2>/dev/null)\" == '${_QUARANTINE_SESSION_ID}' ]] || { printf 'E\\0%s\\0' \"\$clean_dir\"; exit 10; }; q_root=\${clean_dir%/*}; [[ -d \"\$q_root\" && ! -L \"\$q_root\" && \"\$(LC_ALL=C stat -c '%d:%i' -- \"\$q_root\" 2>/dev/null)\" == '${_QUARANTINE_BASE_ID}' ]] || { printf 'E\\0%s\\0' \"\$q_root\"; exit 10; }; "
+  fi
   # shellcheck disable=SC2016
   while read_rc=0; IFS= read -r -d '' prep_tag || read_rc=$?; (( read_rc == 0 )); do
     if [[ -z "$prep_tag" ]]; then
@@ -5898,7 +5955,7 @@ _aged_restore_prepare_privileged() {
       C) AGED_PREP_CREATED+=("$prep_val") ;;
       E) RESTORE_PREP_CONFLICT="$prep_val" ;;
     esac
-  done < <(print0_with_status with_sudo true bash -c 'clean_dir=$1; clean_src_root=$2; file=$3; aged_root=$4; file_rel=$5; dest_file=$6; clean_src=$file; while [[ "$clean_src" == */ || "$clean_src" == */. ]]; do clean_src=${clean_src%/}; clean_src=${clean_src%/.}; done; if [[ -z "$clean_dir" || "$clean_dir" == "/" || "$clean_src" != "$clean_dir/"?* || "$clean_src" != "$clean_src_root/"?* ]] || [[ "$clean_src" == */. || "$clean_src" == */./* || "$clean_src" == */.. || "$clean_src" == */../* ]]; then printf "E\0%s\0" "$file"; exit 10; fi; cur=$clean_src; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 10; fi; done; links=$(stat -c %h -- "$file") && [[ "$links" == 1 ]] || exit 17; cur=$aged_root; if [[ -L "$cur" ]] || [[ ! -d "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 11; fi; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 11; fi; done; umask 077; if [[ "$file_rel" == */* ]]; then rel_dir=${file_rel%/*}; cur=$aged_root; while [[ -n "$rel_dir" ]]; do if [[ "$rel_dir" == */* ]]; then part=${rel_dir%%/*}; rel_dir=${rel_dir#*/}; else part=$rel_dir; rel_dir=""; fi; [[ -n "$part" && "$part" != "." ]] || continue; if [[ "$part" == ".." ]]; then printf "E\0%s\0" "$cur/$part"; exit 11; fi; cur="$cur/$part"; if [[ -L "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 12; elif [[ -d "$cur" ]]; then continue; elif [[ -e "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 13; else if ! mkdir -- "$cur"; then if [[ -L "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 12; elif [[ -e "$cur" && ! -d "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 13; fi; printf "E\0%s\0" "$cur"; exit 16; fi; printf "C\0%s\0" "$cur"; fi; done; fi; if [[ -L "$dest_file" ]]; then printf "E\0%s\0" "$dest_file"; exit 14; elif [[ -e "$dest_file" ]]; then printf "E\0%s\0" "$dest_file"; exit 15; fi; exit 0' _ "$restore_dir" "$src_path" "$file" "$clean_aged_orig" "$file_rel" "$dest_file")
+  done < <(print0_with_status with_sudo true bash -c 'clean_dir=$1; clean_src_root=$2; file=$3; aged_root=$4; file_rel=$5; dest_file=$6; clean_src=$file; while [[ "$clean_src" == */ || "$clean_src" == */. ]]; do clean_src=${clean_src%/}; clean_src=${clean_src%/.}; done; if [[ -z "$clean_dir" || "$clean_dir" == "/" || "$clean_src" != "$clean_dir/"?* || "$clean_src" != "$clean_src_root/"?* ]] || [[ "$clean_src" == */. || "$clean_src" == */./* || "$clean_src" == */.. || "$clean_src" == */../* ]]; then printf "E\0%s\0" "$file"; exit 10; fi; cur=$clean_src; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 10; fi; done; '"${pin_check}"'links=$(stat -c %h -- "$file") && [[ "$links" == 1 ]] || exit 17; cur=$aged_root; if [[ -L "$cur" ]] || [[ ! -d "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 11; fi; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 11; fi; done; umask 077; if [[ "$file_rel" == */* ]]; then rel_dir=${file_rel%/*}; cur=$aged_root; while [[ -n "$rel_dir" ]]; do if [[ "$rel_dir" == */* ]]; then part=${rel_dir%%/*}; rel_dir=${rel_dir#*/}; else part=$rel_dir; rel_dir=""; fi; [[ -n "$part" && "$part" != "." ]] || continue; if [[ "$part" == ".." ]]; then printf "E\0%s\0" "$cur/$part"; exit 11; fi; cur="$cur/$part"; if [[ -L "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 12; elif [[ -d "$cur" ]]; then continue; elif [[ -e "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 13; else if ! mkdir -- "$cur"; then if [[ -L "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 12; elif [[ -e "$cur" && ! -d "$cur" ]]; then printf "E\0%s\0" "$cur"; exit 13; fi; printf "E\0%s\0" "$cur"; exit 16; fi; printf "C\0%s\0" "$cur"; fi; done; fi; if [[ -L "$dest_file" ]]; then printf "E\0%s\0" "$dest_file"; exit 14; elif [[ -e "$dest_file" ]]; then printf "E\0%s\0" "$dest_file"; exit 15; fi; exit 0' _ "$restore_dir" "$src_path" "$file" "$clean_aged_orig" "$file_rel" "$dest_file")
   [[ "$read_rc" -le 128 && "$prep_rc" =~ ^[[:digit:]]+$ ]] || return 1
   return "$prep_rc"
 }
@@ -5982,42 +6039,861 @@ partial_copy_still_in_source() {
   with_sudo "$use_sudo" bash -c "$script" _ "$dest" "$src" "$allow_leaf_link"
 }
 
+# Shared Python 3 helper for pinning the physical quarantine base and session
+# directory by O_DIRECTORY|O_NOFOLLOW descriptors across metadata staging,
+# atomic replacement, and safe non-recursive session retirement.
+# Subcommands:
+#   pin-base BASE_PHYS
+#   check-base-fd BASE_ID BASE_PHYS [PROC_OK]           (fd 6 = base_fd)
+#   mkdir-session BASE_ID SESSION_NAME                  (fd 6 = base_fd)
+#   pin-session BASE_ID SESSION_NAME                    (fd 6 = base_fd)
+#   check-session-fd BASE_ID SESS_ID NAME PATH [PROC_OK] (fd 6 = base_fd, fd 7 = sess_fd)
+#   stage-meta BASE_ID SESS_ID NAME LINE                (fd 6 = base_fd, fd 7 = sess_fd)
+#   replace-meta BASE_ID SESS_ID NAME TMP_ID SRC DST    (fd 6 = base_fd, fd 7 = sess_fd)
+#   retire-session BASE_ID SESS_ID NAME                 (fd 6 = base_fd, fd 7 = sess_fd)
+#   rmdir-base BASE_ID BASE_PHYS                        (fd 6 = base_fd)
+# shellcheck disable=SC2016,SC2089
+readonly _QUARANTINE_SESSION_PY='import ctypes, errno, os, secrets, signal, stat, sys
+def _parse_id(text):
+  parts = text.split(":")
+  if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+    raise ValueError("invalid dev:ino")
+  return int(parts[0]), int(parts[1])
+def _valid_name(name):
+  return bool(name) and b"/" not in name and b"\x00" not in name and name not in (b".", b"..")
+def _open_dir_walk(path, require_ro_leaf=False):
+  if not path.startswith(b"/"):
+    raise OSError(errno.EINVAL, "path must be absolute")
+  parts = []
+  for comp in path.split(b"/"):
+    if not comp or comp == b".":
+      continue
+    if comp == b"..":
+      raise OSError(errno.EINVAL, "path contains parent directory reference")
+    parts.append(comp)
+  o_path = getattr(os, "O_PATH", 0o10000000)
+  flags_ro = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+  flags_path = o_path | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+  try:
+    cur = os.open(b"/", flags_ro)
+  except PermissionError:
+    if require_ro_leaf and not parts:
+      raise
+    cur = os.open(b"/", flags_path)
+  try:
+    for idx, comp in enumerate(parts):
+      is_last = idx == len(parts) - 1
+      try:
+        nxt = os.open(comp, flags_ro, dir_fd=cur)
+      except PermissionError:
+        if require_ro_leaf and is_last:
+          raise
+        nxt = os.open(comp, flags_path, dir_fd=cur)
+      except OSError as exc:
+        if exc.errno == errno.ENOTDIR:
+          lst = None
+          try:
+            lst = os.lstat(comp, dir_fd=cur)
+          except OSError:
+            pass
+          if lst is not None and stat.S_ISLNK(lst.st_mode):
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP)) from None
+        raise
+      old, cur = cur, nxt
+      os.close(old)
+  except BaseException:
+    try:
+      os.close(cur)
+    except OSError:
+      pass
+    raise
+  return cur
+def _make_rename_noreplace():
+  RENAME_NOREPLACE = 1
+  try:
+    libc = ctypes.CDLL(None, use_errno=True)
+  except OSError:
+    return None
+  r2 = getattr(libc, "renameat2", None)
+  if r2 is not None:
+    r2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    r2.restype = ctypes.c_int
+    def _call(ofd, op, nfd, np):
+      ctypes.set_errno(0)
+      if r2(ofd, op, nfd, np, RENAME_NOREPLACE) == 0:
+        return 0
+      return ctypes.get_errno() or errno.EIO
+    return _call
+  nr = {
+    "x86_64": 316, "amd64": 316,
+    "aarch64": 276, "arm64": 276, "riscv64": 276, "loongarch64": 276,
+    "i386": 353, "i686": 353,
+    "armv7l": 382, "armv6l": 382,
+    "ppc64le": 357, "ppc64": 357, "ppc": 357,
+    "s390x": 347,
+  }.get(os.uname().machine)
+  sc = getattr(libc, "syscall", None)
+  if nr is None or sc is None:
+    return None
+  sc.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+  sc.restype = ctypes.c_long
+  def _call(ofd, op, nfd, np):
+    ctypes.set_errno(0)
+    if sc(nr, ofd, op, nfd, np, RENAME_NOREPLACE) == 0:
+      return 0
+    return ctypes.get_errno() or errno.EIO
+  return _call
+def _verify_pinned(exp_base, exp_sess, name):
+  if not _valid_name(name):
+    return None, None
+  bst = os.fstat(6)
+  sst = os.fstat(7)
+  if not stat.S_ISDIR(bst.st_mode) or (bst.st_dev, bst.st_ino) != exp_base:
+    return None, None
+  if not stat.S_ISDIR(sst.st_mode) or (sst.st_dev, sst.st_ino) != exp_sess:
+    return None, None
+  cur = os.lstat(name, dir_fd=6)
+  if not stat.S_ISDIR(cur.st_mode) or (cur.st_dev, cur.st_ino) != exp_sess:
+    return None, None
+  return bst, sst
+def _main():
+  args = sys.argv[1:]
+  if not args:
+    sys.exit(1)
+  cmd = args[0]
+  flags_ro = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+  if cmd == "pin-base" and len(args) == 2:
+    try:
+      fd = _open_dir_walk(os.fsencode(args[1]), require_ro_leaf=True)
+    except OSError as exc:
+      if exc.errno == errno.ELOOP:
+        sys.exit(2)
+      if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+        sys.exit(3)
+      sys.exit(1)
+    try:
+      st = os.fstat(fd)
+    finally:
+      os.close(fd)
+    sys.stdout.write(f"{st.st_dev}:{st.st_ino}")
+    sys.exit(0)
+  if cmd == "check-base-fd" and len(args) in (3, 4):
+    try:
+      exp_base = _parse_id(args[1])
+      base_phys = os.fsencode(args[2])
+      proc_ok = args[3] != "0" if len(args) == 4 else True
+      bst = os.fstat(6)
+      if not stat.S_ISDIR(bst.st_mode) or (bst.st_dev, bst.st_ino) != exp_base:
+        sys.exit(1)
+      if proc_ok and os.readlink(b"/proc/self/fd/6") != base_phys:
+        sys.exit(1)
+      lst = os.lstat(base_phys)
+      if stat.S_ISLNK(lst.st_mode):
+        sys.exit(2)
+      if not stat.S_ISDIR(lst.st_mode) or (lst.st_dev, lst.st_ino) != exp_base:
+        sys.exit(1)
+      sys.exit(0)
+    except (OSError, ValueError):
+      sys.exit(1)
+  if cmd == "check-session-fd" and len(args) in (5, 6):
+    try:
+      exp_base = _parse_id(args[1])
+      exp_sess = _parse_id(args[2])
+      name = os.fsencode(args[3])
+      sess_path = os.fsencode(args[4])
+      proc_ok = args[5] != "0" if len(args) == 6 else True
+      bst, sst = _verify_pinned(exp_base, exp_sess, name)
+      if bst is None or sst is None:
+        sys.exit(1)
+      if proc_ok and os.readlink(b"/proc/self/fd/7") != sess_path:
+        sys.exit(1)
+      lst = os.lstat(sess_path)
+      if stat.S_ISLNK(lst.st_mode):
+        sys.exit(2)
+      if not stat.S_ISDIR(lst.st_mode) or (lst.st_dev, lst.st_ino) != exp_sess:
+        sys.exit(1)
+      sys.exit(0)
+    except (OSError, ValueError):
+      sys.exit(1)
+  if cmd == "mkdir-session" and len(args) == 3:
+    try:
+      exp_base = _parse_id(args[1])
+      name = os.fsencode(args[2])
+      if not _valid_name(name):
+        sys.exit(1)
+      bst = os.fstat(6)
+      if not stat.S_ISDIR(bst.st_mode) or (bst.st_dev, bst.st_ino) != exp_base:
+        sys.exit(1)
+      try:
+        os.mkdir(name, 0o700, dir_fd=6)
+      except FileExistsError:
+        sys.exit(17)
+      sfd = os.open(name, flags_ro, dir_fd=6)
+      try:
+        sst = os.fstat(sfd)
+        if sst.st_uid != os.geteuid() or (stat.S_IMODE(sst.st_mode) & 0o077) != 0 or sst.st_dev != bst.st_dev:
+          sys.exit(1)
+      finally:
+        os.close(sfd)
+      sys.stdout.write(f"{sst.st_dev}:{sst.st_ino}")
+      sys.exit(0)
+    except (OSError, ValueError):
+      sys.exit(1)
+  if cmd == "pin-session" and len(args) == 3:
+    try:
+      exp_base = _parse_id(args[1])
+      name = os.fsencode(args[2])
+      if not _valid_name(name):
+        sys.exit(1)
+      bst = os.fstat(6)
+      if not stat.S_ISDIR(bst.st_mode) or (bst.st_dev, bst.st_ino) != exp_base:
+        sys.exit(1)
+      try:
+        sfd = os.open(name, flags_ro, dir_fd=6)
+      except OSError as exc:
+        if exc.errno == errno.ENOTDIR:
+          lst = None
+          try:
+            lst = os.lstat(name, dir_fd=6)
+          except OSError:
+            pass
+          if lst is not None and stat.S_ISLNK(lst.st_mode):
+            sys.exit(2)
+        raise
+      try:
+        sst = os.fstat(sfd)
+      finally:
+        os.close(sfd)
+      sys.stdout.write(f"{sst.st_dev}:{sst.st_ino}")
+      sys.exit(0)
+    except OSError as exc:
+      if exc.errno == errno.ELOOP:
+        sys.exit(2)
+      if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+        sys.exit(3)
+      sys.exit(1)
+    except ValueError:
+      sys.exit(1)
+  if cmd == "stage-meta" and len(args) == 5:
+    try:
+      exp_base = _parse_id(args[1])
+      exp_sess = _parse_id(args[2])
+      name = os.fsencode(args[3])
+      data = os.fsencode(args[4])
+      bst, sst = _verify_pinned(exp_base, exp_sess, name)
+      if bst is None or sst is None:
+        sys.exit(1)
+      mfd = os.open(b"quarantine.meta", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=7)
+      try:
+        mst = os.fstat(mfd)
+        if not stat.S_ISREG(mst.st_mode):
+          sys.exit(1)
+        view = memoryview(data)
+        while view:
+          written = os.write(mfd, view)
+          if written <= 0:
+            sys.exit(1)
+          view = view[written:]
+        os.fsync(mfd)
+      finally:
+        os.close(mfd)
+      os.fsync(7)
+      sys.exit(0)
+    except (OSError, ValueError):
+      sys.exit(1)
+  if cmd == "replace-meta" and len(args) == 7:
+    try:
+      exp_base = _parse_id(args[1])
+      exp_sess = _parse_id(args[2])
+      name = os.fsencode(args[3])
+      exp_tmp = _parse_id(args[4])
+      src_p = os.fsencode(args[5])
+      dst_p = os.fsencode(args[6])
+      tmp_base = os.path.basename(src_p)
+      if not _valid_name(tmp_base):
+        sys.exit(1)
+      bst, sst = _verify_pinned(exp_base, exp_sess, name)
+      if bst is None or sst is None:
+        sys.exit(1)
+      tst = os.lstat(tmp_base, dir_fd=6)
+      if not stat.S_ISREG(tst.st_mode) or (tst.st_dev, tst.st_ino) != exp_tmp:
+        sys.exit(1)
+      try:
+        mst = os.lstat(b"quarantine.meta", dir_fd=7)
+      except FileNotFoundError:
+        mst = None
+      if mst is not None and not stat.S_ISREG(mst.st_mode):
+        sys.exit(1)
+      try:
+        os.replace(tmp_base, b"quarantine.meta", src_dir_fd=6, dst_dir_fd=7)
+      except OSError as exc:
+        q = bytes([39])
+        sys.stderr.buffer.write(
+          b"mv: cannot move " + q + src_p + q + b" to " + q + dst_p + q
+          + b": " + os.fsencode(exc.strerror or str(exc)) + b"\n"
+        )
+        sys.exit(1)
+      sys.exit(0)
+    except (OSError, ValueError):
+      sys.exit(1)
+  if cmd == "retire-session" and len(args) == 4:
+    try:
+      exp_base = _parse_id(args[1])
+      exp_sess = _parse_id(args[2])
+      name = os.fsencode(args[3])
+      try:
+        bst, sst = _verify_pinned(exp_base, exp_sess, name)
+      except OSError:
+        sys.exit(4)
+      if bst is None or sst is None or sst.st_dev != bst.st_dev:
+        sys.exit(4)
+      entries = [os.fsencode(n) for n in os.listdir(7)]
+      for entry in entries:
+        if entry not in (b"quarantine.meta", b".hold"):
+          sys.stdout.buffer.write(entry)
+          sys.exit(2)
+        est = os.lstat(entry, dir_fd=7)
+        if not stat.S_ISREG(est.st_mode):
+          sys.stdout.buffer.write(entry)
+          sys.exit(2)
+      rn = _make_rename_noreplace()
+      rn_ok = [rn is not None]
+      unavail = (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, getattr(errno, "ENOTSUP", errno.EOPNOTSUPP))
+      def stash_known(entry):
+        if rn_ok[0]:
+          rn_unavail = False
+          for _ in range(64):
+            cand = b".restore-meta." + secrets.token_hex(8).encode("ascii")
+            err = rn(7, entry, 6, cand)
+            if err == 0:
+              try:
+                cst = os.lstat(cand, dir_fd=6)
+              except OSError:
+                return (entry, cand), True
+              if not stat.S_ISREG(cst.st_mode):
+                return (entry, cand), False
+              return (entry, cand), True
+            if err == errno.EEXIST:
+              continue
+            if err == errno.ENOENT:
+              return None, True
+            if err in unavail:
+              rn_ok[0] = False
+              rn_unavail = True
+              break
+            raise OSError(err, os.strerror(err))
+          if not rn_unavail:
+            raise OSError(errno.EEXIST, "could not allocate metadata stash")
+        # renameat2(RENAME_NOREPLACE) unavailable: reserve an exclusive placeholder
+        # in fd 6 with O_EXCL, then move the original inode across the pinned fds
+        # with os.replace (never reading into RAM or unlinking).
+        try:
+          est = os.lstat(entry, dir_fd=7)
+        except FileNotFoundError:
+          return None, True
+        if not stat.S_ISREG(est.st_mode):
+          return None, False
+        cand = None
+        for _ in range(64):
+          c = b".restore-meta." + secrets.token_hex(8).encode("ascii")
+          try:
+            pfd = os.open(c, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=6)
+          except FileExistsError:
+            continue
+          os.close(pfd)
+          cand = c
+          break
+        if cand is None:
+          raise OSError(errno.EEXIST, "could not allocate metadata stash")
+        try:
+          os.replace(entry, cand, src_dir_fd=7, dst_dir_fd=6)
+        except FileNotFoundError:
+          try:
+            os.unlink(cand, dir_fd=6)
+          except OSError:
+            pass
+          return None, True
+        except BaseException:
+          try:
+            os.unlink(cand, dir_fd=6)
+          except OSError:
+            pass
+          raise
+        try:
+          cst = os.lstat(cand, dir_fd=6)
+        except OSError:
+          return (entry, cand), True
+        if not stat.S_ISREG(cst.st_mode):
+          return (entry, cand), False
+        return (entry, cand), True
+      def restore_stashed(items):
+        # Forward order restores quarantine.meta before .hold; never unlink a
+        # stashed original on EEXIST.
+        for entry, cand in items:
+          if rn_ok[0]:
+            err = rn(6, cand, 7, entry)
+            if err == 0:
+              continue
+            if err == errno.EEXIST:
+              continue
+            if err in unavail:
+              rn_ok[0] = False
+            else:
+              continue
+          try:
+            os.lstat(entry, dir_fd=7)
+          except FileNotFoundError:
+            try:
+              os.replace(cand, entry, src_dir_fd=6, dst_dir_fd=7)
+            except OSError:
+              pass
+          except OSError:
+            pass
+      def discard_stashed(items):
+        for _entry, cand in items:
+          try:
+            os.unlink(cand, dir_fd=6)
+          except OSError:
+            pass
+      sigset = {signal.SIGINT, signal.SIGTERM}
+      stashed = []
+      retired = False
+      signal.pthread_sigmask(signal.SIG_BLOCK, sigset)
+      try:
+        for known in (b"quarantine.meta", b".hold"):
+          if known in entries:
+            rec, ok_type = stash_known(known)
+            if rec is not None:
+              stashed.append(rec)
+            if not ok_type:
+              restore_stashed(stashed)
+              stashed.clear()
+              sys.stdout.buffer.write(known)
+              sys.exit(2)
+        try:
+          cur2 = os.lstat(name, dir_fd=6)
+        except OSError:
+          restore_stashed(stashed)
+          stashed.clear()
+          sys.exit(4)
+        if not stat.S_ISDIR(cur2.st_mode) or (cur2.st_dev, cur2.st_ino) != exp_sess:
+          restore_stashed(stashed)
+          stashed.clear()
+          sys.exit(4)
+        try:
+          os.rmdir(name, dir_fd=6)
+        except OSError as exc:
+          restore_stashed(stashed)
+          stashed.clear()
+          if exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+            try:
+              for rem in os.listdir(7):
+                rem_b = os.fsencode(rem)
+                if rem_b not in (b"quarantine.meta", b".hold"):
+                  sys.stdout.buffer.write(rem_b)
+                  break
+            except OSError:
+              pass
+            sys.exit(2)
+          if exc.errno == errno.ENOENT:
+            sys.exit(4)
+          sys.stderr.write(f"Error: Failed to remove quarantine session: {exc.strerror or exc}\n")
+          sys.exit(3)
+        try:
+          post_sst = os.fstat(7)
+        except OSError:
+          restore_stashed(stashed)
+          stashed.clear()
+          sys.exit(4)
+        if post_sst.st_nlink != 0:
+          restore_stashed(stashed)
+          stashed.clear()
+          sys.exit(4)
+        retired = True
+        discard_stashed(stashed)
+        stashed.clear()
+        sys.exit(0)
+      finally:
+        if not retired and stashed:
+          try:
+            restore_stashed(stashed)
+          except OSError:
+            pass
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, sigset)
+    except (OSError, ValueError):
+      sys.exit(3)
+  if cmd == "rmdir-base" and len(args) == 3:
+    try:
+      exp_base = _parse_id(args[1])
+      base_phys = os.fsencode(args[2])
+      bst = os.fstat(6)
+      if not stat.S_ISDIR(bst.st_mode) or (bst.st_dev, bst.st_ino) != exp_base:
+        sys.exit(0)
+      parent_path, base_leaf = os.path.split(base_phys)
+      if not parent_path or not _valid_name(base_leaf):
+        sys.exit(0)
+      pfd = _open_dir_walk(parent_path, require_ro_leaf=False)
+      try:
+        cur = os.lstat(base_leaf, dir_fd=pfd)
+        if stat.S_ISDIR(cur.st_mode) and (cur.st_dev, cur.st_ino) == exp_base:
+          try:
+            os.rmdir(base_leaf, dir_fd=pfd)
+          except OSError:
+            pass
+      finally:
+        os.close(pfd)
+    except (OSError, ValueError):
+      pass
+    sys.exit(0)
+  sys.exit(1)
+_main()'
+
+_unpin_quarantine_session() {
+  if [[ -n "${_QUARANTINE_SESSION_FD:-}" ]]; then
+    { exec 7<&-; } 2>/dev/null || true
+  fi
+  if [[ -n "${_QUARANTINE_BASE_FD:-}" ]]; then
+    { exec 6<&-; } 2>/dev/null || true
+  fi
+  _QUARANTINE_BASE_FD=""
+  _QUARANTINE_BASE_ID=""
+  _QUARANTINE_BASE_PHYS=""
+  _QUARANTINE_SESSION_FD=""
+  _QUARANTINE_SESSION_ID=""
+  _QUARANTINE_SESSION_NAME=""
+  _QUARANTINE_SESSION_PATH=""
+  _QUARANTINE_PROC_FD_OK=false
+}
+
+# True when /proc/self/fd is mounted and resolves the given open descriptor.
+_have_proc_self_fd() {
+  local probe_fd="${1:-${_QUARANTINE_BASE_FD:-}}"
+  [[ -d /proc/self/fd ]] || return 1
+  if [[ -n "$probe_fd" ]]; then
+    readlink -- "/proc/self/fd/$probe_fd" >/dev/null 2>&1
+  else
+    readlink -- /proc/self/fd/2 >/dev/null 2>&1
+  fi
+}
+
+# True when DIR equals or lies beneath the currently pinned quarantine session.
+_quarantine_path_in_pinned_session() {
+  local dir="$1"
+  [[ -n "${_QUARANTINE_SESSION_PATH:-}" && -n "${_QUARANTINE_BASE_PHYS:-}" \
+     && "${_QUARANTINE_SESSION_ID:-}" =~ ^[0-9]+:[0-9]+$ \
+     && "${_QUARANTINE_BASE_ID:-}" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+  [[ "$dir" == "$_QUARANTINE_SESSION_PATH" || "$dir" == "$_QUARANTINE_SESSION_PATH/"* ]]
+}
+
+# Unprivileged verification that the physical quarantine base and pinned session
+# path still refer to the exact pinned inodes without following symlinks.
+_quarantine_session_identity_ok() {
+  [[ -n "${_QUARANTINE_BASE_PHYS:-}" && -n "${_QUARANTINE_SESSION_PATH:-}" \
+     && -n "${_QUARANTINE_SESSION_NAME:-}" \
+     && "${_QUARANTINE_BASE_ID:-}" =~ ^[0-9]+:[0-9]+$ \
+     && "${_QUARANTINE_SESSION_ID:-}" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+  [[ ! -L "$_QUARANTINE_BASE_PHYS" && -d "$_QUARANTINE_BASE_PHYS" \
+     && ! -L "$_QUARANTINE_SESSION_PATH" && -d "$_QUARANTINE_SESSION_PATH" ]] || return 1
+  if [[ "${_QUARANTINE_PROC_FD_OK:-false}" == true \
+        && -n "${_QUARANTINE_BASE_FD:-}" && -n "${_QUARANTINE_SESSION_FD:-}" ]]; then
+    [[ ! -L "/proc/self/fd/$_QUARANTINE_BASE_FD/$_QUARANTINE_SESSION_NAME" \
+       && -d "/proc/self/fd/$_QUARANTINE_BASE_FD/$_QUARANTINE_SESSION_NAME" \
+       && "/proc/self/fd/$_QUARANTINE_BASE_FD" -ef "$_QUARANTINE_BASE_PHYS" \
+       && "/proc/self/fd/$_QUARANTINE_SESSION_FD" -ef "$_QUARANTINE_SESSION_PATH" \
+       && "/proc/self/fd/$_QUARANTINE_BASE_FD/$_QUARANTINE_SESSION_NAME" -ef "/proc/self/fd/$_QUARANTINE_SESSION_FD" ]] || return 1
+    return 0
+  fi
+  local cur_base_id="" cur_sess_id=""
+  cur_base_id=$(LC_ALL=C stat -c '%d:%i' -- "$_QUARANTINE_BASE_PHYS" 2>/dev/null) || return 1
+  cur_sess_id=$(LC_ALL=C stat -c '%d:%i' -- "$_QUARANTINE_SESSION_PATH" 2>/dev/null) || return 1
+  [[ "$cur_base_id" == "$_QUARANTINE_BASE_ID" && "$cur_sess_id" == "$_QUARANTINE_SESSION_ID" ]]
+}
+
+# Pin the physical quarantine base directory onto fd 6 without following a
+# symlink at the base entry itself (symlinked ancestors of HOME such as
+# /home -> /var/home are resolved physically). Returns 0 on success, 2 if the
+# base is a symlink, 3 if absent/non-directory, or 1 on other error.
+_pin_quarantine_base() {
+  _unpin_quarantine_session
+  local clean_base="" base_parent="" base_leaf="" parent_phys="" base_phys=""
+  local pre_id="" fd_id="" fd_path="" post_id="" rc=0 proc_flag=0
+  strip_trailing_slashes_to clean_base "$1"
+  [[ -n "$clean_base" && "$clean_base" != "/" && "$clean_base" != *$'\n'* ]] || return 1
+  if [[ "$clean_base" != /* ]]; then
+    clean_base="$PWD/$clean_base"
+  fi
+  if [[ -L "$clean_base" ]]; then
+    return 2
+  fi
+  if [[ ! -d "$clean_base" ]]; then
+    return 3
+  fi
+  base_parent="${clean_base%/*}"
+  base_leaf="${clean_base##*/}"
+  [[ -n "$base_parent" ]] || base_parent="/"
+  [[ -n "$base_leaf" && "$base_leaf" != "." && "$base_leaf" != ".." ]] || return 1
+  parent_phys=$(canonicalize_physical "$base_parent") || return 1
+  [[ "$parent_phys" == /* && "$parent_phys" != *$'\n'* ]] || return 1
+  if [[ "$parent_phys" == "/" ]]; then
+    base_phys="/$base_leaf"
+  else
+    base_phys="$parent_phys/$base_leaf"
+  fi
+  local use_py=false
+  if command -v python3 >/dev/null 2>&1; then
+    use_py=true
+    pre_id=$(python3 -IBS -c "$_QUARANTINE_SESSION_PY" pin-base "$base_phys" 9>&- 8>&- 7<&- 6<&-) || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+      return "$rc"
+    fi
+  else
+    [[ ! -L "$base_phys" ]] || return 2
+    [[ -d "$base_phys" ]] || return 3
+    pre_id=$(LC_ALL=C stat -c '%d:%i' -- "$base_phys" 2>/dev/null) || return 1
+  fi
+  [[ "$pre_id" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+  if ! { exec 6<"$base_phys/."; } 2>/dev/null; then
+    [[ ! -L "$base_phys" ]] || return 2
+    return 1
+  fi
+  if _have_proc_self_fd 6; then
+    _QUARANTINE_PROC_FD_OK=true
+    proc_flag=1
+  else
+    _QUARANTINE_PROC_FD_OK=false
+    proc_flag=0
+  fi
+  if [[ "$use_py" == true ]]; then
+    rc=0
+    python3 -IBS -c "$_QUARANTINE_SESSION_PY" check-base-fd "$pre_id" "$base_phys" "$proc_flag" 7<&- 9>&- 8>&- || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+      { exec 6<&-; } 2>/dev/null || true
+      _QUARANTINE_PROC_FD_OK=false
+      return "$rc"
+    fi
+    fd_id="$pre_id"
+  else
+    fd_id=$(LC_ALL=C stat -c '%d:%i' -- - <&6 2>/dev/null) || fd_id=""
+    if [[ "$_QUARANTINE_PROC_FD_OK" == true ]]; then
+      fd_path=$(readlink -- "/proc/self/fd/6" 2>/dev/null && printf '.') || fd_path=""
+      fd_path=${fd_path%.}
+      fd_path=${fd_path%$'\n'}
+    else
+      fd_path="$base_phys"
+    fi
+    post_id=$(LC_ALL=C stat -c '%d:%i' -- "$base_phys" 2>/dev/null) || post_id=""
+    if [[ -L "$base_phys" || ! -d "$base_phys" || "$fd_id" != "$pre_id" || "$post_id" != "$fd_id" || "$fd_path" != "$base_phys" ]]; then
+      { exec 6<&-; } 2>/dev/null || true
+      _QUARANTINE_PROC_FD_OK=false
+      [[ ! -L "$base_phys" ]] || return 2
+      return 1
+    fi
+  fi
+  _QUARANTINE_BASE_FD=6
+  _QUARANTINE_BASE_ID="$fd_id"
+  _QUARANTINE_BASE_PHYS="$base_phys"
+  return 0
+}
+
+# Open and pin an existing session entry onto fd 7 once with O_DIRECTORY|O_NOFOLLOW
+# relative to the pinned quarantine base. Returns 0 on success, 2 if the session
+# entry is a symlink, 3 if missing/non-directory, or 1 on other error.
+_pin_quarantine_session() {
+  local session_name="$1" pre_id="" fd_id="" fd_path="" post_id="" base_fd_id="" base_path_id="" rc=0
+  local sess_path="" probe_path="" open_path="" use_py=false proc_flag=0
+  [[ -n "${_QUARANTINE_BASE_FD:-}" && -n "${_QUARANTINE_BASE_PHYS:-}" \
+     && "${_QUARANTINE_BASE_ID:-}" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+  [[ -n "$session_name" && "$session_name" != */* && "$session_name" != *$'\n'* \
+     && "$session_name" != "." && "$session_name" != ".." && "$session_name" != .cleaner-stage.* ]] || return 1
+  if [[ -n "${_QUARANTINE_SESSION_FD:-}" ]]; then
+    { exec 7<&-; } 2>/dev/null || true
+    _QUARANTINE_SESSION_FD=""
+    _QUARANTINE_SESSION_ID=""
+    _QUARANTINE_SESSION_NAME=""
+    _QUARANTINE_SESSION_PATH=""
+  fi
+  sess_path="$_QUARANTINE_BASE_PHYS/$session_name"
+  if [[ "${_QUARANTINE_PROC_FD_OK:-false}" == true ]]; then
+    proc_flag=1
+    probe_path="/proc/self/fd/$_QUARANTINE_BASE_FD/$session_name"
+    open_path="$probe_path/."
+  else
+    probe_path="$sess_path"
+    open_path="$sess_path/."
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    use_py=true
+    pre_id=$(python3 -IBS -c "$_QUARANTINE_SESSION_PY" pin-session "$_QUARANTINE_BASE_ID" "$session_name" 7<&- 9>&- 8>&-) || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+      return "$rc"
+    fi
+  else
+    [[ ! -L "$probe_path" ]] || return 2
+    [[ -d "$probe_path" ]] || return 3
+    pre_id=$(LC_ALL=C stat -c '%d:%i' -- "$probe_path" 2>/dev/null) || return 1
+  fi
+  [[ "$pre_id" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+  if ! { exec 7<"$open_path"; } 2>/dev/null; then
+    [[ ! -L "$probe_path" ]] || return 2
+    return 1
+  fi
+  if [[ "$use_py" == true ]]; then
+    rc=0
+    python3 -IBS -c "$_QUARANTINE_SESSION_PY" check-session-fd \
+      "$_QUARANTINE_BASE_ID" "$pre_id" "$session_name" "$sess_path" "$proc_flag" \
+      9>&- 8>&- || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+      { exec 7<&-; } 2>/dev/null || true
+      return "$rc"
+    fi
+    fd_id="$pre_id"
+  else
+    fd_id=$(LC_ALL=C stat -c '%d:%i' -- - <&7 2>/dev/null) || fd_id=""
+    if [[ "${_QUARANTINE_PROC_FD_OK:-false}" == true ]]; then
+      fd_path=$(readlink -- "/proc/self/fd/7" 2>/dev/null && printf '.') || fd_path=""
+      fd_path=${fd_path%.}
+      fd_path=${fd_path%$'\n'}
+      post_id=$(LC_ALL=C stat -c '%d:%i' -- "$probe_path" 2>/dev/null) || post_id=""
+      if [[ -L "$sess_path" || ! -d "$sess_path" || -L "$probe_path" \
+            || "$fd_id" != "$pre_id" || "$post_id" != "$fd_id" || "$fd_path" != "$sess_path" \
+            || ! "/proc/self/fd/$_QUARANTINE_BASE_FD" -ef "$_QUARANTINE_BASE_PHYS" ]]; then
+        { exec 7<&-; } 2>/dev/null || true
+        [[ ! -L "$sess_path" && ! -L "$probe_path" ]] || return 2
+        return 1
+      fi
+    else
+      base_fd_id=$(LC_ALL=C stat -c '%d:%i' -- - <&6 2>/dev/null) || base_fd_id=""
+      base_path_id=$(LC_ALL=C stat -c '%d:%i' -- "$_QUARANTINE_BASE_PHYS" 2>/dev/null) || base_path_id=""
+      post_id=$(LC_ALL=C stat -c '%d:%i' -- "$sess_path" 2>/dev/null) || post_id=""
+      if [[ -L "$_QUARANTINE_BASE_PHYS" || ! -d "$_QUARANTINE_BASE_PHYS" \
+            || -L "$sess_path" || ! -d "$sess_path" \
+            || "$base_fd_id" != "$_QUARANTINE_BASE_ID" || "$base_path_id" != "$_QUARANTINE_BASE_ID" \
+            || "$fd_id" != "$pre_id" || "$post_id" != "$fd_id" ]]; then
+        { exec 7<&-; } 2>/dev/null || true
+        [[ ! -L "$sess_path" ]] || return 2
+        return 1
+      fi
+    fi
+  fi
+  _QUARANTINE_SESSION_FD=7
+  _QUARANTINE_SESSION_ID="$fd_id"
+  _QUARANTINE_SESSION_NAME="$session_name"
+  _QUARANTINE_SESSION_PATH="$sess_path"
+  return 0
+}
+
+# Create a private 0700 session directory inside the pinned quarantine base and
+# pin it onto fd 7 once with O_DIRECTORY|O_NOFOLLOW. Returns 17 on EEXIST, 0 on success.
+_quarantine_mkdir_and_pin_session() {
+  local session_name="$1" pre_id="" rc=0 sess_path=""
+  [[ -n "${_QUARANTINE_BASE_FD:-}" && -n "${_QUARANTINE_BASE_PHYS:-}" \
+     && "${_QUARANTINE_BASE_ID:-}" =~ ^[0-9]+:[0-9]+$ \
+     && "${_QUARANTINE_PROC_FD_OK:-false}" == true ]] || return 1
+  [[ -n "$session_name" && "$session_name" != */* && "$session_name" != *$'\n'* \
+     && "$session_name" != "." && "$session_name" != ".." && "$session_name" != .cleaner-stage.* ]] || return 1
+  sess_path="$_QUARANTINE_BASE_PHYS/$session_name"
+  if command -v python3 >/dev/null 2>&1; then
+    pre_id=$(python3 -IBS -c "$_QUARANTINE_SESSION_PY" mkdir-session "$_QUARANTINE_BASE_ID" "$session_name" 7<&- 9>&- 8>&-) || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+      return "$rc"
+    fi
+    [[ "$pre_id" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+    if ! { exec 7<"/proc/self/fd/$_QUARANTINE_BASE_FD/$session_name/."; } 2>/dev/null; then
+      return 1
+    fi
+    rc=0
+    python3 -IBS -c "$_QUARANTINE_SESSION_PY" check-session-fd \
+      "$_QUARANTINE_BASE_ID" "$pre_id" "$session_name" "$sess_path" 1 \
+      9>&- 8>&- || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+      { exec 7<&-; } 2>/dev/null || true
+      return "$rc"
+    fi
+    _QUARANTINE_SESSION_FD=7
+    _QUARANTINE_SESSION_ID="$pre_id"
+    _QUARANTINE_SESSION_NAME="$session_name"
+    _QUARANTINE_SESSION_PATH="$sess_path"
+    return 0
+  fi
+  [[ ! -L "$_QUARANTINE_BASE_PHYS" && -d "$_QUARANTINE_BASE_PHYS" \
+     && "/proc/self/fd/$_QUARANTINE_BASE_FD" -ef "$_QUARANTINE_BASE_PHYS" ]] || return 1
+  if ! mkdir -m 700 -- "/proc/self/fd/$_QUARANTINE_BASE_FD/$session_name" 7<&- 9>&- 8>&- 2>/dev/null; then
+    if [[ -e "/proc/self/fd/$_QUARANTINE_BASE_FD/$session_name" || -L "/proc/self/fd/$_QUARANTINE_BASE_FD/$session_name" ]]; then
+      return 17
+    fi
+    return 1
+  fi
+  _pin_quarantine_session "$session_name"
+}
+
 # True when DIR is an existing real directory with no symlinked or
 # non-directory ancestor, verified as root when USE_SUDO is true.
+# When DIR equals or lies beneath the active pinned quarantine session, also
+# requires the physical quarantine base and session entry to still hold their
+# pinned (st_dev, st_ino) identities.
 quarantine_dir_safe() {
-  local use_sudo="$1" dir="" script=""
+  local use_sudo="$1" dir="" script="" check_pin=false
   strip_trailing_slashes_to dir "$2"
   [[ -n "$dir" ]] || return 1
+  if _quarantine_path_in_pinned_session "$dir"; then
+    check_pin=true
+  fi
   if [[ "$use_sudo" == true ]]; then
     # shellcheck disable=SC2016
     {
       script='dir=$1; [[ -d "$dir" && ! -L "$dir" ]] || exit 1; '
       script+='cur=$dir; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
-      script+='if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then exit 1; fi; done; exit 0'
+      script+='if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then exit 1; fi; done; '
+      if [[ "$check_pin" == true ]]; then
+        script+='q_base=$2; q_base_id=$3; q_sess=$4; q_sess_id=$5; '
+        script+='[[ -d "$q_base" && ! -L "$q_base" && -d "$q_sess" && ! -L "$q_sess" ]] || exit 1; '
+        script+='[[ "$(LC_ALL=C stat -c "%d:%i" -- "$q_base" 2>/dev/null)" == "$q_base_id" ]] || exit 1; '
+        script+='[[ "$(LC_ALL=C stat -c "%d:%i" -- "$q_sess" 2>/dev/null)" == "$q_sess_id" ]] || exit 1; '
+      fi
+      script+='exit 0'
     }
-    with_sudo true bash -c "$script" _ "$dir"
+    if [[ "$check_pin" == true ]]; then
+      with_sudo true bash -c "$script" _ "$dir" "$_QUARANTINE_BASE_PHYS" "$_QUARANTINE_BASE_ID" "$_QUARANTINE_SESSION_PATH" "$_QUARANTINE_SESSION_ID"
+    else
+      with_sudo true bash -c "$script" _ "$dir"
+    fi
     return
   fi
-  ! restore_ancestor_conflict false "$dir" && path_is_real_dir false "$dir"
+  ! restore_ancestor_conflict false "$dir" && path_is_real_dir false "$dir" \
+    && { [[ "$check_pin" != true ]] || _quarantine_session_identity_ok; }
 }
 
 # True when DEST does not exist (not even as a dangling symlink) and its parent
 # and every ancestor are real directories.
 quarantine_new_dest_safe() {
-  local use_sudo="$1" dest="" parent="" script=""
+  local use_sudo="$1" dest="" parent="" script="" check_pin=false
   strip_trailing_slashes_to dest "$2"
   [[ -n "$dest" && "$dest" != "/" ]] || return 1
   parent="${dest%/*}"
   [[ -n "$parent" ]] || parent="/"
+  if _quarantine_path_in_pinned_session "$parent"; then
+    check_pin=true
+  fi
   if [[ "$use_sudo" == true ]]; then
     # shellcheck disable=SC2016
     {
       script='dest=$1; parent=$2; [[ ! -e "$dest" && ! -L "$dest" ]] || exit 1; '
       script+='[[ -d "$parent" && ! -L "$parent" ]] || exit 1; '
       script+='cur=$parent; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
-      script+='if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then exit 1; fi; done; exit 0'
+      script+='if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then exit 1; fi; done; '
+      if [[ "$check_pin" == true ]]; then
+        script+='q_base=$3; q_base_id=$4; q_sess=$5; q_sess_id=$6; '
+        script+='[[ -d "$q_base" && ! -L "$q_base" && -d "$q_sess" && ! -L "$q_sess" ]] || exit 1; '
+        script+='[[ "$(LC_ALL=C stat -c "%d:%i" -- "$q_base" 2>/dev/null)" == "$q_base_id" ]] || exit 1; '
+        script+='[[ "$(LC_ALL=C stat -c "%d:%i" -- "$q_sess" 2>/dev/null)" == "$q_sess_id" ]] || exit 1; '
+      fi
+      script+='exit 0'
     }
-    with_sudo true bash -c "$script" _ "$dest" "$parent"
+    if [[ "$check_pin" == true ]]; then
+      with_sudo true bash -c "$script" _ "$dest" "$parent" "$_QUARANTINE_BASE_PHYS" "$_QUARANTINE_BASE_ID" "$_QUARANTINE_SESSION_PATH" "$_QUARANTINE_SESSION_ID"
+    else
+      with_sudo true bash -c "$script" _ "$dest" "$parent"
+    fi
     return
   fi
   quarantine_dir_safe false "$parent" && ! path_present false "$dest"
@@ -6148,7 +7024,7 @@ restore_chown_leaf() {
 # RENAME_NOREPLACE). Compiled once into readonly _PAYLOAD_MOVE_PY_ONELINE so
 # sudo invocations (and MOCK_SUDO_LOG) stay on one line per call and inherited
 # environment values can never override it.
-# Args: [--stage-dir DIR] [--] SRC DEST
+# Args: [--stage-dir DIR] [--pin-dir PATH=DEV:INO]... [--] SRC DEST
 # Exit codes:
 #   0   moved (same-fs renameat2 or cross-fs exclusive stage + sync + publish + sync + rm src)
 #   1   move failed before publishing DEST (DEST and SRC untouched)
@@ -6167,12 +7043,33 @@ import ctypes, errno, os, stat
 def _main():
     args = sys.argv[1:]
     stage_parent = None
+    pin_dirs = {}
     while args:
       if args[0] == "--":
         args = args[1:]
         break
       if args[0] == "--stage-dir" and len(args) >= 2:
         stage_parent = os.fsencode(args[1])
+        args = args[2:]
+      elif args[0] == "--pin-dir" and len(args) >= 2:
+        spec = os.fsencode(args[1])
+        eq = spec.rfind(b"=")
+        if eq <= 0:
+          sys.exit(1)
+        p_path = spec[:eq]
+        p_id_parts = spec[eq + 1:].split(b":")
+        if len(p_id_parts) != 2 or not p_id_parts[0].isdigit() or not p_id_parts[1].isdigit():
+          sys.exit(1)
+        if not p_path.startswith(b"/"):
+          sys.exit(1)
+        p_comps = []
+        for comp in p_path.split(b"/"):
+          if not comp or comp == b".":
+            continue
+          if comp == b"..":
+            sys.exit(1)
+          p_comps.append(comp)
+        pin_dirs[tuple(p_comps)] = (int(p_id_parts[0]), int(p_id_parts[1]))
         args = args[2:]
       else:
         break
@@ -6257,7 +7154,11 @@ def _main():
         cur = os.open(b"/", flags_path)
         is_ro = False
       try:
-        for comp in parts:
+        if () in pin_dirs:
+          cst = os.fstat(cur)
+          if (cst.st_dev, cst.st_ino) != pin_dirs[()]:
+            raise OSError(errno.EPERM, "pinned directory identity changed")
+        for idx, comp in enumerate(parts):
           try:
             nxt = os.open(comp, flags_ro, dir_fd=cur)
             is_ro = True
@@ -6266,6 +7167,11 @@ def _main():
             is_ro = False
           old, cur = cur, nxt
           os.close(old)
+          exp_id = pin_dirs.get(tuple(parts[:idx + 1]))
+          if exp_id is not None:
+            cst = os.fstat(cur)
+            if (cst.st_dev, cst.st_ino) != exp_id:
+              raise OSError(errno.EPERM, "pinned directory identity changed")
       except BaseException:
         try:
           os.close(cur)
@@ -6529,12 +7435,15 @@ def _main():
           cur = stage_dir_fd
           owned = False
           try:
-            for comp in dest_parts[len(stage_parts):-1]:
+            for idx, comp in enumerate(dest_parts[len(stage_parts):-1]):
               nxt = os.open(comp, flags_ro, dir_fd=cur)
               try:
                 nst = os.fstat(nxt)
                 if nst.st_dev != dest_st.st_dev:
                   raise OSError(errno.EXDEV, "destination ancestor crossed filesystem boundary")
+                exp_id = pin_dirs.get(tuple(dest_parts[:len(stage_parts) + idx + 1]))
+                if exp_id is not None and (nst.st_dev, nst.st_ino) != exp_id:
+                  raise OSError(errno.EPERM, "pinned directory identity changed")
                 os.fsync(nxt)
               except BaseException:
                 os.close(nxt)
@@ -6670,7 +7579,7 @@ unset _payload_move_py_build
 _mv_noreplace_rename_only() {
   local src="$1" dest="$2" out="" rc=0 mv_prog="" mv_msg=""
   out=$(
-    exec 8>&-
+    exec 8>&- 7<&- 6<&-
     trap : INT TERM HUP QUIT
     local sup_rc=0
     LC_ALL=C mv --no-copy -vnT -- "$src" "$dest" 2>&1 9>&- || sup_rc=$?
@@ -6756,7 +7665,7 @@ _payload_rename_same_fs() {
     return 23
   fi
   [[ ! -L "$dest_parent" && -d "$dest_parent" ]] || return 1
-  fsmagic=$(exec 9>&- 8>&-; LC_ALL=C stat -f -c '%t' -- "$dest_parent" 2>/dev/null) || fsmagic=""
+  fsmagic=$(exec 9>&- 8>&- 7<&- 6<&-; LC_ALL=C stat -f -c '%t' -- "$dest_parent" 2>/dev/null) || fsmagic=""
   fsmagic=${fsmagic,,}
   while [[ "$fsmagic" == 0?* ]]; do fsmagic=${fsmagic#0}; done
   case "$fsmagic" in
@@ -6981,19 +7890,31 @@ _quarantine_mover_prereqs_ok() {
 # exit-23 failure: re-verify q_target and every ancestor as real directories
 # inside the same root step immediately before find -empty -delete.
 _retire_aged_staging_privileged() {
-  local dir="" script=""
+  local dir="" script="" check_pin=false
   strip_trailing_slashes_to dir "$1"
   [[ -n "$dir" && "$dir" == /* && "$dir" != "/" ]] || return 1
+  if _quarantine_path_in_pinned_session "$dir"; then
+    check_pin=true
+  fi
   check_tree_mounts true "$dir" >/dev/null 2>&1 || return 1
   # shellcheck disable=SC2016
   {
     script='dir=$1; [[ -d "$dir" && ! -L "$dir" ]] || exit 1; '
     script+='cur=$dir; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
     script+='[[ ! -L "$cur" && -d "$cur" ]] || exit 1; done; '
+    if [[ "$check_pin" == true ]]; then
+      script+="q_base=\$2; q_sess=\$3; [[ -d \"\$q_base\" && ! -L \"\$q_base\" && -d \"\$q_sess\" && ! -L \"\$q_sess\" ]] || exit 1; "
+      script+="[[ \"\$(LC_ALL=C stat -c '%d:%i' -- \"\$q_base\" 2>/dev/null)\" == '${_QUARANTINE_BASE_ID}' ]] || exit 1; "
+      script+="[[ \"\$(LC_ALL=C stat -c '%d:%i' -- \"\$q_sess\" 2>/dev/null)\" == '${_QUARANTINE_SESSION_ID}' ]] || exit 1; "
+    fi
     script+='find -P "$dir" -xdev -depth -type d -empty -delete 2>/dev/null || exit 1; '
     script+='[[ ! -e "$dir" && ! -L "$dir" ]]'
   }
-  with_sudo true bash -c "$script" _ "$dir"
+  if [[ "$check_pin" == true ]]; then
+    with_sudo true bash -c "$script" _ "$dir" "$_QUARANTINE_BASE_PHYS" "$_QUARANTINE_SESSION_PATH"
+  else
+    with_sudo true bash -c "$script" _ "$dir"
+  fi
 }
 
 # Publish a payload move with kernel no-replace rename (renameat2 with
@@ -7008,71 +7929,123 @@ _retire_aged_staging_privileged() {
 # 3 published after EXDEV but source removal failed, 23 safe publish unavailable.
 _move_payload_noreplace() {
   local use_sudo="$1" src="$2" dest="$3" stage_parent="${4:-}" helper_defs=""
-  local -a py_stage_args=()
+  local -a py_stage_args=() py_pin_args=()
+  local need_pin_base=false need_pin_sess=false pin_p=""
+  local q_base="${_QUARANTINE_BASE_PHYS:-}" q_base_id="${_QUARANTINE_BASE_ID:-}"
+  local q_sess="${_QUARANTINE_SESSION_PATH:-}" q_sess_id="${_QUARANTINE_SESSION_ID:-}"
   [[ -n "$stage_parent" ]] && py_stage_args=(--stage-dir "$stage_parent")
+  if [[ -n "$q_base" && "$q_base_id" =~ ^[0-9]+:[0-9]+$ ]]; then
+    for pin_p in "$src" "$dest" "$stage_parent"; do
+      [[ -n "$pin_p" ]] || continue
+      if [[ -n "$q_sess" && "$q_sess_id" =~ ^[0-9]+:[0-9]+$ \
+            && ( "$pin_p" == "$q_sess" || "$pin_p" == "$q_sess/"* ) ]]; then
+        need_pin_base=true
+        need_pin_sess=true
+        break
+      elif [[ "$pin_p" == "$q_base" || "$pin_p" == "$q_base/"* ]]; then
+        need_pin_base=true
+      fi
+    done
+    if [[ "$need_pin_base" == true ]]; then
+      py_pin_args+=(--pin-dir "${q_base}=${q_base_id}")
+    fi
+    if [[ "$need_pin_sess" == true ]]; then
+      py_pin_args+=(--pin-dir "${q_sess}=${q_sess_id}")
+    fi
+  fi
   if [[ "$use_sudo" == true ]]; then
     if _sudo_has_python3; then
       (
-        exec 8>&-
+        exec 8>&- 7<&- 6<&-
         trap : INT TERM HUP QUIT
         local sup_rc=0
-        with_sudo true python3 -IBS -c "$_PAYLOAD_MOVE_PY_ONELINE" "${py_stage_args[@]}" -- "$src" "$dest" || sup_rc=$?
+        with_sudo true python3 -IBS -c "$_PAYLOAD_MOVE_PY_ONELINE" "${py_stage_args[@]}" "${py_pin_args[@]}" -- "$src" "$dest" || sup_rc=$?
         exit "$sup_rc"
       )
       return
     fi
     helper_defs=$(declare -f _mv_lacks_no_copy _mv_noreplace_rename_only _payload_rename_same_fs _payload_stage_cleanup_local _payload_root_dir_chain_safe _payload_move_shell_fallback)
     (
-      exec 8>&-
+      exec 8>&- 7<&- 6<&-
       trap : INT TERM HUP QUIT
-      local sup_rc=0
+      local sup_rc=0 pin_guard=""
+      if [[ "$need_pin_base" == true ]]; then
+        # shellcheck disable=SC2016
+        pin_guard='[[ -d "$4" && ! -L "$4" && "$(LC_ALL=C stat -c "%d:%i" -- "$4" 2>/dev/null)" == "$5" ]] || exit 1; '
+      fi
+      if [[ "$need_pin_sess" == true ]]; then
+        # shellcheck disable=SC2016
+        pin_guard+='[[ -d "$6" && ! -L "$6" && "$(LC_ALL=C stat -c "%d:%i" -- "$6" 2>/dev/null)" == "$7" ]] || exit 1; '
+      fi
       # shellcheck disable=SC2016
-      with_sudo true bash -c "$helper_defs"$'\n''trap true INT TERM; _payload_move_shell_fallback "$1" "$2" "$3"' _ "$src" "$dest" "$stage_parent" || sup_rc=$?
+      with_sudo true bash -c "$helper_defs"$'\n'"$pin_guard"'trap true INT TERM; rc=0; _payload_move_shell_fallback "$1" "$2" "$3" || rc=$?; [[ "$rc" -ne 0 ]] && exit "$rc"; '"$pin_guard"'exit 0' _ "$src" "$dest" "$stage_parent" "$q_base" "$q_base_id" "$q_sess" "$q_sess_id" || sup_rc=$?
       exit "$sup_rc"
     )
     return
   fi
   if command -v python3 >/dev/null 2>&1; then
-    # Unprivileged same-filesystem moves skip Python (~21 ms startup per file):
-    # a no-replace rename as the invoking user needs no fd pinning. Python runs
-    # only on EXDEV or where the mv --no-copy path is unavailable.
-    local fast_rc=0 dest_parent="." dest_base="" src_base=""
-    while [[ ${#src} -gt 1 && "$src" == */ ]]; do src=${src%/}; done
-    while [[ ${#dest} -gt 1 && "$dest" == */ ]]; do dest=${dest%/}; done
-    if [[ -n "$src" && "$src" != "/" && -n "$dest" && "$dest" != "/" ]]; then
-      dest_base="${dest##*/}"
-      src_base="${src##*/}"
-      if [[ -n "$dest_base" && "$dest_base" != "." && "$dest_base" != ".." \
-            && -n "$src_base" && "$src_base" != "." && "$src_base" != ".." ]]; then
-        [[ "$dest" == */* ]] && dest_parent="${dest%/*}"
-        [[ -n "$dest_parent" ]] || dest_parent="/"
-        if [[ "$dest_parent" != /* && "$dest_parent" != . && "$dest_parent" != ./* ]]; then
-          dest_parent="./$dest_parent"
+    # A move made with the invoking user's own rights (use_sudo=false, EUID != 0)
+    # crosses no privilege boundary: any process able to swap the session or
+    # plant a symlink in it could equally delete the payload and quarantine.meta
+    # directly, so fd pinning protects nothing there and costs ~15 ms per file.
+    # Try the same-filesystem mv fast path for every unprivileged move (pinned
+    # or not) and fall back to _PAYLOAD_MOVE_PY (with --pin-dir) only on 18/23.
+    # Direct root runs (EUID == 0) into/out of a pinned base or session keep
+    # walking pinned descriptors in _PAYLOAD_MOVE_PY.
+    if [[ "$EUID" -ne 0 || ${#py_pin_args[@]} -eq 0 ]]; then
+      local fast_rc=0 dest_parent="." dest_base="" src_base=""
+      while [[ ${#src} -gt 1 && "$src" == */ ]]; do src=${src%/}; done
+      while [[ ${#dest} -gt 1 && "$dest" == */ ]]; do dest=${dest%/}; done
+      if [[ -n "$src" && "$src" != "/" && -n "$dest" && "$dest" != "/" ]]; then
+        dest_base="${dest##*/}"
+        src_base="${src##*/}"
+        if [[ -n "$dest_base" && "$dest_base" != "." && "$dest_base" != ".." \
+              && -n "$src_base" && "$src_base" != "." && "$src_base" != ".." ]]; then
+          [[ "$dest" == */* ]] && dest_parent="${dest%/*}"
+          [[ -n "$dest_parent" ]] || dest_parent="/"
+          if [[ "$dest_parent" != /* && "$dest_parent" != . && "$dest_parent" != ./* ]]; then
+            dest_parent="./$dest_parent"
+          fi
+          _payload_rename_same_fs "$src" "$dest" "$dest_parent" quiet || fast_rc=$?
+          case "$fast_rc" in
+            18|23) ;;
+            *) return "$fast_rc" ;;
+          esac
         fi
-        _payload_rename_same_fs "$src" "$dest" "$dest_parent" quiet || fast_rc=$?
-        case "$fast_rc" in
-          18|23) ;;
-          *) return "$fast_rc" ;;
-        esac
       fi
     fi
     (
-      exec 8>&-
+      exec 8>&- 7<&- 6<&-
       trap : INT TERM HUP QUIT
       local sup_rc=0
-      python3 -IBS -c "$_PAYLOAD_MOVE_PY_ONELINE" "${py_stage_args[@]}" -- "$src" "$dest" 9>&- || sup_rc=$?
+      python3 -IBS -c "$_PAYLOAD_MOVE_PY_ONELINE" "${py_stage_args[@]}" "${py_pin_args[@]}" -- "$src" "$dest" 9>&- || sup_rc=$?
       exit "$sup_rc"
     )
     return
   fi
   (
-    exec 8>&-
+    exec 8>&- 7<&- 6<&-
     trap : INT TERM HUP QUIT
     local sup_rc=0
     (
       exec 9>&-
       trap true INT TERM
-      _payload_move_shell_fallback "$src" "$dest" "$stage_parent"
+      if [[ "$need_pin_base" == true ]]; then
+        [[ -d "$q_base" && ! -L "$q_base" && "$(LC_ALL=C stat -c '%d:%i' -- "$q_base" 2>/dev/null)" == "$q_base_id" ]] || exit 1
+      fi
+      if [[ "$need_pin_sess" == true ]]; then
+        [[ -d "$q_sess" && ! -L "$q_sess" && "$(LC_ALL=C stat -c '%d:%i' -- "$q_sess" 2>/dev/null)" == "$q_sess_id" ]] || exit 1
+      fi
+      local fb_rc=0
+      _payload_move_shell_fallback "$src" "$dest" "$stage_parent" || fb_rc=$?
+      [[ "$fb_rc" -eq 0 ]] || exit "$fb_rc"
+      if [[ "$need_pin_base" == true ]]; then
+        [[ -d "$q_base" && ! -L "$q_base" && "$(LC_ALL=C stat -c '%d:%i' -- "$q_base" 2>/dev/null)" == "$q_base_id" ]] || exit 1
+      fi
+      if [[ "$need_pin_sess" == true ]]; then
+        [[ -d "$q_sess" && ! -L "$q_sess" && "$(LC_ALL=C stat -c '%d:%i' -- "$q_sess" 2>/dev/null)" == "$q_sess_id" ]] || exit 1
+      fi
+      exit 0
     ) || sup_rc=$?
     exit "$sup_rc"
   )
@@ -7109,6 +8082,10 @@ quarantine_privileged_aged_move() {
     script+='[[ -n "$q_root" && "$q_root" == /* && "$q_root" != "$q_session" ]] || exit 10; '
     script+='cur=$q_target; while [[ "$cur" == /?* ]]; do cur=${cur%/*}; [[ -n "$cur" ]] || break; '
     script+='if [[ -L "$cur" ]] || [[ -e "$cur" && ! -d "$cur" ]]; then exit 10; fi; done; '
+    if _quarantine_path_in_pinned_session "$clean_q_target"; then
+      script+="[[ \"\$(LC_ALL=C stat -c '%d:%i' -- \"\$q_session\" 2>/dev/null)\" == '${_QUARANTINE_SESSION_ID}' ]] || exit 10; "
+      script+="[[ \"\$(LC_ALL=C stat -c '%d:%i' -- \"\$q_root\" 2>/dev/null)\" == '${_QUARANTINE_BASE_ID}' ]] || exit 10; "
+    fi
     script+='cur=$q_target; rest=$rel; while [[ "$rest" == */* ]]; do comp=${rest%%/*}; rest=${rest#*/}; '
     script+='cur="$cur/$comp"; if [[ -e "$cur" || -L "$cur" ]]; then [[ ! -L "$cur" && -d "$cur" ]] || exit 10; '
     script+='else mkdir -- "$cur" || exit 10; fi; done; '
@@ -7117,10 +8094,17 @@ quarantine_privileged_aged_move() {
     script+='[[ -n "$links" ]] || exit 17; [[ "$links" == 1 ]] || exit 16; '
     if _sudo_has_python3; then
       py_q="'${_PAYLOAD_MOVE_PY_ONELINE//\'/\'\\\'\'}'"
-      script+="mv_rc=0; python3 -IBS -c ${py_q} --stage-dir \"\$q_root\" -- \"\$file\" \"\$dest_file\" || mv_rc=\$?; "
+      if _quarantine_path_in_pinned_session "$clean_q_target"; then
+        script+="mv_rc=0; python3 -IBS -c ${py_q} --stage-dir \"\$q_root\" --pin-dir \"\$q_root=${_QUARANTINE_BASE_ID}\" --pin-dir \"\$q_session=${_QUARANTINE_SESSION_ID}\" -- \"\$file\" \"\$dest_file\" || mv_rc=\$?; "
+      else
+        script+="mv_rc=0; python3 -IBS -c ${py_q} --stage-dir \"\$q_root\" -- \"\$file\" \"\$dest_file\" || mv_rc=\$?; "
+      fi
     else
       helper_defs=$(declare -f _mv_lacks_no_copy _mv_noreplace_rename_only _payload_rename_same_fs _payload_stage_cleanup_local _payload_root_dir_chain_safe _payload_move_shell_fallback)
       script="$helper_defs"$'\n'"$script"'trap true INT TERM; mv_rc=0; _payload_move_shell_fallback "$file" "$dest_file" "$q_root" || mv_rc=$?; '
+      if _quarantine_path_in_pinned_session "$clean_q_target"; then
+        script+="if [[ \"\$mv_rc\" -eq 0 ]]; then [[ -d \"\$q_session\" && ! -L \"\$q_session\" && \"\$(LC_ALL=C stat -c '%d:%i' -- \"\$q_session\" 2>/dev/null)\" == '${_QUARANTINE_SESSION_ID}' && -d \"\$q_root\" && ! -L \"\$q_root\" && \"\$(LC_ALL=C stat -c '%d:%i' -- \"\$q_root\" 2>/dev/null)\" == '${_QUARANTINE_BASE_ID}' ]] || exit 10; fi; "
+      fi
     fi
     script+='if [[ "$mv_rc" -eq 2 ]]; then exit 13; elif [[ "$mv_rc" -eq 23 ]]; then exit 23; elif [[ "$mv_rc" -ne 0 ]]; then exit 14; fi; '
     script+='stat -- "$dest_file" >/dev/null || exit 14; '
@@ -7128,7 +8112,7 @@ quarantine_privileged_aged_move() {
     script+='[[ "$rc" == 1 && "$error" == "stat: cannot stat"*": No such file or directory" ]] || exit 14'
   }
   (
-    exec 8>&-
+    exec 8>&- 7<&- 6<&-
     trap : INT TERM HUP QUIT
     local sup_rc=0
     with_sudo true bash -c "$script" _ "$clean_path" "$file" "$clean_q_target" "$dest_file" "${@:5}" || sup_rc=$?
@@ -7165,13 +8149,27 @@ require_quarantine_lock() {
 # mapping to that session afterwards. syncfs includes the new directory entries.
 stage_quarantine_mapping() {
   require_quarantine_lock
-  local meta="$QUARANTINE_DIR/quarantine.meta"
-  if [[ "$quarantine_write_failed" == false ]] && quarantine_dir_safe false "$QUARANTINE_DIR" \
-     && [[ ! -L "$meta" && ( ! -e "$meta" || -f "$meta" ) ]] \
-     && printf 'pending-%s|%s\n' "$1" "$2" >> "$meta" && sync -f -- "$meta"; then
-    # If this attempt returns a failure, publish its manual status at compaction.
-    quarantine_row_updates["pending-$1|$2"]="pending-$1|$2|manual"
-    return 0
+  local meta="$QUARANTINE_DIR/quarantine.meta" line=""
+  printf -v line 'pending-%s|%s\n' "$1" "$2"
+  if [[ "$quarantine_write_failed" == false ]] && quarantine_dir_safe false "$QUARANTINE_DIR"; then
+    if [[ -n "${_QUARANTINE_BASE_FD:-}" && -n "${_QUARANTINE_SESSION_FD:-}" \
+          && "${_QUARANTINE_PROC_FD_OK:-false}" == true ]] \
+       && _quarantine_path_in_pinned_session "$QUARANTINE_DIR" \
+       && command -v python3 >/dev/null 2>&1; then
+      if python3 -IBS -c "$_QUARANTINE_SESSION_PY" stage-meta \
+           "$_QUARANTINE_BASE_ID" "$_QUARANTINE_SESSION_ID" "$_QUARANTINE_SESSION_NAME" "$line" \
+           9>&- 8>&- \
+         && sync -f -- "/proc/self/fd/$_QUARANTINE_SESSION_FD/quarantine.meta" 6<&- 9>&- 8>&-; then
+        # If this attempt returns a failure, publish its manual status at compaction.
+        quarantine_row_updates["pending-$1|$2"]="pending-$1|$2|manual"
+        return 0
+      fi
+    elif [[ ! -L "$meta" && ( ! -e "$meta" || -f "$meta" ) ]] \
+         && printf '%s' "$line" >> "$meta" && sync -f -- "$meta"; then
+      # If this attempt returns a failure, publish its manual status at compaction.
+      quarantine_row_updates["pending-$1|$2"]="pending-$1|$2|manual"
+      return 0
+    fi
   fi
   quarantine_write_failed=true
   echo "Error: Could not persist recovery mapping in '$meta'. Leaving source in place." >&2
@@ -7344,7 +8342,7 @@ log_restore_outcome() {
 _mv_lacks_no_copy() {
   if [[ -z "${_MV_LACKS_NO_COPY:-}" ]]; then
     local mv_help=""
-    if mv_help=$(exec 9>&- 8>&-; LC_ALL=C mv --help 2>/dev/null) \
+    if mv_help=$(exec 9>&- 8>&- 7<&- 6<&-; LC_ALL=C mv --help 2>/dev/null) \
        && [[ "$mv_help" == *"--no-target-directory"* && "$mv_help" != *"--no-copy"* ]]; then
       _MV_LACKS_NO_COPY=true
     else
@@ -7355,10 +8353,40 @@ _mv_lacks_no_copy() {
 }
 
 # Replace DEST with SRC via rename(2) only, never falling back to copy+unlink.
+# When the active quarantine base and session are pinned and Python 3 is
+# available, publish via renameat on the pinned base and session descriptors,
+# verifying the scratch file still holds the written (st_dev, st_ino).
 _rename_only_replace() {
-  local src="$1" dest="$2"
+  local src="$1" dest="$2" tmp_id="${3:-}"
+  local dest_dir="${dest%/*}" dest_base="${dest##*/}" src_dir="${src%/*}"
+  if [[ -n "${_QUARANTINE_BASE_FD:-}" && -n "${_QUARANTINE_SESSION_FD:-}" \
+        && "${_QUARANTINE_PROC_FD_OK:-false}" == true \
+        && "$dest_dir" == "${_QUARANTINE_SESSION_PATH:-}" \
+        && "$dest_base" == "quarantine.meta" \
+        && "$src_dir" == "/proc/self/fd/$_QUARANTINE_BASE_FD" \
+        && "$tmp_id" =~ ^[0-9]+:[0-9]+$ ]] \
+     && command -v python3 >/dev/null 2>&1; then
+    python3 -IBS -c "$_QUARANTINE_SESSION_PY" replace-meta \
+      "$_QUARANTINE_BASE_ID" "$_QUARANTINE_SESSION_ID" "$_QUARANTINE_SESSION_NAME" \
+      "$tmp_id" "$src" "$dest" \
+      9>&- 8>&-
+    return
+  fi
   if ! _mv_lacks_no_copy; then
-    mv --no-copy -fT -- "$src" "$dest"
+    if [[ "$dest_base" == "quarantine.meta" ]] && _quarantine_path_in_pinned_session "$dest_dir"; then
+      quarantine_dir_safe false "$dest_dir" || return 1
+      [[ "${_QUARANTINE_PROC_FD_OK:-false}" == true \
+         && -n "${_QUARANTINE_BASE_FD:-}" && -n "${_QUARANTINE_SESSION_FD:-}" \
+         && "$src_dir" == "/proc/self/fd/$_QUARANTINE_BASE_FD" ]] || return 1
+      local pinned_dest="/proc/self/fd/$_QUARANTINE_SESSION_FD/quarantine.meta"
+      [[ ! -L "$pinned_dest" && ( ! -e "$pinned_dest" || -f "$pinned_dest" ) ]] || return 1
+      if [[ -n "$tmp_id" ]]; then
+        [[ "$(LC_ALL=C stat -c '%d:%i' -- "$src" 2>/dev/null)" == "$tmp_id" ]] || return 1
+      fi
+      mv --no-copy -fT -- "$src" "$pinned_dest" 9>&- 8>&-
+      return
+    fi
+    mv --no-copy -fT -- "$src" "$dest" 9>&- 8>&- 7<&- 6<&-
   elif command -v python3 >/dev/null 2>&1; then
     python3 -IBS -c 'import os, sys
 try:
@@ -7370,7 +8398,7 @@ except OSError as exc:
         + b" to " + q + os.fsencode(sys.argv[2]) + q + b": "
         + os.fsencode(exc.strerror or str(exc)) + b"\n"
     )
-    sys.exit(1)' "$src" "$dest" 9>&- 8>&-
+    sys.exit(1)' "$src" "$dest" 9>&- 8>&- 7<&- 6<&-
   else
     echo "Error: Rename-only metadata replacement requires GNU mv --no-copy or Python 3." >&2
     return 1
@@ -7378,21 +8406,49 @@ except OSError as exc:
 }
 
 # Scratch stays beside the session so an interrupted rewrite is not payload.
+# When pinned, create, write, fstat, and sync the scratch file exclusively
+# through the pinned base descriptor so a base swap can never publish 0 bytes.
 write_quarantine_metadata() {
   require_quarantine_lock
-  local meta="$1" tmp durable="$2"
+  local meta="$1" tmp="" durable="$2" meta_dir="" scratch_base="" pinned=false tmp_id=""
   shift 2
-  tmp=$(mktemp "$(dirname "$(dirname "$meta")")/.restore-meta.XXXXXX") || return 1
+  meta_dir="${meta%/*}"
+  if _quarantine_path_in_pinned_session "$meta_dir"; then
+    quarantine_dir_safe false "$meta_dir" || return 1
+    [[ -n "${_QUARANTINE_BASE_FD:-}" && -n "${_QUARANTINE_SESSION_FD:-}" \
+       && "${_QUARANTINE_PROC_FD_OK:-false}" == true ]] || return 1
+    pinned=true
+    scratch_base="/proc/self/fd/$_QUARANTINE_BASE_FD"
+  else
+    scratch_base=$(dirname "$(dirname "$meta")")
+  fi
+  if [[ "$pinned" == true ]]; then
+    tmp=$(mktemp "$scratch_base/.restore-meta.XXXXXX" 7<&- 9>&- 8>&-) || return 1
+  else
+    tmp=$(mktemp "$scratch_base/.restore-meta.XXXXXX" 9>&- 8>&- 7<&- 6<&-) || return 1
+  fi
   _QU_META_TMP="$tmp"
-  if { if [[ $# -gt 0 ]]; then printf '%s\n' "$@"; fi; } > "$tmp" \
-     && { [[ "$durable" == false ]] || sync -- "$tmp"; } \
-     && _rename_only_replace "$tmp" "$meta"; then
+  if {
+       { [[ $# -eq 0 ]] || printf '%s\n' "$@" >&3; } \
+       && { [[ "$pinned" != true ]] || tmp_id=$(LC_ALL=C stat -c '%d:%i' -- - <&3 9>&- 8>&- 7<&- 6<&- 2>/dev/null); }
+     } 3>"$tmp" \
+     && { [[ "$durable" == false ]] || sync -- "$tmp" 7<&- 9>&- 8>&-; } \
+     && _rename_only_replace "$tmp" "$meta" "$tmp_id"; then
     _QU_META_TMP=""
-    [[ "$durable" == false ]] || sync -- "${meta%/*}"
+    if [[ "$durable" != false ]]; then
+      if [[ "$pinned" == true ]]; then
+        if quarantine_dir_safe false "$meta_dir"; then
+          sync -- "$meta_dir" 9>&- 8>&- 7<&- 6<&-
+        else
+          sync -- "/proc/self/fd/$_QUARANTINE_SESSION_FD" 6<&- 9>&- 8>&-
+        fi
+      else
+        sync -- "$meta_dir" 9>&- 8>&- 7<&- 6<&-
+      fi
+    fi
     return
   fi
-  rm -f -- "$tmp"
-  _QU_META_TMP=""
+  _cleanup_qu_meta_tmp
   return 1
 }
 
@@ -7422,6 +8478,9 @@ compact_quarantine_metadata() {
 retire_aged_staging() {
   local src="$1"
   [[ -L "$src" ]] && return 1
+  if _quarantine_path_in_pinned_session "$src"; then
+    _quarantine_session_identity_ok || return 1
+  fi
   if [[ -e "$src" ]]; then
     [[ -d "$src" ]] || return 1
     check_tree_mounts false "$src" >&2 || return 1
@@ -7433,7 +8492,12 @@ retire_aged_staging() {
 # Best-effort: put a kept session's directory mtime back to SECONDS-SINCE-EPOCH (arg 2).
 reset_session_mtime() {
   [[ -n "$2" ]] || return 0
-  touch -m -d "@$2" -- "$1" 2>/dev/null || true
+  if [[ "${_QUARANTINE_PROC_FD_OK:-false}" == true \
+        && -n "${_QUARANTINE_SESSION_FD:-}" && "$1" == "${_QUARANTINE_SESSION_PATH:-}" ]]; then
+    touch -m -d "@$2" -- "/proc/self/fd/$_QUARANTINE_SESSION_FD" 6<&- 9>&- 8>&- 2>/dev/null || true
+    return 0
+  fi
+  touch -m -d "@$2" -- "$1" 9>&- 8>&- 7<&- 6<&- 2>/dev/null || true
 }
 
 # --hold-session / --release-session (ACTION is hold or release): create or remove
@@ -7654,6 +8718,203 @@ _rollback_aged_backups() {
   fi
 }
 
+# Retire the pinned quarantine session without recursive removal: move only the
+# known entries (quarantine.meta and .hold) aside through the pinned session fd,
+# re-verify the session entry's (st_dev, st_ino) in the pinned quarantine base,
+# and remove the session via unlinkat(AT_REMOVEDIR) / rmdir. If a new entry
+# prevents removal or identity changed, restore quarantine.meta (and .hold)
+# into the pinned session and leave the base entry intact.
+# Exit codes: 0 retired, 2 unrecorded entry remains (entry name on stdout),
+#             4 session/base identity changed or uncertain, 3 other error.
+_retire_pinned_quarantine_session() {
+  local restore_dir="$1" rc=0
+  if [[ -n "${_QUARANTINE_BASE_FD:-}" && -n "${_QUARANTINE_SESSION_FD:-}" ]] \
+     && _quarantine_path_in_pinned_session "$restore_dir" \
+     && command -v python3 >/dev/null 2>&1; then
+    python3 -IBS -c "$_QUARANTINE_SESSION_PY" retire-session \
+      "$_QUARANTINE_BASE_ID" "$_QUARANTINE_SESSION_ID" "$_QUARANTINE_SESSION_NAME" \
+      9>&- 8>&- || rc=$?
+    return "$rc"
+  fi
+  # No-Python fallback: verify pinned identity, stash known files exclusively
+  # through /proc/self/fd/$_QUARANTINE_BASE_FD/..., trap INT/TERM to restore
+  # them into fd 7 on interruption, rmdir through the pinned base fd (never
+  # rm -rf), and verify fd 7's link count dropped to 0 before discarding.
+  [[ -n "${_QUARANTINE_BASE_FD:-}" && -n "${_QUARANTINE_SESSION_FD:-}" \
+     && "${_QUARANTINE_PROC_FD_OK:-false}" == true ]] || return 4
+  quarantine_dir_safe false "$restore_dir" || return 4
+  local base_dev="" sess_dev=""
+  base_dev=$(LC_ALL=C stat -c '%d' -- - <&"$_QUARANTINE_BASE_FD" 2>/dev/null) || return 4
+  sess_dev=$(LC_ALL=C stat -c '%d' -- - <&"$_QUARANTINE_SESSION_FD" 2>/dev/null) || return 4
+  [[ -n "$base_dev" && "$base_dev" == "$sess_dev" ]] || return 4
+  (
+    local base_fd_dir="/proc/self/fd/$_QUARANTINE_BASE_FD"
+    local sess_entry="$base_fd_dir/$_QUARANTINE_SESSION_NAME"
+    local sess_root="/proc/self/fd/$_QUARANTINE_SESSION_FD/."
+    local sess_meta="/proc/self/fd/$_QUARANTINE_SESSION_FD/quarantine.meta"
+    local sess_hold="/proc/self/fd/$_QUARANTINE_SESSION_FD/.hold"
+    local extra="" tmp_meta="" tmp_hold="" use_nocopy=false
+    local tmp_meta_init_id="" tmp_hold_init_id=""
+    local meta_mv_started=false hold_mv_started=false retired=false
+    if ! extra=$(find "$sess_root" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) -printf '%f' -quit 2>/dev/null); then
+      exit 3
+    fi
+    if [[ -n "$extra" ]]; then
+      printf '%s' "$extra"
+      exit 2
+    fi
+    if [[ -L "$sess_meta" || ( -e "$sess_meta" && ! -f "$sess_meta" ) ]]; then
+      printf '%s' "quarantine.meta"
+      exit 2
+    fi
+    if [[ -L "$sess_hold" || ( -e "$sess_hold" && ! -f "$sess_hold" ) ]]; then
+      printf '%s' ".hold"
+      exit 2
+    fi
+    ! _mv_lacks_no_copy && use_nocopy=true
+    _fb_restore_one() {
+      local tmp_f="$1" init_id="$2" mv_started="$3" sess_f="$4" label="$5" cur_id=""
+      [[ -n "$tmp_f" ]] || return 0
+      if [[ "$mv_started" != true ]]; then
+        rm -f -- "$tmp_f" 2>/dev/null || true
+        return 0
+      fi
+      if ! cur_id=$(LC_ALL=C stat -c '%d:%i' -- "$tmp_f" 2>/dev/null); then
+        if [[ ! -e "$tmp_f" && ! -L "$tmp_f" ]]; then
+          return 0
+        fi
+        echo "${RED}Error: Unable to verify stashed '${label}' for session '${_QUARANTINE_SESSION_NAME}'; preserved at '${_QUARANTINE_BASE_PHYS}/${tmp_f##*/}'.${NC}" >&2
+        return 1
+      fi
+      if [[ -n "$init_id" && "$cur_id" == "$init_id" ]]; then
+        rm -f -- "$tmp_f" 2>/dev/null || true
+        return 0
+      fi
+      if [[ ! -e "$sess_f" && ! -L "$sess_f" ]]; then
+        if [[ "$use_nocopy" == true ]]; then
+          mv --no-copy -nT -- "$tmp_f" "$sess_f" 2>/dev/null || true
+        else
+          mv -nT -- "$tmp_f" "$sess_f" 2>/dev/null || true
+        fi
+      fi
+      if [[ -e "$tmp_f" || -L "$tmp_f" ]]; then
+        echo "${RED}Error: Unable to restore stashed '${label}' into session '${_QUARANTINE_SESSION_NAME}'; preserved at '${_QUARANTINE_BASE_PHYS}/${tmp_f##*/}'.${NC}" >&2
+        return 1
+      fi
+      return 0
+    }
+    _fb_restore_stashed() {
+      local restore_rc=0
+      trap '' INT TERM
+      _fb_restore_one "$tmp_meta" "$tmp_meta_init_id" "$meta_mv_started" "$sess_meta" "quarantine.meta" || restore_rc=1
+      _fb_restore_one "$tmp_hold" "$tmp_hold_init_id" "$hold_mv_started" "$sess_hold" ".hold" || restore_rc=1
+      return "$restore_rc"
+    }
+    # shellcheck disable=SC2329  # invoked via INT/TERM traps below
+    _fb_on_sig() {
+      local sig_rc="$1" sig_nlink=""
+      trap '' INT TERM
+      if [[ "$retired" == true ]]; then
+        [[ -z "$tmp_hold" ]] || rm -f -- "$tmp_hold" 2>/dev/null || true
+        [[ -z "$tmp_meta" ]] || rm -f -- "$tmp_meta" 2>/dev/null || true
+        exit 0
+      fi
+      sig_nlink=$(LC_ALL=C stat -c '%h' -- - <&"$_QUARANTINE_SESSION_FD" 2>/dev/null) || sig_nlink=""
+      if [[ "$sig_nlink" == "0" ]]; then
+        [[ -z "$tmp_hold" ]] || rm -f -- "$tmp_hold" 2>/dev/null || true
+        [[ -z "$tmp_meta" ]] || rm -f -- "$tmp_meta" 2>/dev/null || true
+        exit 0
+      fi
+      _fb_restore_stashed || true
+      exit "$sig_rc"
+    }
+    trap '_fb_on_sig 130' INT
+    trap '_fb_on_sig 143' TERM
+    if [[ -f "$sess_meta" ]]; then
+      tmp_meta=$(mktemp "$base_fd_dir/.restore-meta.XXXXXX") || exit 3
+      if ! tmp_meta_init_id=$(LC_ALL=C stat -c '%d:%i' -- "$tmp_meta" 2>/dev/null) || [[ -z "$tmp_meta_init_id" ]]; then
+        _fb_restore_stashed || true
+        exit 3
+      fi
+      meta_mv_started=true
+      if [[ "$use_nocopy" == true ]]; then
+        if ! mv --no-copy -fT -- "$sess_meta" "$tmp_meta" 2>/dev/null; then
+          _fb_restore_stashed || true
+          exit 3
+        fi
+      elif ! mv -fT -- "$sess_meta" "$tmp_meta" 2>/dev/null; then
+        _fb_restore_stashed || true
+        exit 3
+      fi
+    fi
+    if [[ -f "$sess_hold" ]]; then
+      tmp_hold=$(mktemp "$base_fd_dir/.restore-meta.XXXXXX") || tmp_hold=""
+      if [[ -z "$tmp_hold" ]]; then
+        _fb_restore_stashed || true
+        exit 3
+      fi
+      if ! tmp_hold_init_id=$(LC_ALL=C stat -c '%d:%i' -- "$tmp_hold" 2>/dev/null) || [[ -z "$tmp_hold_init_id" ]]; then
+        _fb_restore_stashed || true
+        exit 3
+      fi
+      hold_mv_started=true
+      if [[ "$use_nocopy" == true ]]; then
+        if ! mv --no-copy -fT -- "$sess_hold" "$tmp_hold" 2>/dev/null; then
+          _fb_restore_stashed || true
+          exit 3
+        fi
+      elif ! mv -fT -- "$sess_hold" "$tmp_hold" 2>/dev/null; then
+        _fb_restore_stashed || true
+        exit 3
+      fi
+    fi
+    local cur_entry_id="" cur_nlink=""
+    cur_entry_id=$(LC_ALL=C stat -c '%d:%i' -- "$sess_entry" 2>/dev/null) || cur_entry_id=""
+    if [[ -L "$sess_entry" || ! -d "$sess_entry" || "$cur_entry_id" != "$_QUARANTINE_SESSION_ID" ]] \
+       || ! quarantine_dir_safe false "$restore_dir"; then
+      _fb_restore_stashed || true
+      exit 4
+    fi
+    if rmdir -- "$sess_entry" 2>/dev/null; then
+      cur_nlink=$(LC_ALL=C stat -c '%h' -- - <&"$_QUARANTINE_SESSION_FD" 2>/dev/null) || cur_nlink=""
+      if [[ "$cur_nlink" != "0" ]]; then
+        _fb_restore_stashed || true
+        exit 4
+      fi
+      trap '' INT TERM
+      retired=true
+      [[ -z "$tmp_hold" ]] || rm -f -- "$tmp_hold" 2>/dev/null || true
+      [[ -z "$tmp_meta" ]] || rm -f -- "$tmp_meta" 2>/dev/null || true
+      exit 0
+    fi
+    _fb_restore_stashed || true
+    extra=$(find "$sess_root" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) -printf '%f' -quit 2>/dev/null || true)
+    if [[ -n "$extra" ]]; then
+      printf '%s' "$extra"
+      exit 2
+    fi
+    exit 3
+  )
+}
+
+# Remove the pinned quarantine base directory if now empty, only when its
+# entry in its physical parent still matches the pinned (st_dev, st_ino).
+_rmdir_pinned_quarantine_base() {
+  [[ -n "${_QUARANTINE_BASE_FD:-}" && -n "${_QUARANTINE_BASE_PHYS:-}" \
+     && "${_QUARANTINE_BASE_ID:-}" =~ ^[0-9]+:[0-9]+$ ]] || return 0
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -IBS -c "$_QUARANTINE_SESSION_PY" rmdir-base \
+      "$_QUARANTINE_BASE_ID" "$_QUARANTINE_BASE_PHYS" \
+      7<&- 9>&- 8>&- 2>/dev/null || true
+    return 0
+  fi
+  if [[ "${_QUARANTINE_PROC_FD_OK:-false}" == true \
+        && ! -L "$_QUARANTINE_BASE_PHYS" && -d "$_QUARANTINE_BASE_PHYS" \
+        && "/proc/self/fd/$_QUARANTINE_BASE_FD" -ef "$_QUARANTINE_BASE_PHYS" ]]; then
+    rmdir -- "$_QUARANTINE_BASE_PHYS" 2>/dev/null || true
+  fi
+}
+
 # Restore files and folders from a quarantine session
 restore_quarantine() {
   [[ "$DRY_RUN_EXPLICIT" == true ]] || require_quarantine_lock
@@ -7661,40 +8922,108 @@ restore_quarantine() {
   local quarantine_base="$HOME/.cache/linux-cleaner/quarantine"
   refuse_symlinked_quarantine "$quarantine_base" || exit 1
 
-  local restore_dir=""
-  resolve_quarantine_session_dir "$target" restore_dir
-  # Physical form, so the per-record confinement checks do not refuse a session
-  # reached through a symlinked ancestor of HOME (/home -> /var/home).
-  restore_dir=$(canonicalize_physical "$restore_dir") || exit 1
+  if [[ ! -d "$quarantine_base" ]]; then
+    printf '%b%s%b\n' "$RED" "Error: No quarantine directory exists at '$quarantine_base'." "$NC" >&2
+    exit 1
+  fi
+  if [[ "$target" != "latest" ]]; then
+    validate_quarantine_session_name "$target"
+  elif [[ ! -r "$quarantine_base" || ! -x "$quarantine_base" ]]; then
+    echo "Error: Failed to enumerate quarantine sessions." >&2
+    exit 1
+  fi
+
+  local base_pin_rc=0
+  _pin_quarantine_base "$quarantine_base" || base_pin_rc=$?
+  if [[ "$base_pin_rc" -eq 2 ]]; then
+    printf '%b%s%b\n' "$RED" "Error: Refusing symlinked quarantine directory '$quarantine_base'." "$NC" >&2
+    exit 1
+  elif [[ "$base_pin_rc" -ne 0 ]]; then
+    if [[ "$target" == "latest" ]]; then
+      echo "Error: Failed to enumerate quarantine sessions." >&2
+    else
+      printf '%b%s%b\n' "$RED" "Error: Quarantine session directory '$quarantine_base/$target' does not exist." "$NC" >&2
+    fi
+    exit 1
+  fi
+  if [[ "$DRY_RUN_EXPLICIT" != true && "${_QUARANTINE_PROC_FD_OK:-false}" != true ]]; then
+    printf '%b%s%b\n' "$RED" "Error: Restoring quarantine sessions requires /proc/self/fd (mount /proc)." "$NC" >&2
+    _unpin_quarantine_session
+    exit 1
+  fi
+
+  local session_name="" restore_dir=""
+  if [[ "$target" == "latest" ]]; then
+    local -a restore_sessions=()
+    if ! collect_quarantine_sessions restore_sessions "$_QUARANTINE_BASE_PHYS" --newest-first; then
+      echo "Error: Failed to enumerate quarantine sessions." >&2
+      _unpin_quarantine_session
+      exit 1
+    fi
+    if [[ ${#restore_sessions[@]} -eq 0 ]]; then
+      printf '%b%s%b\n' "$RED" "Error: No quarantined sessions found in '$quarantine_base'." "$NC" >&2
+      _unpin_quarantine_session
+      exit 1
+    fi
+    session_name="${restore_sessions[0]##*/}"
+  else
+    session_name="$target"
+    local probe_sess="$_QUARANTINE_BASE_PHYS/$session_name"
+    [[ "${_QUARANTINE_PROC_FD_OK:-false}" == true ]] && probe_sess="/proc/self/fd/$_QUARANTINE_BASE_FD/$session_name"
+    if [[ -L "$probe_sess" || ! -d "$probe_sess" ]]; then
+      printf '%b%s%b\n' "$RED" "Error: Quarantine session directory '$quarantine_base/$session_name' does not exist." "$NC" >&2
+      _unpin_quarantine_session
+      exit 1
+    fi
+  fi
+
+  local sess_pin_rc=0
+  _pin_quarantine_session "$session_name" || sess_pin_rc=$?
+  if [[ "$sess_pin_rc" -eq 2 ]]; then
+    printf '%b%s%b\n' "$RED" "Error: Refusing symlinked quarantine session '$quarantine_base/$session_name'." "$NC" >&2
+    _unpin_quarantine_session
+    exit 1
+  elif [[ "$sess_pin_rc" -ne 0 ]]; then
+    printf '%b%s%b\n' "$RED" "Error: Quarantine session directory '$quarantine_base/$session_name' does not exist." "$NC" >&2
+    _unpin_quarantine_session
+    exit 1
+  fi
+  restore_dir="$_QUARANTINE_SESSION_PATH"
 
   # A kept session must keep its retention age (older-than reads this mtime).
   local session_mtime=""
-  session_mtime=$(stat -c %Y "$restore_dir" 2>/dev/null) || session_mtime=""
+  session_mtime=$(LC_ALL=C stat -c %Y -- - <&"$_QUARANTINE_SESSION_FD" 2>/dev/null) || session_mtime=""
 
   local meta_file="$restore_dir/quarantine.meta"
-  if [[ -L "$meta_file" ]]; then
+  local pinned_meta="$meta_file"
+  [[ "${_QUARANTINE_PROC_FD_OK:-false}" == true ]] && pinned_meta="/proc/self/fd/$_QUARANTINE_SESSION_FD/quarantine.meta"
+  if [[ -L "$pinned_meta" ]]; then
     echo "${RED}Error: Refusing symlinked metadata file 'quarantine.meta' in '$restore_dir'.${NC}" >&2
+    _unpin_quarantine_session
     exit 1
   fi
-  if [[ -e "$meta_file" && ! -f "$meta_file" ]]; then
+  if [[ -e "$pinned_meta" && ! -f "$pinned_meta" ]]; then
     echo "${RED}Error: Metadata file 'quarantine.meta' in '$restore_dir' is not a regular file.${NC}" >&2
+    _unpin_quarantine_session
     exit 1
   fi
-  if [[ ! -f "$meta_file" ]]; then
+  if [[ ! -f "$pinned_meta" ]]; then
     echo "${RED}Error: Metadata file 'quarantine.meta' not found in '$restore_dir'.${NC}" >&2
+    _unpin_quarantine_session
     exit 1
   fi
-  if [[ ! -r "$meta_file" ]]; then
+  if [[ ! -r "$pinned_meta" ]]; then
     echo "${RED}Error: Metadata file 'quarantine.meta' in '$restore_dir' is not readable.${NC}" >&2
+    _unpin_quarantine_session
     exit 1
   fi
-  
-  local session_name
-  session_name=$(basename "$restore_dir")
+
+  local held_probe="$restore_dir"
+  [[ "${_QUARANTINE_PROC_FD_OK:-false}" == true ]] && held_probe="/proc/self/fd/$_QUARANTINE_SESSION_FD"
   if [[ "$DRY_RUN_EXPLICIT" == true && "$JSON_OUTPUT" != true ]]; then
     local mdate="" held=""
-    mdate=$({ stat -c '%y' "$restore_dir" 2>/dev/null || true; } | cut -d'.' -f1)
-    session_is_held "$restore_dir" && held="  held"
+    mdate=$({ stat -c '%y' -- - <&"$_QUARANTINE_SESSION_FD" 2>/dev/null || true; } | cut -d'.' -f1)
+    session_is_held "$held_probe" && held="  held"
     echo "${BOLD}${BLUE}=== Restoring from Quarantine Session: ${session_name}  date=${mdate:-?}${held} ===${NC}"
   elif [[ "$DRY_RUN_EXPLICIT" != true ]]; then
     echo "${BOLD}${BLUE}=== Restoring from Quarantine Session: ${session_name} ===${NC}"
@@ -8593,7 +9922,7 @@ restore_quarantine() {
     problem_count=$(quarantine_session_problem_count "$restore_dir")
     if [[ "$JSON_OUTPUT" == true ]]; then
       local held_json="false" healthy_json="true" mtime_json="null" has_sel=false sel_mode_val="" rec_idx=0
-      session_is_held "$restore_dir" && held_json="true"
+      session_is_held "$held_probe" && held_json="true"
       (( problem_count == 0 )) || healthy_json="false"
       [[ "$session_mtime" =~ ^[[:digit:]]+$ ]] && mtime_json="$session_mtime"
       if [[ -n "${RESTORE_ONLY:-}" ]]; then
@@ -8645,6 +9974,7 @@ restore_quarantine() {
       fi
       echo "Dry-run: nothing restored."
     fi
+    _unpin_quarantine_session
     return 0
   fi
 
@@ -8676,31 +10006,61 @@ restore_quarantine() {
   if [[ "$overall_success" != true ]]; then
     reset_session_mtime "$restore_dir" "$session_mtime"
     echo "${RED}Error: Restoration completed with some errors. The quarantine session has been kept at '$restore_dir' for recovery.${NC}" >&2
+    _unpin_quarantine_session
     exit 1
   fi
 
   # A complete restore may retire the session only when every payload entry was
   # represented by metadata, including hidden entries and empty top-level directories.
   if [[ -z "${RESTORE_ONLY:-}" || ${#retained[@]} -eq 0 ]]; then
+    if ! quarantine_dir_safe false "$restore_dir"; then
+      reset_session_mtime "$restore_dir" "$session_mtime"
+      echo "${RED}Error: Quarantine session '$restore_dir' changed before retirement; leaving the base entry and metadata intact.${NC}" >&2
+      _unpin_quarantine_session
+      exit 1
+    fi
     local remaining_path=""
     if ! remaining_path=$(find "$restore_dir" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) -print -quit 2>/dev/null); then
       reset_session_mtime "$restore_dir" "$session_mtime"
       echo "${RED}Error: Unable to verify quarantine session contents. The session and metadata have been kept for recovery at '$restore_dir'.${NC}" >&2
+      _unpin_quarantine_session
       exit 1
     fi
     if [[ -n "$remaining_path" ]]; then
       reset_session_mtime "$restore_dir" "$session_mtime"
       echo "${RED}Error: Unrecorded quarantine payload remains at '$remaining_path'. The session and metadata have been kept for manual recovery.${NC}" >&2
+      _unpin_quarantine_session
       exit 1
     fi
-    check_tree_mounts false "$restore_dir" >&2 || exit 1
-    rm -rf --one-file-system -- "$restore_dir"
-    rmdir "$quarantine_base" 2>/dev/null || true
+    if ! check_tree_mounts false "$restore_dir" >&2; then
+      reset_session_mtime "$restore_dir" "$session_mtime"
+      _unpin_quarantine_session
+      exit 1
+    fi
+    local retire_rc=0 retire_detail=""
+    retire_detail=$(_retire_pinned_quarantine_session "$restore_dir") || retire_rc=$?
+    if [[ "$retire_rc" -ne 0 ]]; then
+      reset_session_mtime "$restore_dir" "$session_mtime"
+      if [[ "$retire_rc" -eq 2 ]]; then
+        local remain_display="$restore_dir"
+        [[ -n "$retire_detail" ]] && remain_display="$restore_dir/$retire_detail"
+        echo "${RED}Error: Unrecorded quarantine payload remains at '$remain_display'. The session and metadata have been kept for manual recovery.${NC}" >&2
+      elif [[ "$retire_rc" -eq 4 ]]; then
+        echo "${RED}Error: Quarantine session '$restore_dir' changed before retirement; leaving the base entry and metadata intact.${NC}" >&2
+      else
+        echo "${RED}Error: Unable to retire quarantine session '$restore_dir'. The session and metadata have been kept for recovery.${NC}" >&2
+      fi
+      _unpin_quarantine_session
+      exit 1
+    fi
+    _rmdir_pinned_quarantine_base
+    _unpin_quarantine_session
     echo "${BOLD}${GREEN}Restoration complete!${NC}"
     return 0
   fi
 
   reset_session_mtime "$restore_dir" "$session_mtime"
+  _unpin_quarantine_session
   echo "${BOLD}${GREEN}Restoration complete!${NC}"
   if [[ ${#retained[@]} -gt 0 ]]; then
     echo "Session ${YELLOW}$(basename "$restore_dir")${NC} kept: ${#retained[@]} target(s) still quarantined."
@@ -8721,7 +10081,7 @@ ensure_sudo() {
   if [[ "$SUDO_AUTH_FAILED" == true ]]; then
     return 1
   fi
-  if sudo -n true 2>/dev/null 9>&- 8>&-; then
+  if sudo -n true 2>/dev/null 9>&- 8>&- 7<&- 6<&-; then
     return 0
   fi
   # STDIN_WAS_TTY, not -t 0: callers run inside loops that redirect stdin, which
@@ -8731,7 +10091,7 @@ ensure_sudo() {
     return 1
   fi
   echo -e "${YELLOW}Target(s) require root privileges. Please authenticate for sudo:${NC}"
-  if ! sudo -v 9>&- 8>&-; then
+  if ! sudo -v 9>&- 8>&- 7<&- 6<&-; then
     SUDO_AUTH_FAILED=true
     return 1
   fi
@@ -8825,7 +10185,7 @@ git_isolated() {
   done
   env "${unset_args[@]}" \
     GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 LC_ALL=C \
-    git "$@"
+    git "$@" 7<&- 6<&-
 }
 
 # Capture stdout and stderr of git_isolated separately without temporary files,
@@ -10355,7 +11715,7 @@ now_us() {
 run_action() {
   ACTION_TIMED_OUT=false
   if [[ -z "$ACTION_TIMEOUT" || "$ACTION_TIMEOUT" == 0 ]]; then
-    "$@" 9>&- 8>&-
+    "$@" 9>&- 8>&- 7<&- 6<&-
     return
   fi
   local rc=0 started elapsed_us elapsed_s
@@ -10363,13 +11723,13 @@ run_action() {
   local -a timeout_args=(--kill-after=10 "$ACTION_TIMEOUT")
   if [[ "$1" == trash_expire_run ]]; then
     shift
-    timed_trash_expire "$@" "${timeout_args[@]}" 9>&- 8>&- || rc=$?
+    timed_trash_expire "$@" "${timeout_args[@]}" 9>&- 8>&- 7<&- 6<&- || rc=$?
     # On a terminal Ctrl-C went to the expiry job's process group.
     if [[ "$rc" -eq 130 && -t 0 ]]; then handle_cleanup_signal SIGINT 130; fi
   else
     # On a terminal, stay in its process group so Ctrl-C still reaches the action.
     [[ -t 0 ]] && timeout_args=(--foreground "${timeout_args[@]}")
-    timeout "${timeout_args[@]}" "$@" 9>&- 8>&- || rc=$?
+    timeout "${timeout_args[@]}" "$@" 9>&- 8>&- 7<&- 6<&- || rc=$?
   fi
   # 124/137 also come from an action's own status or an unrelated SIGKILL (OOM).
   # Microseconds: whole SECONDS ticks would call a 0.6 s exit a 1 s timeout.
@@ -12576,6 +13936,10 @@ format_cleanup_result_report() {
 handle_cleanup_signal() {
   local sig="$1" code="$2" context="${3:-before all targets finished}"
   trap - INT TERM
+  _cleanup_qu_meta_tmp
+  if declare -F _unpin_quarantine_session >/dev/null 2>&1; then
+    _unpin_quarantine_session
+  fi
   # During retention (or once already printed), the report was printed; add only the interruption line.
   if [[ "$context" != "during quarantine retention" && "${result_report_printed:-false}" != true ]]; then
     format_cleanup_result_report
@@ -13043,25 +14407,43 @@ for i in "${!parsed_names[@]}"; do
       (umask 077; mkdir -p "$quarantine_base")
       # mkdir -p can race with a swap of the base for a symlink.
       refuse_symlinked_quarantine "$quarantine_base" || exit 1
-      # Physical form: the root-side re-checks refuse any symlinked ancestor, and a
-      # HOME reached through one (/home -> /var/home) must not refuse every move.
-      quarantine_base=$(canonicalize_physical "$quarantine_base") || exit 1
+      # Pin the physical quarantine base (resolving symlinked ancestors of HOME
+      # such as /home -> /var/home without following a symlink at the base itself).
+      base_pin_rc=0
+      _pin_quarantine_base "$quarantine_base" || base_pin_rc=$?
+      if [[ "$base_pin_rc" -eq 2 ]]; then
+        printf '%b%s%b\n' "$RED" "Error: Refusing symlinked quarantine directory '$quarantine_base'." "$NC" >&2
+        exit 1
+      elif [[ "$base_pin_rc" -ne 0 ]]; then
+        printf '%b%s%b\n' "$RED" "Error: Failed to pin quarantine directory '$quarantine_base'." "$NC" >&2
+        exit 1
+      fi
+      if [[ "${_QUARANTINE_PROC_FD_OK:-false}" != true ]]; then
+        printf '%b%s%b\n' "$RED" "Error: Quarantine session pinning requires /proc/self/fd (mount /proc)." "$NC" >&2
+        _unpin_quarantine_session
+        exit 1
+      fi
+      quarantine_base="$_QUARANTINE_BASE_PHYS"
       session_suffix=0
       while true; do
         if [[ "$session_suffix" -eq 0 ]]; then
-          QUARANTINE_DIR="$quarantine_base/$time_stamp"
+          session_name="$time_stamp"
         else
           printf -v session_suffix_text '%06d' "$session_suffix"
-          QUARANTINE_DIR="$quarantine_base/${time_stamp}_${session_suffix_text}"
+          session_name="${time_stamp}_${session_suffix_text}"
         fi
-        if mkdir -m 700 "$QUARANTINE_DIR" 2>/dev/null; then
+        QUARANTINE_DIR="$quarantine_base/$session_name"
+        mkdir_pin_rc=0
+        _quarantine_mkdir_and_pin_session "$session_name" || mkdir_pin_rc=$?
+        if [[ "$mkdir_pin_rc" -eq 0 ]]; then
           break
         fi
-        if [[ -e "$QUARANTINE_DIR" || -L "$QUARANTINE_DIR" ]]; then
+        if [[ "$mkdir_pin_rc" -eq 17 ]]; then
           session_suffix=$((session_suffix + 1))
           continue
         fi
         printf '%b%s%b\n' "$RED" "Error: Failed to create quarantine session '$QUARANTINE_DIR'." "$NC" >&2
+        _unpin_quarantine_session
         exit 1
       done
       quarantine_name_max=$(getconf NAME_MAX "$QUARANTINE_DIR" 2>/dev/null) || quarantine_name_max=0
@@ -13143,7 +14525,10 @@ for i in "${!parsed_names[@]}"; do
                   success=false
                   break
                 fi
-                if ! mkdir -m 700 -- "$q_target" || ! root_id=$(pending_file_identity false "$q_target") \
+                if ! quarantine_dir_safe false "$QUARANTINE_DIR" \
+                   || [[ "${_QUARANTINE_PROC_FD_OK:-false}" != true ]] \
+                   || ! mkdir -m 700 -- "/proc/self/fd/$_QUARANTINE_SESSION_FD/$q_rel" 6<&- 9>&- 8>&- \
+                   || ! root_id=$(pending_file_identity false "$q_target") \
                    || ! leaf_id=$(aged_leaf_identity "$use_sudo" "$path" "${EXCLUDE_FIND_ARGS[@]}" "${file_match_args[@]}"); then
                   success=false
                   break
@@ -13214,7 +14599,9 @@ for i in "${!parsed_names[@]}"; do
                     ;;
                 esac
               else
-                if restore_source_conflict false "$path" "$file" true || ! _restore_mkdir_components false "${dest_file%/*}"; then
+                if ! quarantine_dir_safe false "$QUARANTINE_DIR" \
+                   || restore_source_conflict false "$path" "$file" true \
+                   || ! _restore_mkdir_components false "${dest_file%/*}"; then
                   success=false
                   break
                 fi
@@ -13380,6 +14767,7 @@ if (( ${#quarantine_row_updates[@]} )); then
     OPERATION_FAILED=true
   fi
 fi
+_unpin_quarantine_session
 format_cleanup_result_report
 printf '%s\n' "$RESULT_REPORT_TEXT"
 result_report_printed=true

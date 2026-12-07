@@ -2197,3 +2197,1810 @@ if ! run_test_case "Wildcard Component Matching Dry Run" 0 "glob_comp_dry.log" \
 fi
 echo -e "${GREEN}PASS: '**' spans multiple directory levels while '*' and '?' match single components only.${NC}"
 
+# Pin the physical quarantine base and session entry across staging, moves,
+# compaction, restore selection, and session retirement.
+echo -e "\n${BOLD}Test Case: Quarantine And Restore Pin Session Identity${NC}"
+
+# (a1) Unprivileged full quarantine: replacing the session directory with a new
+# real directory after stage_quarantine_mapping stops the move and leaves the
+# source and replacement decoy metadata untouched.
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_full_src="$MOCK_HOME/.cache/pin_full_src"
+mkdir -p "$pin_full_src"
+printf 'full-secret\n' > "$pin_full_src/keep.txt"
+cat > "$TEST_ENV_DIR/pin_full.conf" <<'EOF'
+safe|Pin Full|$HOME/.cache/pin_full_src|session pin full test|0||
+EOF
+pin_full_marker="$TEST_ENV_DIR/pin_full_swapped"
+pin_full_sess_file="$TEST_ENV_DIR/pin_full_sess"
+rm -f "$pin_full_marker" "$pin_full_sess_file"
+cat > "$TEST_ENV_DIR/bin/sync" <<'PIN_FULL_SYNC'
+#!/usr/bin/env bash
+real_sync=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v sync)
+"$real_sync" "$@" || exit $?
+last="${!#}"
+if [[ "$last" == */quarantine.meta && ! -e "$PIN_SWAP_MARKER" ]]; then
+  : > "$PIN_SWAP_MARKER"
+  if [[ "$last" == /proc/self/fd/*/quarantine.meta ]]; then
+    fd_part="${last#/proc/self/fd/}"
+    sess=$(readlink "/proc/$$/fd/${fd_part%/quarantine.meta}")
+  else
+    sess="${last%/quarantine.meta}"
+  fi
+  printf '%s' "$sess" > "$PIN_SWAP_SESS_FILE"
+  /usr/bin/mv -T -- "$sess" "${sess}.aside"
+  mkdir -m 700 -- "$sess"
+  printf '# decoy-meta\n' > "$sess/quarantine.meta"
+fi
+PIN_FULL_SYNC
+chmod +x "$TEST_ENV_DIR/bin/sync"
+pin_full_ok=true
+PIN_SWAP_MARKER="$pin_full_marker" PIN_SWAP_SESS_FILE="$pin_full_sess_file" \
+  run_test_case "Quarantine And Restore Pin Session Identity (Full Replaced After Staging)" 1 "pin_full.log" \
+    --config "$TEST_ENV_DIR/pin_full.conf" --clean --trash --force || pin_full_ok=false
+rm -f "$TEST_ENV_DIR/bin/sync"
+pin_full_sess=$(cat "$pin_full_sess_file" 2>/dev/null || true)
+if [[ "$pin_full_ok" != true || ! -e "$pin_full_marker" || -z "$pin_full_sess" ]] \
+   || ! grep -qx 'full-secret' "$pin_full_src/keep.txt" \
+   || [[ -e "$pin_full_sess/0_Pin_Full" ]] \
+   || ! grep -qx '# decoy-meta' "$pin_full_sess/quarantine.meta" \
+   || ! grep -q '^pending-full|0_Pin_Full|' "${pin_full_sess}.aside/quarantine.meta"; then
+  echo -e "${RED}FAIL: replacing the session after full staging moved payload into or altered the replacement directory.${NC}"
+  cat "$TEST_ENV_DIR/pin_full.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (a2) Unprivileged aged quarantine: replacing the session directory with a new
+# real directory (even pre-populated with the aged staging dir) after staging
+# stops the move before any aged file moves.
+setup_mock_env
+pin_aged_src="$MOCK_HOME/.cache/pin_aged_src"
+mkdir -p "$pin_aged_src/sub"
+printf 'aged-secret\n' > "$pin_aged_src/sub/old.txt"
+touch -d '10 days ago' "$pin_aged_src/sub/old.txt"
+cat > "$TEST_ENV_DIR/pin_aged.conf" <<'EOF'
+safe|Pin Aged|$HOME/.cache/pin_aged_src|session pin aged test|7||
+EOF
+pin_aged_marker="$TEST_ENV_DIR/pin_aged_swapped"
+pin_aged_sess_file="$TEST_ENV_DIR/pin_aged_sess"
+rm -f "$pin_aged_marker" "$pin_aged_sess_file"
+cat > "$TEST_ENV_DIR/bin/sync" <<'PIN_AGED_SYNC'
+#!/usr/bin/env bash
+real_sync=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v sync)
+"$real_sync" "$@" || exit $?
+last="${!#}"
+if [[ "$last" == */quarantine.meta && ! -e "$PIN_SWAP_MARKER" ]]; then
+  : > "$PIN_SWAP_MARKER"
+  if [[ "$last" == /proc/self/fd/*/quarantine.meta ]]; then
+    fd_part="${last#/proc/self/fd/}"
+    sess=$(readlink "/proc/$$/fd/${fd_part%/quarantine.meta}")
+  else
+    sess="${last%/quarantine.meta}"
+  fi
+  printf '%s' "$sess" > "$PIN_SWAP_SESS_FILE"
+  /usr/bin/mv -T -- "$sess" "${sess}.aside"
+  mkdir -m 700 -p -- "$sess/0_Pin_Aged"
+fi
+PIN_AGED_SYNC
+chmod +x "$TEST_ENV_DIR/bin/sync"
+pin_aged_ok=true
+PIN_SWAP_MARKER="$pin_aged_marker" PIN_SWAP_SESS_FILE="$pin_aged_sess_file" \
+  run_test_case "Quarantine And Restore Pin Session Identity (Aged Replaced After Staging)" 1 "pin_aged.log" \
+    --config "$TEST_ENV_DIR/pin_aged.conf" --clean --trash --force || pin_aged_ok=false
+rm -f "$TEST_ENV_DIR/bin/sync"
+pin_aged_sess=$(cat "$pin_aged_sess_file" 2>/dev/null || true)
+if [[ "$pin_aged_ok" != true || ! -e "$pin_aged_marker" || -z "$pin_aged_sess" ]] \
+   || ! grep -qx 'aged-secret' "$pin_aged_src/sub/old.txt" \
+   || [[ -e "$pin_aged_sess/0_Pin_Aged/sub" ]] \
+   || ! grep -q '^pending-aged|0_Pin_Aged|' "${pin_aged_sess}.aside/quarantine.meta"; then
+  echo -e "${RED}FAIL: replacing the session after aged staging moved files into the replacement directory.${NC}"
+  cat "$TEST_ENV_DIR/pin_aged.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (a3) Privileged full and aged quarantine: replacing the session with a new
+# real directory after staging stops privileged moves across sudo.
+if [[ "$EUID" -ne 0 ]]; then
+  setup_mock_env
+  pin_pfull_src="$MOCK_HOME/.cache/pin_priv_full"
+  mkdir -p "$pin_pfull_src"
+  printf 'priv-full-secret\n' > "$pin_pfull_src/secret.txt"
+  chmod 000 "$pin_pfull_src"
+  cat > "$TEST_ENV_DIR/pin_pfull.conf" <<'EOF'
+safe|Pin Priv Full|$HOME/.cache/pin_priv_full|privileged session pin full|0||
+EOF
+  pin_pfull_marker="$TEST_ENV_DIR/pin_pfull_swapped"
+  pin_pfull_sess_file="$TEST_ENV_DIR/pin_pfull_sess"
+  pin_pfull_sudo="$TEST_ENV_DIR/pin_pfull.sudo"
+  : > "$pin_pfull_sudo"
+  rm -f "$pin_pfull_marker" "$pin_pfull_sess_file"
+  cat > "$TEST_ENV_DIR/pin_pfull_unlock.sh" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "du" ]]; then chmod 755 "$pin_pfull_src" 2>/dev/null || true; fi
+EOF
+  chmod +x "$TEST_ENV_DIR/pin_pfull_unlock.sh"
+  cat > "$TEST_ENV_DIR/bin/sync" <<'PIN_PFULL_SYNC'
+#!/usr/bin/env bash
+real_sync=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v sync)
+"$real_sync" "$@" || exit $?
+last="${!#}"
+if [[ "$last" == */quarantine.meta && ! -e "$PIN_SWAP_MARKER" ]]; then
+  : > "$PIN_SWAP_MARKER"
+  if [[ "$last" == /proc/self/fd/*/quarantine.meta ]]; then
+    fd_part="${last#/proc/self/fd/}"
+    sess=$(readlink "/proc/$$/fd/${fd_part%/quarantine.meta}")
+  else
+    sess="${last%/quarantine.meta}"
+  fi
+  printf '%s' "$sess" > "$PIN_SWAP_SESS_FILE"
+  /usr/bin/mv -T -- "$sess" "${sess}.aside"
+  mkdir -m 700 -- "$sess"
+fi
+PIN_PFULL_SYNC
+  chmod +x "$TEST_ENV_DIR/bin/sync"
+  pin_pfull_ok=true
+  PIN_SWAP_MARKER="$pin_pfull_marker" PIN_SWAP_SESS_FILE="$pin_pfull_sess_file" \
+    MOCK_SUDO_LOG="$pin_pfull_sudo" MOCK_SUDO_BEFORE="$TEST_ENV_DIR/pin_pfull_unlock.sh" \
+    run_test_case "Quarantine And Restore Pin Session Identity (Privileged Full Replaced After Staging)" 1 "pin_pfull.log" \
+      --config "$TEST_ENV_DIR/pin_pfull.conf" --clean --trash --force || pin_pfull_ok=false
+  rm -f "$TEST_ENV_DIR/bin/sync"
+  chmod 755 "$pin_pfull_src" 2>/dev/null || true
+  pin_pfull_sess=$(cat "$pin_pfull_sess_file" 2>/dev/null || true)
+  if [[ "$pin_pfull_ok" != true || ! -e "$pin_pfull_marker" || -z "$pin_pfull_sess" ]] \
+     || ! grep -qx 'priv-full-secret' "$pin_pfull_src/secret.txt" \
+     || [[ -e "$pin_pfull_sess/0_Pin_Priv_Full" ]] \
+     || grep -qE '^(mv |chown |python3 -IBS -c exec\("# payload-move-noreplace)|(^| )chown -h' "$pin_pfull_sudo" \
+     || ! grep -q '^pending-full|0_Pin_Priv_Full|' "${pin_pfull_sess}.aside/quarantine.meta"; then
+    echo -e "${RED}FAIL: privileged full quarantine moved payload into a replacement session directory.${NC}"
+    cat "$TEST_ENV_DIR/pin_pfull.log" "$pin_pfull_sudo" 2>/dev/null || true
+    exit 1
+  fi
+
+  setup_mock_env
+  pin_paged_src="$MOCK_HOME/.cache/pin_priv_aged"
+  mkdir -p "$pin_paged_src/sub"
+  printf 'priv-aged-secret\n' > "$pin_paged_src/sub/old.txt"
+  touch -d '10 days ago' "$pin_paged_src/sub/old.txt"
+  chmod 000 "$pin_paged_src"
+  cat > "$TEST_ENV_DIR/pin_paged.conf" <<'EOF'
+safe|Pin Priv Aged|$HOME/.cache/pin_priv_aged|privileged session pin aged|7||
+EOF
+  pin_paged_marker="$TEST_ENV_DIR/pin_paged_swapped"
+  pin_paged_sess_file="$TEST_ENV_DIR/pin_paged_sess"
+  pin_paged_sudo="$TEST_ENV_DIR/pin_paged.sudo"
+  : > "$pin_paged_sudo"
+  rm -f "$pin_paged_marker" "$pin_paged_sess_file"
+  cat > "$TEST_ENV_DIR/bin/sync" <<'PIN_PAGED_SYNC'
+#!/usr/bin/env bash
+real_sync=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v sync)
+"$real_sync" "$@" || exit $?
+last="${!#}"
+if [[ "$last" == */quarantine.meta && ! -e "$PIN_SWAP_MARKER" ]]; then
+  : > "$PIN_SWAP_MARKER"
+  if [[ "$last" == /proc/self/fd/*/quarantine.meta ]]; then
+    fd_part="${last#/proc/self/fd/}"
+    sess=$(readlink "/proc/$$/fd/${fd_part%/quarantine.meta}")
+  else
+    sess="${last%/quarantine.meta}"
+  fi
+  printf '%s' "$sess" > "$PIN_SWAP_SESS_FILE"
+  /usr/bin/mv -T -- "$sess" "${sess}.aside"
+  mkdir -m 700 -p -- "$sess/0_Pin_Priv_Aged"
+fi
+PIN_PAGED_SYNC
+  chmod +x "$TEST_ENV_DIR/bin/sync"
+  pin_paged_ok=true
+  PIN_SWAP_MARKER="$pin_paged_marker" PIN_SWAP_SESS_FILE="$pin_paged_sess_file" \
+    MOCK_SUDO_UNLOCK_PATH="$pin_paged_src" MOCK_SUDO_LOG="$pin_paged_sudo" \
+    run_test_case "Quarantine And Restore Pin Session Identity (Privileged Aged Replaced After Staging)" 1 "pin_paged.log" \
+      --config "$TEST_ENV_DIR/pin_paged.conf" --clean --trash --force || pin_paged_ok=false
+  rm -f "$TEST_ENV_DIR/bin/sync"
+  chmod 755 "$pin_paged_src" 2>/dev/null || true
+  pin_paged_sess=$(cat "$pin_paged_sess_file" 2>/dev/null || true)
+  if [[ "$pin_paged_ok" != true || ! -e "$pin_paged_marker" || -z "$pin_paged_sess" ]] \
+     || ! grep -qx 'priv-aged-secret' "$pin_paged_src/sub/old.txt" \
+     || [[ -e "$pin_paged_sess/0_Pin_Priv_Aged/sub" ]] \
+     || grep -qE '(^| )chown -h' "$pin_paged_sudo" \
+     || ! grep -q '^pending-aged|0_Pin_Priv_Aged|' "${pin_paged_sess}.aside/quarantine.meta"; then
+    echo -e "${RED}FAIL: privileged aged quarantine moved files into a replacement session directory.${NC}"
+    cat "$TEST_ENV_DIR/pin_paged.log" "$pin_paged_sudo" 2>/dev/null || true
+    exit 1
+  fi
+fi
+
+# (a4) Post-move session swap before compaction: compaction refuses to rewrite
+# copied metadata in a replacement directory while payload and pending mapping
+# remain together in the original session.
+setup_mock_env
+pin_comp_src="$MOCK_HOME/.cache/pin_comp_src"
+mkdir -p "$pin_comp_src"
+printf 'comp-secret\n' > "$pin_comp_src/item.txt"
+cat > "$TEST_ENV_DIR/pin_comp.conf" <<'EOF'
+safe|Pin Comp|$HOME/.cache/pin_comp_src|post-move compaction pin test|0||
+EOF
+pin_comp_marker="$TEST_ENV_DIR/pin_comp_swapped"
+pin_comp_sess_file="$TEST_ENV_DIR/pin_comp_sess"
+pin_comp_repl_snap="$TEST_ENV_DIR/pin_comp_repl_meta.before"
+pin_comp_repl_ino_file="$TEST_ENV_DIR/pin_comp_repl_meta.ino"
+rm -f "$pin_comp_marker" "$pin_comp_sess_file" "$pin_comp_repl_snap" "$pin_comp_repl_ino_file"
+cat > "$TEST_ENV_DIR/bin/python3" <<'PIN_COMP_PY'
+#!/usr/bin/env bash
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+"$real_py" "$@" || exit $?
+if [[ "$*" == *"# payload-move-noreplace"* && "${@: -2:1}" == */pin_comp_src && ! -e "$PIN_COMP_MARKER" ]]; then
+  : > "$PIN_COMP_MARKER"
+  dest="${!#}"
+  sess="${dest%/*}"
+  printf '%s' "$sess" > "$PIN_COMP_SESS_FILE"
+  /usr/bin/mv -T -- "$sess" "${sess}.aside"
+  mkdir -m 700 -- "$sess"
+  cp -- "${sess}.aside/quarantine.meta" "$sess/quarantine.meta"
+  cp -- "$sess/quarantine.meta" "$PIN_COMP_REPL_SNAP"
+  stat -c '%i' -- "$sess/quarantine.meta" > "$PIN_COMP_REPL_INO"
+fi
+PIN_COMP_PY
+cat > "$TEST_ENV_DIR/bin/mv" <<'PIN_COMP_MV'
+#!/usr/bin/env bash
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+"$real_mv" "$@" || exit $?
+if [[ "$*" == *"--no-copy"* && "${@: -2:1}" == */pin_comp_src && ! -e "$PIN_COMP_MARKER" ]]; then
+  : > "$PIN_COMP_MARKER"
+  dest="${!#}"
+  sess="${dest%/*}"
+  printf '%s' "$sess" > "$PIN_COMP_SESS_FILE"
+  /usr/bin/mv -T -- "$sess" "${sess}.aside"
+  mkdir -m 700 -- "$sess"
+  cp -- "${sess}.aside/quarantine.meta" "$sess/quarantine.meta"
+  cp -- "$sess/quarantine.meta" "$PIN_COMP_REPL_SNAP"
+  stat -c '%i' -- "$sess/quarantine.meta" > "$PIN_COMP_REPL_INO"
+fi
+PIN_COMP_MV
+chmod +x "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
+pin_comp_ok=true
+PIN_COMP_MARKER="$pin_comp_marker" PIN_COMP_SESS_FILE="$pin_comp_sess_file" \
+  PIN_COMP_REPL_SNAP="$pin_comp_repl_snap" PIN_COMP_REPL_INO="$pin_comp_repl_ino_file" \
+  run_test_case "Quarantine And Restore Pin Session Identity (Compaction Refuses Swapped Session)" 1 "pin_comp.log" \
+    --config "$TEST_ENV_DIR/pin_comp.conf" --clean --trash --force || pin_comp_ok=false
+rm -f "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv"
+pin_comp_sess=$(cat "$pin_comp_sess_file" 2>/dev/null || true)
+pin_comp_repl_ino=$(cat "$pin_comp_repl_ino_file" 2>/dev/null || true)
+if [[ "$pin_comp_ok" != true || ! -e "$pin_comp_marker" || -z "$pin_comp_sess" \
+      || ! -f "$pin_comp_repl_snap" || -z "$pin_comp_repl_ino" ]] \
+   || ! grep -qx 'comp-secret' "${pin_comp_sess}.aside/0_Pin_Comp/item.txt" \
+   || ! grep -q '^pending-full|0_Pin_Comp|' "${pin_comp_sess}.aside/quarantine.meta" \
+   || ! grep -q '^pending-full|0_Pin_Comp|' "$pin_comp_sess/quarantine.meta" \
+   || grep -q '^full|' "$pin_comp_sess/quarantine.meta" \
+   || ! cmp -s "$pin_comp_sess/quarantine.meta" "$pin_comp_repl_snap" \
+   || [[ "$(stat -c '%i' -- "$pin_comp_sess/quarantine.meta")" != "$pin_comp_repl_ino" ]] \
+   || ! grep -qF 'Could not finalize recovery mappings' "$TEST_ENV_DIR/pin_comp.log"; then
+  echo -e "${RED}FAIL: compaction rewrote metadata in a replacement directory or lost original session pairing.${NC}"
+  cat "$TEST_ENV_DIR/pin_comp.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (b1) Restore selection (--restore latest): substituting a symlink during
+# session enumeration leaves the linked directory, its payload, and its copied
+# metadata completely intact.
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_sel_sess="$pin_qbase/2026-04-01_00-00-00"
+pin_sel_victim="$OUTSIDE_DIR/pin_sel_victim"
+pin_sel_dest="$MOCK_HOME/.cache/pin_sel_dest"
+mkdir -p "$pin_sel_sess/0_Real" "$pin_sel_victim/0_Victim"
+printf 'real-data\n' > "$pin_sel_sess/0_Real/item.txt"
+printf 'victim-secret\n' > "$pin_sel_victim/0_Victim/item.txt"
+printf 'full|0_Real|%s|false|%s|%s\n' "$pin_sel_dest" "$(id -u)" "$(id -g)" > "$pin_sel_sess/quarantine.meta"
+printf 'full|0_Victim|%s|false|%s|%s\n' "$pin_sel_dest" "$(id -u)" "$(id -g)" > "$pin_sel_victim/quarantine.meta"
+cp -- "$pin_sel_victim/quarantine.meta" "$TEST_ENV_DIR/pin_sel_victim_meta.before"
+pin_sel_marker="$TEST_ENV_DIR/pin_sel_swapped"
+rm -f "$pin_sel_marker"
+cat > "$TEST_ENV_DIR/bin/stat" <<'PIN_SEL_STAT'
+#!/usr/bin/env bash
+real_stat=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v stat)
+"$real_stat" "$@" || exit $?
+if [[ "$*" == *'%.9W'* && "$*" == *"$PIN_SEL_SESS"* && ! -e "$PIN_SEL_MARKER" ]]; then
+  : > "$PIN_SEL_MARKER"
+  /usr/bin/mv -T -- "$PIN_SEL_SESS" "${PIN_SEL_SESS}.aside"
+  ln -s -- "$PIN_SEL_VICTIM" "$PIN_SEL_SESS"
+fi
+PIN_SEL_STAT
+chmod +x "$TEST_ENV_DIR/bin/stat"
+pin_sel_ok=true
+PIN_SEL_SESS="$pin_sel_sess" PIN_SEL_VICTIM="$pin_sel_victim" PIN_SEL_MARKER="$pin_sel_marker" \
+  run_test_case "Quarantine And Restore Pin Session Identity (Restore Latest Symlink Swap)" 1 "pin_sel_latest.log" \
+    --restore latest || pin_sel_ok=false
+rm -f "$TEST_ENV_DIR/bin/stat"
+if [[ "$pin_sel_ok" != true || ! -e "$pin_sel_marker" ]] \
+   || [[ ! -d "$pin_sel_victim" ]] \
+   || ! grep -qx 'victim-secret' "$pin_sel_victim/0_Victim/item.txt" \
+   || ! cmp -s "$pin_sel_victim/quarantine.meta" "$TEST_ENV_DIR/pin_sel_victim_meta.before" \
+   || [[ -e "$pin_sel_dest" ]]; then
+  echo -e "${RED}FAIL: --restore latest followed a symlink substituted during selection into the linked directory.${NC}"
+  cat "$TEST_ENV_DIR/pin_sel_latest.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (b2) Named restore selection: substituting a symlink right before the session
+# is opened leaves the linked directory and its copied metadata intact.
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_named_sess="$pin_qbase/2026-04-01_00-00-01"
+pin_named_victim="$OUTSIDE_DIR/pin_named_victim"
+pin_named_dest="$MOCK_HOME/.cache/pin_named_dest"
+mkdir -p "$pin_named_sess/0_Real" "$pin_named_victim/0_Victim"
+printf 'real-named\n' > "$pin_named_sess/0_Real/item.txt"
+printf 'named-victim\n' > "$pin_named_victim/0_Victim/item.txt"
+printf 'full|0_Real|%s|false|%s|%s\n' "$pin_named_dest" "$(id -u)" "$(id -g)" > "$pin_named_sess/quarantine.meta"
+printf 'full|0_Victim|%s|false|%s|%s\n' "$pin_named_dest" "$(id -u)" "$(id -g)" > "$pin_named_victim/quarantine.meta"
+cp -- "$pin_named_victim/quarantine.meta" "$TEST_ENV_DIR/pin_named_victim_meta.before"
+pin_named_marker="$TEST_ENV_DIR/pin_named_swapped"
+rm -f "$pin_named_marker"
+cat > "$TEST_ENV_DIR/bin/python3" <<'PIN_NAMED_PY'
+#!/usr/bin/env bash
+if [[ "${@: -3:1}" == "pin-session" && "${!#}" == "2026-04-01_00-00-01" && ! -e "$PIN_NAMED_MARKER" ]]; then
+  : > "$PIN_NAMED_MARKER"
+  /usr/bin/mv -T -- "$PIN_NAMED_SESS" "${PIN_NAMED_SESS}.aside"
+  ln -s -- "$PIN_NAMED_VICTIM" "$PIN_NAMED_SESS"
+fi
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+PIN_NAMED_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
+pin_named_ok=true
+PIN_NAMED_SESS="$pin_named_sess" PIN_NAMED_VICTIM="$pin_named_victim" PIN_NAMED_MARKER="$pin_named_marker" \
+  run_test_case "Quarantine And Restore Pin Session Identity (Restore Named Symlink Swap)" 1 "pin_sel_named.log" \
+    --restore 2026-04-01_00-00-01 || pin_named_ok=false
+rm -f "$TEST_ENV_DIR/bin/python3"
+if [[ "$pin_named_ok" != true || ! -e "$pin_named_marker" ]] \
+   || [[ ! -d "$pin_named_victim" ]] \
+   || ! grep -qx 'named-victim' "$pin_named_victim/0_Victim/item.txt" \
+   || ! cmp -s "$pin_named_victim/quarantine.meta" "$TEST_ENV_DIR/pin_named_victim_meta.before" \
+   || [[ -e "$pin_named_dest" ]] \
+   || ! grep -qF "Refusing symlinked quarantine session" "$TEST_ENV_DIR/pin_sel_named.log"; then
+  echo -e "${RED}FAIL: named --restore followed a symlink substituted before opening the session or misclassified pin-session ENOTDIR.${NC}"
+  cat "$TEST_ENV_DIR/pin_sel_named.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (b3) Quarantine base symlink swap right before pin-base: pin-base maps ENOTDIR
+# on a symlink to exit 2 and reports the symlink refusal rather than does-not-exist.
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_b3_sess="$pin_qbase/2026-04-01_00-00-02"
+pin_b3_victim="$OUTSIDE_DIR/pin_b3_victim"
+pin_b3_dest="$MOCK_HOME/.cache/pin_b3_dest"
+mkdir -p "$pin_b3_sess/0_Real" "$pin_b3_victim/2026-04-01_00-00-02/0_Victim"
+printf 'real-b3\n' > "$pin_b3_sess/0_Real/item.txt"
+printf 'victim-b3\n' > "$pin_b3_victim/2026-04-01_00-00-02/0_Victim/item.txt"
+printf 'full|0_Real|%s|false|%s|%s\n' "$pin_b3_dest" "$(id -u)" "$(id -g)" > "$pin_b3_sess/quarantine.meta"
+printf 'full|0_Victim|%s|false|%s|%s\n' "$pin_b3_dest" "$(id -u)" "$(id -g)" > "$pin_b3_victim/2026-04-01_00-00-02/quarantine.meta"
+pin_b3_marker="$TEST_ENV_DIR/pin_b3_swapped"
+rm -f "$pin_b3_marker"
+cat > "$TEST_ENV_DIR/bin/python3" <<'PIN_B3_PY'
+#!/usr/bin/env bash
+if [[ "${@: -2:1}" == "pin-base" && "${!#}" == "$PIN_B3_BASE" && ! -e "$PIN_B3_MARKER" ]]; then
+  : > "$PIN_B3_MARKER"
+  /usr/bin/mv -T -- "$PIN_B3_BASE" "${PIN_B3_BASE}.aside"
+  ln -s -- "$PIN_B3_VICTIM" "$PIN_B3_BASE"
+fi
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+PIN_B3_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
+pin_b3_ok=true
+PIN_B3_BASE="$pin_qbase" PIN_B3_VICTIM="$pin_b3_victim" PIN_B3_MARKER="$pin_b3_marker" \
+  run_test_case "Quarantine And Restore Pin Session Identity (Pin Base Symlink Swap)" 1 "pin_base_sym.log" \
+    --restore 2026-04-01_00-00-02 || pin_b3_ok=false
+rm -f "$TEST_ENV_DIR/bin/python3"
+if [[ "$pin_b3_ok" != true || ! -e "$pin_b3_marker" ]] \
+   || ! grep -qx 'victim-b3' "$pin_b3_victim/2026-04-01_00-00-02/0_Victim/item.txt" \
+   || [[ -e "$pin_b3_dest" ]] \
+   || ! grep -qF "Refusing symlinked quarantine directory" "$TEST_ENV_DIR/pin_base_sym.log"; then
+  echo -e "${RED}FAIL: pin-base did not map a symlinked quarantine base to exit 2 / symlink refusal.${NC}"
+  cat "$TEST_ENV_DIR/pin_base_sym.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (c1) Restore retirement: a file arriving after restore's final scan prevents
+# retirement and preserves both the new file and quarantine.meta (and .hold).
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_ret_sess="$pin_qbase/2026-04-02_00-00-00"
+pin_ret_dest="$MOCK_HOME/.cache/pin_ret_dest"
+mkdir -p "$pin_ret_sess/0_Retire"
+printf 'retire-payload\n' > "$pin_ret_sess/0_Retire/item.txt"
+printf 'full|0_Retire|%s|false|%s|%s\n' "$pin_ret_dest" "$(id -u)" "$(id -g)" > "$pin_ret_sess/quarantine.meta"
+printf 'held\n' > "$pin_ret_sess/.hold"
+cp -- "$pin_ret_sess/quarantine.meta" "$TEST_ENV_DIR/pin_ret_meta.before"
+touch -d '@1700000100' "$pin_ret_sess"
+pin_ret_mtime=$(stat -c '%Y' "$pin_ret_sess")
+pin_ret_marker="$TEST_ENV_DIR/pin_ret_dropped"
+rm -f "$pin_ret_marker"
+cat > "$TEST_ENV_DIR/bin/find" <<'PIN_RET_FIND'
+#!/usr/bin/env bash
+real_find=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v find)
+"$real_find" "$@" || exit $?
+if [[ "${1:-}" == "$PIN_RET_SESS" && "$*" == *"-mindepth 1 -maxdepth 1 ! -name quarantine.meta"*"-print -quit"* && ! -e "$PIN_RET_MARKER" ]]; then
+  : > "$PIN_RET_MARKER"
+  printf 'late-precious\n' > "$PIN_RET_SESS/late_arrival.txt"
+fi
+PIN_RET_FIND
+chmod +x "$TEST_ENV_DIR/bin/find"
+pin_ret_ok=true
+PIN_RET_SESS="$pin_ret_sess" PIN_RET_MARKER="$pin_ret_marker" \
+  run_test_case "Quarantine And Restore Pin Session Identity (Late File After Final Scan)" 1 "pin_ret_late.log" \
+    --restore 2026-04-02_00-00-00 || pin_ret_ok=false
+rm -f "$TEST_ENV_DIR/bin/find"
+if [[ "$pin_ret_ok" != true || ! -e "$pin_ret_marker" ]] \
+   || ! grep -qx 'retire-payload' "$pin_ret_dest/item.txt" \
+   || [[ ! -d "$pin_ret_sess" ]] \
+   || ! grep -qx 'late-precious' "$pin_ret_sess/late_arrival.txt" \
+   || ! cmp -s "$pin_ret_sess/quarantine.meta" "$TEST_ENV_DIR/pin_ret_meta.before" \
+   || ! grep -qx 'held' "$pin_ret_sess/.hold" \
+   || [[ "$(stat -c '%Y' "$pin_ret_sess")" != "$pin_ret_mtime" ]] \
+   || [[ -n "$(find "$pin_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit)" ]] \
+   || ! grep -qF 'Unrecorded quarantine payload remains' "$TEST_ENV_DIR/pin_ret_late.log" \
+   || grep -qF 'Restoration complete!' "$TEST_ENV_DIR/pin_ret_late.log"; then
+  echo -e "${RED}FAIL: late file arriving after restore's final scan was deleted or lost quarantine.meta.${NC}"
+  cat "$TEST_ENV_DIR/pin_ret_late.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (c2) ENOTEMPTY from unlinkat(AT_REMOVEDIR) after listdir restores
+# quarantine.meta and .hold with the exact same inode and content.
+if command -v strace >/dev/null 2>&1; then
+  pin_strace_probe="$TEST_ENV_DIR/pin_strace_dir"
+  mkdir -p "$pin_strace_probe"
+  if ! strace -qq -o /dev/null -e inject=unlinkat:error=ENOTEMPTY:when=1 \
+         python3 -IBS -c 'import os, sys; fd=os.open(sys.argv[1], os.O_RDONLY|os.O_DIRECTORY); os.rmdir(os.fsencode(sys.argv[2]), dir_fd=fd); os.close(fd)' \
+         "$TEST_ENV_DIR" "pin_strace_dir" 2>/dev/null && [[ -d "$pin_strace_probe" ]]; then
+    rmdir "$pin_strace_probe"
+    setup_mock_env
+    pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+    pin_eno_sess="$pin_qbase/2026-04-02_00-00-01"
+    pin_eno_dest="$MOCK_HOME/.cache/pin_eno_dest"
+    mkdir -p "$pin_eno_sess/0_Eno"
+    printf 'eno-payload\n' > "$pin_eno_sess/0_Eno/item.txt"
+    printf 'full|0_Eno|%s|false|%s|%s\n' "$pin_eno_dest" "$(id -u)" "$(id -g)" > "$pin_eno_sess/quarantine.meta"
+    printf 'held-eno\n' > "$pin_eno_sess/.hold"
+    cp -- "$pin_eno_sess/quarantine.meta" "$TEST_ENV_DIR/pin_eno_meta.before"
+    pin_eno_ino=$(stat -c '%i' "$pin_eno_sess/quarantine.meta")
+    pin_eno_marker="$TEST_ENV_DIR/pin_eno_injected"
+    rm -f "$pin_eno_marker"
+    cat > "$TEST_ENV_DIR/bin/python3" <<'PIN_ENO_PY'
+#!/usr/bin/env bash
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+if [[ "${@: -4:1}" == "retire-session" && "${!#}" == "2026-04-02_00-00-01" && ! -e "$PIN_ENO_MARKER" ]]; then
+  : > "$PIN_ENO_MARKER"
+  exec strace -qq -o /dev/null -e inject=unlinkat:error=ENOTEMPTY:when=1 "$real_py" "$@"
+fi
+exec "$real_py" "$@"
+PIN_ENO_PY
+    chmod +x "$TEST_ENV_DIR/bin/python3"
+    pin_eno_ok=true
+    PIN_ENO_MARKER="$pin_eno_marker" \
+      run_test_case "Quarantine And Restore Pin Session Identity (Retire unlinkat ENOTEMPTY Restores Meta)" 1 "pin_ret_eno.log" \
+        --restore 2026-04-02_00-00-01 || pin_eno_ok=false
+    rm -f "$TEST_ENV_DIR/bin/python3"
+    if [[ "$pin_eno_ok" != true || ! -e "$pin_eno_marker" ]] \
+       || ! grep -qx 'eno-payload' "$pin_eno_dest/item.txt" \
+       || [[ ! -d "$pin_eno_sess" ]] \
+       || ! cmp -s "$pin_eno_sess/quarantine.meta" "$TEST_ENV_DIR/pin_eno_meta.before" \
+       || [[ "$(stat -c '%i' "$pin_eno_sess/quarantine.meta")" != "$pin_eno_ino" ]] \
+       || ! grep -qx 'held-eno' "$pin_eno_sess/.hold" \
+       || [[ -n "$(find "$pin_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit)" ]] \
+       || grep -qF 'Restoration complete!' "$TEST_ENV_DIR/pin_ret_eno.log"; then
+      echo -e "${RED}FAIL: ENOTEMPTY on retire unlinkat(AT_REMOVEDIR) did not restore quarantine.meta and .hold.${NC}"
+      cat "$TEST_ENV_DIR/pin_ret_eno.log" 2>/dev/null || true
+      exit 1
+    fi
+  else
+    rm -rf "$pin_strace_probe"
+  fi
+fi
+
+# (c3) No-Python fallback retirement: late file arriving after final find scan
+# prevents rmdir and preserves both the new file and quarantine.meta (and .hold).
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_fb_sess="$pin_qbase/2026-04-02_00-00-02"
+pin_fb_dest="$MOCK_HOME/.cache/pin_fb_dest"
+mkdir -p "$pin_fb_sess/0_Fb"
+printf 'fb-payload\n' > "$pin_fb_sess/0_Fb/item.txt"
+printf 'full|0_Fb|%s|false|%s|%s\n' "$pin_fb_dest" "$(id -u)" "$(id -g)" > "$pin_fb_sess/quarantine.meta"
+printf 'held-fb\n' > "$pin_fb_sess/.hold"
+cp -- "$pin_fb_sess/quarantine.meta" "$TEST_ENV_DIR/pin_fb_meta.before"
+pin_fb_meta_ino=$(stat -c '%i' -- "$pin_fb_sess/quarantine.meta")
+pin_fb_hold_ino=$(stat -c '%i' -- "$pin_fb_sess/.hold")
+cat > "$TEST_ENV_DIR/pin_hide_py.env" <<'PIN_HIDE_PY'
+command() {
+  if [[ "$*" == "-v python3" ]]; then return 1; fi
+  builtin command "$@"
+}
+python3() { return 127; }
+PIN_HIDE_PY
+pin_fb_marker="$TEST_ENV_DIR/pin_fb_dropped"
+rm -f "$pin_fb_marker"
+cat > "$TEST_ENV_DIR/bin/find" <<'PIN_FB_FIND'
+#!/usr/bin/env bash
+real_find=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v find)
+"$real_find" "$@" || exit $?
+if [[ "${1:-}" == /proc/self/fd/*/. && "$*" == *"-mindepth 1 -maxdepth 1 ! -name quarantine.meta"*"-printf %f -quit"* && ! -e "$PIN_FB_MARKER" ]]; then
+  : > "$PIN_FB_MARKER"
+  printf 'fb-late-precious\n' > "$PIN_FB_SESS/fb_late.txt"
+fi
+PIN_FB_FIND
+chmod +x "$TEST_ENV_DIR/bin/find"
+pin_fb_ok=true
+BASH_ENV="$TEST_ENV_DIR/pin_hide_py.env" PIN_FB_SESS="$pin_fb_sess" PIN_FB_MARKER="$pin_fb_marker" \
+  run_test_case "Quarantine And Restore Pin Session Identity (No-Python Fallback Late File)" 1 "pin_ret_fb.log" \
+    --restore 2026-04-02_00-00-02 || pin_fb_ok=false
+rm -f "$TEST_ENV_DIR/bin/find" "$TEST_ENV_DIR/pin_hide_py.env"
+if [[ "$pin_fb_ok" != true || ! -e "$pin_fb_marker" ]] \
+   || ! grep -qx 'fb-payload' "$pin_fb_dest/item.txt" \
+   || [[ ! -d "$pin_fb_sess" ]] \
+   || ! grep -qx 'fb-late-precious' "$pin_fb_sess/fb_late.txt" \
+   || ! cmp -s "$pin_fb_sess/quarantine.meta" "$TEST_ENV_DIR/pin_fb_meta.before" \
+   || [[ "$(stat -c '%i' -- "$pin_fb_sess/quarantine.meta")" != "$pin_fb_meta_ino" ]] \
+   || ! grep -qx 'held-fb' "$pin_fb_sess/.hold" \
+   || [[ "$(stat -c '%i' -- "$pin_fb_sess/.hold")" != "$pin_fb_hold_ino" ]] \
+   || [[ -n "$(find "$pin_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit)" ]] \
+   || ! grep -qF 'Unrecorded quarantine payload remains' "$TEST_ENV_DIR/pin_ret_fb.log" \
+   || grep -qF 'Restoration complete!' "$TEST_ENV_DIR/pin_ret_fb.log"; then
+  echo -e "${RED}FAIL: no-Python fallback retirement did not preserve late file and quarantine.meta.${NC}"
+  cat "$TEST_ENV_DIR/pin_ret_fb.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (c4) Session replaced by a different directory holding only copied
+# quarantine.meta right before retirement: leave the replacement base entry and
+# both metadata files intact.
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_swap_sess="$pin_qbase/2026-04-02_00-00-03"
+pin_swap_dest="$MOCK_HOME/.cache/pin_swap_dest"
+mkdir -p "$pin_swap_sess/0_Swap"
+printf 'swap-payload\n' > "$pin_swap_sess/0_Swap/item.txt"
+printf 'full|0_Swap|%s|false|%s|%s\n' "$pin_swap_dest" "$(id -u)" "$(id -g)" > "$pin_swap_sess/quarantine.meta"
+cp -- "$pin_swap_sess/quarantine.meta" "$TEST_ENV_DIR/pin_swap_meta.before"
+pin_swap_marker="$TEST_ENV_DIR/pin_ret_swapped"
+rm -f "$pin_swap_marker"
+cat > "$TEST_ENV_DIR/bin/find" <<'PIN_SWAP_FIND'
+#!/usr/bin/env bash
+real_find=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v find)
+"$real_find" "$@" || exit $?
+if [[ "${1:-}" == "$PIN_SWAP_SESS" && "$*" == *"-mindepth 1 -maxdepth 1 ! -name quarantine.meta"*"-print -quit"* && ! -e "$PIN_SWAP_MARKER" ]]; then
+  : > "$PIN_SWAP_MARKER"
+  /usr/bin/mv -T -- "$PIN_SWAP_SESS" "${PIN_SWAP_SESS}.aside"
+  mkdir -m 700 -- "$PIN_SWAP_SESS"
+  cp -- "${PIN_SWAP_SESS}.aside/quarantine.meta" "$PIN_SWAP_SESS/quarantine.meta"
+fi
+PIN_SWAP_FIND
+chmod +x "$TEST_ENV_DIR/bin/find"
+pin_swap_ok=true
+PIN_SWAP_SESS="$pin_swap_sess" PIN_SWAP_MARKER="$pin_swap_marker" \
+  run_test_case "Quarantine And Restore Pin Session Identity (Retire Refuses Swapped Directory)" 1 "pin_ret_swap.log" \
+    --restore 2026-04-02_00-00-03 || pin_swap_ok=false
+rm -f "$TEST_ENV_DIR/bin/find"
+if [[ "$pin_swap_ok" != true || ! -e "$pin_swap_marker" ]] \
+   || ! grep -qx 'swap-payload' "$pin_swap_dest/item.txt" \
+   || [[ ! -d "$pin_swap_sess" ]] \
+   || ! cmp -s "$pin_swap_sess/quarantine.meta" "$TEST_ENV_DIR/pin_swap_meta.before" \
+   || [[ ! -d "${pin_swap_sess}.aside" ]] \
+   || ! cmp -s "${pin_swap_sess}.aside/quarantine.meta" "$TEST_ENV_DIR/pin_swap_meta.before" \
+   || grep -qF 'Restoration complete!' "$TEST_ENV_DIR/pin_ret_swap.log"; then
+  echo -e "${RED}FAIL: session retirement removed or altered a replacement directory holding copied metadata.${NC}"
+  cat "$TEST_ENV_DIR/pin_ret_swap.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (d1a) D1: Swapping the quarantine base between scratch mktemp and writing the
+# metadata must never truncate quarantine.meta to 0 bytes or write into the
+# replacement base directory.
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_d1a_src="$MOCK_HOME/.cache/pin_d1a_src"
+mkdir -p "$pin_d1a_src"
+printf 'd1a-secret\n' > "$pin_d1a_src/item.txt"
+cat > "$TEST_ENV_DIR/pin_d1a.conf" <<'EOF'
+safe|Pin D1A|$HOME/.cache/pin_d1a_src|D1 base swap after mktemp|0||
+EOF
+pin_d1a_marker="$TEST_ENV_DIR/pin_d1a_swapped"
+rm -f "$pin_d1a_marker"
+cat > "$TEST_ENV_DIR/bin/mktemp" <<'PIN_D1A_MKTEMP'
+#!/usr/bin/env bash
+real_mktemp=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mktemp)
+out=$("$real_mktemp" "$@") || exit $?
+if [[ "${!#}" == */.restore-meta.XXXXXX && ! -e "$PIN_D1A_MARKER" ]]; then
+  : > "$PIN_D1A_MARKER"
+  /usr/bin/mv -T -- "$PIN_D1A_BASE" "${PIN_D1A_BASE}.aside"
+  mkdir -m 700 -- "$PIN_D1A_BASE"
+fi
+printf '%s\n' "$out"
+PIN_D1A_MKTEMP
+chmod +x "$TEST_ENV_DIR/bin/mktemp"
+pin_d1a_ok=true
+PIN_D1A_BASE="$pin_qbase" PIN_D1A_MARKER="$pin_d1a_marker" \
+  run_test_case "Quarantine And Restore Pin Session Identity (D1 Base Swap Between mktemp And Write)" 0 "pin_d1a.log" \
+    --config "$TEST_ENV_DIR/pin_d1a.conf" --clean --trash --force || pin_d1a_ok=false
+rm -f "$TEST_ENV_DIR/bin/mktemp"
+pin_d1a_sess=$(find "${pin_qbase}.aside" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
+if [[ "$pin_d1a_ok" != true || ! -e "$pin_d1a_marker" || -z "$pin_d1a_sess" ]] \
+   || [[ ! -s "$pin_d1a_sess/quarantine.meta" ]] \
+   || ! grep -q '^full|0_Pin_D1A|' "$pin_d1a_sess/quarantine.meta" \
+   || ! grep -qx 'd1a-secret' "$pin_d1a_sess/0_Pin_D1A/item.txt" \
+   || [[ -n "$(find "$pin_qbase" -mindepth 1 -print -quit 2>/dev/null)" ]] \
+   || [[ -n "$(find "${pin_qbase}.aside" -maxdepth 1 -name '.restore-meta.*' -print -quit 2>/dev/null)" ]]; then
+  echo -e "${RED}FAIL: base swap between scratch mktemp and write truncated quarantine.meta or wrote into replacement base.${NC}"
+  cat "$TEST_ENV_DIR/pin_d1a.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (d1b) D1: Swapping the scratch file inside pinned base fd for a 0-byte decoy
+# inode before replace-meta must be refused by replace-meta's (st_dev, st_ino) check.
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_d1b_src="$MOCK_HOME/.cache/pin_d1b_src"
+mkdir -p "$pin_d1b_src"
+printf 'd1b-secret\n' > "$pin_d1b_src/item.txt"
+cat > "$TEST_ENV_DIR/pin_d1b.conf" <<'EOF'
+safe|Pin D1B|$HOME/.cache/pin_d1b_src|D1 replace-meta inode check|0||
+EOF
+pin_d1b_marker="$TEST_ENV_DIR/pin_d1b_swapped"
+rm -f "$pin_d1b_marker"
+cat > "$TEST_ENV_DIR/bin/python3" <<'PIN_D1B_PY'
+#!/usr/bin/env bash
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+if [[ "${@: -7:1}" == "replace-meta" && ! -e "$PIN_D1B_MARKER" ]]; then
+  : > "$PIN_D1B_MARKER"
+  src_p="${@: -2:1}"
+  tmp_leaf="${src_p##*/}"
+  : > "$PIN_D1B_BASE/.d1b-decoy"
+  /usr/bin/mv -fT -- "$PIN_D1B_BASE/.d1b-decoy" "$PIN_D1B_BASE/$tmp_leaf"
+fi
+exec "$real_py" "$@"
+PIN_D1B_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
+pin_d1b_ok=true
+PIN_D1B_BASE="$pin_qbase" PIN_D1B_MARKER="$pin_d1b_marker" \
+  run_test_case "Quarantine And Restore Pin Session Identity (D1 replace-meta Rejects Swapped Scratch Inode)" 1 "pin_d1b.log" \
+    --config "$TEST_ENV_DIR/pin_d1b.conf" --clean --trash --force || pin_d1b_ok=false
+rm -f "$TEST_ENV_DIR/bin/python3"
+pin_d1b_sess=$(find "$pin_qbase" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
+if [[ "$pin_d1b_ok" != true || ! -e "$pin_d1b_marker" || -z "$pin_d1b_sess" ]] \
+   || [[ ! -s "$pin_d1b_sess/quarantine.meta" ]] \
+   || ! grep -q '^pending-full|0_Pin_D1B|' "$pin_d1b_sess/quarantine.meta" \
+   || ! grep -qF 'Could not finalize recovery mappings' "$TEST_ENV_DIR/pin_d1b.log" \
+   || [[ -n "$(find "$pin_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit 2>/dev/null)" ]]; then
+  echo -e "${RED}FAIL: replace-meta published a swapped 0-byte scratch file instead of preserving quarantine.meta.${NC}"
+  cat "$TEST_ENV_DIR/pin_d1b.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (d2a) D2+S2: No-Python retirement fallback with quarantine base swapped after
+# stashing restores quarantine.meta and .hold through pinned fds into the
+# original session and leaves the replacement base untouched.
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_d2a_sess="$pin_qbase/2026-04-03_00-00-01"
+pin_d2a_dest="$MOCK_HOME/.cache/pin_d2a_dest"
+mkdir -p "$pin_d2a_sess/0_D2a"
+printf 'd2a-payload\n' > "$pin_d2a_sess/0_D2a/item.txt"
+printf 'full|0_D2a|%s|false|%s|%s\n' "$pin_d2a_dest" "$(id -u)" "$(id -g)" > "$pin_d2a_sess/quarantine.meta"
+printf 'held-d2a\n' > "$pin_d2a_sess/.hold"
+cp -- "$pin_d2a_sess/quarantine.meta" "$TEST_ENV_DIR/pin_d2a_meta.before"
+pin_d2a_meta_ino=$(stat -c '%i' -- "$pin_d2a_sess/quarantine.meta")
+pin_d2a_hold_ino=$(stat -c '%i' -- "$pin_d2a_sess/.hold")
+cat > "$TEST_ENV_DIR/pin_d2_hide_py.env" <<'PIN_D2_HIDE_PY'
+command() {
+  if [[ "$*" == "-v python3" ]]; then return 1; fi
+  builtin command "$@"
+}
+python3() { return 127; }
+PIN_D2_HIDE_PY
+pin_d2a_marker="$TEST_ENV_DIR/pin_d2a_swapped"
+rm -f "$pin_d2a_marker"
+cat > "$TEST_ENV_DIR/bin/mv" <<'PIN_D2A_MV'
+#!/usr/bin/env bash
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+"$real_mv" "$@" || exit $?
+if [[ "${@: -2:1}" == /proc/self/fd/*/.hold && "${!#}" == /proc/self/fd/*/.restore-meta.* && ! -e "$PIN_D2A_MARKER" ]]; then
+  : > "$PIN_D2A_MARKER"
+  /usr/bin/mv -T -- "$PIN_D2A_BASE" "${PIN_D2A_BASE}.aside"
+  mkdir -m 700 -- "$PIN_D2A_BASE"
+fi
+PIN_D2A_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+pin_d2a_ok=true
+BASH_ENV="$TEST_ENV_DIR/pin_d2_hide_py.env" PIN_D2A_BASE="$pin_qbase" PIN_D2A_MARKER="$pin_d2a_marker" \
+  run_test_case "Quarantine And Restore Pin Session Identity (D2 Fallback Base Swap After Stash)" 1 "pin_d2a.log" \
+    --restore 2026-04-03_00-00-01 || pin_d2a_ok=false
+rm -f "$TEST_ENV_DIR/bin/mv"
+pin_d2a_orig="${pin_qbase}.aside/2026-04-03_00-00-01"
+if [[ "$pin_d2a_ok" != true || ! -e "$pin_d2a_marker" ]] \
+   || ! grep -qx 'd2a-payload' "$pin_d2a_dest/item.txt" \
+   || [[ ! -d "$pin_d2a_orig" ]] \
+   || ! cmp -s "$pin_d2a_orig/quarantine.meta" "$TEST_ENV_DIR/pin_d2a_meta.before" \
+   || [[ "$(stat -c '%i' -- "$pin_d2a_orig/quarantine.meta")" != "$pin_d2a_meta_ino" ]] \
+   || ! grep -qx 'held-d2a' "$pin_d2a_orig/.hold" \
+   || [[ "$(stat -c '%i' -- "$pin_d2a_orig/.hold")" != "$pin_d2a_hold_ino" ]] \
+   || [[ -n "$(find "$pin_qbase" -mindepth 1 -print -quit 2>/dev/null)" ]] \
+   || [[ -n "$(find "${pin_qbase}.aside" -maxdepth 1 -name '.restore-meta.*' -print -quit 2>/dev/null)" ]] \
+   || ! grep -qF 'changed before retirement' "$TEST_ENV_DIR/pin_d2a.log"; then
+  echo -e "${RED}FAIL: no-Python retirement fallback lost metadata or touched replacement base on base swap.${NC}"
+  cat "$TEST_ENV_DIR/pin_d2a.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (d2b) D2+S2: No-Python retirement fallback hit by SIGTERM after stashing and
+# before rmdir restores quarantine.meta and .hold into the pinned session.
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_d2b_sess="$pin_qbase/2026-04-03_00-00-02"
+pin_d2b_dest="$MOCK_HOME/.cache/pin_d2b_dest"
+mkdir -p "$pin_d2b_sess/0_D2b"
+printf 'd2b-payload\n' > "$pin_d2b_sess/0_D2b/item.txt"
+printf 'full|0_D2b|%s|false|%s|%s\n' "$pin_d2b_dest" "$(id -u)" "$(id -g)" > "$pin_d2b_sess/quarantine.meta"
+printf 'held-d2b\n' > "$pin_d2b_sess/.hold"
+cp -- "$pin_d2b_sess/quarantine.meta" "$TEST_ENV_DIR/pin_d2b_meta.before"
+pin_d2b_meta_ino=$(stat -c '%i' -- "$pin_d2b_sess/quarantine.meta")
+pin_d2b_hold_ino=$(stat -c '%i' -- "$pin_d2b_sess/.hold")
+cat > "$TEST_ENV_DIR/pin_d2_hide_py.env" <<'PIN_D2_HIDE_PY2'
+command() {
+  if [[ "$*" == "-v python3" ]]; then return 1; fi
+  builtin command "$@"
+}
+python3() { return 127; }
+PIN_D2_HIDE_PY2
+pin_d2b_marker="$TEST_ENV_DIR/pin_d2b_signaled"
+rm -f "$pin_d2b_marker"
+cat > "$TEST_ENV_DIR/bin/rmdir" <<'PIN_D2B_RMDIR'
+#!/usr/bin/env bash
+if [[ "${!#}" == /proc/self/fd/*/2026-04-03_00-00-02 && ! -e "$PIN_D2B_MARKER" ]]; then
+  : > "$PIN_D2B_MARKER"
+  kill -TERM "$PPID"
+  exit 143
+fi
+real_rmdir=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v rmdir)
+exec "$real_rmdir" "$@"
+PIN_D2B_RMDIR
+chmod +x "$TEST_ENV_DIR/bin/rmdir"
+pin_d2b_ok=true
+BASH_ENV="$TEST_ENV_DIR/pin_d2_hide_py.env" PIN_D2B_MARKER="$pin_d2b_marker" \
+  run_test_case "Quarantine And Restore Pin Session Identity (D2 Fallback SIGTERM Restores Meta)" 1 "pin_d2b.log" \
+    --restore 2026-04-03_00-00-02 || pin_d2b_ok=false
+rm -f "$TEST_ENV_DIR/bin/rmdir" "$TEST_ENV_DIR/pin_d2_hide_py.env"
+if [[ "$pin_d2b_ok" != true || ! -e "$pin_d2b_marker" ]] \
+   || ! grep -qx 'd2b-payload' "$pin_d2b_dest/item.txt" \
+   || [[ ! -d "$pin_d2b_sess" ]] \
+   || ! cmp -s "$pin_d2b_sess/quarantine.meta" "$TEST_ENV_DIR/pin_d2b_meta.before" \
+   || [[ "$(stat -c '%i' -- "$pin_d2b_sess/quarantine.meta")" != "$pin_d2b_meta_ino" ]] \
+   || ! grep -qx 'held-d2b' "$pin_d2b_sess/.hold" \
+   || [[ "$(stat -c '%i' -- "$pin_d2b_sess/.hold")" != "$pin_d2b_hold_ino" ]] \
+   || [[ -n "$(find "$pin_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit 2>/dev/null)" ]]; then
+  echo -e "${RED}FAIL: SIGTERM during no-Python retirement fallback did not restore quarantine.meta and .hold.${NC}"
+  cat "$TEST_ENV_DIR/pin_d2b.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (d3a) D3: Python retire-session without renameat2(RENAME_NOREPLACE) moves the
+# original inodes via O_EXCL + os.replace (never into RAM/unlink), preserving
+# both inodes on rmdir failure.
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_d3a_sess="$pin_qbase/2026-04-03_00-00-03"
+pin_d3a_dest="$MOCK_HOME/.cache/pin_d3a_dest"
+mkdir -p "$pin_d3a_sess/0_D3a"
+printf 'd3a-payload\n' > "$pin_d3a_sess/0_D3a/item.txt"
+printf 'full|0_D3a|%s|false|%s|%s\n' "$pin_d3a_dest" "$(id -u)" "$(id -g)" > "$pin_d3a_sess/quarantine.meta"
+printf 'held-d3a\n' > "$pin_d3a_sess/.hold"
+cp -- "$pin_d3a_sess/quarantine.meta" "$TEST_ENV_DIR/pin_d3a_meta.before"
+pin_d3a_meta_ino=$(stat -c '%i' -- "$pin_d3a_sess/quarantine.meta")
+pin_d3a_hold_ino=$(stat -c '%i' -- "$pin_d3a_sess/.hold")
+pin_d3a_marker="$TEST_ENV_DIR/pin_d3a_hooked"
+rm -f "$pin_d3a_marker"
+cat > "$TEST_ENV_DIR/bin/python3" <<'PIN_D3A_PY'
+#!/usr/bin/env bash
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+if [[ "${1:-}" == "-IBS" && "${2:-}" == "-c" && "${@: -4:1}" == "retire-session" && "${!#}" == "2026-04-03_00-00-03" && ! -e "$PIN_D3A_MARKER" ]]; then
+  : > "$PIN_D3A_MARKER"
+  shim='import ctypes as _c, errno as _e, os as _o
+class _NoR2CDLL:
+  def __init__(self, *a, **k):
+    def _enosys(*args):
+      _c.set_errno(_e.ENOSYS)
+      return -1
+    self.renameat2 = _enosys
+    self.syscall = _enosys
+_c.CDLL = _NoR2CDLL
+def _fail_rmdir(p, *a, **k):
+  raise OSError(_e.ENOTEMPTY, "Directory not empty")
+_o.rmdir = _fail_rmdir'
+  exec "$real_py" "$1" "$2" "$shim"$'\n'"$3" "${@:4}"
+fi
+exec "$real_py" "$@"
+PIN_D3A_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
+pin_d3a_ok=true
+PIN_D3A_MARKER="$pin_d3a_marker" \
+  run_test_case "Quarantine And Restore Pin Session Identity (D3 Retire Without renameat2 Keeps Inodes)" 1 "pin_d3a.log" \
+    --restore 2026-04-03_00-00-03 || pin_d3a_ok=false
+rm -f "$TEST_ENV_DIR/bin/python3"
+if [[ "$pin_d3a_ok" != true || ! -e "$pin_d3a_marker" ]] \
+   || ! grep -qx 'd3a-payload' "$pin_d3a_dest/item.txt" \
+   || [[ ! -d "$pin_d3a_sess" ]] \
+   || ! cmp -s "$pin_d3a_sess/quarantine.meta" "$TEST_ENV_DIR/pin_d3a_meta.before" \
+   || [[ "$(stat -c '%i' -- "$pin_d3a_sess/quarantine.meta")" != "$pin_d3a_meta_ino" ]] \
+   || ! grep -qx 'held-d3a' "$pin_d3a_sess/.hold" \
+   || [[ "$(stat -c '%i' -- "$pin_d3a_sess/.hold")" != "$pin_d3a_hold_ino" ]] \
+   || [[ -n "$(find "$pin_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit 2>/dev/null)" ]]; then
+  echo -e "${RED}FAIL: retire-session without renameat2 did not preserve original metadata/hold inodes on disk.${NC}"
+  cat "$TEST_ENV_DIR/pin_d3a.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (d3b) D3: restore_stashed never unlinks the stashed original on EEXIST and
+# restores quarantine.meta before .hold.
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_d3b_sess="$pin_qbase/2026-04-03_00-00-04"
+pin_d3b_dest="$MOCK_HOME/.cache/pin_d3b_dest"
+mkdir -p "$pin_d3b_sess/0_D3b"
+printf 'd3b-payload\n' > "$pin_d3b_sess/0_D3b/item.txt"
+printf 'full|0_D3b|%s|false|%s|%s\n' "$pin_d3b_dest" "$(id -u)" "$(id -g)" > "$pin_d3b_sess/quarantine.meta"
+printf 'held-d3b\n' > "$pin_d3b_sess/.hold"
+cp -- "$pin_d3b_sess/quarantine.meta" "$TEST_ENV_DIR/pin_d3b_meta.before"
+pin_d3b_meta_ino=$(stat -c '%i' -- "$pin_d3b_sess/quarantine.meta")
+pin_d3b_marker="$TEST_ENV_DIR/pin_d3b_hooked"
+pin_d3b_order="$TEST_ENV_DIR/pin_d3b_order.log"
+rm -f "$pin_d3b_marker" "$pin_d3b_order"
+cat > "$TEST_ENV_DIR/bin/python3" <<'PIN_D3B_PY'
+#!/usr/bin/env bash
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+if [[ "${1:-}" == "-IBS" && "${2:-}" == "-c" && "${@: -4:1}" == "retire-session" && "${!#}" == "2026-04-03_00-00-04" && ! -e "$PIN_D3B_MARKER" ]]; then
+  : > "$PIN_D3B_MARKER"
+  shim='import ctypes as _c, errno as _e, os as _o
+_order_log = _o.environ["PIN_D3B_ORDER"]
+def _rec(name):
+  with open(_order_log, "ab") as _f:
+    _f.write((name if isinstance(name, bytes) else _o.fsencode(name)) + b"\n")
+_orig_cdll = _c.CDLL
+class _LogCDLL:
+  def __init__(self, *a, **k):
+    real = _orig_cdll(*a, **k)
+    r2 = getattr(real, "renameat2", None)
+    if r2 is not None:
+      def _r2(ofd, op, nfd, np, flags):
+        if ofd == 6 and nfd == 7:
+          _rec(np)
+        return r2(ofd, op, nfd, np, flags)
+      self.renameat2 = _r2
+      self._real_r2 = r2
+    sc = getattr(real, "syscall", None)
+    if sc is not None:
+      def _sc(nr, ofd, op, nfd, np, flags):
+        if ofd == 6 and nfd == 7:
+          _rec(np)
+        return sc(nr, ofd, op, nfd, np, flags)
+      self.syscall = _sc
+      self._real_sc = sc
+  def __setattr__(self, k, v):
+    object.__setattr__(self, k, v)
+_c.CDLL = _LogCDLL
+_orig_replace = _o.replace
+def _log_replace(src, dst, *a, **k):
+  if k.get("src_dir_fd") == 6 and k.get("dst_dir_fd") == 7:
+    _rec(dst)
+  return _orig_replace(src, dst, *a, **k)
+_o.replace = _log_replace
+def _rival_rmdir(p, *a, **k):
+  rfd = _o.open(b"quarantine.meta", _o.O_WRONLY | _o.O_CREAT | _o.O_EXCL, 0o600, dir_fd=7)
+  _o.write(rfd, b"# rival-meta\n")
+  _o.close(rfd)
+  raise OSError(_e.ENOTEMPTY, "Directory not empty")
+_o.rmdir = _rival_rmdir'
+  exec "$real_py" "$1" "$2" "$shim"$'\n'"$3" "${@:4}"
+fi
+exec "$real_py" "$@"
+PIN_D3B_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
+pin_d3b_ok=true
+PIN_D3B_MARKER="$pin_d3b_marker" PIN_D3B_ORDER="$pin_d3b_order" \
+  run_test_case "Quarantine And Restore Pin Session Identity (D3 Restore Order And EEXIST Preserves Stash)" 1 "pin_d3b.log" \
+    --restore 2026-04-03_00-00-04 || pin_d3b_ok=false
+rm -f "$TEST_ENV_DIR/bin/python3"
+pin_d3b_stashed=$(find "$pin_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit 2>/dev/null || true)
+pin_d3b_order_txt=$(cat "$pin_d3b_order" 2>/dev/null || true)
+if [[ "$pin_d3b_ok" != true || ! -e "$pin_d3b_marker" || -z "$pin_d3b_stashed" ]] \
+   || ! grep -qx '# rival-meta' "$pin_d3b_sess/quarantine.meta" \
+   || ! grep -qx 'held-d3b' "$pin_d3b_sess/.hold" \
+   || ! cmp -s "$pin_d3b_stashed" "$TEST_ENV_DIR/pin_d3b_meta.before" \
+   || [[ "$(stat -c '%i' -- "$pin_d3b_stashed")" != "$pin_d3b_meta_ino" ]] \
+   || [[ "$pin_d3b_order_txt" != $'quarantine.meta\n.hold' ]]; then
+  echo -e "${RED}FAIL: restore_stashed unlinked stashed original on EEXIST or restored .hold before quarantine.meta.${NC}"
+  cat "$TEST_ENV_DIR/pin_d3b.log" "$pin_d3b_order" 2>/dev/null || true
+  exit 1
+fi
+
+# (d4a) D4 + surviving mutant: Python retire-session swaps the session entry for
+# an empty decoy after stashing in BOTH timing windows:
+#   Window 1 (before pre-rmdir lstat): decoy must survive (kills removing pre-rmdir check).
+#   Window 2 (after pre-rmdir lstat, before os.rmdir): st_nlink != 0 must restore
+#   stashed files into fd 7 and exit 4 (kills removing st_nlink == 0 check).
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_d4a1_sess="$pin_qbase/2026-04-04_00-00-01"
+pin_d4a1_dest="$MOCK_HOME/.cache/pin_d4a1_dest"
+mkdir -p "$pin_d4a1_sess/0_D4a1"
+printf 'd4a1-payload\n' > "$pin_d4a1_sess/0_D4a1/item.txt"
+printf 'full|0_D4a1|%s|false|%s|%s\n' "$pin_d4a1_dest" "$(id -u)" "$(id -g)" > "$pin_d4a1_sess/quarantine.meta"
+printf 'held-d4a1\n' > "$pin_d4a1_sess/.hold"
+cp -- "$pin_d4a1_sess/quarantine.meta" "$TEST_ENV_DIR/pin_d4a1_meta.before"
+pin_d4a1_meta_ino=$(stat -c '%i' -- "$pin_d4a1_sess/quarantine.meta")
+pin_d4a1_hold_ino=$(stat -c '%i' -- "$pin_d4a1_sess/.hold")
+pin_d4a1_decoy_ino_file="$TEST_ENV_DIR/pin_d4a1_decoy.ino"
+pin_d4a1_marker="$TEST_ENV_DIR/pin_d4a1_swapped"
+rm -f "$pin_d4a1_decoy_ino_file" "$pin_d4a1_marker"
+cat > "$TEST_ENV_DIR/bin/python3" <<'PIN_D4A1_PY'
+#!/usr/bin/env bash
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+if [[ "${1:-}" == "-IBS" && "${2:-}" == "-c" && "${@: -4:1}" == "retire-session" && "${!#}" == "2026-04-04_00-00-01" && ! -e "$PIN_D4A1_MARKER" ]]; then
+  : > "$PIN_D4A1_MARKER"
+  shim='import os as _o
+_orig_lstat = _o.lstat
+_stash_seen = [0]
+_swapped = [False]
+def _hook_lstat(p, *a, **k):
+  res = _orig_lstat(p, *a, **k)
+  if not _swapped[0] and k.get("dir_fd") == 6 and isinstance(p, bytes) and p.startswith(b".restore-meta."):
+    _stash_seen[0] += 1
+    if _stash_seen[0] == 2:
+      _swapped[0] = True
+      sess = _o.environ["PIN_D4A1_SESS"]
+      _o.rename(sess, sess + ".aside")
+      _o.mkdir(sess, 0o700)
+      with open(_o.environ["PIN_D4A1_DECOY_INO"], "w") as _f:
+        _f.write(str(_orig_lstat(sess).st_ino))
+  return res
+_o.lstat = _hook_lstat'
+  exec "$real_py" "$1" "$2" "$shim"$'\n'"$3" "${@:4}"
+fi
+exec "$real_py" "$@"
+PIN_D4A1_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
+pin_d4a1_ok=true
+PIN_D4A1_SESS="$pin_d4a1_sess" PIN_D4A1_DECOY_INO="$pin_d4a1_decoy_ino_file" PIN_D4A1_MARKER="$pin_d4a1_marker" \
+  run_test_case "Quarantine And Restore Pin Session Identity (D4 Python Pre-rmdir Decoy Swap)" 1 "pin_d4a1.log" \
+    --restore 2026-04-04_00-00-01 || pin_d4a1_ok=false
+rm -f "$TEST_ENV_DIR/bin/python3"
+pin_d4a1_decoy_ino=$(cat "$pin_d4a1_decoy_ino_file" 2>/dev/null || true)
+if [[ "$pin_d4a1_ok" != true || ! -e "$pin_d4a1_marker" || -z "$pin_d4a1_decoy_ino" ]] \
+   || ! grep -qx 'd4a1-payload' "$pin_d4a1_dest/item.txt" \
+   || [[ ! -d "$pin_d4a1_sess" ]] \
+   || [[ "$(stat -c '%i' -- "$pin_d4a1_sess")" != "$pin_d4a1_decoy_ino" ]] \
+   || [[ ! -d "${pin_d4a1_sess}.aside" ]] \
+   || ! cmp -s "${pin_d4a1_sess}.aside/quarantine.meta" "$TEST_ENV_DIR/pin_d4a1_meta.before" \
+   || [[ "$(stat -c '%i' -- "${pin_d4a1_sess}.aside/quarantine.meta")" != "$pin_d4a1_meta_ino" ]] \
+   || ! grep -qx 'held-d4a1' "${pin_d4a1_sess}.aside/.hold" \
+   || [[ "$(stat -c '%i' -- "${pin_d4a1_sess}.aside/.hold")" != "$pin_d4a1_hold_ino" ]] \
+   || [[ -n "$(find "$pin_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit 2>/dev/null)" ]] \
+   || ! grep -qF 'changed before retirement' "$TEST_ENV_DIR/pin_d4a1.log"; then
+  echo -e "${RED}FAIL: Python retire-session removed the empty decoy or lost metadata on pre-rmdir swap.${NC}"
+  cat "$TEST_ENV_DIR/pin_d4a1.log" 2>/dev/null || true
+  exit 1
+fi
+
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_d4a2_sess="$pin_qbase/2026-04-04_00-00-02"
+pin_d4a2_dest="$MOCK_HOME/.cache/pin_d4a2_dest"
+mkdir -p "$pin_d4a2_sess/0_D4a2"
+printf 'd4a2-payload\n' > "$pin_d4a2_sess/0_D4a2/item.txt"
+printf 'full|0_D4a2|%s|false|%s|%s\n' "$pin_d4a2_dest" "$(id -u)" "$(id -g)" > "$pin_d4a2_sess/quarantine.meta"
+printf 'held-d4a2\n' > "$pin_d4a2_sess/.hold"
+cp -- "$pin_d4a2_sess/quarantine.meta" "$TEST_ENV_DIR/pin_d4a2_meta.before"
+pin_d4a2_meta_ino=$(stat -c '%i' -- "$pin_d4a2_sess/quarantine.meta")
+pin_d4a2_hold_ino=$(stat -c '%i' -- "$pin_d4a2_sess/.hold")
+pin_d4a2_marker="$TEST_ENV_DIR/pin_d4a2_swapped"
+rm -f "$pin_d4a2_marker"
+cat > "$TEST_ENV_DIR/bin/python3" <<'PIN_D4A2_PY'
+#!/usr/bin/env bash
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+if [[ "${1:-}" == "-IBS" && "${2:-}" == "-c" && "${@: -4:1}" == "retire-session" && "${!#}" == "2026-04-04_00-00-02" && ! -e "$PIN_D4A2_MARKER" ]]; then
+  : > "$PIN_D4A2_MARKER"
+  shim='import os as _o
+_orig_rmdir = _o.rmdir
+_swapped = [False]
+def _hook_rmdir(p, *a, **k):
+  if not _swapped[0] and k.get("dir_fd") == 6:
+    _swapped[0] = True
+    sess = _o.environ["PIN_D4A2_SESS"]
+    _o.rename(sess, sess + ".aside")
+    _o.mkdir(sess, 0o700)
+  return _orig_rmdir(p, *a, **k)
+_o.rmdir = _hook_rmdir'
+  exec "$real_py" "$1" "$2" "$shim"$'\n'"$3" "${@:4}"
+fi
+exec "$real_py" "$@"
+PIN_D4A2_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
+pin_d4a2_ok=true
+PIN_D4A2_SESS="$pin_d4a2_sess" PIN_D4A2_MARKER="$pin_d4a2_marker" \
+  run_test_case "Quarantine And Restore Pin Session Identity (D4 Python Post-lstat Decoy Swap st_nlink Check)" 1 "pin_d4a2.log" \
+    --restore 2026-04-04_00-00-02 || pin_d4a2_ok=false
+rm -f "$TEST_ENV_DIR/bin/python3"
+if [[ "$pin_d4a2_ok" != true || ! -e "$pin_d4a2_marker" ]] \
+   || ! grep -qx 'd4a2-payload' "$pin_d4a2_dest/item.txt" \
+   || [[ ! -d "${pin_d4a2_sess}.aside" ]] \
+   || ! cmp -s "${pin_d4a2_sess}.aside/quarantine.meta" "$TEST_ENV_DIR/pin_d4a2_meta.before" \
+   || [[ "$(stat -c '%i' -- "${pin_d4a2_sess}.aside/quarantine.meta")" != "$pin_d4a2_meta_ino" ]] \
+   || ! grep -qx 'held-d4a2' "${pin_d4a2_sess}.aside/.hold" \
+   || [[ "$(stat -c '%i' -- "${pin_d4a2_sess}.aside/.hold")" != "$pin_d4a2_hold_ino" ]] \
+   || [[ -n "$(find "$pin_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit 2>/dev/null)" ]] \
+   || ! grep -qF 'changed before retirement' "$TEST_ENV_DIR/pin_d4a2.log"; then
+  echo -e "${RED}FAIL: Python retire-session discarded stashed metadata when rmdir removed a decoy instead of fd 7.${NC}"
+  cat "$TEST_ENV_DIR/pin_d4a2.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (d4b) D4: No-Python retirement fallback decoy swap after stashing (Window 1
+# before pre-rmdir stat check, and Window 2 right before rmdir testing st_nlink).
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_d4b1_sess="$pin_qbase/2026-04-04_00-00-03"
+pin_d4b1_dest="$MOCK_HOME/.cache/pin_d4b1_dest"
+mkdir -p "$pin_d4b1_sess/0_D4b1"
+printf 'd4b1-payload\n' > "$pin_d4b1_sess/0_D4b1/item.txt"
+printf 'full|0_D4b1|%s|false|%s|%s\n' "$pin_d4b1_dest" "$(id -u)" "$(id -g)" > "$pin_d4b1_sess/quarantine.meta"
+printf 'held-d4b1\n' > "$pin_d4b1_sess/.hold"
+cp -- "$pin_d4b1_sess/quarantine.meta" "$TEST_ENV_DIR/pin_d4b1_meta.before"
+pin_d4b1_meta_ino=$(stat -c '%i' -- "$pin_d4b1_sess/quarantine.meta")
+pin_d4b1_hold_ino=$(stat -c '%i' -- "$pin_d4b1_sess/.hold")
+cat > "$TEST_ENV_DIR/pin_d4_hide_py.env" <<'PIN_D4_HIDE_PY'
+command() {
+  if [[ "$*" == "-v python3" ]]; then return 1; fi
+  builtin command "$@"
+}
+python3() { return 127; }
+PIN_D4_HIDE_PY
+pin_d4b1_marker="$TEST_ENV_DIR/pin_d4b1_swapped"
+pin_d4b1_decoy_ino_file="$TEST_ENV_DIR/pin_d4b1_decoy.ino"
+rm -f "$pin_d4b1_marker" "$pin_d4b1_decoy_ino_file"
+cat > "$TEST_ENV_DIR/bin/mv" <<'PIN_D4B1_MV'
+#!/usr/bin/env bash
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+"$real_mv" "$@" || exit $?
+if [[ "${@: -2:1}" == /proc/self/fd/*/.hold && "${!#}" == /proc/self/fd/*/.restore-meta.* && ! -e "$PIN_D4B1_MARKER" ]]; then
+  : > "$PIN_D4B1_MARKER"
+  /usr/bin/mv -T -- "$PIN_D4B1_SESS" "${PIN_D4B1_SESS}.aside"
+  mkdir -m 700 -- "$PIN_D4B1_SESS"
+  stat -c '%i' -- "$PIN_D4B1_SESS" > "$PIN_D4B1_DECOY_INO"
+fi
+PIN_D4B1_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+pin_d4b1_ok=true
+BASH_ENV="$TEST_ENV_DIR/pin_d4_hide_py.env" PIN_D4B1_SESS="$pin_d4b1_sess" \
+  PIN_D4B1_DECOY_INO="$pin_d4b1_decoy_ino_file" PIN_D4B1_MARKER="$pin_d4b1_marker" \
+  run_test_case "Quarantine And Restore Pin Session Identity (D4 Fallback Pre-rmdir Decoy Swap)" 1 "pin_d4b1.log" \
+    --restore 2026-04-04_00-00-03 || pin_d4b1_ok=false
+rm -f "$TEST_ENV_DIR/bin/mv"
+pin_d4b1_decoy_ino=$(cat "$pin_d4b1_decoy_ino_file" 2>/dev/null || true)
+if [[ "$pin_d4b1_ok" != true || ! -e "$pin_d4b1_marker" || -z "$pin_d4b1_decoy_ino" ]] \
+   || [[ ! -d "$pin_d4b1_sess" ]] \
+   || [[ "$(stat -c '%i' -- "$pin_d4b1_sess")" != "$pin_d4b1_decoy_ino" ]] \
+   || ! cmp -s "${pin_d4b1_sess}.aside/quarantine.meta" "$TEST_ENV_DIR/pin_d4b1_meta.before" \
+   || [[ "$(stat -c '%i' -- "${pin_d4b1_sess}.aside/quarantine.meta")" != "$pin_d4b1_meta_ino" ]] \
+   || ! grep -qx 'held-d4b1' "${pin_d4b1_sess}.aside/.hold" \
+   || [[ "$(stat -c '%i' -- "${pin_d4b1_sess}.aside/.hold")" != "$pin_d4b1_hold_ino" ]] \
+   || ! grep -qF 'changed before retirement' "$TEST_ENV_DIR/pin_d4b1.log"; then
+  echo -e "${RED}FAIL: no-Python fallback removed decoy or lost metadata on pre-rmdir decoy swap.${NC}"
+  cat "$TEST_ENV_DIR/pin_d4b1.log" 2>/dev/null || true
+  exit 1
+fi
+
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_d4b2_sess="$pin_qbase/2026-04-04_00-00-04"
+pin_d4b2_dest="$MOCK_HOME/.cache/pin_d4b2_dest"
+mkdir -p "$pin_d4b2_sess/0_D4b2"
+printf 'd4b2-payload\n' > "$pin_d4b2_sess/0_D4b2/item.txt"
+printf 'full|0_D4b2|%s|false|%s|%s\n' "$pin_d4b2_dest" "$(id -u)" "$(id -g)" > "$pin_d4b2_sess/quarantine.meta"
+printf 'held-d4b2\n' > "$pin_d4b2_sess/.hold"
+cp -- "$pin_d4b2_sess/quarantine.meta" "$TEST_ENV_DIR/pin_d4b2_meta.before"
+pin_d4b2_meta_ino=$(stat -c '%i' -- "$pin_d4b2_sess/quarantine.meta")
+pin_d4b2_hold_ino=$(stat -c '%i' -- "$pin_d4b2_sess/.hold")
+cat > "$TEST_ENV_DIR/pin_d4_hide_py.env" <<'PIN_D4_HIDE_PY2'
+command() {
+  if [[ "$*" == "-v python3" ]]; then return 1; fi
+  builtin command "$@"
+}
+python3() { return 127; }
+PIN_D4_HIDE_PY2
+pin_d4b2_marker="$TEST_ENV_DIR/pin_d4b2_swapped"
+rm -f "$pin_d4b2_marker"
+cat > "$TEST_ENV_DIR/bin/rmdir" <<'PIN_D4B2_RMDIR'
+#!/usr/bin/env bash
+if [[ "${!#}" == /proc/self/fd/*/2026-04-04_00-00-04 && ! -e "$PIN_D4B2_MARKER" ]]; then
+  : > "$PIN_D4B2_MARKER"
+  /usr/bin/mv -T -- "$PIN_D4B2_SESS" "${PIN_D4B2_SESS}.aside"
+  mkdir -m 700 -- "$PIN_D4B2_SESS"
+fi
+real_rmdir=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v rmdir)
+exec "$real_rmdir" "$@"
+PIN_D4B2_RMDIR
+chmod +x "$TEST_ENV_DIR/bin/rmdir"
+pin_d4b2_ok=true
+BASH_ENV="$TEST_ENV_DIR/pin_d4_hide_py.env" PIN_D4B2_SESS="$pin_d4b2_sess" PIN_D4B2_MARKER="$pin_d4b2_marker" \
+  run_test_case "Quarantine And Restore Pin Session Identity (D4 Fallback Post-check Decoy Swap st_nlink Check)" 1 "pin_d4b2.log" \
+    --restore 2026-04-04_00-00-04 || pin_d4b2_ok=false
+rm -f "$TEST_ENV_DIR/bin/rmdir" "$TEST_ENV_DIR/pin_d4_hide_py.env"
+if [[ "$pin_d4b2_ok" != true || ! -e "$pin_d4b2_marker" ]] \
+   || ! grep -qx 'd4b2-payload' "$pin_d4b2_dest/item.txt" \
+   || [[ ! -d "${pin_d4b2_sess}.aside" ]] \
+   || ! cmp -s "${pin_d4b2_sess}.aside/quarantine.meta" "$TEST_ENV_DIR/pin_d4b2_meta.before" \
+   || [[ "$(stat -c '%i' -- "${pin_d4b2_sess}.aside/quarantine.meta")" != "$pin_d4b2_meta_ino" ]] \
+   || ! grep -qx 'held-d4b2' "${pin_d4b2_sess}.aside/.hold" \
+   || [[ "$(stat -c '%i' -- "${pin_d4b2_sess}.aside/.hold")" != "$pin_d4b2_hold_ino" ]] \
+   || [[ -n "$(find "$pin_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit 2>/dev/null)" ]] \
+   || ! grep -qF 'changed before retirement' "$TEST_ENV_DIR/pin_d4b2.log"; then
+  echo -e "${RED}FAIL: no-Python fallback discarded stashed metadata when rmdir removed an empty decoy.${NC}"
+  cat "$TEST_ENV_DIR/pin_d4b2.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (s1a) S1: Swapping the session directory for a new real directory BETWEEN the
+# pre-check and the privileged payload mover must never let the replacement
+# receive payload (privileged full and privileged aged quarantine).
+if [[ "$EUID" -ne 0 ]]; then
+  setup_mock_env
+  pin_s1pq_src="$MOCK_HOME/.cache/pin_s1pq_src"
+  mkdir -p "$pin_s1pq_src"
+  printf 's1pq-secret\n' > "$pin_s1pq_src/keep.txt"
+  chmod 000 "$pin_s1pq_src"
+  cat > "$TEST_ENV_DIR/pin_s1pq.conf" <<'EOF'
+safe|Pin S1PQ|$HOME/.cache/pin_s1pq_src|S1 privileged full quarantine swap before mover|0||
+EOF
+  pin_s1pq_marker="$TEST_ENV_DIR/pin_s1pq_swapped"
+  pin_s1pq_sess_file="$TEST_ENV_DIR/pin_s1pq_sess"
+  rm -f "$pin_s1pq_marker" "$pin_s1pq_sess_file"
+  cat > "$TEST_ENV_DIR/pin_s1pq_before.sh" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "du" ]]; then chmod 755 "$pin_s1pq_src" 2>/dev/null || true; fi
+if [[ "\${1:-}" == "python3" && "\$*" == *"# payload-move-noreplace"* && "\${@: -2:1}" == "$pin_s1pq_src" && ! -e "$pin_s1pq_marker" ]]; then
+  : > "$pin_s1pq_marker"
+  dest="\${!#}"
+  sess="\${dest%/*}"
+  printf '%s' "\$sess" > "$pin_s1pq_sess_file"
+  /usr/bin/mv -T -- "\$sess" "\${sess}.aside"
+  mkdir -m 700 -- "\$sess"
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/pin_s1pq_before.sh"
+  pin_s1pq_ok=true
+  MOCK_SUDO_BEFORE="$TEST_ENV_DIR/pin_s1pq_before.sh" \
+    run_test_case "Quarantine And Restore Pin Session Identity (S1 Privileged Full Quarantine Swap Before Mover)" 1 "pin_s1pq.log" \
+      --config "$TEST_ENV_DIR/pin_s1pq.conf" --clean --trash --force || pin_s1pq_ok=false
+  chmod 755 "$pin_s1pq_src" 2>/dev/null || true
+  pin_s1pq_sess=$(cat "$pin_s1pq_sess_file" 2>/dev/null || true)
+  if [[ "$pin_s1pq_ok" != true || ! -e "$pin_s1pq_marker" || -z "$pin_s1pq_sess" ]] \
+     || ! grep -qx 's1pq-secret' "$pin_s1pq_src/keep.txt" \
+     || [[ -e "$pin_s1pq_sess/0_Pin_S1PQ" ]] \
+     || ! grep -q '^pending-full|0_Pin_S1PQ|' "${pin_s1pq_sess}.aside/quarantine.meta"; then
+    echo -e "${RED}FAIL: privileged full quarantine mover placed payload into a replacement session swapped after pre-check.${NC}"
+    cat "$TEST_ENV_DIR/pin_s1pq.log" 2>/dev/null || true
+    exit 1
+  fi
+
+  setup_mock_env
+  pin_s1pa_src="$MOCK_HOME/.cache/pin_s1pa_src"
+  mkdir -p "$pin_s1pa_src/sub"
+  printf 's1pa-secret\n' > "$pin_s1pa_src/sub/old.txt"
+  touch -d '10 days ago' "$pin_s1pa_src/sub/old.txt"
+  chmod 000 "$pin_s1pa_src"
+  cat > "$TEST_ENV_DIR/pin_s1pa.conf" <<'EOF'
+safe|Pin S1PA|$HOME/.cache/pin_s1pa_src|S1 privileged aged quarantine swap before mover|7||
+EOF
+  pin_s1pa_marker="$TEST_ENV_DIR/pin_s1pa_swapped"
+  pin_s1pa_sess_file="$TEST_ENV_DIR/pin_s1pa_sess"
+  rm -f "$pin_s1pa_marker" "$pin_s1pa_sess_file"
+  cat > "$TEST_ENV_DIR/bin/python3" <<'PIN_S1PA_PY'
+#!/usr/bin/env bash
+if [[ "$*" == *"# payload-move-noreplace"* && "${@: -2:1}" == */pin_s1pa_src/sub/old.txt && ! -e "$PIN_S1PA_MARKER" ]]; then
+  : > "$PIN_S1PA_MARKER"
+  dest="${!#}"
+  sess="${dest%/0_Pin_S1PA/sub/old.txt}"
+  printf '%s' "$sess" > "$PIN_S1PA_SESS"
+  /usr/bin/mv -T -- "$sess" "${sess}.aside"
+  mkdir -m 700 -p -- "$sess/0_Pin_S1PA/sub"
+fi
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+PIN_S1PA_PY
+  chmod +x "$TEST_ENV_DIR/bin/python3"
+  pin_s1pa_ok=true
+  PIN_S1PA_MARKER="$pin_s1pa_marker" PIN_S1PA_SESS="$pin_s1pa_sess_file" \
+    MOCK_SUDO_UNLOCK_PATH="$pin_s1pa_src" \
+    run_test_case "Quarantine And Restore Pin Session Identity (S1 Privileged Aged Quarantine Swap Before Mover)" 1 "pin_s1pa.log" \
+      --config "$TEST_ENV_DIR/pin_s1pa.conf" --clean --trash --force || pin_s1pa_ok=false
+  rm -f "$TEST_ENV_DIR/bin/python3"
+  chmod 755 "$pin_s1pa_src" 2>/dev/null || true
+  pin_s1pa_sess=$(cat "$pin_s1pa_sess_file" 2>/dev/null || true)
+  if [[ "$pin_s1pa_ok" != true || ! -e "$pin_s1pa_marker" || -z "$pin_s1pa_sess" ]] \
+     || ! grep -qx 's1pa-secret' "$pin_s1pa_src/sub/old.txt" \
+     || [[ -e "$pin_s1pa_sess/0_Pin_S1PA/sub/old.txt" ]] \
+     || ! grep -q '^pending-aged|0_Pin_S1PA|' "${pin_s1pa_sess}.aside/quarantine.meta"; then
+    echo -e "${RED}FAIL: privileged aged quarantine mover placed payload into a replacement session swapped before mover.${NC}"
+    cat "$TEST_ENV_DIR/pin_s1pa.log" 2>/dev/null || true
+    exit 1
+  fi
+fi
+
+# (s1b) S1: Swapping the session directory for a new real directory BETWEEN the
+# restore pre-check and the privileged payload mover must never restore attacker
+# payload from the replacement.
+if [[ "$EUID" -ne 0 ]]; then
+  setup_mock_env
+  pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+  pin_s1pr_sess="$pin_qbase/2026-04-05_00-00-02"
+  pin_s1pr_dest="$MOCK_HOME/.cache/pin_s1pr_dest"
+  mkdir -p "$pin_s1pr_sess/0_S1PR"
+  printf 's1pr-real\n' > "$pin_s1pr_sess/0_S1PR/item.txt"
+  printf 'full|0_S1PR|%s|true|%s|%s\n' "$pin_s1pr_dest" "$(id -u)" "$(id -g)" > "$pin_s1pr_sess/quarantine.meta"
+  pin_s1pr_marker="$TEST_ENV_DIR/pin_s1pr_swapped"
+  rm -f "$pin_s1pr_marker"
+  cat > "$TEST_ENV_DIR/pin_s1pr_before.sh" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "python3" && "\$*" == *"# payload-move-noreplace"* && "\${@: -2:1}" == "$pin_s1pr_sess/0_S1PR" && ! -e "$pin_s1pr_marker" ]]; then
+  : > "$pin_s1pr_marker"
+  /usr/bin/mv -T -- "$pin_s1pr_sess" "${pin_s1pr_sess}.aside"
+  mkdir -m 700 -p -- "$pin_s1pr_sess/0_S1PR"
+  printf 'priv-attacker-poison\n' > "$pin_s1pr_sess/0_S1PR/item.txt"
+fi
+EOF
+  chmod +x "$TEST_ENV_DIR/pin_s1pr_before.sh"
+  pin_s1pr_ok=true
+  MOCK_SUDO_BEFORE="$TEST_ENV_DIR/pin_s1pr_before.sh" \
+    run_test_case "Quarantine And Restore Pin Session Identity (S1 Privileged Restore Swap Before Mover)" 1 "pin_s1pr.log" \
+      --restore 2026-04-05_00-00-02 || pin_s1pr_ok=false
+  if [[ "$pin_s1pr_ok" != true || ! -e "$pin_s1pr_marker" ]] \
+     || [[ -e "$pin_s1pr_dest" ]] \
+     || ! grep -qx 's1pr-real' "${pin_s1pr_sess}.aside/0_S1PR/item.txt" \
+     || ! grep -qx 'priv-attacker-poison' "$pin_s1pr_sess/0_S1PR/item.txt"; then
+    echo -e "${RED}FAIL: privileged restore mover accepted payload from a replacement session swapped after pre-check.${NC}"
+    cat "$TEST_ENV_DIR/pin_s1pr.log" 2>/dev/null || true
+    exit 1
+  fi
+fi
+
+# (f1) F1: Unprivileged same-filesystem moves into and out of a pinned session
+# use the fast mv path without invoking the Python payload mover (0 matches for
+# "# payload-move-noreplace") and still retire the mapping cleanly.
+if [[ "$EUID" -ne 0 ]]; then
+  setup_mock_env
+  pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+  pin_f1_src="$MOCK_HOME/.cache/pin_f1_src"
+  mkdir -p "$pin_f1_src"
+  printf 'f1-fast-secret\n' > "$pin_f1_src/keep.txt"
+  cat > "$TEST_ENV_DIR/pin_f1.conf" <<'EOF'
+safe|Pin F1|$HOME/.cache/pin_f1_src|F1 unprivileged same-fs fast path|0||
+EOF
+  pin_f1_py_log="$TEST_ENV_DIR/pin_f1_mover_py.log"
+  pin_f1_py_seen="$TEST_ENV_DIR/pin_f1_py_seen"
+  rm -f "$pin_f1_py_log" "$pin_f1_py_seen"
+  : > "$pin_f1_py_log"
+  cat > "$TEST_ENV_DIR/bin/python3" <<'PIN_F1_PY'
+#!/usr/bin/env bash
+: > "$PIN_F1_PY_SEEN"
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+  echo "mover" >> "$PIN_F1_PY_LOG"
+fi
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+PIN_F1_PY
+  chmod +x "$TEST_ENV_DIR/bin/python3"
+  pin_f1_ok=true
+  PIN_F1_PY_LOG="$pin_f1_py_log" PIN_F1_PY_SEEN="$pin_f1_py_seen" \
+    run_test_case "Quarantine And Restore Pin Session Identity (F1 Unprivileged Same-FS Quarantine Skips Python Mover)" 0 "pin_f1_q.log" \
+      --config "$TEST_ENV_DIR/pin_f1.conf" --clean --trash --force || pin_f1_ok=false
+  pin_f1_sess=$(find "$pin_qbase" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)
+  pin_f1_sess_name="${pin_f1_sess##*/}"
+  if [[ "$pin_f1_ok" == true && -n "$pin_f1_sess_name" ]]; then
+    PIN_F1_PY_LOG="$pin_f1_py_log" PIN_F1_PY_SEEN="$pin_f1_py_seen" \
+      run_test_case "Quarantine And Restore Pin Session Identity (F1 Unprivileged Same-FS Restore Skips Python Mover)" 0 "pin_f1_r.log" \
+        --restore "$pin_f1_sess_name" || pin_f1_ok=false
+  else
+    pin_f1_ok=false
+  fi
+  rm -f "$TEST_ENV_DIR/bin/python3"
+  pin_f1_mover_count=$(wc -l < "$pin_f1_py_log" 2>/dev/null || echo 999)
+  if [[ "$pin_f1_ok" != true || ! -e "$pin_f1_py_seen" || "$pin_f1_mover_count" -ne 0 ]] \
+     || ! grep -qx 'f1-fast-secret' "$pin_f1_src/keep.txt" \
+     || [[ -e "$pin_f1_sess" ]] \
+     || [[ -d "$pin_qbase" && -n "$(find "$pin_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit 2>/dev/null)" ]] \
+     || ! grep -qF 'Restoration complete!' "$TEST_ENV_DIR/pin_f1_r.log"; then
+    echo -e "${RED}FAIL: unprivileged same-fs pinned quarantine/restore invoked Python payload mover (count=$pin_f1_mover_count) or failed to retire mapping.${NC}"
+    cat "$pin_f1_py_log" "$TEST_ENV_DIR/pin_f1_q.log" "$TEST_ENV_DIR/pin_f1_r.log" 2>/dev/null || true
+    exit 1
+  fi
+fi
+
+# (c1) C1: Spawned action, sudo, transfer supervisor/mover, and desktop
+# notification helpers (including after SIGTERM in handle_cleanup_signal) must
+# not inherit _QUARANTINE_BASE_FD or _QUARANTINE_SESSION_FD.
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_c1_first="$MOCK_HOME/.cache/pin_c1_first"
+pin_c1_uv="$MOCK_HOME/.cache/pin_c1_uv"
+mkdir -p "$pin_c1_first" "$pin_c1_uv"
+printf 'c1-first\n' > "$pin_c1_first/item.txt"
+printf 'c1-uv\n' > "$pin_c1_uv/item.txt"
+cat > "$TEST_ENV_DIR/pin_c1.conf" <<'EOF'
+safe|Pin C1 First|$HOME/.cache/pin_c1_first|opens pinned session|0||
+safe|Pin C1 Action|$HOME/.cache/pin_c1_uv|runs action while pinned|0||action:uv_cache_prune
+EOF
+pin_c1_leaks="$TEST_ENV_DIR/pin_c1_leaks.log"
+pin_c1_probes="$TEST_ENV_DIR/pin_c1_probes.log"
+rm -f "$pin_c1_leaks" "$pin_c1_probes"
+: > "$pin_c1_leaks"
+: > "$pin_c1_probes"
+cat > "$TEST_ENV_DIR/bin/uv" <<'PIN_C1_UV'
+#!/usr/bin/env bash
+echo "uv" >> "$PIN_C1_PROBES"
+for fd in /proc/$$/fd/*; do
+  num="${fd##*/}"
+  tgt=$(readlink "$fd" 2>/dev/null || true)
+  if [[ "$num" == "6" || "$num" == "7" || "$tgt" == "$PIN_C1_QBASE" || "$tgt" == "$PIN_C1_QBASE/"* ]]; then
+    printf 'uv-leak fd=%s target=%s\n' "$num" "$tgt" >> "$PIN_C1_LEAKS"
+  fi
+done
+if [[ "${PIN_C1_SEND_TERM:-false}" == true ]]; then
+  p="$PPID"
+  while [[ "$p" -gt 1 ]]; do
+    if tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -qE 'cleaner[^[:space:]]*\.sh'; then
+      kill -TERM "$p"
+      exit 143
+    fi
+    p=$(awk '/^PPid:/{print $2}' "/proc/$p/status" 2>/dev/null || echo 0)
+  done
+fi
+exit 0
+PIN_C1_UV
+cat > "$TEST_ENV_DIR/bin/python3" <<'PIN_C1_PY'
+#!/usr/bin/env bash
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+  echo "mover" >> "$PIN_C1_PROBES"
+  for check_pid in "$$" "$PPID"; do
+    for fd in /proc/"$check_pid"/fd/*; do
+      num="${fd##*/}"
+      tgt=$(readlink "$fd" 2>/dev/null || true)
+      if [[ "$num" == "6" || "$num" == "7" || "$tgt" == "$PIN_C1_QBASE" || "$tgt" == "$PIN_C1_QBASE/"* ]]; then
+        printf 'mover-leak pid=%s fd=%s target=%s\n' "$check_pid" "$num" "$tgt" >> "$PIN_C1_LEAKS"
+      fi
+    done
+  done
+fi
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+exec "$real_py" "$@"
+PIN_C1_PY
+cat > "$TEST_ENV_DIR/bin/mv" <<'PIN_C1_MV'
+#!/usr/bin/env bash
+if [[ "$*" == *"--no-copy"* && "$*" == *"-vnT"* ]]; then
+  echo "mover-mv" >> "$PIN_C1_PROBES"
+  for check_pid in "$$" "$PPID"; do
+    for fd in /proc/"$check_pid"/fd/*; do
+      num="${fd##*/}"
+      tgt=$(readlink "$fd" 2>/dev/null || true)
+      if [[ "$num" == "6" || "$num" == "7" || "$tgt" == "$PIN_C1_QBASE" || "$tgt" == "$PIN_C1_QBASE/"* ]]; then
+        printf 'mover-mv-leak pid=%s fd=%s target=%s\n' "$check_pid" "$num" "$tgt" >> "$PIN_C1_LEAKS"
+      fi
+    done
+  done
+fi
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+exec "$real_mv" "$@"
+PIN_C1_MV
+cat > "$TEST_ENV_DIR/bin/notify-send" <<'PIN_C1_NOTIFY'
+#!/usr/bin/env bash
+echo "notify" >> "$PIN_C1_PROBES"
+for fd in /proc/$$/fd/*; do
+  num="${fd##*/}"
+  tgt=$(readlink "$fd" 2>/dev/null || true)
+  if [[ "$num" == "6" || "$num" == "7" || "$tgt" == "$PIN_C1_QBASE" || "$tgt" == "$PIN_C1_QBASE/"* ]]; then
+    printf 'notify-leak fd=%s target=%s\n' "$num" "$tgt" >> "$PIN_C1_LEAKS"
+  fi
+done
+p="$PPID"
+while [[ "$p" -gt 1 ]]; do
+  if tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -qE 'cleaner[^[:space:]]*\.sh'; then
+    echo "notify-parent" >> "$PIN_C1_PROBES"
+    for fd in /proc/"$p"/fd/*; do
+      num="${fd##*/}"
+      tgt=$(readlink "$fd" 2>/dev/null || true)
+      if [[ "$num" == "6" || "$num" == "7" || "$tgt" == "$PIN_C1_QBASE" || "$tgt" == "$PIN_C1_QBASE/"* ]]; then
+        printf 'cleaner-still-pinned-during-notify fd=%s target=%s\n' "$num" "$tgt" >> "$PIN_C1_LEAKS"
+      fi
+    done
+    break
+  fi
+  p=$(awk '/^PPid:/{print $2}' "/proc/$p/status" 2>/dev/null || echo 0)
+done
+exit 0
+PIN_C1_NOTIFY
+chmod +x "$TEST_ENV_DIR/bin/uv" "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/notify-send"
+pin_c1_ok=true
+PIN_C1_QBASE="$pin_qbase" PIN_C1_LEAKS="$pin_c1_leaks" PIN_C1_PROBES="$pin_c1_probes" \
+  run_test_case "Quarantine And Restore Pin Session Identity (C1 Action And Mover Do Not Inherit Pinned Fds)" 0 "pin_c1_act.log" \
+    --config "$TEST_ENV_DIR/pin_c1.conf" --clean --trash --force || pin_c1_ok=false
+mkdir -p "$pin_c1_first"
+printf 'c1-first-sig\n' > "$pin_c1_first/item.txt"
+PIN_C1_QBASE="$pin_qbase" PIN_C1_LEAKS="$pin_c1_leaks" PIN_C1_PROBES="$pin_c1_probes" PIN_C1_SEND_TERM=true \
+  run_test_case "Quarantine And Restore Pin Session Identity (C1 Signal Handler Unpins Before Notify)" 143 "pin_c1_sig.log" \
+    --config "$TEST_ENV_DIR/pin_c1.conf" --clean --trash --force --notify || pin_c1_ok=false
+rm -f "$TEST_ENV_DIR/bin/uv" "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/bin/notify-send"
+if [[ "$EUID" -ne 0 ]]; then
+  pin_c1_rsess="$pin_qbase/2026-04-05_00-00-09"
+  pin_c1_rdest="$MOCK_HOME/.cache/pin_c1_rdest"
+  mkdir -p "$pin_c1_rsess/0_C1Sudo"
+  printf 'c1-sudo\n' > "$pin_c1_rsess/0_C1Sudo/item.txt"
+  printf 'full|0_C1Sudo|%s|true|%s|%s\n' "$pin_c1_rdest" "$(id -u)" "$(id -g)" > "$pin_c1_rsess/quarantine.meta"
+  cp -- "$TEST_ENV_DIR/bin/sudo" "$TEST_ENV_DIR/bin/sudo.orig"
+  cat > "$TEST_ENV_DIR/bin/sudo" <<'PIN_C1_SUDO'
+#!/usr/bin/env bash
+echo "sudo" >> "$PIN_C1_PROBES"
+for fd in /proc/$$/fd/*; do
+  num="${fd##*/}"
+  tgt=$(readlink "$fd" 2>/dev/null || true)
+  if [[ "$num" == "6" || "$num" == "7" || "$tgt" == "$PIN_C1_QBASE" || "$tgt" == "$PIN_C1_QBASE/"* ]]; then
+    printf 'sudo-leak args=%s fd=%s target=%s\n' "$*" "$num" "$tgt" >> "$PIN_C1_LEAKS"
+  fi
+done
+exec "$TEST_ENV_DIR/bin/sudo.orig" "$@"
+PIN_C1_SUDO
+  chmod +x "$TEST_ENV_DIR/bin/sudo"
+  PIN_C1_QBASE="$pin_qbase" PIN_C1_LEAKS="$pin_c1_leaks" PIN_C1_PROBES="$pin_c1_probes" \
+    run_test_case "Quarantine And Restore Pin Session Identity (C1 Sudo Does Not Inherit Pinned Fds)" 0 "pin_c1_sudo.log" \
+      --restore 2026-04-05_00-00-09 || pin_c1_ok=false
+  mv -f "$TEST_ENV_DIR/bin/sudo.orig" "$TEST_ENV_DIR/bin/sudo"
+fi
+rm -f "$TEST_ENV_DIR/bin/python3"
+if [[ "$pin_c1_ok" != true ]] \
+   || ! grep -qx 'uv' "$pin_c1_probes" \
+   || ! grep -qx 'mover' "$pin_c1_probes" \
+   || { [[ "$EUID" -ne 0 ]] && ! grep -qx 'mover-mv' "$pin_c1_probes"; } \
+   || ! grep -qx 'notify' "$pin_c1_probes" \
+   || ! grep -qx 'notify-parent' "$pin_c1_probes" \
+   || { [[ "$EUID" -ne 0 ]] && ! grep -qx 'sudo' "$pin_c1_probes"; } \
+   || [[ -s "$pin_c1_leaks" ]]; then
+  echo -e "${RED}FAIL: spawned action, sudo, mover supervisor, or notify-send inherited pinned quarantine fds.${NC}"
+  cat "$pin_c1_probes" "$pin_c1_leaks" "$TEST_ENV_DIR/pin_c1_act.log" "$TEST_ENV_DIR/pin_c1_sig.log" "$TEST_ENV_DIR/pin_c1_sudo.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (c2) C2+F4: Without /proc/self/fd, --restore --dry-run (text and --json, both
+# Python and no-Python paths) keeps working, while real --restore and forced
+# --clean --trash fail closed with a clear error naming /proc/self/fd (never a
+# false "does not exist").
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_c2_sess="$pin_qbase/2026-04-06_00-00-01"
+pin_c2_dest="$MOCK_HOME/.cache/pin_c2_dest"
+pin_c2_src="$MOCK_HOME/.cache/pin_c2_src"
+mkdir -p "$pin_c2_sess/0_C2" "$pin_c2_src"
+printf 'c2-payload\n' > "$pin_c2_sess/0_C2/item.txt"
+printf 'full|0_C2|%s|false|%s|%s\n' "$pin_c2_dest" "$(id -u)" "$(id -g)" > "$pin_c2_sess/quarantine.meta"
+printf 'held-c2\n' > "$pin_c2_sess/.hold"
+printf 'c2-clean-keep\n' > "$pin_c2_src/keep.txt"
+cat > "$TEST_ENV_DIR/pin_c2.conf" <<'EOF'
+safe|Pin C2 Clean|$HOME/.cache/pin_c2_src|C2 clean trash fail closed without /proc/self/fd|0||
+EOF
+cat > "$TEST_ENV_DIR/bin/readlink" <<'PIN_C2_RL'
+#!/usr/bin/env bash
+for a in "$@"; do
+  if [[ "$a" == /proc/self/fd || "$a" == /proc/self/fd/* ]]; then
+    exit 1
+  fi
+done
+real_rl=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v readlink)
+exec "$real_rl" "$@"
+PIN_C2_RL
+cat > "$TEST_ENV_DIR/bin/python3" <<'PIN_C2_PY'
+#!/usr/bin/env bash
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+if [[ "${1:-}" == "-IBS" && "${2:-}" == "-c" ]]; then
+  shim='import os as _o
+def _is_proc_fd(p):
+  if isinstance(p, _o.PathLike):
+    p = _o.fspath(p)
+  return (isinstance(p, bytes) and (p == b"/proc/self/fd" or p.startswith(b"/proc/self/fd/"))) or (isinstance(p, str) and (p == "/proc/self/fd" or p.startswith("/proc/self/fd/")))
+def _wrap_proc(fn):
+  def _inner(p, *a, **k):
+    if _is_proc_fd(p):
+      raise FileNotFoundError(2, "No such file or directory", p)
+    return fn(p, *a, **k)
+  return _inner
+_o.readlink = _wrap_proc(_o.readlink)
+_o.open = _wrap_proc(_o.open)
+_o.lstat = _wrap_proc(_o.lstat)
+_o.stat = _wrap_proc(_o.stat)'
+  exec "$real_py" "$1" "$2" "$shim"$'\n'"$3" "${@:4}"
+fi
+exec "$real_py" "$@"
+PIN_C2_PY
+cat > "$TEST_ENV_DIR/pin_c2_hide_py.env" <<'PIN_C2_HIDE_PY'
+command() {
+  if [[ "$*" == "-v python3" ]]; then return 1; fi
+  builtin command "$@"
+}
+python3() { return 127; }
+PIN_C2_HIDE_PY
+chmod +x "$TEST_ENV_DIR/bin/readlink" "$TEST_ENV_DIR/bin/python3"
+pin_c2_ok=true
+run_test_case "Quarantine And Restore Pin Session Identity (C2 No /proc/self/fd Dry-Run Text)" 0 "pin_c2_dry.log" \
+  --restore 2026-04-06_00-00-01 --dry-run || pin_c2_ok=false
+run_test_case "Quarantine And Restore Pin Session Identity (C2 No /proc/self/fd Dry-Run JSON)" 0 "pin_c2_json.log" \
+  --restore 2026-04-06_00-00-01 --dry-run --json || pin_c2_ok=false
+BASH_ENV="$TEST_ENV_DIR/pin_c2_hide_py.env" \
+  run_test_case "Quarantine And Restore Pin Session Identity (C2 No /proc/self/fd No-Python Dry-Run)" 0 "pin_c2_nopy.log" \
+    --restore latest --dry-run || pin_c2_ok=false
+run_test_case "Quarantine And Restore Pin Session Identity (C2 No /proc/self/fd Real Restore Fails Closed)" 1 "pin_c2_real.log" \
+  --restore 2026-04-06_00-00-01 || pin_c2_ok=false
+run_test_case "Quarantine And Restore Pin Session Identity (C2 No /proc/self/fd Clean Trash Fails Closed)" 1 "pin_c2_clean.log" \
+  --config "$TEST_ENV_DIR/pin_c2.conf" --clean --trash --force || pin_c2_ok=false
+rm -f "$TEST_ENV_DIR/bin/readlink" "$TEST_ENV_DIR/bin/python3" "$TEST_ENV_DIR/pin_c2_hide_py.env"
+if [[ "$pin_c2_ok" != true ]] \
+   || ! grep -qF 'would restore' "$TEST_ENV_DIR/pin_c2_dry.log" \
+   || ! grep -qF 'held' "$TEST_ENV_DIR/pin_c2_dry.log" \
+   || ! grep -qF '"session":"2026-04-06_00-00-01"' "$TEST_ENV_DIR/pin_c2_json.log" \
+   || ! grep -qF '"held":true' "$TEST_ENV_DIR/pin_c2_json.log" \
+   || ! grep -qF '"would_restore":1' "$TEST_ENV_DIR/pin_c2_json.log" \
+   || ! grep -qF 'would restore' "$TEST_ENV_DIR/pin_c2_nopy.log" \
+   || ! grep -qF '/proc/self/fd' "$TEST_ENV_DIR/pin_c2_real.log" \
+   || grep -qF 'does not exist' "$TEST_ENV_DIR/pin_c2_real.log" \
+   || [[ -e "$pin_c2_dest" ]] \
+   || ! grep -qx 'c2-payload' "$pin_c2_sess/0_C2/item.txt" \
+   || ! grep -qF '/proc/self/fd' "$TEST_ENV_DIR/pin_c2_clean.log" \
+   || ! grep -qx 'c2-clean-keep' "$pin_c2_src/keep.txt" \
+   || [[ "$(find "$pin_qbase" -mindepth 1 -maxdepth 1 -type d | wc -l)" -ne 1 ]]; then
+  echo -e "${RED}FAIL: missing /proc/self/fd broke --restore --dry-run, reported false does-not-exist on real restore, or did not fail closed on --clean --trash.${NC}"
+  cat "$TEST_ENV_DIR/pin_c2_dry.log" "$TEST_ENV_DIR/pin_c2_json.log" "$TEST_ENV_DIR/pin_c2_nopy.log" "$TEST_ENV_DIR/pin_c2_real.log" "$TEST_ENV_DIR/pin_c2_clean.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (f2a) F2 Event Sequence A: in the no-Python retirement fallback, if mv
+# completes rename(2) on quarantine.meta and SIGTERM arrives alongside a rival
+# quarantine.meta before bash marks stashing complete, _fb_restore_stashed must
+# recognize the real inode (not the placeholder), NEVER unlink it on collision,
+# preserve it in the quarantine base, report it, and exit non-zero.
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_f2a_sess="$pin_qbase/2026-04-07_00-00-01"
+pin_f2a_dest="$MOCK_HOME/.cache/pin_f2a_dest"
+mkdir -p "$pin_f2a_sess/0_F2a"
+printf 'f2a-payload\n' > "$pin_f2a_sess/0_F2a/item.txt"
+printf 'full|0_F2a|%s|false|%s|%s\n' "$pin_f2a_dest" "$(id -u)" "$(id -g)" > "$pin_f2a_sess/quarantine.meta"
+printf 'held-f2a\n' > "$pin_f2a_sess/.hold"
+cp -- "$pin_f2a_sess/quarantine.meta" "$TEST_ENV_DIR/pin_f2a_meta.before"
+pin_f2a_meta_ino=$(stat -c '%i' -- "$pin_f2a_sess/quarantine.meta")
+pin_f2a_hold_ino=$(stat -c '%i' -- "$pin_f2a_sess/.hold")
+cat > "$TEST_ENV_DIR/pin_f2_hide_py.env" <<'PIN_F2_HIDE_PY'
+command() {
+  if [[ "$*" == "-v python3" ]]; then return 1; fi
+  builtin command "$@"
+}
+python3() { return 127; }
+PIN_F2_HIDE_PY
+pin_f2a_marker="$TEST_ENV_DIR/pin_f2a_raced"
+rm -f "$pin_f2a_marker"
+cat > "$TEST_ENV_DIR/bin/mv" <<'PIN_F2A_MV'
+#!/usr/bin/env bash
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+if [[ "${@: -2:1}" == /proc/self/fd/*/quarantine.meta && "${!#}" == /proc/self/fd/*/.restore-meta.* && ! -e "$PIN_F2A_MARKER" ]]; then
+  : > "$PIN_F2A_MARKER"
+  "$real_mv" "$@" || exit $?
+  printf '# rival-f2a\n' > "$PIN_F2A_SESS/quarantine.meta"
+  kill -TERM "$PPID"
+  exit 143
+fi
+exec "$real_mv" "$@"
+PIN_F2A_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+pin_f2a_ok=true
+BASH_ENV="$TEST_ENV_DIR/pin_f2_hide_py.env" PIN_F2A_SESS="$pin_f2a_sess" PIN_F2A_MARKER="$pin_f2a_marker" \
+  run_test_case "Quarantine And Restore Pin Session Identity (F2A Fallback Signal Collision Preserves Stashed Meta)" 1 "pin_f2a.log" \
+    --restore 2026-04-07_00-00-01 || pin_f2a_ok=false
+rm -f "$TEST_ENV_DIR/bin/mv"
+pin_f2a_stashed=$(find "$pin_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit 2>/dev/null || true)
+if [[ "$pin_f2a_ok" != true || ! -e "$pin_f2a_marker" || -z "$pin_f2a_stashed" ]] \
+   || ! grep -qx 'f2a-payload' "$pin_f2a_dest/item.txt" \
+   || ! grep -qx '# rival-f2a' "$pin_f2a_sess/quarantine.meta" \
+   || ! grep -qx 'held-f2a' "$pin_f2a_sess/.hold" \
+   || [[ "$(stat -c '%i' -- "$pin_f2a_sess/.hold")" != "$pin_f2a_hold_ino" ]] \
+   || ! cmp -s "$pin_f2a_stashed" "$TEST_ENV_DIR/pin_f2a_meta.before" \
+   || [[ "$(stat -c '%i' -- "$pin_f2a_stashed")" != "$pin_f2a_meta_ino" ]] \
+   || ! grep -qF "$pin_f2a_stashed" "$TEST_ENV_DIR/pin_f2a.log"; then
+  echo -e "${RED}FAIL: no-Python fallback deleted stashed quarantine.meta on signal+collision or failed to report preserved stash.${NC}"
+  cat "$TEST_ENV_DIR/pin_f2a.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (f2b) F2 Event Sequence B: in the no-Python retirement fallback, if .hold or
+# quarantine.meta vanishes right before its stash mv runs, _fb_restore_stashed
+# must recognize the untouched 0-byte mktemp placeholder by dev:ino, remove it,
+# and NEVER promote the placeholder into the session.
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_f2b1_sess="$pin_qbase/2026-04-07_00-00-02"
+pin_f2b1_dest="$MOCK_HOME/.cache/pin_f2b1_dest"
+mkdir -p "$pin_f2b1_sess/0_F2b1"
+printf 'f2b1-payload\n' > "$pin_f2b1_sess/0_F2b1/item.txt"
+printf 'full|0_F2b1|%s|false|%s|%s\n' "$pin_f2b1_dest" "$(id -u)" "$(id -g)" > "$pin_f2b1_sess/quarantine.meta"
+printf 'held-f2b1\n' > "$pin_f2b1_sess/.hold"
+cp -- "$pin_f2b1_sess/quarantine.meta" "$TEST_ENV_DIR/pin_f2b1_meta.before"
+pin_f2b1_meta_ino=$(stat -c '%i' -- "$pin_f2b1_sess/quarantine.meta")
+cat > "$TEST_ENV_DIR/pin_f2_hide_py.env" <<'PIN_F2_HIDE_PY2'
+command() {
+  if [[ "$*" == "-v python3" ]]; then return 1; fi
+  builtin command "$@"
+}
+python3() { return 127; }
+PIN_F2_HIDE_PY2
+pin_f2b1_marker="$TEST_ENV_DIR/pin_f2b1_vanished"
+rm -f "$pin_f2b1_marker"
+cat > "$TEST_ENV_DIR/bin/mv" <<'PIN_F2B1_MV'
+#!/usr/bin/env bash
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+if [[ "${@: -2:1}" == /proc/self/fd/*/.hold && "${!#}" == /proc/self/fd/*/.restore-meta.* && ! -e "$PIN_F2B1_MARKER" ]]; then
+  : > "$PIN_F2B1_MARKER"
+  rm -f -- "$PIN_F2B1_SESS/.hold"
+fi
+exec "$real_mv" "$@"
+PIN_F2B1_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+pin_f2b1_ok=true
+BASH_ENV="$TEST_ENV_DIR/pin_f2_hide_py.env" PIN_F2B1_SESS="$pin_f2b1_sess" PIN_F2B1_MARKER="$pin_f2b1_marker" \
+  run_test_case "Quarantine And Restore Pin Session Identity (F2B Fallback Vanished Hold Never Promotes Placeholder)" 1 "pin_f2b1.log" \
+    --restore 2026-04-07_00-00-02 || pin_f2b1_ok=false
+rm -f "$TEST_ENV_DIR/bin/mv"
+if [[ "$pin_f2b1_ok" != true || ! -e "$pin_f2b1_marker" ]] \
+   || ! grep -qx 'f2b1-payload' "$pin_f2b1_dest/item.txt" \
+   || [[ -e "$pin_f2b1_sess/.hold" || -L "$pin_f2b1_sess/.hold" ]] \
+   || ! cmp -s "$pin_f2b1_sess/quarantine.meta" "$TEST_ENV_DIR/pin_f2b1_meta.before" \
+   || [[ "$(stat -c '%i' -- "$pin_f2b1_sess/quarantine.meta")" != "$pin_f2b1_meta_ino" ]] \
+   || [[ -n "$(find "$pin_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit 2>/dev/null)" ]]; then
+  echo -e "${RED}FAIL: no-Python fallback promoted 0-byte mktemp placeholder into .hold or lost quarantine.meta.${NC}"
+  cat "$TEST_ENV_DIR/pin_f2b1.log" 2>/dev/null || true
+  exit 1
+fi
+
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_f2b2_sess="$pin_qbase/2026-04-07_00-00-03"
+pin_f2b2_dest="$MOCK_HOME/.cache/pin_f2b2_dest"
+mkdir -p "$pin_f2b2_sess/0_F2b2"
+printf 'f2b2-payload\n' > "$pin_f2b2_sess/0_F2b2/item.txt"
+printf 'full|0_F2b2|%s|false|%s|%s\n' "$pin_f2b2_dest" "$(id -u)" "$(id -g)" > "$pin_f2b2_sess/quarantine.meta"
+cat > "$TEST_ENV_DIR/pin_f2_hide_py.env" <<'PIN_F2_HIDE_PY3'
+command() {
+  if [[ "$*" == "-v python3" ]]; then return 1; fi
+  builtin command "$@"
+}
+python3() { return 127; }
+PIN_F2_HIDE_PY3
+pin_f2b2_marker="$TEST_ENV_DIR/pin_f2b2_vanished"
+rm -f "$pin_f2b2_marker"
+cat > "$TEST_ENV_DIR/bin/mv" <<'PIN_F2B2_MV'
+#!/usr/bin/env bash
+real_mv=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v mv)
+if [[ "${@: -2:1}" == /proc/self/fd/*/quarantine.meta && "${!#}" == /proc/self/fd/*/.restore-meta.* && ! -e "$PIN_F2B2_MARKER" ]]; then
+  : > "$PIN_F2B2_MARKER"
+  rm -f -- "$PIN_F2B2_SESS/quarantine.meta"
+fi
+exec "$real_mv" "$@"
+PIN_F2B2_MV
+chmod +x "$TEST_ENV_DIR/bin/mv"
+pin_f2b2_ok=true
+BASH_ENV="$TEST_ENV_DIR/pin_f2_hide_py.env" PIN_F2B2_SESS="$pin_f2b2_sess" PIN_F2B2_MARKER="$pin_f2b2_marker" \
+  run_test_case "Quarantine And Restore Pin Session Identity (F2B Fallback Vanished Meta Never Promotes Placeholder)" 1 "pin_f2b2.log" \
+    --restore 2026-04-07_00-00-03 || pin_f2b2_ok=false
+rm -f "$TEST_ENV_DIR/bin/mv" "$TEST_ENV_DIR/pin_f2_hide_py.env"
+if [[ "$pin_f2b2_ok" != true || ! -e "$pin_f2b2_marker" ]] \
+   || ! grep -qx 'f2b2-payload' "$pin_f2b2_dest/item.txt" \
+   || [[ -e "$pin_f2b2_sess/quarantine.meta" || -L "$pin_f2b2_sess/quarantine.meta" ]] \
+   || [[ -n "$(find "$pin_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit 2>/dev/null)" ]]; then
+  echo -e "${RED}FAIL: no-Python fallback promoted 0-byte mktemp placeholder into quarantine.meta or left temp behind.${NC}"
+  cat "$TEST_ENV_DIR/pin_f2b2.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (f3) F3: In the no-Python retirement fallback, a signal delivered right after
+# rmdir removes the pinned session (st_nlink == 0) cleans up the stashed temps
+# and yields a successful restore with no leftover .restore-meta.* files.
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_f3_sess="$pin_qbase/2026-04-08_00-00-01"
+pin_f3_dest="$MOCK_HOME/.cache/pin_f3_dest"
+mkdir -p "$pin_f3_sess/0_F3"
+printf 'f3-payload\n' > "$pin_f3_sess/0_F3/item.txt"
+printf 'full|0_F3|%s|false|%s|%s\n' "$pin_f3_dest" "$(id -u)" "$(id -g)" > "$pin_f3_sess/quarantine.meta"
+printf 'held-f3\n' > "$pin_f3_sess/.hold"
+cat > "$TEST_ENV_DIR/pin_f3_hide_py.env" <<'PIN_F3_HIDE_PY'
+command() {
+  if [[ "$*" == "-v python3" ]]; then return 1; fi
+  builtin command "$@"
+}
+python3() { return 127; }
+PIN_F3_HIDE_PY
+pin_f3_marker="$TEST_ENV_DIR/pin_f3_signaled"
+rm -f "$pin_f3_marker"
+cat > "$TEST_ENV_DIR/bin/rmdir" <<'PIN_F3_RMDIR'
+#!/usr/bin/env bash
+real_rmdir=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v rmdir)
+"$real_rmdir" "$@" || exit $?
+if [[ "${!#}" == /proc/self/fd/*/2026-04-08_00-00-01 && ! -e "$PIN_F3_MARKER" ]]; then
+  : > "$PIN_F3_MARKER"
+  kill -TERM "$PPID"
+fi
+PIN_F3_RMDIR
+chmod +x "$TEST_ENV_DIR/bin/rmdir"
+pin_f3_ok=true
+BASH_ENV="$TEST_ENV_DIR/pin_f3_hide_py.env" PIN_F3_MARKER="$pin_f3_marker" \
+  run_test_case "Quarantine And Restore Pin Session Identity (F3 Fallback SIGTERM After rmdir Succeeds Cleanly)" 0 "pin_f3.log" \
+    --restore 2026-04-08_00-00-01 || pin_f3_ok=false
+rm -f "$TEST_ENV_DIR/bin/rmdir" "$TEST_ENV_DIR/pin_f3_hide_py.env"
+if [[ "$pin_f3_ok" != true || ! -e "$pin_f3_marker" ]] \
+   || ! grep -qx 'f3-payload' "$pin_f3_dest/item.txt" \
+   || [[ -e "$pin_f3_sess" ]] \
+   || [[ -d "$pin_qbase" && -n "$(find "$pin_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit 2>/dev/null)" ]] \
+   || ! grep -qF 'Restoration complete!' "$TEST_ENV_DIR/pin_f3.log"; then
+  echo -e "${RED}FAIL: signal delivered right after fallback rmdir failed the completed restore or left .restore-meta.* behind.${NC}"
+  cat "$TEST_ENV_DIR/pin_f3.log" 2>/dev/null || true
+  exit 1
+fi
+
+# (f5a) F5(a): Swapping the session name under the pinned base for another real
+# directory right before replace-meta (while fd 7 remains open on the original
+# directory) must be refused by _verify_pinned's (cur.st_dev, cur.st_ino) check.
+setup_mock_env
+pin_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+pin_f5a_src="$MOCK_HOME/.cache/pin_f5a_src"
+mkdir -p "$pin_f5a_src"
+printf 'f5a-secret\n' > "$pin_f5a_src/item.txt"
+cat > "$TEST_ENV_DIR/pin_f5a.conf" <<'EOF'
+safe|Pin F5A|$HOME/.cache/pin_f5a_src|F5a _verify_pinned session dev:ino check|0||
+EOF
+pin_f5a_marker="$TEST_ENV_DIR/pin_f5a_swapped"
+pin_f5a_sess_file="$TEST_ENV_DIR/pin_f5a_sess"
+rm -f "$pin_f5a_marker" "$pin_f5a_sess_file"
+cat > "$TEST_ENV_DIR/bin/python3" <<'PIN_F5A_PY'
+#!/usr/bin/env bash
+real_py=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v python3)
+if [[ "${@: -7:1}" == "replace-meta" && ! -e "$PIN_F5A_MARKER" ]]; then
+  : > "$PIN_F5A_MARKER"
+  sess_name="${@: -4:1}"
+  sess="$PIN_F5A_BASE/$sess_name"
+  printf '%s' "$sess" > "$PIN_F5A_SESS_FILE"
+  /usr/bin/mv -T -- "$sess" "${sess}.aside"
+  mkdir -m 700 -- "$sess"
+fi
+exec "$real_py" "$@"
+PIN_F5A_PY
+chmod +x "$TEST_ENV_DIR/bin/python3"
+pin_f5a_ok=true
+PIN_F5A_BASE="$pin_qbase" PIN_F5A_MARKER="$pin_f5a_marker" PIN_F5A_SESS_FILE="$pin_f5a_sess_file" \
+  run_test_case "Quarantine And Restore Pin Session Identity (F5A Verify Pinned Rejects Swapped Session Dir Before replace-meta)" 1 "pin_f5a.log" \
+    --config "$TEST_ENV_DIR/pin_f5a.conf" --clean --trash --force || pin_f5a_ok=false
+rm -f "$TEST_ENV_DIR/bin/python3"
+pin_f5a_sess=$(cat "$pin_f5a_sess_file" 2>/dev/null || true)
+if [[ "$pin_f5a_ok" != true || ! -e "$pin_f5a_marker" || -z "$pin_f5a_sess" ]] \
+   || ! grep -qx 'f5a-secret' "${pin_f5a_sess}.aside/0_Pin_F5A/item.txt" \
+   || ! grep -q '^pending-full|0_Pin_F5A|' "${pin_f5a_sess}.aside/quarantine.meta" \
+   || grep -q '^full|' "${pin_f5a_sess}.aside/quarantine.meta" \
+   || [[ -e "$pin_f5a_sess/quarantine.meta" ]] \
+   || [[ -n "$(find "$pin_qbase" -maxdepth 1 -name '.restore-meta.*' -print -quit 2>/dev/null)" ]] \
+   || ! grep -qF 'Could not finalize recovery mappings' "$TEST_ENV_DIR/pin_f5a.log"; then
+  echo -e "${RED}FAIL: _verify_pinned accepted a different real directory under fd 6 before replace-meta.${NC}"
+  cat "$TEST_ENV_DIR/pin_f5a.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: quarantine and restore pin session identity across staging, moves, compaction, selection, and non-recursive retirement.${NC}"
