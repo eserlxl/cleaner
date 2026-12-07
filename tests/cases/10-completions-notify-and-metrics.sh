@@ -560,21 +560,18 @@ if command -v fish > /dev/null 2>&1; then
     fi
   done
   # cleaner takes no positional arguments, so a bare word must not complete files.
-  if (cd "$TEST_ENV_DIR/comp_work" && XDG_CONFIG_HOME="$TEST_ENV_DIR/fish_cfg" XDG_DATA_HOME="$TEST_ENV_DIR/fish_data" \
-        fish --no-config -c "set -p fish_complete_path $SCRIPT_DIR/completions; complete -C 'cleaner '") \
-      | grep -q 'comp_file.txt'; then
+  if grep -q 'comp_file.txt' < <(cd "$TEST_ENV_DIR/comp_work" && XDG_CONFIG_HOME="$TEST_ENV_DIR/fish_cfg" XDG_DATA_HOME="$TEST_ENV_DIR/fish_data" \
+        fish --no-config -c "set -p fish_complete_path $SCRIPT_DIR/completions; complete -C 'cleaner '"); then
     fish_comp_failed+=" bare-argument(file offered)"
   fi
   for file_option in --config --env-file --exclude-from --log --min-free-path; do
-    if ! (cd "$TEST_ENV_DIR/comp_work" && XDG_CONFIG_HOME="$TEST_ENV_DIR/fish_cfg" XDG_DATA_HOME="$TEST_ENV_DIR/fish_data" \
-            fish --no-config -c "set -p fish_complete_path $SCRIPT_DIR/completions; complete -C 'cleaner $file_option '") \
-          | grep -qx 'comp_file.txt'; then
+    if ! grep -qx 'comp_file.txt' < <(cd "$TEST_ENV_DIR/comp_work" && XDG_CONFIG_HOME="$TEST_ENV_DIR/fish_cfg" XDG_DATA_HOME="$TEST_ENV_DIR/fish_data" \
+            fish --no-config -c "set -p fish_complete_path $SCRIPT_DIR/completions; complete -C 'cleaner $file_option '"); then
       fish_comp_failed+=" $file_option(no file offered)"
     fi
   done
-  if ! (cd "$TEST_ENV_DIR/comp_work" && XDG_CONFIG_HOME="$TEST_ENV_DIR/fish_cfg" XDG_DATA_HOME="$TEST_ENV_DIR/fish_data" \
-          fish --no-config -c "set -p fish_complete_path $SCRIPT_DIR/completions; complete -C 'cleaner --only-path '") \
-        | grep -qx 'comp_file.txt'; then
+  if ! grep -qx 'comp_file.txt' < <(cd "$TEST_ENV_DIR/comp_work" && XDG_CONFIG_HOME="$TEST_ENV_DIR/fish_cfg" XDG_DATA_HOME="$TEST_ENV_DIR/fish_data" \
+          fish --no-config -c "set -p fish_complete_path $SCRIPT_DIR/completions; complete -C 'cleaner --only-path '"); then
     fish_comp_failed+=" --only-path(no file offered)"
   fi
   # The flag-presence drift check cannot see a risk level dropped from the value list.

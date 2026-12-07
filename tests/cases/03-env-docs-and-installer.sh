@@ -75,7 +75,7 @@ LINUX_CLEANER_RISK=medium PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
   "$CLEANER_SH" --debug --config "$TEST_ENV_DIR/test_cleaner.conf" --dry-run \
   < /dev/null > "$TEST_ENV_DIR/env_risk.log" 2>&1 || true
 if grep -q "Medium Risk Target" "$TEST_ENV_DIR/env_risk.log" \
-   && ! grep -v '^Hidden by risk:' "$TEST_ENV_DIR/env_risk.log" | grep -q "Danger Risk Target"; then
+   && ! grep -q "Danger Risk Target" < <(grep -v '^Hidden by risk:' "$TEST_ENV_DIR/env_risk.log"); then
   echo -e "${GREEN}PASS: LINUX_CLEANER_RISK=medium includes medium targets only.${NC}"
 else
   echo -e "${RED}FAIL: LINUX_CLEANER_RISK did not set the risk ceiling.${NC}"
@@ -86,7 +86,7 @@ LINUX_CLEANER_RISK=medium PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
   "$CLEANER_SH" --debug --config "$TEST_ENV_DIR/test_cleaner.conf" --risk safe --dry-run \
   < /dev/null > "$TEST_ENV_DIR/env_risk_cli.log" 2>&1 || true
 if grep -q "NPM Cache" "$TEST_ENV_DIR/env_risk_cli.log" \
-   && ! grep -v '^Hidden by risk:' "$TEST_ENV_DIR/env_risk_cli.log" | grep -q "Medium Risk Target"; then
+   && ! grep -q "Medium Risk Target" < <(grep -v '^Hidden by risk:' "$TEST_ENV_DIR/env_risk_cli.log"); then
   echo -e "${GREEN}PASS: --risk overrides LINUX_CLEANER_RISK.${NC}"
 else
   echo -e "${RED}FAIL: CLI --risk did not override LINUX_CLEANER_RISK.${NC}"

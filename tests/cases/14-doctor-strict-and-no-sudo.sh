@@ -2023,7 +2023,7 @@ for unsafe_pkgname in '' '.' '..' '-bad' '../escape' 'bad name'; do
     fi
   done
 done
-if locale -a 2>/dev/null | grep -qiE '^tr_TR\.utf-?8$'; then
+if grep -qiE '^tr_TR\.utf-?8$' < <(locale -a 2>/dev/null); then
   for tr_pair in "BINNAME|cleaner_ı" "BINNAME|cleaner_İ" "PKGNAME|pkg_ı"; do
     tr_var="${tr_pair%%|*}"
     tr_val="${tr_pair#*|}"

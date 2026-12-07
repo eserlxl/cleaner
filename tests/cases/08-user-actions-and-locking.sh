@@ -232,7 +232,7 @@ echo -e "\n${BOLD}Test Case: Process Check Matches A Multibyte Name By Bytes${NC
 setup_mock_env
 mb_locale=""
 for mb_try in tr_TR.UTF-8 C.UTF-8; do
-  if locale -a 2>/dev/null | LC_ALL=C grep -qiE -- "^${mb_try%.UTF-8}\\.utf-?8$"; then mb_locale="$mb_try"; break; fi
+  if LC_ALL=C grep -qiE -- "^${mb_try%.UTF-8}\\.utf-?8$" < <(locale -a 2>/dev/null); then mb_locale="$mb_try"; break; fi
 done
 if [[ -z "$mb_locale" ]]; then
   echo -e "${YELLOW:-}SKIP: no UTF-8 locale installed; the multibyte process name check did not run.${NC}"
@@ -280,7 +280,7 @@ echo -e "\n${BOLD}Test Case: Process Check Fails Closed On Non-ASCII Names Outsi
 setup_mock_env
 mb_fc_locale=""
 for mb_try in tr_TR.UTF-8 C.UTF-8; do
-  if locale -a 2>/dev/null | LC_ALL=C grep -qiE -- "^${mb_try%.UTF-8}\\.utf-?8$"; then mb_fc_locale="$mb_try"; break; fi
+  if LC_ALL=C grep -qiE -- "^${mb_try%.UTF-8}\\.utf-?8$" < <(locale -a 2>/dev/null); then mb_fc_locale="$mb_try"; break; fi
 done
 mb_fc_name='İndirici_servisi'
 mkdir -p "$TEST_ENV_DIR/mb_fc_bin" \
@@ -309,7 +309,7 @@ if [[ -n "$mb_fc_locale" ]]; then
   printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_sibling/f"
   mb_fc_bad_time="zz_ZZ.UTF-8"
   for mb_bad_try in zz_ZZ.UTF-8 fr_FR.UTF-8 xx_XX.UTF-8; do
-    if ! locale -a 2>/dev/null | LC_ALL=C grep -qiE -- "^${mb_bad_try%.UTF-8}\\.utf-?8$"; then mb_fc_bad_time="$mb_bad_try"; break; fi
+    if ! LC_ALL=C grep -qiE -- "^${mb_bad_try%.UTF-8}\\.utf-?8$" < <(locale -a 2>/dev/null); then mb_fc_bad_time="$mb_bad_try"; break; fi
   done
   printf 'safe|MB Sibling Locale|%s/.cache/mb_fc_sibling|non-ASCII under uninstalled LC_TIME|0|%s|\n' "$MOCK_HOME" "$mb_fc_name" > "$TEST_ENV_DIR/mb_fc_sibling.conf"
   mb_fc_sibling_out=$(env -i PATH=/usr/bin:/bin HOME="$MOCK_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" LANG="$mb_fc_locale" LC_TIME="$mb_fc_bad_time" "$CLEANER_SH" --config "$TEST_ENV_DIR/mb_fc_sibling.conf" --clean --force </dev/null 2>&1) || true

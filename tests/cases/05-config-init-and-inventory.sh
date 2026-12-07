@@ -1626,7 +1626,7 @@ printf '%s\n' \
   "safe|NPM Cache|\$HOME/.cache/id_c|Id fixture|0||" \
   "safe|npm-cache|\$HOME/.cache/id_d|Id fixture|0||" > "$TEST_ENV_DIR/target_ids.conf"
 target_ids_locale=C.UTF-8
-if locale -a 2>/dev/null | grep -qiE '^tr_TR\.utf-?8$'; then
+if grep -qiE '^tr_TR\.utf-?8$' < <(locale -a 2>/dev/null); then
   target_ids_locale=tr_TR.UTF-8
 fi
 target_ids_ok=true

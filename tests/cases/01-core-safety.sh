@@ -851,7 +851,7 @@ echo -e "${GREEN}PASS: plan-blocked in-use size is in the result report and save
 
 # 2. Test Case: Risk Levels Filter
 # Default --risk safe: Medium Risk Target should NOT be in dry_run.log as FOUND or WARNING
-if grep -v '^Hidden by risk:' "$TEST_ENV_DIR/dry_run.log" | grep -q "Medium Risk Target"; then
+if grep -q "Medium Risk Target" < <(grep -v '^Hidden by risk:' "$TEST_ENV_DIR/dry_run.log"); then
   echo -e "${RED}FAIL: Medium Risk Target was included in default risk run.${NC}"
   exit 1
 else
@@ -861,7 +861,7 @@ fi
 # Dry run with --risk medium
 if run_test_case "Dry Run with Risk Medium" 0 "dry_run_medium.log" --debug --config "$TEST_ENV_DIR/test_cleaner.conf" --risk medium --dry-run; then
   if grep -q "Medium Risk Target" "$TEST_ENV_DIR/dry_run_medium.log" \
-     && ! grep -v '^Hidden by risk:' "$TEST_ENV_DIR/dry_run_medium.log" | grep -q "Danger Risk Target"; then
+     && ! grep -q "Danger Risk Target" < <(grep -v '^Hidden by risk:' "$TEST_ENV_DIR/dry_run_medium.log"); then
     echo -e "${GREEN}PASS: Medium risk target was included, danger risk target was excluded.${NC}"
   else
     echo -e "${RED}FAIL: Risk level filtering logic failed for medium/danger.${NC}"

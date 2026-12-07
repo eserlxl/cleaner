@@ -645,8 +645,8 @@ if run_test_case "Dry Run Next Carries Filters" 0 "next_carry.log" \
   next_carry_argv=()
   eval "next_carry_argv=($next_carry_line)"
   if [[ "${next_carry_argv[0]:-}" == cleaner && "${next_carry_argv[1]:-}" == --clean ]] \
-     && printf '%s\n' "${next_carry_argv[@]}" | grep -qxF '*.lo\g' \
-     && printf '%s\n' "${next_carry_argv[@]}" | grep -qxF "$TEST_ENV_DIR/next carry.conf" \
+     && grep -qxF '*.lo\g' < <(printf '%s\n' "${next_carry_argv[@]}") \
+     && grep -qxF "$TEST_ENV_DIR/next carry.conf" < <(printf '%s\n' "${next_carry_argv[@]}") \
      && run_test_case "Dry Run Next Carries Filters Replay" 0 "next_carry_replay.log" \
        "${next_carry_argv[@]:1}" --dry-run \
      && sed -n '/^Plan: /,/^$/p' "$TEST_ENV_DIR/next_carry.log" > "$TEST_ENV_DIR/next_carry.plan" \
@@ -1441,7 +1441,7 @@ PY
         exit_expected=2
       fi
       if ! run_test_case "Preview Exit Code $json_gate_case $exit_format $exit_modifier" "$exit_expected" "exit_code.log" "${exit_args[@]}" \
-         || grep -A1 '^Next:' "$TEST_ENV_DIR/exit_code.log" | grep -q -- '--exit-code'; then
+         || grep -q -- '--exit-code' < <(grep -A1 '^Next:' "$TEST_ENV_DIR/exit_code.log"); then
         echo -e "${RED}FAIL: preview exit status or Next command differed for $json_gate_case.${NC}"
         exit 1
       fi

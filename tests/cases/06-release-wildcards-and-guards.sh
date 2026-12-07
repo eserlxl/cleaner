@@ -189,7 +189,7 @@ if [[ $rn_help_extra_ec -ne 1 ]] || ! grep -q "Usage:" "$TEST_ENV_DIR/help_extra
   cat "$TEST_ENV_DIR/help_extra.log"
   exit 1
 fi
-if locale -a 2>/dev/null | grep -qiE '^tr_TR\.utf-?8$'; then
+if grep -qiE '^tr_TR\.utf-?8$' < <(locale -a 2>/dev/null); then
   cp "$rn_roll" "$TEST_ENV_DIR/roll_tr.md"
   rn_tr_bad_ec=0
   LC_ALL=tr_TR.UTF-8 CHANGELOG="$TEST_ENV_DIR/roll_tr.md" "$rn_sh" roll $'9.9.\xd9\xa1' 2026-01-02 > "$TEST_ENV_DIR/roll_tr_bad.log" 2>&1 || rn_tr_bad_ec=$?
@@ -303,7 +303,7 @@ tracked_shell_files() {
   git -C "$SCRIPT_DIR" ls-files | while IFS= read -r f; do
     case "$f" in
       *.sh|*.bash|*.install|PKGBUILD|*/PKGBUILD) printf '%s\n' "$f" ;;
-      *) head -n1 "$SCRIPT_DIR/$f" 2>/dev/null | grep -qE '^#!.*[/ ](ba)?sh([[:space:]]|$)' && printf '%s\n' "$f" ;;
+      *) grep -qE '^#!.*[/ ](ba)?sh([[:space:]]|$)' < <(head -n1 "$SCRIPT_DIR/$f" 2>/dev/null) && printf '%s\n' "$f" ;;
     esac
   done | sort -u
 }
@@ -2140,7 +2140,7 @@ mkdir -p "$validator_bin" "$validator_copy/scripts" "$validator_copy/aur"
 for tool in bash dirname basename cat grep sort; do
   ln -s "$(type -P "$tool")" "$validator_bin/$tool"
 done
-cp -r "$SCRIPT_DIR/cleaner.sh" "$SCRIPT_DIR/cleaner.1" "$SCRIPT_DIR/RUNBOOK.md" "$SCRIPT_DIR/examples" "$validator_copy/"
+cp -R "$SCRIPT_DIR/cleaner.sh" "$SCRIPT_DIR/cleaner.1" "$SCRIPT_DIR/RUNBOOK.md" "$SCRIPT_DIR/examples" "$validator_copy/"
 cp "$SCRIPT_DIR/aur/aurgen.install.yaml" "$validator_copy/aur/"
 cp "$SCRIPT_DIR/scripts/validate-runbook-examples.sh" "$validator_copy/scripts/"
 validator_rc=0
@@ -2176,7 +2176,7 @@ if [[ "$validator_rc" -ne 0 || "$validator_bad_rc" -eq 0 || "$validator_trunc_rc
   exit 1
 fi
 echo -e "${GREEN}PASS: runbook validator runs without ripgrep and rejects an undocumented flag.${NC}"
-if locale -a 2>/dev/null | grep -qiE '^tr_TR\.utf-?8$'; then
+if grep -qiE '^tr_TR\.utf-?8$' < <(locale -a 2>/dev/null); then
   validator_tr_ok_rc=0
   env -i HOME="$MOCK_HOME" PATH="$validator_bin" LC_ALL=tr_TR.UTF-8 \
     bash "$SCRIPT_DIR/scripts/validate-runbook-examples.sh" \

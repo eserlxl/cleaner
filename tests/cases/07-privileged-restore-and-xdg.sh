@@ -937,22 +937,22 @@ install_pre_remove=$(awk '
 ' <<<"$install_msgs")
 install_timers=$(printf '%s\n' "$install_msgs" | LC_ALL=C grep -oE "[^[:space:]'\"(),;:]+\.timer" | sort -u || true)
 install_missing=""
-if printf '%s\n' "$install_pkg" | grep -qE '^  install:([[:space:]]|$)'; then
+if grep -qE '^  install:([[:space:]]|$)' <<<"$install_pkg"; then
   install_missing+=" package.install"
 fi
-if ! printf '%s\n' "$install_timers" | grep -qx 'linux-cleaner-clean.timer'; then
+if ! grep -qx 'linux-cleaner-clean.timer' <<<"$install_timers"; then
   install_missing+=" linux-cleaner-clean.timer"
 fi
-if printf '%s\n' "$install_msgs" | grep -qE '^    post_upgrade:'; then
+if grep -qE '^    post_upgrade:' <<<"$install_msgs"; then
   install_missing+=" post_upgrade"
 fi
-if ! printf '%s\n' "$install_msgs" | grep -qF 'nothing was enabled'; then
+if ! grep -qF 'nothing was enabled' <<<"$install_msgs"; then
   install_missing+=" hint"
 fi
-if ! printf '%s\n' "$install_pre_remove" | grep -qF 'systemctl --user disable --now linux-cleaner-clean.timer linux-cleaner-retention.timer linux-cleaner-monitor.timer'; then
+if ! grep -qF 'systemctl --user disable --now linux-cleaner-clean.timer linux-cleaner-retention.timer linux-cleaner-monitor.timer' <<<"$install_pre_remove"; then
   install_missing+=" pre_remove.disable"
 fi
-if ! printf '%s\n' "$install_pre_remove" | grep -qF 'systemctl --user daemon-reload'; then
+if ! grep -qF 'systemctl --user daemon-reload' <<<"$install_pre_remove"; then
   install_missing+=" pre_remove.daemon-reload"
 fi
 while IFS= read -r unit; do

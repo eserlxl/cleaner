@@ -481,7 +481,7 @@ mkdir -p "$val2_bin" "$val2_copy/scripts" "$val2_copy/aur"
 for tool in bash dirname basename cat grep sort; do
   ln -s "$(type -P "$tool")" "$val2_bin/$tool"
 done
-cp -r "$SCRIPT_DIR/cleaner.sh" "$SCRIPT_DIR/cleaner.1" "$SCRIPT_DIR/RUNBOOK.md" "$SCRIPT_DIR/examples" "$val2_copy/"
+cp -R "$SCRIPT_DIR/cleaner.sh" "$SCRIPT_DIR/cleaner.1" "$SCRIPT_DIR/RUNBOOK.md" "$SCRIPT_DIR/examples" "$val2_copy/"
 cp "$SCRIPT_DIR/aur/aurgen.install.yaml" "$val2_copy/aur/"
 cp "$SCRIPT_DIR/scripts/validate-runbook-examples.sh" "$val2_copy/scripts/"
 
@@ -532,7 +532,7 @@ if val2_run "$TEST_ENV_DIR/val2_suffix.log" \
   cat "$TEST_ENV_DIR/val2_suffix.log"
   exit 1
 fi
-if locale -a 2>/dev/null | grep -qiE '^tr_TR\.utf-?8$'; then
+if grep -qiE '^tr_TR\.utf-?8$' < <(locale -a 2>/dev/null); then
   if val2_run "$TEST_ENV_DIR/val2_suffix_tr.log" "tr_TR.UTF-8" \
      || ! grep -qxF 'missing in cleaner.1: LINUX_CLEANER_TRASHs' "$TEST_ENV_DIR/val2_suffix_tr.log"; then
     echo -e "${RED}FAIL: runbook validator truncated LINUX_CLEANER_TRASHs under tr_TR.UTF-8.${NC}"
@@ -1113,7 +1113,7 @@ rnm_write_mat $'| U-203 | Feature | Test |\n'
 rnm_refused "1.10.0" "$rnm_mat" "has no entries to roll"
 
 # 4. Locale safety under LC_ALL=tr_TR.UTF-8.
-if locale -a 2>/dev/null | grep -qiE '^tr_TR\.utf-?8$'; then
+if grep -qiE '^tr_TR\.utf-?8$' < <(locale -a 2>/dev/null); then
   rnm_write_cl $'### Added\n\n- Turkish locale roll.\n'
   rnm_write_mat $'| ID | Feature | Test case |\n|----|---------|-----------|\n| U-204 | Feature | Test |\n'
   if ! LC_ALL=tr_TR.UTF-8 CHANGELOG="$rnm_cl" COVERAGE_MATRIX="$rnm_mat" "$rnm_sh" roll 1.10.0 2026-11-29 \

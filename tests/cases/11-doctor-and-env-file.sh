@@ -167,7 +167,7 @@ printf 'LINUX_CLEANER_RISK= DaNgErOuS \n' > "$doc_plan_env"
 doc_plan_case risk_alias_spaces "INFO: daily timer plan: risk=DaNgErOuS deletion=permanent keep-days=none ($doc_plan_env)"
 printf 'LINUX_CLEANER_TRASH_KEEP_DAYS=14\nLINUX_CLEANER_ONLY_PATH=%s\n' "$MOCK_HOME/.cache" > "$doc_plan_env"
 doc_plan_case only_path_keep_days "WARN: daily timer plan: risk=safe deletion=permanent keep-days=14 ($doc_plan_env); only-path with keep-days"
-if locale -a 2>/dev/null | LC_ALL=C grep -qiE '^tr_TR\.utf-?8$'; then
+if LC_ALL=C grep -qiE '^tr_TR\.utf-?8$' < <(locale -a 2>/dev/null); then
   # Under tr_TR, bash lowercases I to a dotless i; risk names must still match.
   printf 'LINUX_CLEANER_RISK=MEDIUM\n' > "$doc_plan_env"
   (export LC_ALL=tr_TR.UTF-8; doc_plan_case turkish_risk "INFO: daily timer plan: risk=MEDIUM deletion=permanent keep-days=none ($doc_plan_env)")
@@ -210,7 +210,7 @@ rm -f "$doc_plan_env"
 echo -e "${GREEN}PASS: --doctor shows configured and default daily timer plans only when enabled and preserves exit codes.${NC}"
 
 # Under tr_TR a bash regex A-Z range skips i: option names and long process names must still match.
-if locale -a 2>/dev/null | LC_ALL=C grep -qiE '^tr_TR\.utf-?8$'; then
+if LC_ALL=C grep -qiE '^tr_TR\.utf-?8$' < <(locale -a 2>/dev/null); then
   setup_mock_env
   if ! LC_ALL=tr_TR.UTF-8 run_test_case "Turkish Locale Option As Value" 1 "turkish_option_value.log" \
        --config "$TEST_ENV_DIR/test_cleaner.conf" --exclude --interactive \

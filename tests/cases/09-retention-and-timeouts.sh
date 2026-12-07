@@ -1673,7 +1673,7 @@ EOF
 if ! run_test_case "Show Matches Lists Only Eligible Files" 0 "show_matches.log" \
        --config "$TEST_ENV_DIR/show_matches.conf" --show-matches --dry-run --exclude excluded.txt \
    || [[ $(grep '^    /' "$TEST_ENV_DIR/show_matches.log") != "    $sm_dir/old file.txt" ]] \
-   || ! grep -A1 -F '[FOUND] Match Target' "$TEST_ENV_DIR/show_matches.log" | grep -qxF "    $sm_dir/old file.txt" \
+   || ! grep -qxF "    $sm_dir/old file.txt" < <(grep -A1 -F '[FOUND] Match Target' "$TEST_ENV_DIR/show_matches.log") \
    || ! run_test_case "No Match Listing Without Flag" 0 "no_show_matches.log" \
        --config "$TEST_ENV_DIR/show_matches.conf" --debug --dry-run --exclude excluded.txt \
    || grep -qF "$sm_dir/old file.txt" "$TEST_ENV_DIR/no_show_matches.log" \
