@@ -2007,14 +2007,173 @@ aged_stop_moved=0
 if [[ -n "$aged_stop_session" ]]; then
   aged_stop_moved=$(find "$aged_stop_session" -type f ! -name quarantine.meta ! -name '.aged-manifest.*' | wc -l)
 fi
-if [[ "$aged_stop_ok" == true && "$aged_stop_left" -eq 3 && "$aged_stop_moved" -eq 0 ]]; then
-  echo -e "${GREEN}PASS: a failed metadata sync kept all three aged files in place.${NC}"
+if [[ "$aged_stop_ok" == true && "$aged_stop_left" -eq 3 && "$aged_stop_moved" -eq 0 ]] \
+   && [[ -n "$aged_stop_session" && -d "$aged_stop_session/0_Aged_Meta_Stop" \
+         && -f "$aged_stop_session/.aged-manifest.0_Aged_Meta_Stop" ]] \
+   && grep -q '^pending-aged|0_Aged_Meta_Stop|' "$aged_stop_session/quarantine.meta"; then
+  echo -e "${GREEN}PASS: a failed metadata sync kept all three aged files in place and retained staged artifacts alongside the appended row.${NC}"
 else
-  echo -e "${RED}FAIL: aged metadata append failure did not stop before moving files (left=$aged_stop_left moved=$aged_stop_moved).${NC}"
+  echo -e "${RED}FAIL: aged metadata append failure did not stop before moving files or dropped post-write staged artifacts (left=$aged_stop_left moved=$aged_stop_moved).${NC}"
   cat "$TEST_ENV_DIR/aged_meta_stop.log" 2>/dev/null || true
   find "$MOCK_HOME/.cache/linux-cleaner/quarantine" -print 2>/dev/null || true
   exit 1
 fi
+
+# Pre-write stage_quarantine_mapping failures must remove empty aged staging and
+# .aged-manifest.* sidecars so zero unrecorded entries remain, while post-write
+# sync failures keep staged artifacts alongside the appended metadata row.
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$MOCK_HOME" "$TEST_ENV_DIR" <<'AGED_STAGE_PREWRITE_PY'; then
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+cleaner, home, work = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+base = home / ".cache/linux-cleaner/quarantine"
+real_mv = shutil.which("mv")
+real_py = sys.executable
+real_sync = shutil.which("sync")
+env = dict(os.environ, HOME=str(home), PATH=f"{work}/bin:{os.environ['PATH']}", NO_COLOR="1")
+
+def run_cmd(*args, rc=0, extra_env=None):
+    run_env = dict(env)
+    if extra_env:
+        run_env.update(extra_env)
+    p = subprocess.run([cleaner, *args], env=run_env, capture_output=True, text=True, check=False)
+    assert p.returncode == rc, (args, p.returncode, p.stdout, p.stderr)
+    return p
+
+def stub(name, script):
+    path = work / "bin" / name
+    path.write_text("#!/usr/bin/env bash\nset -eu\n" + script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+def reset_quarantine():
+    if base.exists():
+        shutil.rmtree(base)
+
+def make_aged(dirname, rel, content):
+    root = home / ".cache" / dirname
+    if root.exists():
+        shutil.rmtree(root)
+    f = root / rel
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(content, encoding="utf-8")
+    os.utime(f, (1, 1))
+    return root, f
+
+# 1. Post-write sync failure on target 0 (aged) retains staged dir + manifest
+#    alongside the appended pending-aged row, while target 1 (aged) hitting
+#    quarantine_write_failed=true pre-write cleans up its empty dir + manifest.
+reset_quarantine()
+pw0_dir, pw0_file = make_aged("aged_pw_sync0", "sub/a.txt", "pw0\n")
+pw1_dir, pw1_file = make_aged("aged_pw_skip1", "sub/b.txt", "pw1\n")
+cfg_pw = work / "aged_pw_mixed.conf"
+cfg_pw.write_text(
+    f"safe|Aged PostSync|{pw0_dir}|post-write sync failure|7||\n"
+    f"safe|Aged PreWriteBlocked|{pw1_dir}|pre-write blocked after failure|7||\n",
+    encoding="utf-8",
+)
+sync_stub = stub("sync", f"""
+[[ "${{!#}}" != */quarantine.meta ]] || exit 1
+exec "{real_sync}" "$@"
+""")
+try:
+    run_cmd("--config", str(cfg_pw), "--clean", "--trash", "--force", rc=1)
+finally:
+    sync_stub.unlink(missing_ok=True)
+
+sess_pw, = base.iterdir()
+assert pw0_file.read_text(encoding="utf-8") == "pw0\n"
+assert pw1_file.read_text(encoding="utf-8") == "pw1\n"
+assert (sess_pw / "0_Aged_PostSync").is_dir()
+assert (sess_pw / ".aged-manifest.0_Aged_PostSync").is_file()
+meta_pw = (sess_pw / "quarantine.meta").read_text(encoding="utf-8")
+assert meta_pw.startswith("pending-aged|0_Aged_PostSync|") and "1_Aged_PreWriteBlocked" not in meta_pw, meta_pw
+assert not (sess_pw / "1_Aged_PreWriteBlocked").exists() and not (sess_pw / "1_Aged_PreWriteBlocked").is_symlink()
+assert not (sess_pw / ".aged-manifest.1_Aged_PreWriteBlocked").exists()
+ls_pw = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert ls_pw["sessions"][0]["unrecorded_entry_count"] == 0, ls_pw
+
+# 2. Pre-write EACCES on quarantine.meta (stage-meta exit 2 and no-Python open
+#    refusal) cleans up empty aged staging and .aged-manifest.* sidecars.
+if os.geteuid() != 0:
+    hide_py = work / "aged_prewrite_hide_py.env"
+    hide_py.write_text(
+        'command() {\n'
+        '  if [[ "$*" == "-v python3" ]]; then return 1; fi\n'
+        '  builtin command "$@"\n'
+        '}\n'
+        'python3() { return 127; }\n',
+        encoding="utf-8",
+    )
+    for mode, extra_env in (("python", None), ("nopython", {"BASH_ENV": str(hide_py)})):
+        reset_quarantine()
+        rec_dir = home / ".cache" / f"aged_pre_rec_{mode}"
+        if rec_dir.exists():
+            shutil.rmtree(rec_dir)
+        rec_dir.mkdir(parents=True)
+        (rec_dir / "keep.txt").write_text(f"rec-{mode}\n", encoding="utf-8")
+        ro_dir, ro_file = make_aged(f"aged_pre_ro_{mode}", "sub/old.txt", f"ro-{mode}\n")
+        blk_dir, blk_file = make_aged(f"aged_pre_blk_{mode}", "old2.txt", f"blk-{mode}\n")
+        cfg_ro = work / f"aged_pre_ro_{mode}.conf"
+        cfg_ro.write_text(
+            f"safe|Recorded Sibling|{rec_dir}|records meta then chmods it read-only|0||\n"
+            f"safe|Aged Prewrite RO|{ro_dir}|hits pre-write EACCES on quarantine.meta|7||\n"
+            f"safe|Aged Prewrite After|{blk_dir}|hits quarantine_write_failed pre-write|7||\n",
+            encoding="utf-8",
+        )
+        chmod_hook = f"""
+if [[ $# -ge 2 && "${{@: -2:1}}" == "{rec_dir}" ]]; then
+  dest="${{!#}}"
+  chmod u-w "${{dest%/*}}/quarantine.meta"
+fi
+"""
+        mv_ro = stub("mv", f"""
+"{real_mv}" "$@" || exit $?
+if [[ "$*" == *"--no-copy"* ]]; then
+{chmod_hook}
+fi
+""")
+        py_ro = stub("python3", f"""
+"{real_py}" "$@" || exit $?
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+{chmod_hook}
+fi
+""")
+        try:
+            run_cmd("--config", str(cfg_ro), "--clean", "--trash", "--force", "--no-sudo",
+                    rc=1, extra_env=extra_env)
+        finally:
+            mv_ro.unlink(missing_ok=True)
+            py_ro.unlink(missing_ok=True)
+        sess_ro, = base.iterdir()
+        assert not rec_dir.exists()
+        assert ro_file.read_text(encoding="utf-8") == f"ro-{mode}\n"
+        assert blk_file.read_text(encoding="utf-8") == f"blk-{mode}\n"
+        assert not (sess_ro / "1_Aged_Prewrite_RO").exists() and not (sess_ro / "1_Aged_Prewrite_RO").is_symlink(), mode
+        assert not (sess_ro / ".aged-manifest.1_Aged_Prewrite_RO").exists(), mode
+        assert not (sess_ro / "2_Aged_Prewrite_After").exists() and not (sess_ro / "2_Aged_Prewrite_After").is_symlink(), mode
+        assert not (sess_ro / ".aged-manifest.2_Aged_Prewrite_After").exists(), mode
+        meta_ro = (sess_ro / "quarantine.meta").read_text(encoding="utf-8")
+        assert meta_ro.startswith("full|0_Recorded_Sibling|") and "pending-aged" not in meta_ro, (mode, meta_ro)
+        ls_ro = json.loads(run_cmd("--list-sessions", "--json").stdout)
+        assert ls_ro["corrupted_count"] == 0, (mode, ls_ro)
+        assert ls_ro["sessions"][0]["unrecorded_entry_count"] == 0, (mode, ls_ro)
+        assert ls_ro["sessions"][0]["problem_record_count"] == 0, (mode, ls_ro)
+        assert ls_ro["sessions"][0]["healthy"] is True, (mode, ls_ro)
+        run_cmd("--restore", sess_ro.name, rc=0)
+        assert (rec_dir / "keep.txt").read_text(encoding="utf-8") == f"rec-{mode}\n"
+        assert not base.exists()
+AGED_STAGE_PREWRITE_PY
+  echo -e "${RED}FAIL: Pre-Write stage_quarantine_mapping Cleanup failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: pre-write stage_quarantine_mapping failures remove empty aged staging and manifests while post-write sync failures retain them.${NC}"
 
 # A mutating run (--clean, --restore, --purge-sessions) takes an exclusive
 # non-blocking flock on $HOME/.cache/linux-cleaner/cleaner.lock and refuses a

@@ -9569,3 +9569,297 @@ PENDING_DEFER_MKDIR_PY
   exit 1
 fi
 echo -e "${GREEN}PASS: pending restore defers destination parent creation until claimed identity is verified and prunes newly created empty parents on failure.${NC}"
+
+echo -e "\n${BOLD}Test Case: Aged Quarantine Retires Empty Staging When Zero Files Move${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$MOCK_HOME" "$TEST_ENV_DIR" "$OUTSIDE_DIR" <<'AGED_ZERO_MOVED_PY'; then
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+cleaner, home, work, outside = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4])
+base = home / ".cache/linux-cleaner/quarantine"
+real_mv = shutil.which("mv")
+real_py = sys.executable
+real_sync = shutil.which("sync")
+env = dict(os.environ, HOME=str(home), PATH=f"{work}/bin:{os.environ['PATH']}", NO_COLOR="1")
+
+def run_cmd(*args, rc=0, extra_env=None):
+    run_env = dict(env)
+    if extra_env:
+        run_env.update(extra_env)
+    p = subprocess.run([cleaner, *args], env=run_env, capture_output=True, text=True, check=False)
+    assert p.returncode == rc, (args, p.returncode, p.stdout, p.stderr)
+    return p
+
+def stub(name, script):
+    path = work / "bin" / name
+    path.write_text("#!/usr/bin/env bash\nset -eu\n" + script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+def reset_quarantine():
+    if base.exists():
+        shutil.rmtree(base)
+
+def make_aged_target(dirname, files):
+    root = home / dirname
+    if root.exists():
+        shutil.rmtree(root)
+    root.mkdir(parents=True)
+    for rel, content in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        os.utime(p, (1, 1))
+    return root
+
+# 1. Privileged aged hard-link refusal (mv_rc=16) when the target's sole old
+#    file has 2 hard links: target fails (exit 1), source and outside canary
+#    stay untouched, empty nested staging dir and .aged-manifest.* sidecar are
+#    retired, and no pending-aged|...|manual row or corruption remains.
+if os.geteuid() != 0:
+    reset_quarantine()
+    canary = outside / "aged_hl_only_canary"
+    canary.unlink(missing_ok=True)
+    canary.write_text("shared-aged-only\n", encoding="utf-8")
+    os.utime(canary, (1, 1))
+    canary.chmod(0o4755)
+    canary_st = canary.stat()
+    hl_dir = home / "aged_priv_hl_only"
+    if hl_dir.exists():
+        shutil.rmtree(hl_dir)
+    (hl_dir / "sub/deep").mkdir(parents=True)
+    hl_file = hl_dir / "sub/deep/shared.txt"
+    os.link(canary, hl_file)
+    hl_dir.chmod(0)
+    hl_cfg = work / "aged_priv_hl_only.conf"
+    hl_cfg.write_text(f"safe|Priv Hardlink Only|{hl_dir}|sole old file has 2 hard links|5||\n", encoding="utf-8")
+    try:
+        p_hl = run_cmd("--config", str(hl_cfg), "--clean", "--trash", "--force", rc=1,
+                       extra_env={"MOCK_SUDO_UNLOCK_PATH": str(hl_dir)})
+    finally:
+        hl_dir.chmod(0o700)
+    assert "hard link" in p_hl.stderr and "manual inspection" not in p_hl.stderr, p_hl.stderr
+    assert os.path.samefile(hl_file, canary)
+    c_after = canary.stat()
+    assert (c_after.st_uid, c_after.st_gid, stat.S_IMODE(c_after.st_mode)) == (
+        canary_st.st_uid, canary_st.st_gid, stat.S_IMODE(canary_st.st_mode)
+    ), (canary_st, c_after)
+    sess_hl, = base.iterdir()
+    assert not (sess_hl / "0_Priv_Hardlink_Only").exists() and not (sess_hl / "0_Priv_Hardlink_Only").is_symlink()
+    assert not (sess_hl / ".aged-manifest.0_Priv_Hardlink_Only").exists()
+    assert [p.name for p in sess_hl.iterdir()] == ["quarantine.meta"], list(sess_hl.iterdir())
+    assert (sess_hl / "quarantine.meta").read_text(encoding="utf-8") == ""
+    ls_hl = json.loads(run_cmd("--list-sessions", "--json").stdout)
+    assert ls_hl["corrupted_count"] == 0, ls_hl
+    assert ls_hl["sessions"][0]["healthy"] is True, ls_hl
+    assert ls_hl["sessions"][0]["unrecorded_entry_count"] == 0, ls_hl
+    assert ls_hl["sessions"][0]["problem_record_count"] == 0, ls_hl
+    canary.unlink(missing_ok=True)
+
+# 2. Unprivileged aged target whose sole old file refreshes AFTER staging
+#    (hits match != 1 inside the unprivileged aged loop): retires empty staging,
+#    drops pending-aged, unlinks .aged-manifest.*, skips cleanly with exit 0,
+#    and leaves a healthy session.
+reset_quarantine()
+ref_u_dir = make_aged_target("aged_unpriv_refresh", {"sub/deep/refresh.txt": "still-fresh-now\n"})
+ref_u_file = ref_u_dir / "sub/deep/refresh.txt"
+ref_u_cfg = work / "aged_unpriv_refresh.conf"
+ref_u_cfg.write_text(f"safe|Unpriv Refresh|{ref_u_dir}|refreshes after staging|5||\n", encoding="utf-8")
+ref_u_flag = work / "aged_unpriv_refresh.flag"
+ref_u_flag.unlink(missing_ok=True)
+sync_ref_u = stub("sync", f"""
+"{real_sync}" "$@" || exit $?
+if [[ "${{!#}}" == */quarantine.meta && ! -e "{ref_u_flag}" ]]; then
+  : > "{ref_u_flag}"
+  touch -- "{ref_u_file}"
+fi
+""")
+try:
+    p_ref_u = run_cmd("--config", str(ref_u_cfg), "--clean", "--trash", "--force", "--no-sudo", rc=0)
+finally:
+    sync_ref_u.unlink(missing_ok=True)
+assert ref_u_flag.exists(), "expected sync hook to refresh file after staging"
+assert "no queued files still match." in p_ref_u.stdout, p_ref_u.stdout
+assert "manual inspection" not in p_ref_u.stderr and "Failed to move" not in p_ref_u.stderr, p_ref_u.stderr
+assert ref_u_file.read_text(encoding="utf-8") == "still-fresh-now\n"
+sess_ru, = base.iterdir()
+assert not (sess_ru / "0_Unpriv_Refresh").exists() and not (sess_ru / "0_Unpriv_Refresh").is_symlink()
+assert not (sess_ru / ".aged-manifest.0_Unpriv_Refresh").exists()
+assert [p.name for p in sess_ru.iterdir()] == ["quarantine.meta"], list(sess_ru.iterdir())
+assert (sess_ru / "quarantine.meta").read_text(encoding="utf-8") == ""
+ls_ru = json.loads(run_cmd("--list-sessions", "--json").stdout)
+assert ls_ru["corrupted_count"] == 0, ls_ru
+assert ls_ru["sessions"][0]["healthy"] is True, ls_ru
+assert ls_ru["sessions"][0]["unrecorded_entry_count"] == 0, ls_ru
+assert ls_ru["sessions"][0]["problem_record_count"] == 0, ls_ru
+
+# 3. Privileged aged target whose sole old file refreshes AFTER staging
+#    (mv_rc=17): retires empty nested staging, drops pending-aged, unlinks
+#    .aged-manifest.*, skips cleanly with exit 0, and leaves a healthy session.
+if os.geteuid() != 0:
+    reset_quarantine()
+    ref_p_dir = make_aged_target("aged_priv_refresh", {"sub/deep/refresh.txt": "priv-fresh-now\n"})
+    ref_p_file = ref_p_dir / "sub/deep/refresh.txt"
+    ref_p_dir.chmod(0)
+    ref_p_cfg = work / "aged_priv_refresh.conf"
+    ref_p_cfg.write_text(f"safe|Priv Refresh|{ref_p_dir}|priv refreshes after staging|5||\n", encoding="utf-8")
+    ref_p_flag = work / "aged_priv_refresh.flag"
+    ref_p_flag.unlink(missing_ok=True)
+    sync_ref_p = stub("sync", f"""
+"{real_sync}" "$@" || exit $?
+if [[ "${{!#}}" == */quarantine.meta && ! -e "{ref_p_flag}" ]]; then
+  : > "{ref_p_flag}"
+  touch -- "{ref_p_file}"
+fi
+""")
+    try:
+        p_ref_p = run_cmd("--config", str(ref_p_cfg), "--clean", "--trash", "--force", rc=0,
+                          extra_env={"MOCK_SUDO_UNLOCK_PATH": str(ref_p_dir)})
+    finally:
+        sync_ref_p.unlink(missing_ok=True)
+        ref_p_dir.chmod(0o700)
+    assert ref_p_flag.exists(), "expected sync hook to refresh privileged file after staging"
+    assert "no queued files still match." in p_ref_p.stdout, p_ref_p.stdout
+    assert "manual inspection" not in p_ref_p.stderr and "Failed to move" not in p_ref_p.stderr, p_ref_p.stderr
+    assert ref_p_file.read_text(encoding="utf-8") == "priv-fresh-now\n"
+    sess_rp, = base.iterdir()
+    assert not (sess_rp / "0_Priv_Refresh").exists() and not (sess_rp / "0_Priv_Refresh").is_symlink()
+    assert not (sess_rp / ".aged-manifest.0_Priv_Refresh").exists()
+    assert [p.name for p in sess_rp.iterdir()] == ["quarantine.meta"], list(sess_rp.iterdir())
+    assert (sess_rp / "quarantine.meta").read_text(encoding="utf-8") == ""
+    ls_rp = json.loads(run_cmd("--list-sessions", "--json").stdout)
+    assert ls_rp["corrupted_count"] == 0 and ls_rp["sessions"][0]["healthy"] is True, ls_rp
+    assert ls_rp["sessions"][0]["unrecorded_entry_count"] == 0, ls_rp
+
+# 4. Pre-write stage_quarantine_mapping failure (stage-meta exit 2 on read-only
+#    quarantine.meta) removes empty aged staging and sidecar (zero unrecorded
+#    entries), while post-write sync failure retains staged artifacts alongside
+#    the appended row.
+if os.geteuid() != 0:
+    reset_quarantine()
+    ok0_dir = home / "aged_pw15_ok0"
+    if ok0_dir.exists():
+        shutil.rmtree(ok0_dir)
+    ok0_dir.mkdir(parents=True)
+    (ok0_dir / "item.txt").write_text("ok0-payload\n", encoding="utf-8")
+    pw_aged_dir = make_aged_target("aged_pw15_aged1", {"sub/old.txt": "stay-in-place\n"})
+    cfg_pw15 = work / "aged_pw15.conf"
+    cfg_pw15.write_text(
+        f"safe|Ok Zero|{ok0_dir}|records meta then chmods it read-only|0||\n"
+        f"safe|Aged Prewrite|{pw_aged_dir}|pre-write stage-meta exit 2|5||\n",
+        encoding="utf-8",
+    )
+    hook_pw15 = f"""
+if [[ $# -ge 2 && "${{@: -2:1}}" == "{ok0_dir}" ]]; then
+  dest="${{!#}}"
+  chmod u-w "${{dest%/*}}/quarantine.meta"
+fi
+"""
+    mv_pw15 = stub("mv", f"""
+"{real_mv}" "$@" || exit $?
+if [[ "$*" == *"--no-copy"* ]]; then
+{hook_pw15}
+fi
+""")
+    py_pw15 = stub("python3", f"""
+"{real_py}" "$@" || exit $?
+if [[ "$*" == *"# payload-move-noreplace"* ]]; then
+{hook_pw15}
+fi
+""")
+    try:
+        run_cmd("--config", str(cfg_pw15), "--clean", "--trash", "--force", "--no-sudo", rc=1)
+    finally:
+        mv_pw15.unlink(missing_ok=True)
+        py_pw15.unlink(missing_ok=True)
+    sess_pw15, = base.iterdir()
+    assert (pw_aged_dir / "sub/old.txt").read_text(encoding="utf-8") == "stay-in-place\n"
+    assert not (sess_pw15 / "1_Aged_Prewrite").exists() and not (sess_pw15 / "1_Aged_Prewrite").is_symlink()
+    assert not (sess_pw15 / ".aged-manifest.1_Aged_Prewrite").exists()
+    ls_pw15 = json.loads(run_cmd("--list-sessions", "--json").stdout)
+    assert ls_pw15["corrupted_count"] == 0, ls_pw15
+    assert ls_pw15["sessions"][0]["unrecorded_entry_count"] == 0, ls_pw15
+    assert ls_pw15["sessions"][0]["healthy"] is True, ls_pw15
+    run_cmd("--restore", sess_pw15.name, rc=0)
+    assert (ok0_dir / "item.txt").read_text(encoding="utf-8") == "ok0-payload\n"
+    assert not base.exists()
+
+# 5. Privileged shell-fallback post-move pin mismatch exits 14 (not 10),
+#    marking aged_move_attempted=true so the moved file and pending-aged row
+#    are preserved for manual inspection instead of retired.
+if os.geteuid() != 0:
+    reset_quarantine()
+    pp_dir = make_aged_target("aged_priv_postpin", {"sub/moved.txt": "postpin-bytes\n"})
+    pp_dir.chmod(0)
+    pp_cfg = work / "aged_priv_postpin.conf"
+    pp_cfg.write_text(f"safe|Priv PostPin|{pp_dir}|post-move pin mismatch exit 14|5||\n", encoding="utf-8")
+    no_py_dir = work / "aged_postpin_nopy_bin"
+    if no_py_dir.exists():
+        shutil.rmtree(no_py_dir)
+    no_py_dir.mkdir(parents=True)
+    for tool in ("sh", "bash", "cp", "rm", "rmdir", "unlink", "stat", "mktemp", "find",
+                 "chmod", "chown", "realpath", "awk", "test", "env", "mkdir", "grep", "sort",
+                 "sha256sum", "du", "df", "cat", "cmp", "readlink", "dirname", "basename", "tr", "cut", "sync"):
+        tpath = shutil.which(tool)
+        if tpath:
+            (no_py_dir / tool).symlink_to(tpath)
+    pp_flag = work / "aged_priv_postpin.swapped"
+    pp_sess_file = work / "aged_priv_postpin.sess"
+    pp_flag.unlink(missing_ok=True)
+    pp_sess_file.unlink(missing_ok=True)
+    mv_nopy = no_py_dir / "mv"
+    mv_nopy.write_text(f"""#!/usr/bin/env bash
+set -eu
+"{real_mv}" "$@" || exit $?
+if [[ "$*" == *"--no-copy"* && ! -e "{pp_flag}" && "${{@: -2:1}}" == "{pp_dir}/sub/moved.txt" ]]; then
+  : > "{pp_flag}"
+  dest="${{!#}}"
+  sess="${{dest%/0_Priv_PostPin/sub/moved.txt}}"
+  printf '%s' "$sess" > "{pp_sess_file}"
+  "{real_mv}" -T -- "$sess" "${{sess}}.aside"
+  mkdir -m 700 -p -- "$sess/0_Priv_PostPin/sub"
+fi
+""", encoding="utf-8")
+    mv_nopy.chmod(0o755)
+    sudo_path = work / "bin" / "sudo"
+    orig_sudo = sudo_path.read_text(encoding="utf-8")
+    stub("sudo", f"""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -n|-v) exit 0 ;;
+    *) break ;;
+  esac
+done
+if [[ -n "${{MOCK_SUDO_UNLOCK_PATH:-}}" && "${{1:-}}" == "find" ]]; then
+  chmod u+rwx "$MOCK_SUDO_UNLOCK_PATH"
+fi
+export PATH="{no_py_dir}"
+exec "$@"
+""")
+    try:
+        p_pp = run_cmd("--config", str(pp_cfg), "--clean", "--trash", "--force", rc=1,
+                       extra_env={"MOCK_SUDO_UNLOCK_PATH": str(pp_dir)})
+    finally:
+        sudo_path.write_text(orig_sudo, encoding="utf-8")
+        sudo_path.chmod(0o755)
+        pp_dir.chmod(0o700)
+        shutil.rmtree(no_py_dir, ignore_errors=True)
+    assert pp_flag.exists(), ("expected post-move pin swap to fire", p_pp.stderr)
+    assert "manual inspection" in p_pp.stderr and "has a symlink or non-directory component" not in p_pp.stderr, p_pp.stderr
+    pp_sess = Path(pp_sess_file.read_text(encoding="utf-8"))
+    aside_sess = Path(f"{pp_sess}.aside")
+    assert (aside_sess / "0_Priv_PostPin/sub/moved.txt").read_text(encoding="utf-8") == "postpin-bytes\n"
+    assert (aside_sess / ".aged-manifest.0_Priv_PostPin").is_file()
+    meta_pp = (aside_sess / "quarantine.meta").read_text(encoding="utf-8")
+    assert meta_pp.startswith("pending-aged|0_Priv_PostPin|"), meta_pp
+AGED_ZERO_MOVED_PY
+  echo -e "${RED}FAIL: Aged Quarantine Retires Empty Staging When Zero Files Move failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: zero-moved aged targets retire empty staging, drop pending-aged mappings, and clean up pre-write metadata failures.${NC}"

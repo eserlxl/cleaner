@@ -7018,22 +7018,24 @@ def _main():
     except ValueError:
       sys.exit(1)
   if cmd == "stage-meta" and len(args) == 5:
+    write_started = False
     try:
       exp_base = _parse_id(args[1])
       exp_sess = _parse_id(args[2])
       name = os.fsencode(args[3])
       data = os.fsencode(args[4])
       if not data:
-        sys.exit(1)
+        sys.exit(2)
       bst, sst = _verify_pinned(exp_base, exp_sess, name)
       if bst is None or sst is None:
-        sys.exit(1)
+        sys.exit(2)
       mfd = os.open(b"quarantine.meta", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=7)
       try:
         mst = os.fstat(mfd)
         if not stat.S_ISREG(mst.st_mode):
-          sys.exit(1)
+          sys.exit(2)
         view = memoryview(data)
+        write_started = True
         while view:
           written = os.write(mfd, view)
           if written <= 0:
@@ -7045,7 +7047,7 @@ def _main():
       os.fsync(7)
       sys.exit(0)
     except (OSError, ValueError):
-      sys.exit(1)
+      sys.exit(1 if write_started else 2)
   if cmd == "write-manifest" and len(args) == 5:
     mname = None
     created = False
@@ -9022,7 +9024,7 @@ quarantine_privileged_aged_move() {
       helper_defs=$(declare -f _mv_lacks_no_copy _mv_noreplace_rename_only _payload_rename_same_fs _payload_stage_cleanup_local _payload_root_dir_chain_safe _payload_move_shell_fallback)
       script="$helper_defs"$'\n'"$script"'trap true INT TERM; mv_rc=0; _payload_move_shell_fallback "$file" "$dest_file" "$q_root" || mv_rc=$?; '
       if _quarantine_path_in_pinned_session "$clean_q_target"; then
-        script+="if [[ \"\$mv_rc\" -eq 0 ]]; then [[ -d \"\$q_session\" && ! -L \"\$q_session\" && \"\$(LC_ALL=C stat -c '%d:%i' -- \"\$q_session\" 2>/dev/null)\" == '${_QUARANTINE_SESSION_ID}' && -d \"\$q_root\" && ! -L \"\$q_root\" && \"\$(LC_ALL=C stat -c '%d:%i' -- \"\$q_root\" 2>/dev/null)\" == '${_QUARANTINE_BASE_ID}' ]] || exit 10; fi; "
+        script+="if [[ \"\$mv_rc\" -eq 0 ]]; then [[ -d \"\$q_session\" && ! -L \"\$q_session\" && \"\$(LC_ALL=C stat -c '%d:%i' -- \"\$q_session\" 2>/dev/null)\" == '${_QUARANTINE_SESSION_ID}' && -d \"\$q_root\" && ! -L \"\$q_root\" && \"\$(LC_ALL=C stat -c '%d:%i' -- \"\$q_root\" 2>/dev/null)\" == '${_QUARANTINE_BASE_ID}' ]] || exit 14; fi; "
       fi
     fi
     script+='if [[ "$mv_rc" -eq 2 ]]; then exit 13; elif [[ "$mv_rc" -eq 23 ]]; then exit 23; elif [[ "$mv_rc" -ne 0 ]]; then exit 14; fi; '
@@ -9082,6 +9084,7 @@ require_quarantine_lock() {
 # mapping to that session afterwards. syncfs includes the new directory entries.
 stage_quarantine_mapping() {
   require_quarantine_lock
+  quarantine_stage_wrote=false
   local meta="$QUARANTINE_DIR/quarantine.meta" line=""
   printf -v line 'pending-%s|%s\n' "$1" "$2"
   if [[ "$quarantine_write_failed" == false ]] && quarantine_dir_safe false "$QUARANTINE_DIR"; then
@@ -9089,19 +9092,35 @@ stage_quarantine_mapping() {
           && "${_QUARANTINE_PROC_FD_OK:-false}" == true ]] \
        && _quarantine_path_in_pinned_session "$QUARANTINE_DIR" \
        && command -v python3 >/dev/null 2>&1; then
-      if python3 -IBS -c "$_QUARANTINE_SESSION_PY" stage-meta \
-           "$_QUARANTINE_BASE_ID" "$_QUARANTINE_SESSION_ID" "$_QUARANTINE_SESSION_NAME" "$line" \
-           9>&- 8>&- \
-         && sync -f -- "/proc/self/fd/$_QUARANTINE_SESSION_FD/quarantine.meta" 6<&- 9>&- 8>&-; then
-        # If this attempt returns a failure, publish its manual status at compaction.
-        quarantine_inflight_key="pending-$1|$2" quarantine_row_updates["pending-$1|$2"]="pending-$1|$2|manual"
-        return 0
+      local stage_rc=0
+      python3 -IBS -c "$_QUARANTINE_SESSION_PY" stage-meta \
+        "$_QUARANTINE_BASE_ID" "$_QUARANTINE_SESSION_ID" "$_QUARANTINE_SESSION_NAME" "$line" \
+        9>&- 8>&- || stage_rc=$?
+      if [[ "$stage_rc" -eq 0 ]]; then
+        quarantine_stage_wrote=true
+        if sync -f -- "/proc/self/fd/$_QUARANTINE_SESSION_FD/quarantine.meta" 6<&- 9>&- 8>&-; then
+          # If this attempt returns a failure, publish its manual status at compaction.
+          quarantine_inflight_key="pending-$1|$2" quarantine_row_updates["pending-$1|$2"]="pending-$1|$2|manual"
+          return 0
+        fi
+      elif [[ "$stage_rc" -ne 2 ]]; then
+        quarantine_stage_wrote=true
       fi
-    elif [[ ! -L "$meta" && ( ! -e "$meta" || -f "$meta" ) ]] \
-         && printf '%s' "$line" >> "$meta" && sync -f -- "$meta"; then
-      # If this attempt returns a failure, publish its manual status at compaction.
-      quarantine_inflight_key="pending-$1|$2" quarantine_row_updates["pending-$1|$2"]="pending-$1|$2|manual"
-      return 0
+    elif [[ ! -L "$meta" && ( ! -e "$meta" || -f "$meta" ) ]]; then
+      local stage_opened=false
+      if {
+        stage_opened=true
+        printf '%s' "$line"
+      } >> "$meta"; then
+        quarantine_stage_wrote=true
+        if sync -f -- "$meta" 9>&- 8>&- 7<&- 6<&-; then
+          # If this attempt returns a failure, publish its manual status at compaction.
+          quarantine_inflight_key="pending-$1|$2" quarantine_row_updates["pending-$1|$2"]="pending-$1|$2|manual"
+          return 0
+        fi
+      elif [[ "$stage_opened" == true ]]; then
+        quarantine_stage_wrote=true
+      fi
     fi
   fi
   quarantine_write_failed=true
@@ -16196,6 +16215,7 @@ quarantine_inflight_key=""
 compaction_rc=0
 quarantine_moved=false
 quarantine_write_failed=false
+quarantine_stage_wrote=false
 
 trap 'handle_cleanup_signal SIGINT 130' INT
 trap 'handle_cleanup_signal SIGTERM 143' TERM
@@ -16606,6 +16626,7 @@ for i in "${!parsed_names[@]}"; do
           aged_record="aged|$q_rel|$path|$use_sudo|$owner_info"
           aged_pending=false
           aged_moved=false
+          aged_move_attempted=false
           aged_link_refused=false
           aged_match_changed=false
           aged_moved_leaves=()
@@ -16665,6 +16686,10 @@ for i in "${!parsed_names[@]}"; do
                 fi
                 aged_identity="${root_id}/${AGED_MANIFEST_DIGEST}/manifest"
                 if ! stage_quarantine_mapping "$aged_record" "$aged_identity"; then
+                  if [[ "$quarantine_stage_wrote" == false ]]; then
+                    rmdir -- "/proc/self/fd/$_QUARANTINE_SESSION_FD/$q_rel" 6<&- 9>&- 8>&- 2>/dev/null || true
+                    _unlink_aged_manifest "$QUARANTINE_DIR" ".aged-manifest.${q_rel}" 2>/dev/null || true
+                  fi
                   success=false
                   break
                 fi
@@ -16677,7 +16702,9 @@ for i in "${!parsed_names[@]}"; do
                 mv_rc=0
                 quarantine_privileged_aged_move "$path" "$file" "$q_target" "$dest_file" "${file_match_args[@]}" || mv_rc=$?
                 case "$mv_rc" in
-                  0) ;;
+                  0)
+                    aged_move_attempted=true
+                    ;;
                   10)
                     echo "  ${RED}Error: Quarantine staging directory '${dest_file%/*}' has a symlink or non-directory component; leaving remaining files for '$name' in place.${NC}" >&2
                     success=false
@@ -16708,6 +16735,7 @@ for i in "${!parsed_names[@]}"; do
                     continue
                     ;;
                   23)
+                    aged_move_attempted=true
                     aged_dropped=false
                     if [[ "$aged_moved" == false ]]; then
                       aged_dest_rc=0
@@ -16725,6 +16753,7 @@ for i in "${!parsed_names[@]}"; do
                     break
                     ;;
                   *)
+                    aged_move_attempted=true
                     echo "Error: Move of '$file' could not be verified. Pending mapping needs manual inspection." >&2
                     success=false
                     break
@@ -16755,6 +16784,7 @@ for i in "${!parsed_names[@]}"; do
                   success=false
                   break
                 fi
+                aged_move_attempted=true
                 aged_mv_rc=0
                 move_pending_payload false "$file" "$dest_file" "${QUARANTINE_DIR%/*}" || aged_mv_rc=$?
                 if [[ "$aged_mv_rc" -ne 0 ]]; then
@@ -16785,6 +16815,17 @@ for i in "${!parsed_names[@]}"; do
               aged_moved=true
             done < <(print0_with_status with_sudo "$use_sudo" find "$path" -xdev -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" "${file_match_args[@]}" -print0)
             [[ "$read_rc" -le 128 && "$stream_rc" == 0 ]] || success=false
+            if [[ "$aged_pending" == true && "$aged_moved" == false && "$aged_move_attempted" == false ]]; then
+              if [[ "$use_sudo" == true ]]; then
+                if _retire_aged_staging_privileged "$q_target"; then
+                  drop_quarantine_mapping "$aged_record" "$aged_identity"
+                  aged_pending=false
+                fi
+              elif retire_aged_staging "$q_target"; then
+                drop_quarantine_mapping "$aged_record" "$aged_identity"
+                aged_pending=false
+              fi
+            fi
             if [[ "$success" == true && "$aged_moved" == true ]]; then
               if ! check_tree_mounts "$use_sudo" "$QUARANTINE_DIR" >&2; then
                 success=false
