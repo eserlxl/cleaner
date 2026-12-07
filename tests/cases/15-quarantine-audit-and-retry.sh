@@ -569,7 +569,12 @@ meta = d / "quarantine.meta"
 later = f"full|later|{home}/later|{owner}\n"
 meta.write_text(f"full|selected|{home}/selected|{owner}\n#" + "x" * 9700 + "\n" + later)
 cat = stub("cat", """
-if [[ "${!#}" == */timed-read/quarantine.meta ]]; then
+meta_arg="${!#}"
+if [[ "$meta_arg" == /proc/self/fd/*/quarantine.meta ]]; then
+  fd_part="${meta_arg#/proc/self/fd/}"
+  meta_arg="$(readlink "/proc/$$/fd/${fd_part%/quarantine.meta}")/quarantine.meta"
+fi
+if [[ "$meta_arg" == */timed-read/quarantine.meta ]]; then
   head -n 2 -- "${!#}"
   if [[ "${FAIL_METADATA_READ:-}" == yes ]]; then exit 1; fi
   sleep 0.1
@@ -8628,7 +8633,7 @@ marker_3b = work / "stray_am_3b.marker"
 marker_3b.unlink(missing_ok=True)
 find_3b = stub("find", f"""
 "{real_find}" "$@" || exit $?
-if [[ "${{1:-}}" == /proc/self/fd/*/. && "$*" == *"-mindepth 1 -maxdepth 1 ! -name quarantine.meta"*"-printf %f -quit"* && ! -e "{marker_3b}" ]]; then
+if [[ "${{1:-}}" == /proc/self/fd/*/. && "$*" == *"-mindepth 1 -maxdepth 1 ! -name quarantine.meta"*"-printf %f\\0 -quit"* && ! -e "{marker_3b}" ]]; then
   : > "{marker_3b}"
   printf 'late-mid-retire\\n' > "{sess_3b}/.aged-manifest."
 fi
@@ -10250,3 +10255,554 @@ RESTORE_MOUNTINFO_PY
   exit 1
 fi
 echo -e "${GREEN}PASS: restore mountinfo parsers decode escapes literally and reject lines with fewer than two fields after '-'.${NC}"
+
+echo -e "\n${BOLD}Test Case: No-Python Pinned Quarantine Retirement And Metadata I/O Parity${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$MOCK_HOME" "$TEST_ENV_DIR" <<'NOPY_PIN_PARITY_PY'; then
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+cleaner, home, work = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+base = home / ".cache/linux-cleaner/quarantine"
+real_find = shutil.which("find")
+real_rmdir = shutil.which("rmdir")
+real_sync = shutil.which("sync")
+real_cat = shutil.which("cat")
+real_mktemp = shutil.which("mktemp")
+env = dict(os.environ, HOME=str(home), PATH=f"{work}/bin:{os.environ['PATH']}", NO_COLOR="1")
+uid, gid = os.getuid(), os.getgid()
+
+hide_py = work / "nopy_pin_parity_hide_py.env"
+hide_py.write_text(
+    'command() {\n'
+    '  if [[ "$*" == "-v python3" ]]; then return 1; fi\n'
+    '  builtin command "$@"\n'
+    '}\n'
+    'python3() { return 127; }\n',
+    encoding="utf-8",
+)
+
+helper_script = Path(cleaner).read_text(encoding="utf-8")
+def extract_bash_funcs(src_text, names):
+    out = []
+    lines = src_text.splitlines()
+    for name in names:
+        start = next(i for i, l in enumerate(lines) if l.startswith(f"{name}() {{"))
+        end = next(i for i in range(start + 1, len(lines)) if lines[i] == "}")
+        out.append("\n".join(lines[start:end + 1]))
+    return "\n".join(out)
+
+pin_funcs = extract_bash_funcs(
+    helper_script,
+    [
+        "strip_trailing_slashes_to",
+        "canonicalize_physical",
+        "print0_with_status",
+        "with_sudo",
+        "path_is_real_dir",
+        "restore_ancestor_conflict",
+        "_unpin_quarantine_session",
+        "_have_proc_self_fd",
+        "_quarantine_path_in_pinned_session",
+        "_quarantine_session_identity_ok",
+        "_pin_quarantine_base",
+        "_pin_quarantine_session",
+        "quarantine_dir_safe",
+        "require_quarantine_lock",
+        "stage_quarantine_mapping",
+        "read_quarantine_metadata",
+        "_mv_lacks_no_copy",
+        "_retire_pinned_quarantine_session",
+    ],
+)
+
+def stub(name, script):
+    path = work / "bin" / name
+    path.write_text("#!/usr/bin/env bash\nset -eu\n" + script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+def reset_quarantine():
+    if base.exists():
+        shutil.rmtree(base)
+
+def run_cleaner(*args, rc=0, extra_env=None):
+    run_env = dict(env, BASH_ENV=str(hide_py))
+    if extra_env:
+        run_env.update(extra_env)
+    p = subprocess.run([cleaner, *args], env=run_env, capture_output=True, text=True, timeout=30, check=False)
+    assert p.returncode == rc, (args, p.returncode, p.stdout, p.stderr)
+    return p
+
+def run_direct_bash(body, *args, binary=False):
+    prelude = (
+        'set -euo pipefail\n'
+        'RED="" YELLOW="" GREEN="" BOLD="" NC=""\n'
+        'CLEANER_LOCK_HELD=true\n'
+        'quarantine_write_failed=false\n'
+        'quarantine_stage_wrote=false\n'
+        'quarantine_inflight_key=""\n'
+        'declare -A quarantine_row_updates=()\n'
+        '_MV_LACKS_NO_COPY=""\n'
+        + pin_funcs + "\n"
+    )
+    run_env = dict(env, BASH_ENV=str(hide_py))
+    return subprocess.run(
+        ["bash", "-c", prelude + body, "_", *args],
+        env=run_env, capture_output=True, text=not binary, timeout=30, check=False,
+    )
+
+def seed_full_session(ts, label):
+    reset_quarantine()
+    orig = home / f"nopy_pin_{label}"
+    if orig.exists():
+        shutil.rmtree(orig)
+    sess = base / ts
+    (sess / f"0_{label}").mkdir(parents=True)
+    (sess / f"0_{label}" / "item.txt").write_text(f"payload-{label}\n", encoding="utf-8")
+    meta_text = f"full|0_{label}|{orig}|false|{uid}|{gid}\n"
+    (sess / "quarantine.meta").write_text(meta_text, encoding="utf-8")
+    return orig, sess, meta_text
+
+# 1a. Direct no-Python _retire_pinned_quarantine_session on pre-existing $'\n' payload -> exit 2, stdout == b"\n".
+reset_quarantine()
+sess_1a = base / "2026-06-01_00-00-01"
+sess_1a.mkdir(parents=True)
+(sess_1a / "quarantine.meta").write_text("# nl-pre\n", encoding="utf-8")
+meta_1a_ino = (sess_1a / "quarantine.meta").lstat().st_ino
+nl_1a = sess_1a / "\n"
+nl_1a.write_text("newline-pre\n", encoding="utf-8")
+stash_1a = work / "nopy_nl_1a_stash.marker"
+stash_1a.unlink(missing_ok=True)
+mktemp_1a = stub("mktemp", f"""
+if [[ "$*" == *".restore-meta."* ]]; then
+  : > "{stash_1a}"
+fi
+exec "{real_mktemp}" "$@"
+""")
+try:
+    p_1a = run_direct_bash(
+        '_pin_quarantine_base "$1"\n'
+        '_pin_quarantine_session "$2"\n'
+        'rc=0\n'
+        '_retire_pinned_quarantine_session "$_QUARANTINE_SESSION_PATH" || rc=$?\n'
+        'exit "$rc"\n',
+        str(base), sess_1a.name, binary=True,
+    )
+finally:
+    mktemp_1a.unlink(missing_ok=True)
+assert not stash_1a.exists(), "initial scan must reject $'\\n' before stashing quarantine.meta"
+assert p_1a.returncode == 2, (p_1a.returncode, p_1a.stdout, p_1a.stderr)
+assert p_1a.stdout == b"\n", p_1a.stdout
+assert nl_1a.read_text(encoding="utf-8") == "newline-pre\n"
+assert (sess_1a / "quarantine.meta").read_text(encoding="utf-8") == "# nl-pre\n"
+assert (sess_1a / "quarantine.meta").lstat().st_ino == meta_1a_ino
+assert not list(base.glob(".restore-meta.*")), list(base.glob(".restore-meta.*"))
+
+# 1b. Direct no-Python _retire_pinned_quarantine_session on late $'\n' blocking rmdir -> exit 2, stdout == b"\n".
+reset_quarantine()
+sess_1b = base / "2026-06-01_00-00-02"
+sess_1b.mkdir(parents=True)
+(sess_1b / "quarantine.meta").write_text("# nl-late\n", encoding="utf-8")
+meta_1b_ino = (sess_1b / "quarantine.meta").lstat().st_ino
+marker_1b = work / "nopy_nl_1b.marker"
+marker_1b.unlink(missing_ok=True)
+rmdir_1b = stub("rmdir", f"""
+if [[ "${{!#}}" == /proc/self/fd/*/{sess_1b.name} && ! -e "{marker_1b}" ]]; then
+  : > "{marker_1b}"
+  printf 'newline-late\\n' > "{sess_1b}/"$'\\n'
+fi
+exec "{real_rmdir}" "$@"
+""")
+try:
+    p_1b = run_direct_bash(
+        '_pin_quarantine_base "$1"\n'
+        '_pin_quarantine_session "$2"\n'
+        'rc=0\n'
+        '_retire_pinned_quarantine_session "$_QUARANTINE_SESSION_PATH" || rc=$?\n'
+        'exit "$rc"\n',
+        str(base), sess_1b.name, binary=True,
+    )
+finally:
+    rmdir_1b.unlink(missing_ok=True)
+assert marker_1b.exists()
+assert p_1b.returncode == 2, (p_1b.returncode, p_1b.stdout, p_1b.stderr)
+assert p_1b.stdout == b"\n", p_1b.stdout
+assert (sess_1b / "\n").read_text(encoding="utf-8") == "newline-late\n"
+assert (sess_1b / "quarantine.meta").read_text(encoding="utf-8") == "# nl-late\n"
+assert (sess_1b / "quarantine.meta").lstat().st_ino == meta_1b_ino
+assert not list(base.glob(".restore-meta.*")), list(base.glob(".restore-meta.*"))
+
+# 1c. End-to-end no-Python --restore when a late $'\n' arrives after initial retirement scan.
+orig_1c, sess_1c, meta_1c = seed_full_session("2026-06-01_00-00-03", "nl_e2e")
+meta_1c_ino = (sess_1c / "quarantine.meta").lstat().st_ino
+marker_1c = work / "nopy_nl_1c.marker"
+marker_1c.unlink(missing_ok=True)
+find_1c = stub("find", f"""
+"{real_find}" "$@" || exit $?
+if [[ "${{1:-}}" == /proc/self/fd/*/. && "$*" == *"-mindepth 1 -maxdepth 1 ! -name quarantine.meta"*"-printf %f\\0 -quit"* && ! -e "{marker_1c}" ]]; then
+  : > "{marker_1c}"
+  printf 'newline-e2e\\n' > "{sess_1c}/"$'\\n'
+fi
+""")
+try:
+    res_1c = run_cleaner("--restore", sess_1c.name, rc=1)
+finally:
+    find_1c.unlink(missing_ok=True)
+assert marker_1c.exists()
+assert "Unrecorded quarantine payload remains" in res_1c.stderr, res_1c.stderr
+assert "Unable to retire quarantine session" not in res_1c.stderr, res_1c.stderr
+assert "Restoration complete!" not in res_1c.stdout, res_1c.stdout
+assert (orig_1c / "item.txt").read_text(encoding="utf-8") == "payload-nl_e2e\n"
+assert (sess_1c / "\n").read_text(encoding="utf-8") == "newline-e2e\n"
+assert (sess_1c / "quarantine.meta").read_text(encoding="utf-8") == meta_1c
+assert (sess_1c / "quarantine.meta").lstat().st_ino == meta_1c_ino
+assert not list(base.glob(".restore-meta.*")), list(base.glob(".restore-meta.*"))
+
+# 2a. Direct no-Python _retire_pinned_quarantine_session on late regular .hold,
+#     .aged-manifest.?*, and quarantine.meta blocking rmdir -> exit 2 (empty stdout).
+for idx, late_name in enumerate((".hold", ".aged-manifest.0_Late", "quarantine.meta"), start=1):
+    reset_quarantine()
+    sess_2a = base / f"2026-06-02_00-00-0{idx}"
+    sess_2a.mkdir(parents=True)
+    orig_meta_text = f"# orig-meta-{idx}\n"
+    (sess_2a / "quarantine.meta").write_text(orig_meta_text, encoding="utf-8")
+    meta_2a_ino = (sess_2a / "quarantine.meta").lstat().st_ino
+    marker_2a = work / f"nopy_late_meta_{idx}.marker"
+    marker_2a.unlink(missing_ok=True)
+    rmdir_2a = stub("rmdir", f"""
+if [[ "${{!#}}" == /proc/self/fd/*/{sess_2a.name} && ! -e "{marker_2a}" ]]; then
+  : > "{marker_2a}"
+  printf 'late-{late_name}\\n' > "{sess_2a}/{late_name}"
+fi
+exec "{real_rmdir}" "$@"
+""")
+    try:
+        p_2a = run_direct_bash(
+            '_pin_quarantine_base "$1"\n'
+            '_pin_quarantine_session "$2"\n'
+            'rc=0\n'
+            '_retire_pinned_quarantine_session "$_QUARANTINE_SESSION_PATH" || rc=$?\n'
+            'exit "$rc"\n',
+            str(base), sess_2a.name, binary=True,
+        )
+    finally:
+        rmdir_2a.unlink(missing_ok=True)
+    assert marker_2a.exists(), late_name
+    assert p_2a.returncode == 2, (late_name, p_2a.returncode, p_2a.stdout, p_2a.stderr)
+    assert p_2a.stdout == b"", (late_name, p_2a.stdout)
+    assert (sess_2a / late_name).read_text(encoding="utf-8") == f"late-{late_name}\n"
+    if late_name == "quarantine.meta":
+        preserved = list(base.glob(".restore-meta.*"))
+        assert len(preserved) == 1, preserved
+        assert preserved[0].read_text(encoding="utf-8") == orig_meta_text
+        assert preserved[0].lstat().st_ino == meta_2a_ino
+    else:
+        assert (sess_2a / "quarantine.meta").read_text(encoding="utf-8") == orig_meta_text
+        assert (sess_2a / "quarantine.meta").lstat().st_ino == meta_2a_ino
+        assert not list(base.glob(".restore-meta.*")), list(base.glob(".restore-meta.*"))
+
+# 2b. End-to-end no-Python --restore when a late regular .hold blocks rmdir reports
+#     unrecorded payload (exit 2 path) instead of generic retirement failure (exit 3).
+orig_2b, sess_2b, meta_2b = seed_full_session("2026-06-02_00-00-10", "late_hold_e2e")
+meta_2b_ino = (sess_2b / "quarantine.meta").lstat().st_ino
+marker_2b = work / "nopy_late_hold_2b.marker"
+marker_2b.unlink(missing_ok=True)
+find_2b = stub("find", f"""
+"{real_find}" "$@" || exit $?
+if [[ "${{1:-}}" == /proc/self/fd/*/. && "$*" == *"-mindepth 1 -maxdepth 1 ! -name quarantine.meta"*"-printf %f\\0 -quit"* && ! -e "{marker_2b}" ]]; then
+  : > "{marker_2b}"
+  printf 'late-hold-e2e\\n' > "{sess_2b}/.hold"
+fi
+""")
+try:
+    res_2b = run_cleaner("--restore", sess_2b.name, rc=1)
+finally:
+    find_2b.unlink(missing_ok=True)
+assert marker_2b.exists()
+assert "Unrecorded quarantine payload remains" in res_2b.stderr, res_2b.stderr
+assert "Unable to retire quarantine session" not in res_2b.stderr, res_2b.stderr
+assert "Restoration complete!" not in res_2b.stdout, res_2b.stdout
+assert (orig_2b / "item.txt").read_text(encoding="utf-8") == "payload-late_hold_e2e\n"
+assert (sess_2b / ".hold").read_text(encoding="utf-8") == "late-hold-e2e\n"
+assert (sess_2b / "quarantine.meta").read_text(encoding="utf-8") == meta_2b
+assert (sess_2b / "quarantine.meta").lstat().st_ino == meta_2b_ino
+assert not list(base.glob(".restore-meta.*")), list(base.glob(".restore-meta.*"))
+
+# 2c. Negative control: empty session with generic rmdir OS error still exits 3.
+reset_quarantine()
+sess_2c = base / "2026-06-02_00-00-11"
+sess_2c.mkdir(parents=True)
+(sess_2c / "quarantine.meta").write_text("# rmdir-os-err\n", encoding="utf-8")
+meta_2c_ino = (sess_2c / "quarantine.meta").lstat().st_ino
+rmdir_2c = stub("rmdir", f"""
+if [[ "${{!#}}" == /proc/self/fd/*/{sess_2c.name} ]]; then
+  exit 1
+fi
+exec "{real_rmdir}" "$@"
+""")
+try:
+    p_2c = run_direct_bash(
+        '_pin_quarantine_base "$1"\n'
+        '_pin_quarantine_session "$2"\n'
+        'rc=0\n'
+        '_retire_pinned_quarantine_session "$_QUARANTINE_SESSION_PATH" || rc=$?\n'
+        'exit "$rc"\n',
+        str(base), sess_2c.name, binary=True,
+    )
+finally:
+    rmdir_2c.unlink(missing_ok=True)
+assert p_2c.returncode == 3, (p_2c.returncode, p_2c.stdout, p_2c.stderr)
+assert p_2c.stdout == b"", p_2c.stdout
+assert (sess_2c / "quarantine.meta").read_text(encoding="utf-8") == "# rmdir-os-err\n"
+assert (sess_2c / "quarantine.meta").lstat().st_ino == meta_2c_ino
+assert not list(base.glob(".restore-meta.*")), list(base.glob(".restore-meta.*"))
+
+# 3a. Vanished session entry via rename before rmdir (st_nlink > 0) -> exit 4,
+#     stashed files restored into moved-aside session, end-to-end reports identity change.
+orig_3a, sess_3a, meta_3a = seed_full_session("2026-06-03_00-00-01", "vanish_mv")
+(sess_3a / ".hold").write_text("held-3a\n", encoding="utf-8")
+meta_3a_ino = (sess_3a / "quarantine.meta").lstat().st_ino
+hold_3a_ino = (sess_3a / ".hold").lstat().st_ino
+marker_3a = work / "nopy_vanish_3a.marker"
+marker_3a.unlink(missing_ok=True)
+rmdir_3a = stub("rmdir", f"""
+if [[ "${{!#}}" == /proc/self/fd/*/{sess_3a.name} && ! -e "{marker_3a}" ]]; then
+  : > "{marker_3a}"
+  /usr/bin/mv -T -- "{sess_3a}" "{sess_3a}.aside"
+fi
+exec "{real_rmdir}" "$@"
+""")
+try:
+    res_3a = run_cleaner("--restore", sess_3a.name, rc=1)
+finally:
+    rmdir_3a.unlink(missing_ok=True)
+assert marker_3a.exists()
+assert "changed before retirement" in res_3a.stderr, res_3a.stderr
+assert "Unable to retire quarantine session" not in res_3a.stderr, res_3a.stderr
+assert "Restoration complete!" not in res_3a.stdout, res_3a.stdout
+assert (orig_3a / "item.txt").read_text(encoding="utf-8") == "payload-vanish_mv\n"
+aside_3a = Path(f"{sess_3a}.aside")
+assert not sess_3a.exists() and aside_3a.is_dir()
+assert (aside_3a / "quarantine.meta").read_text(encoding="utf-8") == meta_3a
+assert (aside_3a / "quarantine.meta").lstat().st_ino == meta_3a_ino
+assert (aside_3a / ".hold").read_text(encoding="utf-8") == "held-3a\n"
+assert (aside_3a / ".hold").lstat().st_ino == hold_3a_ino
+assert not list(base.glob(".restore-meta.*")), list(base.glob(".restore-meta.*"))
+
+# 3b. Vanished session entry via external rmdir before rmdir (st_nlink == 0) -> exit 4
+#     without calling _fb_restore_stashed (no restore error on stderr, stashed file kept).
+reset_quarantine()
+sess_3b = base / "2026-06-03_00-00-02"
+sess_3b.mkdir(parents=True)
+(sess_3b / "quarantine.meta").write_text("# unlinked-3b\n", encoding="utf-8")
+meta_3b_ino = (sess_3b / "quarantine.meta").lstat().st_ino
+marker_3b = work / "nopy_vanish_3b.marker"
+marker_3b.unlink(missing_ok=True)
+rmdir_3b = stub("rmdir", f"""
+if [[ "${{!#}}" == /proc/self/fd/*/{sess_3b.name} && ! -e "{marker_3b}" ]]; then
+  : > "{marker_3b}"
+  "{real_rmdir}" -- "{sess_3b}"
+fi
+exec "{real_rmdir}" "$@"
+""")
+try:
+    p_3b = run_direct_bash(
+        '_pin_quarantine_base "$1"\n'
+        '_pin_quarantine_session "$2"\n'
+        'rc=0\n'
+        '_retire_pinned_quarantine_session "$_QUARANTINE_SESSION_PATH" || rc=$?\n'
+        'exit "$rc"\n',
+        str(base), sess_3b.name, binary=True,
+    )
+finally:
+    rmdir_3b.unlink(missing_ok=True)
+assert marker_3b.exists()
+assert p_3b.returncode == 4, (p_3b.returncode, p_3b.stdout, p_3b.stderr)
+assert p_3b.stdout == b"", p_3b.stdout
+assert b"Unable to restore stashed" not in p_3b.stderr, p_3b.stderr
+stashed_3b = list(base.glob(".restore-meta.*"))
+assert len(stashed_3b) == 1, stashed_3b
+assert stashed_3b[0].read_text(encoding="utf-8") == "# unlinked-3b\n"
+assert stashed_3b[0].lstat().st_ino == meta_3b_ino
+
+# 3c. Replaced with non-empty decoy dir right before rmdir (ENOTEMPTY + identity change) -> exit 4.
+reset_quarantine()
+sess_3c = base / "2026-06-03_00-00-03"
+sess_3c.mkdir(parents=True)
+(sess_3c / "quarantine.meta").write_text("# decoy-swap-3c\n", encoding="utf-8")
+meta_3c_ino = (sess_3c / "quarantine.meta").lstat().st_ino
+marker_3c = work / "nopy_vanish_3c.marker"
+marker_3c.unlink(missing_ok=True)
+rmdir_3c = stub("rmdir", f"""
+if [[ "${{!#}}" == /proc/self/fd/*/{sess_3c.name} && ! -e "{marker_3c}" ]]; then
+  : > "{marker_3c}"
+  /usr/bin/mv -T -- "{sess_3c}" "{sess_3c}.aside"
+  mkdir -m 700 -- "{sess_3c}"
+  printf 'decoy-blocker\\n' > "{sess_3c}/blocker.txt"
+fi
+exec "{real_rmdir}" "$@"
+""")
+try:
+    p_3c = run_direct_bash(
+        '_pin_quarantine_base "$1"\n'
+        '_pin_quarantine_session "$2"\n'
+        'rc=0\n'
+        '_retire_pinned_quarantine_session "$_QUARANTINE_SESSION_PATH" || rc=$?\n'
+        'exit "$rc"\n',
+        str(base), sess_3c.name, binary=True,
+    )
+finally:
+    rmdir_3c.unlink(missing_ok=True)
+assert marker_3c.exists()
+assert p_3c.returncode == 4, (p_3c.returncode, p_3c.stdout, p_3c.stderr)
+assert p_3c.stdout == b"", p_3c.stdout
+assert (sess_3c / "blocker.txt").read_text(encoding="utf-8") == "decoy-blocker\n"
+aside_3c = Path(f"{sess_3c}.aside")
+assert (aside_3c / "quarantine.meta").read_text(encoding="utf-8") == "# decoy-swap-3c\n"
+assert (aside_3c / "quarantine.meta").lstat().st_ino == meta_3c_ino
+assert not list(base.glob(".restore-meta.*")), list(base.glob(".restore-meta.*"))
+
+# 4a. End-to-end no-Python staging syncs /proc/self/fd/7/quarantine.meta with fds 6/8/9 closed,
+#     and end-to-end no-Python restore reads through /proc/self/fd/7/quarantine.meta with fds 6/8/9 closed.
+reset_quarantine()
+io_src = home / "nopy_pin_io_src"
+if io_src.exists():
+    shutil.rmtree(io_src)
+io_src.mkdir(parents=True)
+(io_src / "data.txt").write_text("pinned-io-bytes\n", encoding="utf-8")
+io_cfg = work / "nopy_pin_io.conf"
+io_cfg.write_text(f"safe|Pin IO|{io_src}|pinned fd no-python io|0||\n", encoding="utf-8")
+sync_io_log = work / "nopy_pin_sync.log"
+cat_io_log = work / "nopy_pin_cat.log"
+sync_io_log.unlink(missing_ok=True)
+cat_io_log.unlink(missing_ok=True)
+fd_probe = (
+    'f6=0; f7=0; f8=0; f9=0; '
+    '[[ -e /proc/$$/fd/6 ]] && f6=1; [[ -e /proc/$$/fd/7 ]] && f7=1; '
+    '[[ -e /proc/$$/fd/8 ]] && f8=1; [[ -e /proc/$$/fd/9 ]] && f9=1'
+)
+sync_io = stub("sync", f"""
+if [[ "${{!#}}" == */quarantine.meta ]]; then
+  {fd_probe}
+  printf '%s|fd6=%s|fd7=%s|fd8=%s|fd9=%s\\n' "$*" "$f6" "$f7" "$f8" "$f9" >> "{sync_io_log}"
+fi
+exec "{real_sync}" "$@"
+""")
+cat_io = stub("cat", f"""
+if [[ "${{!#}}" == */quarantine.meta ]]; then
+  {fd_probe}
+  printf '%s|fd6=%s|fd7=%s|fd8=%s|fd9=%s\\n' "$*" "$f6" "$f7" "$f8" "$f9" >> "{cat_io_log}"
+fi
+exec "{real_cat}" "$@"
+""")
+try:
+    run_cleaner("--config", str(io_cfg), "--clean", "--trash", "--force", "--no-sudo", rc=0)
+    sess_io, = base.iterdir()
+    assert not io_src.exists()
+    sync_lines = sync_io_log.read_text(encoding="utf-8").splitlines()
+    assert "-f -- /proc/self/fd/7/quarantine.meta|fd6=0|fd7=1|fd8=0|fd9=0" in sync_lines, sync_lines
+    assert all("/proc/self/fd/7/quarantine.meta" in l for l in sync_lines), sync_lines
+    cat_io_log.unlink(missing_ok=True)
+    run_cleaner("--restore", sess_io.name, rc=0)
+finally:
+    sync_io.unlink(missing_ok=True)
+    cat_io.unlink(missing_ok=True)
+assert (io_src / "data.txt").read_text(encoding="utf-8") == "pinned-io-bytes\n"
+assert not base.exists()
+cat_lines = cat_io_log.read_text(encoding="utf-8").splitlines()
+assert "-- /proc/self/fd/7/quarantine.meta|fd6=0|fd7=1|fd8=0|fd9=0" in cat_lines, cat_lines
+assert all("/proc/self/fd/7/quarantine.meta" in l for l in cat_lines), cat_lines
+
+# 4b. Direct no-Python stage_quarantine_mapping appends and syncs via fd 7 even if the
+#     unpinned session pathname is swapped right before append, then fails on post-sync
+#     _quarantine_session_identity_ok re-verification without touching the decoy.
+reset_quarantine()
+sess_4b = base / "2026-06-04_00-00-01"
+sess_4b.mkdir(parents=True)
+sync_4b_log = work / "nopy_stage_4b_sync.log"
+sync_4b_log.unlink(missing_ok=True)
+sync_4b = stub("sync", f"""
+if [[ "${{!#}}" == */quarantine.meta ]]; then
+  {fd_probe}
+  printf '%s|fd6=%s|fd7=%s|fd8=%s|fd9=%s\\n' "$*" "$f6" "$f7" "$f8" "$f9" >> "{sync_4b_log}"
+fi
+exec "{real_sync}" "$@"
+""")
+try:
+    p_4b = run_direct_bash(
+        '_pin_quarantine_base "$1"\n'
+        '_pin_quarantine_session "$2"\n'
+        'QUARANTINE_DIR="$_QUARANTINE_SESSION_PATH"\n'
+        'eval "$(declare -f _quarantine_session_identity_ok | sed "1s/^_quarantine_session_identity_ok/_real_q_id_ok/")"\n'
+        'id_calls=0\n'
+        '_quarantine_session_identity_ok() {\n'
+        '  id_calls=$((id_calls + 1))\n'
+        '  if [[ "$id_calls" -eq 2 ]]; then\n'
+        '    /usr/bin/mv -T -- "$QUARANTINE_DIR" "${QUARANTINE_DIR}.aside"\n'
+        '    mkdir -m 700 -- "$QUARANTINE_DIR"\n'
+        '    printf "# decoy\\n" > "$QUARANTINE_DIR/quarantine.meta"\n'
+        '    return 0\n'
+        '  fi\n'
+        '  _real_q_id_ok\n'
+        '}\n'
+        'rc=0\n'
+        'stage_quarantine_mapping "full|0_PinStage|/tmp/orig|false|0|0" "1:2:3" || rc=$?\n'
+        'printf "rc=%s|wrote=%s|failed=%s|calls=%s\\n" "$rc" "$quarantine_stage_wrote" "$quarantine_write_failed" "$id_calls"\n',
+        str(base), sess_4b.name,
+    )
+finally:
+    sync_4b.unlink(missing_ok=True)
+assert p_4b.returncode == 0, (p_4b.returncode, p_4b.stdout, p_4b.stderr)
+assert "rc=1|wrote=true|failed=true|calls=3" in p_4b.stdout, (p_4b.stdout, p_4b.stderr)
+assert (sess_4b / "quarantine.meta").read_text(encoding="utf-8") == "# decoy\n"
+aside_4b = Path(f"{sess_4b}.aside")
+assert (aside_4b / "quarantine.meta").read_text(encoding="utf-8") == "pending-full|0_PinStage|/tmp/orig|false|0|0|1:2:3\n"
+sync_4b_lines = sync_4b_log.read_text(encoding="utf-8").splitlines()
+assert sync_4b_lines == ["-f -- /proc/self/fd/7/quarantine.meta|fd6=0|fd7=1|fd8=0|fd9=0"], sync_4b_lines
+
+# 4c. Direct no-Python read_quarantine_metadata passes /proc/self/fd/7/quarantine.meta to cat
+#     so swapping the session pathname before cat never reads the decoy file and post-read
+#     identity verification still rejects the read.
+reset_quarantine()
+sess_4c = base / "2026-06-04_00-00-02"
+sess_4c.mkdir(parents=True)
+orig_row_4c = f"full|0_PinRead|{home}/pin_read_orig|false|{uid}|{gid}\n"
+(sess_4c / "quarantine.meta").write_text(orig_row_4c, encoding="utf-8")
+cat_4c_arg = work / "nopy_read_4c.arg"
+cat_4c_seen = work / "nopy_read_4c.seen"
+cat_4c_arg.unlink(missing_ok=True)
+cat_4c_seen.unlink(missing_ok=True)
+cat_4c = stub("cat", f"""
+printf '%s\\n' "${{!#}}" > "{cat_4c_arg}"
+if [[ ! -d "{sess_4c}.aside" ]]; then
+  /usr/bin/mv -T -- "{sess_4c}" "{sess_4c}.aside"
+  mkdir -m 700 -- "{sess_4c}"
+  printf 'DECOY-META\\n' > "{sess_4c}/quarantine.meta"
+fi
+"{real_cat}" "$@" | tee -- "{cat_4c_seen}"
+""")
+try:
+    p_4c = run_direct_bash(
+        '_pin_quarantine_base "$1"\n'
+        '_pin_quarantine_session "$2"\n'
+        'rows=()\n'
+        'rc=0\n'
+        'read_quarantine_metadata "$_QUARANTINE_SESSION_PATH/quarantine.meta" rows || rc=$?\n'
+        'printf "rc=%s|nrows=%s\\n" "$rc" "${#rows[@]}"\n',
+        str(base), sess_4c.name,
+    )
+finally:
+    cat_4c.unlink(missing_ok=True)
+assert p_4c.returncode == 0, (p_4c.returncode, p_4c.stdout, p_4c.stderr)
+assert "rc=1|nrows=0" in p_4c.stdout, (p_4c.stdout, p_4c.stderr)
+assert cat_4c_arg.read_text(encoding="utf-8").strip() == "/proc/self/fd/7/quarantine.meta"
+assert cat_4c_seen.read_text(encoding="utf-8") == orig_row_4c
+NOPY_PIN_PARITY_PY
+  echo -e "${RED}FAIL: No-Python Pinned Quarantine Retirement And Metadata I/O Parity failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: no-Python pinned retirement classifies newline payloads, late metadata, and vanished sessions matching Python, and pinned metadata I/O uses /proc/self/fd.${NC}"

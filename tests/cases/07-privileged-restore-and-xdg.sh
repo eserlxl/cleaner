@@ -2726,7 +2726,7 @@ cat > "$TEST_ENV_DIR/bin/find" <<'PIN_FB_FIND'
 #!/usr/bin/env bash
 real_find=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v find)
 "$real_find" "$@" || exit $?
-if [[ "${1:-}" == /proc/self/fd/*/. && "$*" == *"-mindepth 1 -maxdepth 1 ! -name quarantine.meta"*"-printf %f -quit"* && ! -e "$PIN_FB_MARKER" ]]; then
+if [[ "${1:-}" == /proc/self/fd/*/. && "$*" == *"-mindepth 1 -maxdepth 1 ! -name quarantine.meta"*"-printf %f\0 -quit"* && ! -e "$PIN_FB_MARKER" ]]; then
   : > "$PIN_FB_MARKER"
   printf 'fb-late-precious\n' > "$PIN_FB_SESS/fb_late.txt"
 fi
@@ -4029,7 +4029,7 @@ cat > "$TEST_ENV_DIR/bin/find" <<'PIN_F6A_FIND'
 #!/usr/bin/env bash
 real_find=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v find)
 "$real_find" "$@" || exit $?
-if [[ "${1:-}" == /proc/self/fd/*/. && "$*" == *"-mindepth 1 -maxdepth 1 ! -name quarantine.meta"*"-printf %f -quit"* && ! -e "$PIN_F6A_MARKER" ]]; then
+if [[ "${1:-}" == /proc/self/fd/*/. && "$*" == *"-mindepth 1 -maxdepth 1 ! -name quarantine.meta"*"-printf %f\0 -quit"* && ! -e "$PIN_F6A_MARKER" ]]; then
   : > "$PIN_F6A_MARKER"
   printf 'late-hold-f6a\n' > "$PIN_F6A_SESS/.hold"
 fi

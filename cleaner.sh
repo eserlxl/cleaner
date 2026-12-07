@@ -4506,7 +4506,7 @@ session_is_held() {
 # truncate a slow read. Pipefail also catches a read error after a valid prefix.
 read_quarantine_metadata() {
   local -n _qr_rows="$2"
-  local _qr_nuls _qr_pinned=false
+  local _qr_nuls _qr_pinned=false _qr_src="$1"
   if [[ -n "${_QUARANTINE_SESSION_ID:-}" && "$1" == "${_QUARANTINE_SESSION_PATH:-}/quarantine.meta" ]]; then
     _qr_pinned=true
     if ! _quarantine_session_identity_ok \
@@ -4518,10 +4518,14 @@ read_quarantine_metadata() {
       echo "Error: Failed to read quarantine metadata '$1'. The session needs manual inspection." >&2
       return 1
     fi
+    if [[ "${_QUARANTINE_PROC_FD_OK:-false}" == true && -n "${_QUARANTINE_SESSION_FD:-}" ]]; then
+      _qr_src="/proc/self/fd/$_QUARANTINE_SESSION_FD/quarantine.meta"
+    fi
   fi
-  if [[ -f "$1" && ! -L "$1" ]] && mapfile -t _qr_rows < <(
-    exec 3>&1
-    _qr_nuls=$({ cat -- "$1" | tee -- /dev/fd/3 | LC_ALL=C tr -dc '\000' | wc -c; } 2>/dev/null) || exit 1
+  if [[ -f "$_qr_src" && ! -L "$_qr_src" ]] && mapfile -t _qr_rows < <(
+    exec 3>&1 9>&- 8>&- 6<&-
+    [[ "$_qr_pinned" == true && "${_QUARANTINE_PROC_FD_OK:-false}" == true && -n "${_QUARANTINE_SESSION_FD:-}" ]] || exec 7<&-
+    _qr_nuls=$({ cat -- "$_qr_src" | tee -- /dev/fd/3 7<&- | LC_ALL=C tr -dc '\000' 7<&- | wc -c 7<&-; } 2>/dev/null) || exit 1
     [[ "$_qr_nuls" =~ ^[[:space:]]*0[[:space:]]*$ ]]
   ) && wait "$!"; then
     if [[ "$_qr_pinned" == true ]] && ! _quarantine_session_identity_ok; then
@@ -9095,21 +9099,41 @@ stage_quarantine_mapping() {
   if [[ "$quarantine_write_failed" == false ]] && quarantine_dir_safe false "$QUARANTINE_DIR"; then
     if [[ -n "${_QUARANTINE_BASE_FD:-}" && -n "${_QUARANTINE_SESSION_FD:-}" \
           && "${_QUARANTINE_PROC_FD_OK:-false}" == true ]] \
-       && _quarantine_path_in_pinned_session "$QUARANTINE_DIR" \
-       && command -v python3 >/dev/null 2>&1; then
-      local stage_rc=0
-      python3 -IBS -c "$_QUARANTINE_SESSION_PY" stage-meta \
-        "$_QUARANTINE_BASE_ID" "$_QUARANTINE_SESSION_ID" "$_QUARANTINE_SESSION_NAME" "$line" \
-        9>&- 8>&- || stage_rc=$?
-      if [[ "$stage_rc" -eq 0 ]]; then
-        quarantine_stage_wrote=true
-        if sync -f -- "/proc/self/fd/$_QUARANTINE_SESSION_FD/quarantine.meta" 6<&- 9>&- 8>&-; then
-          # If this attempt returns a failure, publish its manual status at compaction.
-          quarantine_inflight_key="pending-$1|$2" quarantine_row_updates["pending-$1|$2"]="pending-$1|$2|manual"
-          return 0
+       && _quarantine_path_in_pinned_session "$QUARANTINE_DIR"; then
+      local pinned_meta="/proc/self/fd/$_QUARANTINE_SESSION_FD/quarantine.meta"
+      if command -v python3 >/dev/null 2>&1; then
+        local stage_rc=0
+        python3 -IBS -c "$_QUARANTINE_SESSION_PY" stage-meta \
+          "$_QUARANTINE_BASE_ID" "$_QUARANTINE_SESSION_ID" "$_QUARANTINE_SESSION_NAME" "$line" \
+          9>&- 8>&- || stage_rc=$?
+        if [[ "$stage_rc" -eq 0 ]]; then
+          quarantine_stage_wrote=true
+          if sync -f -- "$pinned_meta" 6<&- 9>&- 8>&-; then
+            # If this attempt returns a failure, publish its manual status at compaction.
+            quarantine_inflight_key="pending-$1|$2" quarantine_row_updates["pending-$1|$2"]="pending-$1|$2|manual"
+            return 0
+          fi
+        elif [[ "$stage_rc" -ne 2 ]]; then
+          quarantine_stage_wrote=true
         fi
-      elif [[ "$stage_rc" -ne 2 ]]; then
-        quarantine_stage_wrote=true
+      elif _quarantine_session_identity_ok \
+           && [[ ! -L "$pinned_meta" && ( ! -e "$pinned_meta" || -f "$pinned_meta" ) ]]; then
+        local stage_opened=false
+        if {
+          stage_opened=true
+          printf '%s' "$line"
+        } >> "$pinned_meta"; then
+          quarantine_stage_wrote=true
+          if [[ ! -L "$pinned_meta" && -f "$pinned_meta" ]] \
+             && sync -f -- "$pinned_meta" 6<&- 9>&- 8>&- \
+             && _quarantine_session_identity_ok; then
+            # If this attempt returns a failure, publish its manual status at compaction.
+            quarantine_inflight_key="pending-$1|$2" quarantine_row_updates["pending-$1|$2"]="pending-$1|$2|manual"
+            return 0
+          fi
+        elif [[ "$stage_opened" == true ]]; then
+          quarantine_stage_wrote=true
+        fi
       fi
     elif [[ ! -L "$meta" && ( ! -e "$meta" || -f "$meta" ) ]]; then
       local stage_opened=false
@@ -10757,12 +10781,30 @@ _retire_pinned_quarantine_session() {
     local sess_root="/proc/self/fd/$_QUARANTINE_SESSION_FD/."
     local sess_meta="/proc/self/fd/$_QUARANTINE_SESSION_FD/quarantine.meta"
     local sess_hold="/proc/self/fd/$_QUARANTINE_SESSION_FD/.hold"
-    local extra="" tmp_meta="" tmp_hold="" use_nocopy=false
+    local extra="" extra_found=false rem_found=false tmp_meta="" tmp_hold="" use_nocopy=false
     local have_meta=false have_hold=false
     local tmp_meta_init_id="" tmp_hold_init_id=""
     local meta_mv_started=false hold_mv_started=false retired=false
     local -a man_names=() man_stashed_names=() man_tmps=() man_init_ids=() man_started=()
     local man_entry="" man_stream_rc="" man_read_rc=0 man_i=0 man_idx=0 man_tmp="" man_init_id="" man_sess_f=""
+    _fb_find_first() {
+      local -n _ff_found="$1" _ff_name="$2"
+      shift 2
+      local _ff_entry="" _ff_stream_rc="" _ff_read_rc=0
+      _ff_found=false
+      _ff_name=""
+      while _ff_read_rc=0; IFS= read -r -d '' _ff_entry || _ff_read_rc=$?; (( _ff_read_rc == 0 )); do
+        if [[ -z "$_ff_entry" ]]; then
+          IFS= read -r -d '' _ff_stream_rc || { _ff_read_rc=$?; _ff_stream_rc=""; }
+          break
+        fi
+        if [[ "$_ff_found" != true ]]; then
+          _ff_name="$_ff_entry"
+          _ff_found=true
+        fi
+      done < <(print0_with_status find "$@" 2>/dev/null)
+      (( _ff_read_rc <= 128 )) && [[ "$_ff_stream_rc" == 0 ]]
+    }
     if [[ -L "$sess_meta" || ( -e "$sess_meta" && ! -f "$sess_meta" ) ]]; then
       printf '%s' "quarantine.meta"
       exit 2
@@ -10783,10 +10825,10 @@ _retire_pinned_quarantine_session() {
       printf '%s' ".hold"
       exit 2
     fi
-    if ! extra=$(find "$sess_root" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) ! \( -name '.aged-manifest.?*' -type f \) -printf '%f' -quit 2>/dev/null); then
+    if ! _fb_find_first extra_found extra "$sess_root" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) ! \( -name '.aged-manifest.?*' -type f \) -printf '%f\0' -quit; then
       exit 3
     fi
-    if [[ -n "$extra" ]]; then
+    if [[ "$extra_found" == true ]]; then
       printf '%s' "$extra"
       exit 2
     fi
@@ -11007,14 +11049,28 @@ _retire_pinned_quarantine_session() {
       _fb_discard_stashed
       exit 0
     fi
+    cur_entry_id=""
+    cur_entry_id=$(LC_ALL=C stat -c '%d:%i' -- "$sess_entry" 2>/dev/null) || cur_entry_id=""
+    if [[ -L "$sess_entry" || ! -d "$sess_entry" || "$cur_entry_id" != "$_QUARANTINE_SESSION_ID" ]] \
+       || ! quarantine_dir_safe false "$restore_dir"; then
+      cur_nlink=$(LC_ALL=C stat -c '%h' -- - <&"$_QUARANTINE_SESSION_FD" 2>/dev/null) || cur_nlink=""
+      if [[ "$cur_nlink" != "0" ]]; then
+        _fb_restore_stashed || true
+      fi
+      exit 4
+    fi
+    _fb_find_first rem_found extra "$sess_root" -mindepth 1 -maxdepth 1 -printf '%f\0' -quit || true
     _fb_restore_stashed || true
-    extra=$(find "$sess_root" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) ! \( -name '.aged-manifest.?*' -type f \) -printf '%f' -quit 2>/dev/null || true)
-    if [[ -n "$extra" ]]; then
+    _fb_find_first extra_found extra "$sess_root" -mindepth 1 -maxdepth 1 ! -name quarantine.meta ! \( -name .hold -type f \) ! \( -name '.aged-manifest.?*' -type f \) -printf '%f\0' -quit || true
+    if [[ "$extra_found" == true ]]; then
       printf '%s' "$extra"
       exit 2
     fi
     if [[ -L "$sess_meta" || ( -e "$sess_meta" && ! -f "$sess_meta" ) ]]; then
       printf '%s' "quarantine.meta"
+      exit 2
+    fi
+    if [[ "$rem_found" == true ]]; then
       exit 2
     fi
     exit 3
