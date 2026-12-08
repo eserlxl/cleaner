@@ -331,6 +331,8 @@ and
 one line per restored target or purged session.
 The cleaner warns on stderr and disables logging if the path resolves to an
 existing non-regular file (including a FIFO) or overlaps the saved report,
+run history
+.RI ( history.tsv ),
 mutation lock, or quarantine tree.
 .TP
 .BI \-\-log\-max\-size " SIZE"
@@ -347,7 +349,9 @@ bytes (suffixes
 to disable rotation). Symlinked active or
 .I .1
 paths are never rotated. If the backup is a non-regular file or overlaps the
-saved report, mutation lock, or quarantine tree, the cleaner warns and continues
+saved report, run history
+.RI ( history.tsv ),
+mutation lock, or quarantine tree, the cleaner warns and continues
 appending to the active log.
 Mirrors
 .BR LINUX_CLEANER_LOG_MAX_SIZE .
@@ -3441,7 +3445,9 @@ plus total, held, and corrupted session directory counts after inline retention,
 directory is absent; a symlink, non-directory, measurement failure, or enumeration failure warns and omits the affected sample(s).
 Environment-only (no CLI flag). A relative path, line feed, symlinked target or
 parent directory, or write error prints a warning on stderr without failing the
-run. The saved report, mutation lock, and quarantine tree are reserved.
+run. The saved report, run history
+.RI ( history.tsv ),
+mutation lock, and quarantine tree are reserved.
 A collision warns and skips export, including through aliases or before the
 reserved file exists. Dry-run and read-only modes never write the file.
 .TP
