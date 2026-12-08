@@ -2854,7 +2854,7 @@ with tempfile.TemporaryDirectory(prefix="cleaner-xdg-storage-", dir="/tmp") as d
         assert "is a symlink" in result.stderr, result
         passed("exact init symlink refused")
         writer = root / "writer.sh"
-        writer.write_text("#!/bin/bash\nset -euo pipefail\n" + body("_xdg_dir") + "\n" + body("write_cleanup_metrics") + "\n" + body("write_last_report_file") + "\n" + body("save_last_cleanup_report") +
+        writer.write_text("#!/bin/bash\nset -euo pipefail\n" + body("_xdg_dir") + "\n" + body("write_cleanup_metrics") + "\n" + body("write_last_report_file") + "\n" + "append_run_history() { :; }\n" + body("save_last_cleanup_report") +
                           '\nPLAN_REPORT_TEXT="Plan: exact storage"\nRESULT_REPORT_TEXT="Result: cleaned=1 skipped=0 failed=0 elapsed=2s"\nRESULT_FAILED_TARGETS=()\numask 022\nsave_last_cleanup_report\n')
         for suffix in ("\n", "\n\n"):
             parent = root / ("written" + suffix)
@@ -2889,7 +2889,7 @@ with tempfile.TemporaryDirectory(prefix="cleaner-xdg-storage-", dir="/tmp") as d
         discovery = source[discovery_start:source.index("\nname_matches_any()", discovery_start)]
         for label, code, status in (("init helper failure", body("init_user_config") + "\ninit_user_config", 1),
                                     ("reader helper failure", body("show_last_report") + "\nshow_last_report", 1),
-                                    ("writer helper failure best effort", body("write_cleanup_metrics") + "\n" + body("write_last_report_file") + "\n" + body("save_last_cleanup_report") + "\nsave_last_cleanup_report", 0),
+                                    ("writer helper failure best effort", body("write_cleanup_metrics") + "\n" + body("write_last_report_file") + "\n" + "append_run_history() { :; }\n" + body("save_last_cleanup_report") + "\nsave_last_cleanup_report", 0),
                                     ("discovery helper failure", body("set_default_config_candidates") + "\n" + discovery, 1),
                                     ("explicit config skips discovery helper", body("set_default_config_candidates") + '\nCONFIG_FILE="$EXPLICIT"\n' + discovery, 0)):
             probe = root / "helper-failure.sh"

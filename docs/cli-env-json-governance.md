@@ -118,11 +118,18 @@ While inline retention is pending, report JSON uses `"result":"incomplete"` and
 includes the optional string `target_result` with the completed target outcome
 or skip reason. Target counts and accounted bytes remain available.
 
+`--report --history` (MINOR, additive: a new CLI-only flag and a new JSON
+document; `--report --json` is unchanged) prints the run history from
+`history.tsv`. Its JSON is
+`{"runs":[{"saved":"...","result":"...","cleaned":N|null,"skipped":N|null,"failed":N|null,"elapsed_seconds":N|null,"quarantined_bytes":N|null,"permanent_bytes":N|null}]}`,
+oldest run first; `result` uses the report result kinds plus `interrupted`.
+
 ## 4. Mutex flags
 
 Documented mutual exclusions (enforced in code):
 
 - `--check-health` vs `--restore`, `--purge-sessions`, `--list-sessions`, `--hold-session`, `--release-session`, `--list-targets`, `--check-config`, `--init-config`, `--init-env`, `--doctor`, `--exclude-from`, `--skip-actions`, `--no-sudo`, `--only-target`, `--only-target-exact`, `--retry-failed`, `--exclude-target`, `--exclude-target-exact`, `--only-path`, `--exclude-path`, `--min-reclaim`, `--max-reclaim`, `--min-free`, `--min-free-path`, `--free-goal`, `--min-interval`, `--min-age`, `--action-timeout`, `--max-duration`, `--trash-keep-days`, `--trash-max-size`, `--trash-keep-latest`, `--notify`, `--fail-fast`, `--show-matches`, `--exit-code` (requires `--report`, inheriting all its exclusions; works with text and `--json` reports).
+- CLI-only `--history` requires `--report` (inheriting all its exclusions) and is refused with `--check-health`; works with text and `--json`.
 - CLI-only `--exit-code` vs `--clean`, `--force`, `--interactive` (even with a later `--dry-run`), `--restore`, `--purge-sessions`, `--list-sessions`, `--hold-session`, `--release-session`, `--list-targets`, `--check-config`, `--report`, `--check-health`, `--init-config`, `--init-env`, `--doctor`. No environment mirror. Text/JSON cleanup previews return `2` exactly when `would_skip` is `null`, otherwise `0`; errors remain `1`.
 - CLI-only `--show-matches` vs `--clean`, `--force`, `--interactive` (even with a later `--dry-run`), `--restore`, `--purge-sessions`, `--list-sessions`, `--hold-session`, `--release-session`, `--list-targets`, `--check-config`, `--report`, `--check-health`, `--init-config`, `--init-env`, `--doctor`. No environment mirror.
 - `--only-target` vs `--only-target-exact`, `--retry-failed`, `--restore`, `--purge-sessions`, `--list-sessions`, `--hold-session`, `--release-session`, `--check-config`, `--report`, `--check-health`, `--init-config`, `--init-env`, `--doctor`

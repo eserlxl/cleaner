@@ -62,6 +62,7 @@ Options:
   --list-sessions            List quarantine sessions (read-only) and exit.
   --report                   Print the saved last cleanup report and exit.
   --check-health SECONDS     With --report: exit 0 only for a successful report at most SECONDS old (skips succeed).
+  --history                  With --report: print the saved run history (newest 100 runs, oldest first).
   --list-targets             List configured cleanup targets (read-only) and exit.
   --check-config             Validate the configuration file (supports --json) and exit (no disk analysis).
   --init-config              Copy the active config to your user config path (never overwrites).
@@ -156,6 +157,10 @@ JSON_RESULT_FD=""
 JSON_RESULT_EMITTED=false
 # Set when this run saved last-report.txt, so the --json result never shows an older run.
 LAST_REPORT_WRITTEN=false
+# Timestamp of the final report this run saved; the run history record reuses it.
+LAST_REPORT_SAVED_AT=""
+# The run history gets at most one record per run, however many exits save a report.
+HISTORY_APPENDED=false
 TRASH_MODE=false
 TRASH_CLI=false
 MAX_RISK="safe"
@@ -240,6 +245,7 @@ CONFIG_CLI=false
 ENV_FILE=""
 ENV_FILE_CLI=false
 REPORT=false
+HISTORY=false
 CHECK_HEALTH=""
 PLAN_REPORT_TEXT=""
 RESULT_REPORT_TEXT=""
@@ -1327,6 +1333,10 @@ while [[ $# -gt 0 ]]; do
       REPORT=true
       shift
       ;;
+    --history)
+      HISTORY=true
+      shift
+      ;;
     --check-health)
       if [[ -z "${2:-}" ]]; then
         echo "Error: --check-health requires a seconds argument." >&2
@@ -1399,6 +1409,17 @@ if [[ "$INIT_ENV" == true ]]; then
   [[ "$TRASH_KEEP_DAYS_CLI" == true ]] || TRASH_KEEP_DAYS=""
   [[ "$TRASH_MAX_SIZE_CLI" == true ]] || TRASH_MAX_SIZE=""
   [[ "$TRASH_KEEP_LATEST_CLI" == true ]] || TRASH_KEEP_LATEST=""
+fi
+
+if [[ "$HISTORY" == true ]]; then
+  if [[ "$REPORT" != true ]]; then
+    echo "Error: --history requires --report." >&2
+    exit 1
+  fi
+  if [[ -n "$CHECK_HEALTH" ]]; then
+    echo "Error: --history cannot be combined with --check-health." >&2
+    exit 1
+  fi
 fi
 
 if [[ -n "$CHECK_HEALTH" ]]; then
@@ -3977,7 +3998,7 @@ check_output_state_path() {
   fi
   state_dir=${state_dir%$'\n.'}
   cache_dir=${cache_dir%$'\n.'}
-  for reserved in "${state_dir%/}/last-report.txt" "${cache_dir%/}/cleaner.lock" "${cache_dir%/}/quarantine"; do
+  for reserved in "${state_dir%/}/last-report.txt" "${state_dir%/}/history.tsv" "${cache_dir%/}/cleaner.lock" "${cache_dir%/}/quarantine"; do
     if same_file_destination "$output" "$reserved" ||
        [[ "$output" == "$reserved"/* || "$reserved" == "$output"/* ]]; then
       printf "Warning: refusing %s at '%s' because it overlaps cleaner state at '%s'.\n" "$kind" "$output" "$reserved" >&2
@@ -13380,6 +13401,72 @@ show_last_report() {
   _show_open_report < "$report_file"
 }
 
+# Read-only print of history.tsv, oldest run first. A symlink is not followed;
+# malformed lines are skipped with one warning.
+show_run_history() {
+  local state_dir history_file line saved result cleaned skipped failed elapsed quarantined permanent extra
+  local first=true bad=0 field value key tabs
+  state_dir=$(_xdg_dir XDG_STATE_HOME "$HOME/.local/state" && printf '.') || return 1
+  state_dir="${state_dir%.}/linux-cleaner"
+  history_file="${state_dir}/history.tsv"
+  if [[ -L "$state_dir" || -L "$history_file" || ! -f "$history_file" ]]; then
+    echo "No cleanup history yet." >&2
+    exit 1
+  fi
+  if [[ ! -r "$history_file" ]]; then
+    echo "Error: Cannot read cleanup history '$history_file'." >&2
+    return 1
+  fi
+  [[ "$JSON_OUTPUT" != true ]] || printf '{"runs":['
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -n "$line" ]] || continue
+    # Tab is IFS whitespace, so read collapses empty fields: require exactly 8 fields first.
+    tabs="${line//[!$'\t']/}"
+    extra=""
+    IFS=$'\t' read -r saved result cleaned skipped failed elapsed quarantined permanent extra <<< "$line"
+    if [[ ${#tabs} -ne 7 || -n "$extra" || ! "$saved" =~ $_HISTORY_SAVED_RE || ! "$result" =~ ^[abcdefghijklmnopqrstuvwxyz_]+$ ]] ||
+       [[ ! "$cleaned" =~ $_HISTORY_COUNTER_RE || ! "$skipped" =~ $_HISTORY_COUNTER_RE || ! "$failed" =~ $_HISTORY_COUNTER_RE ]] ||
+       [[ ! "$elapsed" =~ $_HISTORY_COUNTER_RE || ! "$quarantined" =~ $_HISTORY_COUNTER_RE || ! "$permanent" =~ $_HISTORY_COUNTER_RE ]]; then
+      bad=$((bad + 1))
+      continue
+    fi
+    if [[ "$JSON_OUTPUT" == true ]]; then
+      [[ "$first" == true ]] || printf ','
+      first=false
+      if [[ "$saved" == - ]]; then
+        printf '{"saved":null'
+      else
+        printf '{"saved":"%s"' "$saved"
+      fi
+      printf ',"result":"%s"' "$result"
+      for field in cleaned skipped failed elapsed quarantined permanent; do
+        value="${!field}"
+        key="$field"
+        [[ "$value" != - ]] || value=null
+        case "$field" in
+          elapsed) key=elapsed_seconds ;;
+          quarantined|permanent) key="${field}_bytes" ;;
+        esac
+        printf ',"%s":%s' "$key" "$value"
+      done
+      printf '}'
+    else
+      [[ "$elapsed" == - ]] || elapsed+=s
+      printf '%s %s cleaned=%s skipped=%s failed=%s elapsed=%s quarantined_bytes=%s permanent_bytes=%s\n' \
+        "$saved" "$result" "$cleaned" "$skipped" "$failed" "$elapsed" "$quarantined" "$permanent"
+    fi
+  done < "$history_file" || {
+    [[ "$JSON_OUTPUT" != true ]] || printf ']}\n'
+    echo "Error: Cannot read cleanup history." >&2
+    return 1
+  }
+  [[ "$JSON_OUTPUT" != true ]] || printf ']}\n'
+  if (( bad > 0 )); then
+    echo "Warning: skipped ${bad} malformed cleanup history records." >&2
+  fi
+  return 0
+}
+
 # stdin pins one run even if another cleanup replaces last-report.txt.
 _show_open_report() {
   if [[ "$JSON_OUTPUT" == true || -n "$CHECK_HEALTH" ]]; then
@@ -13953,7 +14040,7 @@ write_preview_metrics() {
 # warns and leaves the cleanup's exit status unchanged. The state path is
 # untrusted, so a symlink is never followed and readers never see a partial file.
 write_last_report_file() {
-  local state_dir report_file tmp body failed_name
+  local state_dir report_file tmp body failed_name saved_at
   local result_text="${1:-${RESULT_REPORT_TEXT:-}}"
   local report_state="${2:-final}"
   if ! state_dir=$(_xdg_dir XDG_STATE_HOME "$HOME/.local/state" && printf '.'); then
@@ -13985,7 +14072,9 @@ write_last_report_file() {
     echo "Warning: could not create a temporary cleanup report." >&2
     return 0
   }
-  body=$(printf 'Saved: %s\n%s\n\n%s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$PLAN_REPORT_TEXT" "$result_text" | sed $'s/\033\\[[0-9;]*m//g') || {
+  saved_at=$(date '+%Y-%m-%dT%H:%M:%S') || saved_at=""
+  [[ "$report_state" != final ]] || LAST_REPORT_SAVED_AT="$saved_at"
+  body=$(printf 'Saved: %s\n%s\n\n%s\n' "$saved_at" "$PLAN_REPORT_TEXT" "$result_text" | sed $'s/\033\\[[0-9;]*m//g') || {
     rm -f -- "$tmp" || true
     echo "Warning: could not format the cleanup report." >&2
     return 0
@@ -14012,9 +14101,117 @@ write_last_report_file() {
   return 0
 }
 
-# Every cleanup exit records its outcome in both the saved report and the metrics file.
+# Bounded run history: one counters-only record per cleanup run, newest
+# HISTORY_MAX_RECORDS kept. A record never holds a target name or path.
+HISTORY_MAX_RECORDS=100
+_HISTORY_COUNTER_RE='^(-|0|[123456789][0123456789]*)$'
+_HISTORY_SAVED_RE='^(-|[0123456789]{4}-[0123456789]{2}-[0123456789]{2}T[0123456789]{2}:[0123456789]{2}:[0123456789]{2})$'
+_HISTORY_RESULT_LINE_RE='^(Result|Target result): cleaned=(0|[123456789][0123456789]*) skipped=(0|[123456789][0123456789]*) failed=(0|[123456789][0123456789]*) elapsed=(0|[123456789][0123456789]*)s$'
+_HISTORY_BYTES_LINE_RE='^Accounted bytes: quarantined=(0|[123456789][0123456789]*) permanent=(0|[123456789][0123456789]*)$'
+
+# Append this run's record to history.tsv once per run. Non-fatal like
+# write_last_report_file: the same symlink refusals, private directory, and a
+# mktemp + mv -fT rewrite, so a reader never sees a partial file.
+append_run_history() {
+  [[ "$HISTORY_APPENDED" != true && -n "${RESULT_REPORT_TEXT:-}" ]] || return 0
+  HISTORY_APPENDED=true
+  local state_dir history_file tmp line first=true record saved="${LAST_REPORT_SAVED_AT:-}"
+  local result="" cleaned=- skipped=- failed=- elapsed=- quarantined=- permanent=- interrupted=false
+  local -a kept=()
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$first" == true ]]; then
+      first=false
+      _parse_report_result_line "$line" result "" "" "" ""
+    fi
+    case "$line" in
+      "Result: cleaned="*|"Target result: cleaned="*)
+        if [[ "$elapsed" == - && "$line" =~ $_HISTORY_RESULT_LINE_RE ]]; then
+          cleaned="${BASH_REMATCH[2]}"
+          skipped="${BASH_REMATCH[3]}"
+          failed="${BASH_REMATCH[4]}"
+          elapsed="${BASH_REMATCH[5]}"
+        fi
+        ;;
+      "Accounted bytes:"*)
+        if [[ "$line" =~ $_HISTORY_BYTES_LINE_RE ]]; then
+          quarantined="${BASH_REMATCH[1]}"
+          permanent="${BASH_REMATCH[2]}"
+        fi
+        ;;
+      "Interrupted:"*)
+        interrupted=true
+        ;;
+    esac
+  done <<< "$RESULT_REPORT_TEXT"
+  # A signal-stopped run must not read as a healthy completed one.
+  [[ "$interrupted" != true ]] || result=interrupted
+  [[ -n "$result" ]] || result=unknown
+  [[ -n "$saved" ]] || saved=$(date '+%Y-%m-%dT%H:%M:%S' 2>/dev/null) || saved=""
+  [[ "$saved" =~ $_HISTORY_SAVED_RE ]] || saved=-
+  printf -v record '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "$saved" "$result" "$cleaned" "$skipped" "$failed" "$elapsed" "$quarantined" "$permanent"
+  if ! state_dir=$(_xdg_dir XDG_STATE_HOME "$HOME/.local/state" && printf '.'); then
+    echo "Warning: could not resolve the cleanup history directory." >&2
+    return 0
+  fi
+  state_dir="${state_dir%.}/linux-cleaner"
+  history_file="${state_dir}/history.tsv"
+  if [[ -L "$state_dir" || -L "$history_file" ]]; then
+    echo "Warning: refusing to write the cleanup history; the state path is a symlink." >&2
+    return 0
+  fi
+  if ! (
+    umask 077
+    mkdir -p -- "$state_dir"
+  ); then
+    echo "Warning: could not create the cleanup history directory." >&2
+    return 0
+  fi
+  if [[ -L "$state_dir" || -L "$history_file" ]]; then
+    echo "Warning: refusing to write the cleanup history; the state path is a symlink." >&2
+    return 0
+  fi
+  if [[ ! -d "$state_dir" ]] || ! chmod 700 -- "$state_dir"; then
+    echo "Warning: could not create the cleanup history directory." >&2
+    return 0
+  fi
+  if [[ -e "$history_file" && ! -f "$history_file" ]]; then
+    echo "Warning: refusing to write the cleanup history; '$history_file' is not a regular file." >&2
+    return 0
+  fi
+  if [[ -f "$history_file" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ -z "$line" ]] || kept+=("$line")
+    done < "$history_file" || {
+      echo "Warning: could not read the cleanup history; it was left unchanged." >&2
+      return 0
+    }
+  fi
+  if (( ${#kept[@]} > HISTORY_MAX_RECORDS - 1 )); then
+    kept=("${kept[@]: -$((HISTORY_MAX_RECORDS - 1))}")
+  fi
+  kept+=("$record")
+  tmp=$(mktemp "${state_dir}/history.XXXXXX" 2>/dev/null) || {
+    echo "Warning: could not create a temporary cleanup history." >&2
+    return 0
+  }
+  if ! printf '%s\n' "${kept[@]}" > "$tmp"; then
+    rm -f -- "$tmp" || true
+    echo "Warning: could not write the cleanup history." >&2
+    return 0
+  fi
+  # -T: a directory at the history path must fail the save, not swallow the file.
+  if ! mv -fT -- "$tmp" "$history_file"; then
+    rm -f -- "$tmp" || true
+    echo "Warning: could not save the cleanup history." >&2
+    return 0
+  fi
+  return 0
+}
+
+# Every cleanup exit records its outcome in the saved report, the run history and the metrics file.
 save_last_cleanup_report() {
   write_last_report_file
+  append_run_history
   write_cleanup_metrics
 }
 
@@ -15523,9 +15720,13 @@ if [[ "$DOCTOR" == true ]]; then
   exit $?
 fi
 
-# Read-only: print the saved last cleanup report and exit.
+# Read-only: print the saved last cleanup report (or the run history) and exit.
 if [[ "$REPORT" == true ]]; then
-  show_last_report
+  if [[ "$HISTORY" == true ]]; then
+    show_run_history
+  else
+    show_last_report
+  fi
   exit $?
 fi
 

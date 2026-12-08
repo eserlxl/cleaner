@@ -1543,7 +1543,7 @@ mkdir -p "$XDG_STATE_HOME/linux-cleaner/last-report.txt"
 if run_test_case "Last Report Path Is A Directory" 0 "last_report_dir.log" \
      --config "$TEST_ENV_DIR/last_report.conf" --clean --force; then
   if grep -q 'could not save the cleanup report' "$TEST_ENV_DIR/last_report_dir.log" \
-     && [[ -z "$(find "$XDG_STATE_HOME/linux-cleaner" -mindepth 1 ! -path "$XDG_STATE_HOME/linux-cleaner/last-report.txt" -print)" ]] \
+     && [[ -z "$(find "$XDG_STATE_HOME/linux-cleaner" -mindepth 1 ! -path "$XDG_STATE_HOME/linux-cleaner/last-report.txt" ! -path "$XDG_STATE_HOME/linux-cleaner/history.tsv" -print)" ]] \
      && [[ ! -e "$MOCK_HOME/last_report_target/cache.txt" ]]; then
     echo -e "${GREEN}PASS: a directory at the report path fails the save and leaves no temp report.${NC}"
   else

@@ -871,6 +871,34 @@ Cannot be combined with
 or
 .BR \-\-exit\-code .
 .TP
+.B \-\-history
+Requires
+.BR \-\-report ;
+print the saved run history instead of the last report, one line per cleanup run,
+oldest first: timestamp, result kind, the cleaned, skipped and failed target
+counts, elapsed seconds, and the quarantined and permanent accounted bytes
+.RB ( \- ,
+or
+.B null
+with
+.BR \-\-json ,
+for a counter the run did not record). Every cleanup run that saves a final
+report appends one counters-only record (never a target name or path) to
+.IR ${XDG_STATE_HOME:\-$HOME/.local/state}/linux\-cleaner/history.tsv ,
+which keeps the newest 100 runs; a run stopped by a signal is recorded as
+.BR interrupted .
+With
+.BR \-\-json ,
+print
+.BR {"runs":[...]} .
+Prints
+.B "No cleanup history yet."
+on stderr and exits 1 when the file is absent or symlinked. Cannot be combined with
+.B \-\-check\-health
+or any mode
+.B \-\-report
+refuses.
+.TP
 .B \-\-list\-sessions
 List quarantine sessions (read-only) and exit. Each session is shown with its
 timestamp, size, and date, followed by the targets it holds: the type

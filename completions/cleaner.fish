@@ -30,6 +30,7 @@ complete -c cleaner -l exclude-from -r -F -d 'File of literal glob patterns to e
 complete -c cleaner -l list-sessions -d 'List quarantine sessions (read-only) and exit'
 complete -c cleaner -l report -d 'Print the saved last cleanup report and exit'
 complete -c cleaner -l check-health -x -d 'With --report: exit 0 for a successful report at most this many seconds old'
+complete -c cleaner -l history -d 'With --report: print the saved run history (newest 100 runs, oldest first)'
 complete -c cleaner -l list-targets -d 'List configured cleanup targets (read-only) and exit'
 complete -c cleaner -l check-config -d 'Validate the configuration file (supports --json) and exit (no disk analysis)'
 complete -c cleaner -l init-config -d 'Copy the active config to your user config path (never overwrites)'

@@ -333,6 +333,164 @@ PY
 fi
 echo -e "${GREEN}PASS: --report --json and --check-health recognize Interrupted:, Interrupted:SIGTERM, and Interrupted:  SIGTERM.${NC}"
 
+echo -e "\n${BOLD}Test Case: Cleanup Runs Append A Bounded Counters-Only History Shown By --report --history${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'PY'; then
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+
+cleaner = sys.argv[1]
+work = pathlib.Path(sys.argv[2]) / "run_history"
+home = work / "home"
+target = home / ".cache" / "hist-fixture"
+state_dir = work / "state" / "linux-cleaner"
+history = state_dir / "history.tsv"
+conf = work / "c.conf"
+home.mkdir(parents=True)
+conf.write_text(f"safe|History Fixture|{target}|history fixture|0||\n", encoding="utf-8")
+
+env = {k: v for k, v in os.environ.items() if not k.startswith(("LINUX_CLEANER_", "XDG_", "JOURNAL_STREAM"))}
+env.update(HOME=str(home), XDG_CONFIG_HOME=str(work / "cfg"), XDG_STATE_HOME=str(work / "state"), NO_COLOR="1")
+
+
+def run(*args):
+    return subprocess.run([cleaner, *args], env=env, capture_output=True, text=True, check=False, timeout=60)
+
+
+def fill():
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "payload").write_text("payload bytes\n", encoding="utf-8")
+
+
+def clean(*extra):
+    r = run("--config", str(conf), "--clean", "--force", *extra)
+    assert r.returncode == 0, r
+    return r
+
+
+# No history before any run, in text and JSON.
+for args in (("--report", "--history"), ("--report", "--history", "--json")):
+    r = run(*args)
+    assert r.returncode == 1 and r.stdout == "" and r.stderr == "No cleanup history yet.\n", (args, r)
+
+# Three forced cleanups, the middle one skipped by --min-reclaim.
+fill()
+clean()
+assert not target.exists(), "first cleanup did not clean the fixture"
+fill()
+clean("--min-reclaim", "1T")
+assert (target / "payload").is_file(), "--min-reclaim run cleaned the fixture"
+clean()
+assert not target.exists(), "third cleanup did not clean the fixture"
+
+records = history.read_text(encoding="utf-8").splitlines()
+assert len(records) == 3, records
+fields = [rec.split("\t") for rec in records]
+assert all(len(f) == 8 for f in fields), fields
+saved_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$")
+assert all(saved_re.match(f[0]) for f in fields), fields
+assert fields[0][1:6] == ["completed", "1", "0", "0", fields[0][5]] and fields[0][5].isdigit(), fields[0]
+assert fields[0][6] == "0" and int(fields[0][7]) > 0, fields[0]
+assert fields[1][1:] == ["skipped_below_min_reclaim", "-", "-", "-", "-", "0", "0"], fields[1]
+assert fields[2][1:4] == ["completed", "1", "0"] and fields[2][4] == "0" and int(fields[2][7]) > 0, fields[2]
+# Counters only: never a target name or path.
+raw = history.read_text(encoding="utf-8")
+assert "History Fixture" not in raw and str(target) not in raw and str(home) not in raw, raw
+# The newest record carries the saved report's timestamp; the file is private.
+saved_line = next(l for l in (state_dir / "last-report.txt").read_text(encoding="utf-8").splitlines() if l.startswith("Saved: "))
+assert saved_line == f"Saved: {fields[2][0]}", (saved_line, fields[2])
+assert (history.stat().st_mode & 0o777) == 0o600 and (state_dir.stat().st_mode & 0o777) == 0o700, oct(history.stat().st_mode)
+assert not [p.name for p in state_dir.iterdir() if p.name.startswith("history.") and p.name != "history.tsv"], list(state_dir.iterdir())
+
+r = run("--report", "--history")
+assert r.returncode == 0 and r.stderr == "", r
+lines = r.stdout.splitlines()
+assert len(lines) == 3, lines
+assert lines[0] == (f"{fields[0][0]} completed cleaned=1 skipped=0 failed=0 elapsed={fields[0][5]}s "
+                    f"quarantined_bytes=0 permanent_bytes={fields[0][7]}"), lines[0]
+assert lines[1] == (f"{fields[1][0]} skipped_below_min_reclaim cleaned=- skipped=- failed=- elapsed=- "
+                    "quarantined_bytes=0 permanent_bytes=0"), lines[1]
+assert lines[2].startswith(f"{fields[2][0]} completed cleaned=1 skipped=0 failed=0 "), lines[2]
+
+r = run("--report", "--history", "--json")
+assert r.returncode == 0 and r.stderr == "" and r.stdout.endswith("}\n") and r.stdout.count("\n") == 1, r
+runs = json.loads(r.stdout)["runs"]
+assert list(json.loads(r.stdout)) == ["runs"] and len(runs) == 3, r.stdout
+keys = ["saved", "result", "cleaned", "skipped", "failed", "elapsed_seconds", "quarantined_bytes", "permanent_bytes"]
+assert all(list(run_) == keys for run_ in runs), runs
+assert runs[0] == {"saved": fields[0][0], "result": "completed", "cleaned": 1, "skipped": 0, "failed": 0,
+                   "elapsed_seconds": int(fields[0][5]), "quarantined_bytes": 0, "permanent_bytes": int(fields[0][7])}, runs[0]
+assert runs[1] == {"saved": fields[1][0], "result": "skipped_below_min_reclaim", "cleaned": None, "skipped": None,
+                   "failed": None, "elapsed_seconds": None, "quarantined_bytes": 0, "permanent_bytes": 0}, runs[1]
+assert runs[2]["result"] == "completed" and runs[2]["cleaned"] == 1, runs[2]
+
+# --report itself is unchanged: it still prints the last saved report.
+r = run("--report")
+assert r.returncode == 0 and r.stdout.startswith(f"Saved: {fields[2][0]}\n") and "\nResult: cleaned=1 " in r.stdout, r
+
+# A malformed line is skipped with one warning; valid records still print.
+# (A doubled tab must not collapse into a valid-looking 8-field record.)
+history.write_text(raw + "garbage line\n2026-01-01T00:00:00\tcompleted\t01\t0\t0\t0\t0\t0\n"
+                   "2026-01-01T00:00:00\tcompleted\t\t1\t0\t0\t0\t0\t0\n", encoding="utf-8")
+r = run("--report", "--history", "--json")
+assert r.returncode == 0 and len(json.loads(r.stdout)["runs"]) == 3, r
+assert r.stderr == "Warning: skipped 3 malformed cleanup history records.\n", r.stderr
+
+# Cap: a pre-seeded 100-line file keeps the newest 100 records after one more run.
+seed = [f"2026-01-01T{i // 60:02d}:{i % 60:02d}:00\tnothing_to_clean\t-\t-\t-\t-\t0\t0" for i in range(100)]
+history.write_text("\n".join(seed) + "\n", encoding="utf-8")
+clean()
+records = history.read_text(encoding="utf-8").splitlines()
+assert len(records) == 100, len(records)
+assert records[:99] == seed[1:], records[:2]
+assert records[99].split("\t")[1] == "nothing_to_clean" and records[99] not in seed, records[99]
+r = run("--report", "--history", "--json")
+runs = json.loads(r.stdout)["runs"]
+assert r.returncode == 0 and len(runs) == 100 and runs[0]["saved"] == "2026-01-01T00:01:00", (r.returncode, runs[:1])
+
+# A symlinked history.tsv is never followed or replaced; the run still succeeds.
+decoy = work / "decoy.tsv"
+decoy.write_text("decoy\n", encoding="utf-8")
+history.unlink()
+history.symlink_to(decoy)
+fill()
+r = clean()
+assert "Warning: refusing to write the cleanup history; the state path is a symlink." in r.stderr, r.stderr
+assert history.is_symlink() and os.readlink(history) == str(decoy), "history symlink was replaced"
+assert decoy.read_text(encoding="utf-8") == "decoy\n", "history symlink target was written"
+assert not [p.name for p in state_dir.iterdir() if p.name.startswith("history.") and p.name != "history.tsv"], list(state_dir.iterdir())
+for args in (("--report", "--history"), ("--report", "--history", "--json")):
+    r = run(*args)
+    assert r.returncode == 1 and r.stdout == "" and r.stderr == "No cleanup history yet.\n", (args, r)
+history.unlink()
+
+# Refusals: --history needs --report and never combines with --check-health or another mode.
+refusals = [
+    (("--history",), "Error: --history requires --report.\n"),
+    (("--history", "--json"), "Error: --history requires --report.\n"),
+    (("--history", "--dry-run"), "Error: --history requires --report.\n"),
+    (("--config", str(conf), "--history", "--clean", "--force"), "Error: --history requires --report.\n"),
+    (("--history", "--list-sessions"), "Error: --history requires --report.\n"),
+    (("--report", "--history", "--check-health", "3600"), "Error: --history cannot be combined with --check-health.\n"),
+    (("--report", "--history", "--json", "--check-health", "0"), "Error: --history cannot be combined with --check-health.\n"),
+]
+for args, err in refusals:
+    r = run(*args)
+    assert r.returncode == 1 and r.stdout == "" and r.stderr == err, (args, r)
+for args in (("--report", "--history", "--doctor"), ("--report", "--history", "--list-targets")):
+    r = run(*args)
+    assert r.returncode == 1 and r.stdout == "" and "cannot be combined with" in r.stderr and "--report" in r.stderr, (args, r)
+assert not history.exists(), "a refused run wrote history"
+PY
+  echo -e "${RED}FAIL: Cleanup run history test failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: cleanup runs append one counters-only history record each (capped at 100, symlink refused), shown oldest first by --report --history in text and JSON; --history is refused without --report or with --check-health.${NC}"
+
 echo -e "\n${BOLD}Test Case: Doctor Warns On Pre-1970 Mtime And Unreadable Report Age${NC}"
 setup_mock_env
 if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'PY'; then

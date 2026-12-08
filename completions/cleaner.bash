@@ -164,6 +164,7 @@ _cleaner() {
       --list-sessions
       --report
       --check-health
+      --history
       --list-targets
       --check-config
       --init-config
