@@ -578,6 +578,33 @@ for args in (("--report", "--history"), ("--report", "--history", "--json")):
     assert r.returncode == 1 and r.stdout == "" and r.stderr == "No cleanup history yet.\n", (args, r)
 history.unlink()
 
+# A directory at history.tsv is never replaced or deleted; the run still succeeds
+# and still saves its report.
+history.mkdir()
+(state_dir / "last-report.txt").unlink()
+fill()
+r = clean()
+assert f"Warning: refusing to write the cleanup history; '{history}' is not a regular file." in r.stderr, r.stderr
+assert history.is_dir() and not history.is_symlink() and not list(history.iterdir()), "history directory was changed"
+assert (state_dir / "last-report.txt").is_file(), "the report was not saved beside a directory history path"
+assert not [p.name for p in state_dir.iterdir() if p.name.startswith("history.") and p.name != "history.tsv"], list(state_dir.iterdir())
+history.rmdir()
+
+# An unreadable history.tsv is left byte-for-byte unchanged; the run still succeeds.
+unreadable_rec = "2026-03-01T00:00:00\tcompleted\t1\t0\t0\t1\t0\t5\n"
+history.write_text(unreadable_rec, encoding="utf-8")
+history.chmod(0)
+try:
+    if not os.access(history, os.R_OK):
+        fill()
+        r = clean()
+        assert "Warning: could not read the cleanup history; it was left unchanged." in r.stderr, r.stderr
+        assert not [p.name for p in state_dir.iterdir() if p.name.startswith("history.") and p.name != "history.tsv"], list(state_dir.iterdir())
+finally:
+    history.chmod(0o600)
+assert history.read_text(encoding="utf-8") == unreadable_rec, "unreadable history was rewritten"
+history.unlink()
+
 # --check-health judges the newest healthy record; the printed history and JSON stay unchanged.
 from datetime import datetime, timedelta
 
@@ -678,7 +705,7 @@ PY
   echo -e "${RED}FAIL: Cleanup run history test failed.${NC}"
   exit 1
 fi
-echo -e "${GREEN}PASS: cleanup runs append one counters-only history record each (capped at 100, symlink refused), shown oldest first by --report --history in text and JSON; --check-health judges the newest healthy record; --history is refused without --report.${NC}"
+echo -e "${GREEN}PASS: cleanup runs append one counters-only history record each (capped at 100, symlink refused, a directory or unreadable history.tsv left unchanged with exit 0), shown oldest first by --report --history in text and JSON; --check-health judges the newest healthy record; --history is refused without --report.${NC}"
 
 echo -e "\n${BOLD}Test Case: Operation Log And Metrics Outputs Never Overwrite The Cleanup History${NC}"
 setup_mock_env
