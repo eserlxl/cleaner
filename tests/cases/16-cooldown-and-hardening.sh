@@ -826,7 +826,7 @@ from pathlib import Path
 cleaner = sys.argv[1]
 home = Path(sys.argv[2])
 outside = Path(sys.argv[3])
-base_env = {"HOME": str(home), "PATH": os.environ["PATH"], "NO_COLOR": "1"}
+base_env = {"HOME": str(home), "PATH": os.environ["PATH"], "TMPDIR": os.environ.get("TMPDIR", "/tmp"), "NO_COLOR": "1"}
 
 cfg_dir = home / ".config" / "linux-cleaner"
 cfg_dir.mkdir(parents=True, exist_ok=True)

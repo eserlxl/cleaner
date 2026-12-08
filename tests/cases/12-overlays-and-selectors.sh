@@ -5,7 +5,7 @@
 echo -e "\n${BOLD}Test Case: Shared Globstar Prefix Skips Unrelated Unsafe Matches${NC}"
 setup_mock_env
 if ! python3 - "$CLEANER_SH" "$MOCK_HOME" "$TEST_ENV_DIR" "$OUTSIDE_DIR" <<'GLOB_SHARED_WARN_PY'
-import json, pathlib, subprocess, sys
+import json, os, pathlib, subprocess, sys
 
 cleaner, mock_home, test_dir, outside_dir = sys.argv[1:]
 opt_root = pathlib.Path(outside_dir) / "shared_glob_opt"
@@ -28,6 +28,7 @@ env = {
     "PATH": f"{test_dir}/bin:/usr/bin:/bin",
     "HOME": mock_home,
     "XDG_STATE_HOME": str(state_dir),
+    "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
     "NO_COLOR": "1",
 }
 proc = subprocess.run(
@@ -109,6 +110,7 @@ env = {
     "PATH": f"{test_dir}/bin:/usr/bin:/bin",
     "HOME": mock_home,
     "XDG_STATE_HOME": str(state_dir),
+    "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
     "NO_COLOR": "1",
 }
 
@@ -1767,13 +1769,13 @@ OVERLAP_CONFIG
 run_test_case "Resolve Overlapping Cleanup Rows Before Reclaim Gates" 0 overlap-preview.json \
   --config "$TEST_ENV_DIR/overlap.conf" --dry-run --json --exit-code --min-reclaim 15
 python3 - "$CLEANER_SH" "$TEST_ENV_DIR" "$MOCK_HOME" <<'OVERLAP_PY'
-import json, pathlib, subprocess, sys
+import json, os, pathlib, subprocess, sys
 
 cleaner, test_dir, mock_home = sys.argv[1:]
 home = pathlib.Path(mock_home)
 target = home / "cache" / "item"
 config = pathlib.Path(test_dir) / "overlap.conf"
-env = {"PATH": f"{test_dir}/bin:/usr/bin:/bin", "HOME": mock_home,
+env = {"TMPDIR": os.environ.get("TMPDIR", "/tmp"), "PATH": f"{test_dir}/bin:/usr/bin:/bin", "HOME": mock_home,
        "XDG_STATE_HOME": str(pathlib.Path(test_dir) / "state"), "NO_COLOR": "1"}
 
 def run(*args, expected=0):

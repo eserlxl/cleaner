@@ -1389,7 +1389,7 @@ report_dir.mkdir(parents=True, exist_ok=True)
 report = report_dir / "last-report.txt"
 report.write_text("Saved: 2026-01-01T00:00:00\nPlan: mode=clean\n\nResult: cleaned=1 skipped=0 failed=0 elapsed=1s\n", encoding="utf-8")
 report.chmod(0o000)
-env = {"HOME": str(home), "XDG_STATE_HOME": str(state), "PATH": os.environ["PATH"], "NO_COLOR": "1"}
+env = {"HOME": str(home), "XDG_STATE_HOME": str(state), "PATH": os.environ["PATH"], "TMPDIR": os.environ.get("TMPDIR", "/tmp"), "NO_COLOR": "1"}
 try:
     if not os.access(report, os.R_OK):
         for args in (["--report"], ["--report", "--json"]):
@@ -1629,7 +1629,7 @@ cache = home / ".cache"
 target = home / "target"
 config = root / "locations.conf"
 config.write_text("safe|Fixture|$HOME/target|location test|0||\n")
-env = {"PATH": os.environ["PATH"], "HOME": str(home), "NO_COLOR": "1"}
+env = {"PATH": os.environ["PATH"], "HOME": str(home), "TMPDIR": os.environ.get("TMPDIR", "/tmp"), "NO_COLOR": "1"}
 
 def run(*args, status=0):
     result = subprocess.run([cleaner, "--config", config, *args], env=env, stdin=subprocess.DEVNULL,

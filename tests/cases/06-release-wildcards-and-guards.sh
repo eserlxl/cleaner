@@ -775,7 +775,7 @@ for index, (name, decoy) in enumerate((("home-$USER", "home-" + user),
     config = root / "cleaner.conf"
     config.write_text("".join(f"safe|{label}|{expr}|Fixture|0||\n" for label, expr, _ in rows))
     env = dict(PATH=os.environ["PATH"], HOME=str(home), USER=user, XDG_CACHE_HOME=str(home / cache),
-               XDG_STATE_HOME=str(root / "state"))
+               XDG_STATE_HOME=str(root / "state"), TMPDIR=os.environ.get("TMPDIR", "/tmp"))
     def run(*args):
         return subprocess.run([cleaner, "--config", config, *args], env=env, check=True,
                               text=True, capture_output=True).stdout
@@ -907,7 +907,7 @@ config.write_text(
     "safe|Unmatched|$HOME/empty/missing*|No matches|0||\n"
     "safe|Nested|$HOME/projects/locked/nested/*|Hidden prefix|0||\n"
 )
-env = dict(PATH=os.environ["PATH"], HOME=str(home), LC_ALL="C", NO_COLOR="1")
+env = dict(PATH=os.environ["PATH"], HOME=str(home), LC_ALL="C", NO_COLOR="1", TMPDIR=os.environ.get("TMPDIR", "/tmp"))
 
 def run(*args, warnings=()):
     p = subprocess.run([cleaner, "--config", config, *args], env=env, capture_output=True, text=True)

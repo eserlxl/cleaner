@@ -43,6 +43,7 @@ with tempfile.TemporaryDirectory() as td:
         "XDG_CONFIG_HOME": str(root / ".config"),
         "XDG_STATE_HOME": str(root / ".local/state"),
         "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
     }
     env_path = env_dir / "env"
 
@@ -144,6 +145,7 @@ with tempfile.TemporaryDirectory() as td:
         "XDG_CONFIG_HOME": str(root / ".config"),
         "XDG_STATE_HOME": str(root / ".local/state"),
         "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
     }
     env_path = env_dir / "env"
 
@@ -397,6 +399,7 @@ def run_doc(*extra, with_timeout=True, with_flock=True):
         "XDG_CONFIG_HOME": str(home / ".config"),
         "XDG_STATE_HOME": str(home / ".local/state"),
         "PATH": ":".join(path_parts),
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
         "NO_COLOR": "1",
     }
     return subprocess.run(
@@ -544,6 +547,7 @@ with tempfile.TemporaryDirectory() as td:
         "XDG_CONFIG_HOME": str(root / ".config"),
         "XDG_STATE_HOME": str(root / ".local" / "state"),
         "PATH": clean_path,
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
         "NO_COLOR": "1",
     }
 
@@ -683,6 +687,7 @@ try:
         "XDG_CACHE_HOME": str(root / ".cache"),
         "XDG_STATE_HOME": str(root / ".local" / "state"),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
         "NO_COLOR": "1",
     }
 
@@ -982,6 +987,7 @@ try:
         "XDG_CACHE_HOME": str(root / ".cache"),
         "XDG_STATE_HOME": str(root / ".local" / "state"),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
         "NO_COLOR": "1",
     }
 
@@ -1107,6 +1113,7 @@ env = {
     "XDG_CACHE_HOME": str(test_env / ".cache"),
     "XDG_STATE_HOME": str(test_env / "xdg-state"),
     "PATH": f"{bin_dir}:{os.environ['PATH']}",
+    "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
     "NO_COLOR": "1",
 }
 
@@ -1178,6 +1185,7 @@ try:
         "HOME": str(root / "home"),
         "XDG_STATE_HOME": str(root / "state"),
         "PATH": os.environ["PATH"],
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
         "NO_COLOR": "1",
     }
 
@@ -1327,6 +1335,7 @@ with tempfile.TemporaryDirectory() as td:
         "XDG_CONFIG_HOME": str(root / ".config"),
         "XDG_STATE_HOME": str(root / ".local/state"),
         "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
     }
     mon_path = env_dir / "monitor.env"
 
@@ -1547,6 +1556,7 @@ with tempfile.TemporaryDirectory() as td:
 
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
         "HOME": str(root),
         "XDG_STATE_HOME": str(root / "state"),
         "NO_COLOR": "1",
@@ -1637,6 +1647,7 @@ try:
         "XDG_CONFIG_HOME": str(home / ".config"),
         "XDG_STATE_HOME": str(home / "state"),
         "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
         "NO_COLOR": "1",
     }
 
@@ -1776,7 +1787,7 @@ try:
     )
     r = subprocess.run(
         [cleaner, "--restore", "latest", "--backup-conflicts"],
-        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home), "NO_COLOR": "1"},
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home), "TMPDIR": os.environ.get("TMPDIR", "/tmp"), "NO_COLOR": "1"},
         capture_output=True,
         text=True,
         check=False,
@@ -1826,6 +1837,7 @@ try:
         [cleaner, "--restore", priv_sess_name, "--backup-conflicts", "--log", str(priv_ops_log)],
         env={
             "PATH": f"{priv_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
             "HOME": str(priv_home),
             "MOCK_SUDO_LOG": str(priv_sudo_log),
             "NO_COLOR": "1",

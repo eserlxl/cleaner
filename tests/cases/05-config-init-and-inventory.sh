@@ -919,6 +919,7 @@ def run_env(cmd, home, xdg=None, extra_env=None):
         "PATH": f"{test_dir}/bin:" + os.environ.get("PATH", ""),
         "HOME": str(home),
         "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
     }
     if xdg is not None:
         env["XDG_CONFIG_HOME"] = str(xdg)

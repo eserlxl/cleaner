@@ -303,7 +303,7 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -r "/proc/$mb_fc_pid/comm" ]] && break; sle
 } > "$TEST_ENV_DIR/mb_fc_c.conf"
 mb_fc_c_out=$(LC_ALL=C PATH=/usr/bin:/bin HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/mb_fc_c.conf" --clean --force </dev/null 2>&1) || true
 printf 'safe|MB Empty Locale|%s/.cache/mb_fc_empty|non-ASCII under empty locale|0|%s|\n' "$MOCK_HOME" "$mb_fc_name" > "$TEST_ENV_DIR/mb_fc_empty.conf"
-mb_fc_empty_out=$(env -i PATH=/usr/bin:/bin HOME="$MOCK_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/mb_fc_empty.conf" --clean --force </dev/null 2>&1) || true
+mb_fc_empty_out=$(env -i PATH=/usr/bin:/bin HOME="$MOCK_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" ${TMPDIR:+"TMPDIR=$TMPDIR"} "$CLEANER_SH" --config "$TEST_ENV_DIR/mb_fc_empty.conf" --clean --force </dev/null 2>&1) || true
 if [[ -n "$mb_fc_locale" ]]; then
   mkdir -p "$MOCK_HOME/.cache/mb_fc_sibling"
   printf 'x\n' > "$MOCK_HOME/.cache/mb_fc_sibling/f"
@@ -312,7 +312,7 @@ if [[ -n "$mb_fc_locale" ]]; then
     if ! LC_ALL=C grep -qiE -- "^${mb_bad_try%.UTF-8}\\.utf-?8$" < <(locale -a 2>/dev/null); then mb_fc_bad_time="$mb_bad_try"; break; fi
   done
   printf 'safe|MB Sibling Locale|%s/.cache/mb_fc_sibling|non-ASCII under uninstalled LC_TIME|0|%s|\n' "$MOCK_HOME" "$mb_fc_name" > "$TEST_ENV_DIR/mb_fc_sibling.conf"
-  mb_fc_sibling_out=$(env -i PATH=/usr/bin:/bin HOME="$MOCK_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" LANG="$mb_fc_locale" LC_TIME="$mb_fc_bad_time" "$CLEANER_SH" --config "$TEST_ENV_DIR/mb_fc_sibling.conf" --clean --force </dev/null 2>&1) || true
+  mb_fc_sibling_out=$(env -i PATH=/usr/bin:/bin HOME="$MOCK_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" ${TMPDIR:+"TMPDIR=$TMPDIR"} LANG="$mb_fc_locale" LC_TIME="$mb_fc_bad_time" "$CLEANER_SH" --config "$TEST_ENV_DIR/mb_fc_sibling.conf" --clean --force </dev/null 2>&1) || true
 fi
 kill "$mb_fc_pid" 2>/dev/null || true
 wait "$mb_fc_pid" 2>/dev/null || true

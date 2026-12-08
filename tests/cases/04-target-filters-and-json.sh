@@ -121,6 +121,7 @@ try:
         "XDG_CACHE_HOME": str(root / ".cache"),
         "XDG_STATE_HOME": str(root / "state"),
         "PATH": os.environ["PATH"],
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
         "NO_COLOR": "1",
     }
 
@@ -212,6 +213,7 @@ try:
         "XDG_CACHE_HOME": str(root / ".cache"),
         "XDG_STATE_HOME": str(root / "state"),
         "PATH": os.environ["PATH"],
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
         "NO_COLOR": "1",
     }
 
@@ -304,6 +306,7 @@ try:
         "XDG_CACHE_HOME": str(root / ".cache"),
         "XDG_STATE_HOME": str(root / "state"),
         "PATH": os.environ["PATH"],
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
         "NO_COLOR": "1",
     }
 
@@ -397,6 +400,7 @@ try:
         "XDG_CACHE_HOME": str(root / ".cache"),
         "XDG_STATE_HOME": str(root / "state"),
         "PATH": os.environ["PATH"],
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
         "NO_COLOR": "1",
     }
 
@@ -822,6 +826,7 @@ try:
         "HOME": str(home),
         "XDG_STATE_HOME": str(state_dir),
         "PATH": os.environ["PATH"],
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
         "NO_COLOR": "1",
     }
 

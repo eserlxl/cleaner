@@ -3903,14 +3903,14 @@ echo -e "${GREEN}PASS: shared /** rows reuse one cached directory walk and prese
 echo -e "\n${BOLD}Test Case: Associative Quarantine Reference Lookup Scale And Partial Restore${NC}"
 setup_mock_env
 if ! python3 - "$CLEANER_SH" "$MOCK_HOME" "$TEST_ENV_DIR" <<'QUAR_INDEX_PY'
-import json, pathlib, subprocess, sys, time
+import json, os, pathlib, subprocess, sys, time
 
 cleaner, mock_home, test_dir = sys.argv[1:]
 home = pathlib.Path(mock_home)
 qbase = home / ".cache" / "linux-cleaner" / "quarantine"
 state_dir = pathlib.Path(test_dir) / "quar_index_state"
 state_dir.mkdir(parents=True, exist_ok=True)
-env = {"PATH": f"{test_dir}/bin:/usr/bin:/bin", "HOME": mock_home, "XDG_STATE_HOME": str(state_dir), "NO_COLOR": "1"}
+env = {"TMPDIR": os.environ.get("TMPDIR", "/tmp"), "PATH": f"{test_dir}/bin:/usr/bin:/bin", "HOME": mock_home, "XDG_STATE_HOME": str(state_dir), "NO_COLOR": "1"}
 
 # 1. 300 full targets + 1 aged nested target + 1 unrecorded entry must complete quickly and count 1 unrecorded.
 sess = qbase / "2026-01-01_00-00-00"
@@ -4024,6 +4024,7 @@ env = {
     "PATH": f"{test_dir}/bin:/usr/bin:/bin",
     "HOME": mock_home,
     "XDG_STATE_HOME": str(state_dir),
+    "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
     "NO_COLOR": "1",
 }
 

@@ -115,6 +115,7 @@ try:
     env = {
         "HOME": str(home_dir),
         "PATH": os.environ["PATH"],
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
         "NO_COLOR": "1",
     }
 
@@ -1441,7 +1442,7 @@ try:
     dummy = home / "dummy"
     dummy.mkdir()
     cfg.write_text(f"safe|Dummy|{dummy}|dummy desc|0||\n", encoding="utf-8")
-    env = {"HOME": str(home), "PATH": os.environ["PATH"], "NO_COLOR": "1"}
+    env = {"HOME": str(home), "PATH": os.environ["PATH"], "TMPDIR": os.environ.get("TMPDIR", "/tmp"), "NO_COLOR": "1"}
     uid, gid = os.getuid(), os.getgid()
     q_base = home / ".cache" / "linux-cleaner" / "quarantine"
 
@@ -1641,7 +1642,7 @@ from pathlib import Path
 
 cleaner = sys.argv[1]
 home = Path(sys.argv[2])
-env = {"HOME": str(home), "PATH": os.environ["PATH"], "NO_COLOR": "1"}
+env = {"HOME": str(home), "PATH": os.environ["PATH"], "TMPDIR": os.environ.get("TMPDIR", "/tmp"), "NO_COLOR": "1"}
 q_base = home / ".cache" / "linux-cleaner" / "quarantine"
 lock_file = home / ".cache" / "linux-cleaner" / "cleaner.lock"
 
@@ -1906,7 +1907,7 @@ dummy = home / "dummy_sym_payload"
 dummy.mkdir(exist_ok=True)
 cfg.write_text(f"safe|Dummy|{dummy}|dummy desc|0||\n", encoding="utf-8")
 
-env = {"HOME": str(home), "PATH": os.environ["PATH"], "NO_COLOR": "1"}
+env = {"HOME": str(home), "PATH": os.environ["PATH"], "TMPDIR": os.environ.get("TMPDIR", "/tmp"), "NO_COLOR": "1"}
 
 def run(*args, extra_env=None):
     e = dict(env)
@@ -2020,7 +2021,7 @@ dummy = home / "dummy_meta_health"
 dummy.mkdir(exist_ok=True)
 cfg.write_text(f"safe|Dummy|{dummy}|dummy desc|0||\n", encoding="utf-8")
 
-env = {"HOME": str(home), "PATH": os.environ["PATH"], "NO_COLOR": "1"}
+env = {"HOME": str(home), "PATH": os.environ["PATH"], "TMPDIR": os.environ.get("TMPDIR", "/tmp"), "NO_COLOR": "1"}
 
 def run(*args):
     return subprocess.run([cleaner, *args], env=env,
@@ -2115,7 +2116,7 @@ orig = home / "unreadable_meta_orig"
 meta = sess / "quarantine.meta"
 meta.write_text(f"full|0_item|{orig}|false||\n", encoding="utf-8")
 meta.chmod(0o000)
-env = {"HOME": str(home), "PATH": os.environ["PATH"], "NO_COLOR": "1"}
+env = {"HOME": str(home), "PATH": os.environ["PATH"], "TMPDIR": os.environ.get("TMPDIR", "/tmp"), "NO_COLOR": "1"}
 try:
     if not os.access(meta, os.R_OK):
         for mode_args in ((), ("--dry-run",), ("--dry-run", "--json")):
@@ -3139,6 +3140,7 @@ base_env = {
     "HOME": str(home_dir),
     "XDG_STATE_HOME": str(state_dir),
     "PATH": os.environ["PATH"],
+    "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
     "NO_COLOR": "1",
 }
 
@@ -3253,6 +3255,7 @@ env = {
     "HOME": str(home),
     "XDG_STATE_HOME": str(work / "state"),
     "PATH": f"{work}/bin:{os.environ['PATH']}",
+    "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
     "NO_COLOR": "1",
     "TEST_ENV_DIR": str(work),
 }
@@ -3583,6 +3586,7 @@ env = {
     "HOME": str(home),
     "XDG_STATE_HOME": str(work / "state"),
     "PATH": f"{work}/bin:{os.environ['PATH']}",
+    "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
     "NO_COLOR": "1",
     "TEST_ENV_DIR": str(work),
 }
@@ -5436,6 +5440,7 @@ env = {
     "HOME": str(home),
     "XDG_STATE_HOME": str(work / "state"),
     "PATH": f"{work}/bin:{os.environ['PATH']}",
+    "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
     "NO_COLOR": "1",
     "TEST_ENV_DIR": str(work),
 }
@@ -6061,6 +6066,7 @@ env = {
     "HOME": str(home),
     "XDG_STATE_HOME": str(work / "state"),
     "PATH": f"{work}/bin:{os.environ['PATH']}",
+    "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
     "NO_COLOR": "1",
     "TEST_ENV_DIR": str(work),
 }
