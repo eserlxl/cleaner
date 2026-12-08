@@ -1066,6 +1066,24 @@ if [[ "$cq_out" != "$cq_expected" || "$cq_fish_ok" != true ]]; then
 fi
 echo -e "${GREEN}PASS: bash quotes spaced session names and survives a quoted HOME; fish offers no bundled short options.${NC}"
 
+# The functional checks call _cleaner directly, so pin the shipped registrations:
+# without them no shell loads the completions for `cleaner` or `./cleaner.sh`.
+# install.sh rebuilds a renamed zsh file from `tail -n +2`, so line 1 must stay #compdef.
+echo -e "\n${BOLD}Test Case: Completion Files Register cleaner And cleaner.sh${NC}"
+reg_failed=""
+reg_bash=$(bash --norc -c 'source "$1" && complete -p cleaner && complete -p cleaner.sh' _ "$comp_file" 2>&1) || true
+[[ "$reg_bash" == $'complete -F _cleaner cleaner\ncomplete -F _cleaner cleaner.sh' ]] || reg_failed+=" bash"
+reg_zsh=$(head -n 1 "$zsh_comp_file")
+[[ "$reg_zsh" == "#compdef cleaner cleaner.sh" ]] || reg_failed+=" zsh"
+reg_fish=$(command grep -cxF -- 'complete -c cleaner.sh -w cleaner' "$fish_comp_file") || true
+[[ "$reg_fish" == 1 ]] || reg_failed+=" fish"
+if [[ -n "$reg_failed" ]]; then
+  echo -e "${RED}FAIL: the shipped completion files do not register cleaner and cleaner.sh for:$reg_failed.${NC}"
+  printf 'bash:\n%s\nzsh line 1: %s\nfish registration lines: %s\n' "$reg_bash" "$reg_zsh" "$reg_fish"
+  exit 1
+fi
+echo -e "${GREEN}PASS: the bash, zsh and fish completion files register cleaner and cleaner.sh.${NC}"
+
 # zsh actions must hand _arguments' description options to compadd, or a matcher-list
 # (oh-my-zsh enables case-insensitive matching by default) and group formats skip them.
 echo -e "\n${BOLD}Test Case: Zsh Session Actions Pass Description Options${NC}"
