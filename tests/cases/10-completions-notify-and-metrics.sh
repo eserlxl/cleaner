@@ -113,6 +113,7 @@ def expected_desc(flag):
 
 zsh = dict()
 zsh_lineno = dict()
+zsh_specs = []
 with open(zsh_path, encoding="utf-8") as fh:
     zsh_lines = fh.read().split("\n")
 start = next((i for i, line in enumerate(zsh_lines) if line.strip() == "_arguments \\"), None)
@@ -136,6 +137,7 @@ else:
                 failures.append(f"zsh: cannot parse spec word: {word}")
             else:
                 names = m.group(1).strip("{}").split(",")
+                zsh_specs.append((names, lineno))
                 for name in names:
                     zsh[name] = (m.group(2), m.group(3))
                     zsh_lineno[name] = lineno
@@ -143,18 +145,21 @@ else:
             break
 
 fish = dict()
+fish_entries = []
 with open(fish_path, encoding="utf-8") as fh:
     for lineno, line in enumerate(fh, 1):
-        if not line.startswith("complete -c cleaner ") or " -l " not in line:
+        if not line.startswith("complete -c cleaner ") or not re.search(r" -[los] ", line):
             continue
         toks = shlex.split(line)
-        entry = {"switches": set(), "desc": None, "long": None, "args": None, "line": lineno}
+        entry = {"switches": set(), "desc": None, "long": None, "args": None, "line": lineno, "shorts": []}
         i = 3
         while i < len(toks):
             tok = toks[i]
             if tok in ("-l", "-o", "-s", "-d", "-a", "-n", "-w"):
                 if tok == "-l":
                     entry["long"] = "--" + toks[i + 1]
+                elif tok in ("-o", "-s"):
+                    entry["shorts"].append((tok, "-" + toks[i + 1]))
                 elif tok == "-d":
                     entry["desc"] = toks[i + 1]
                 elif tok == "-a":
@@ -163,6 +168,7 @@ with open(fish_path, encoding="utf-8") as fh:
                 continue
             entry["switches"].add(tok)
             i += 1
+        fish_entries.append(entry)
         if entry["long"] is not None:
             fish[entry["long"]] = entry
 
@@ -370,6 +376,87 @@ if "--purge-sessions" in opts and "--purge-sessions" in word_arm:
         words, bash_line, _body = word_arm["--purge-sessions"]
         if set(words) != help_sel:
             failures.append(f"bash --purge-sessions: compgen -W words at completions/cleaner.bash:{bash_line} differ from the --help selectors: {word_diff(words, help_sel)}")
+
+# Option names: each completion offers exactly the --help long options and short
+# aliases, so a removed, misspelled or re-lettered flag cannot linger in one shell.
+help_short = {flag: short for flag, (short, _arity, _text) in opts.items()}
+help_long_of = {short: flag for flag, short in help_short.items() if short}
+help_names = set(opts) | set(help_long_of)
+
+# (1) bash: the words of the `local opts="..."` string.
+bash_opts = dict()
+opts_at = next((i for i, line in enumerate(bash_lines) if line.strip().startswith('local opts="')), None)
+if opts_at is None:
+    failures.append("bash: no 'local opts=\"' list found in completions/cleaner.bash")
+else:
+    rest = bash_lines[opts_at].split('"', 1)[1]
+    closed = False
+    for i in range(opts_at, len(bash_lines)):
+        text = rest if i == opts_at else bash_lines[i]
+        if '"' in text:
+            text = text.split('"', 1)[0]
+            closed = True
+        for word in text.split():
+            bash_opts.setdefault(word, i + 1)
+        if closed:
+            break
+    if not closed:
+        failures.append(f"bash: 'local opts=\"' list at completions/cleaner.bash:{opts_at + 1} is never closed")
+    for word in sorted(set(bash_opts) - help_names):
+        failures.append(f"bash {word}: offered in the opts list at completions/cleaner.bash:{bash_opts[word]} but not a --help option")
+    for name in sorted(help_names - set(bash_opts)):
+        failures.append(f"bash {name}: --help option missing from the opts list at completions/cleaner.bash:{opts_at + 1}")
+
+# (2) zsh: the _arguments spec names, and each {-x,--flag} short is that flag's --help short.
+if start is not None:
+    for name in sorted(set(zsh) - help_names):
+        failures.append(f"zsh {name}: spec at completions/_cleaner:{zsh_lineno[name]} is not a --help option")
+    for name in sorted(help_names - set(zsh)):
+        failures.append(f"zsh {name}: --help option has no _arguments spec in completions/_cleaner")
+for names, lineno in zsh_specs:
+    loc = f"completions/_cleaner:{lineno}"
+    longs = [n for n in names if n.startswith("--")]
+    shorts = [n for n in names if not n.startswith("--")]
+    if len(longs) != 1:
+        failures.append(f"zsh {','.join(names)}: spec at {loc} must name exactly one long option")
+        continue
+    flag = longs[0]
+    if flag not in opts:
+        continue
+    want = help_short[flag]
+    for short in shorts:
+        if short != want:
+            failures.append(f"zsh {flag}: spec at {loc} offers short {short} but --help gives {want or 'none'}")
+    if want and want not in shorts and zsh_lineno.get(want) != lineno:
+        failures.append(f"zsh {flag}: spec at {loc} lacks its --help short {want}")
+
+# (3) fish: the -l names, and each line's -o short is its flag's --help short.
+fish_longs = dict()
+for entry in fish_entries:
+    loc = f"completions/cleaner.fish:{entry['line']}"
+    flag = entry["long"]
+    if flag is not None:
+        fish_longs.setdefault(flag, loc)
+    for kind, short in entry["shorts"]:
+        if kind != "-o":
+            failures.append(f"fish {short}: line at {loc} declares the short with -s; use -o (cleaner rejects bundled short options)")
+    got = [short for _kind, short in entry["shorts"]]
+    if flag is None:
+        if got:
+            failures.append(f"fish {' '.join(got)}: line at {loc} declares a short option without -l")
+        continue
+    if flag not in opts:
+        continue
+    want = help_short[flag]
+    for short in got:
+        if short != want:
+            failures.append(f"fish {flag}: line at {loc} offers short {short} but --help gives {want or 'none'}")
+    if want and want not in got:
+        failures.append(f"fish {flag}: line at {loc} lacks its --help short -o {want[1:]}")
+for flag in sorted(set(fish_longs) - set(opts)):
+    failures.append(f"fish {flag}: line at {fish_longs[flag]} is not a --help option")
+for flag in sorted(set(opts) - set(fish_longs)):
+    failures.append(f"fish {flag}: --help option has no -l line in completions/cleaner.fish")
 for failure in failures:
     print(failure)
 sys.exit(1 if failures else 0)
