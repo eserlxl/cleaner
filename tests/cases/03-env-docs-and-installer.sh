@@ -1007,6 +1007,24 @@ else
   echo -e "${RED}FAIL: non-GNU skipped cleanup with retention did not exit 1.${NC}"
   exit 1
 fi
+# (d) An unwritable temporary directory still refuses, but names TMPDIR instead of a non-GNU userland.
+setup_mock_env
+if TMPDIR="$TEST_ENV_DIR/gnu_missing_tmpdir" run_test_case "GNU Guard Refuses Without A Writable Temporary Directory" 1 \
+     "gnu_refuse_tmpdir.log" --config "$TEST_ENV_DIR/test_cleaner.conf" --clean --force; then
+  if grep -q "cannot create a temporary directory for the GNU userland check; set TMPDIR to a writable directory" \
+       "$TEST_ENV_DIR/gnu_refuse_tmpdir.log" && \
+     ! grep -q "GNU coreutils are required" "$TEST_ENV_DIR/gnu_refuse_tmpdir.log" && \
+     [[ -f "$MOCK_HOME/.npm/_cacache/cache1.txt" ]]; then
+    echo -e "${GREEN}PASS: GNU guard refused --force without a writable TMPDIR, named the temporary directory, and deleted nothing.${NC}"
+  else
+    echo -e "${RED}FAIL: GNU guard misreported an unwritable TMPDIR as a non-GNU userland or deleted files.${NC}"
+    cat "$TEST_ENV_DIR/gnu_refuse_tmpdir.log"
+    exit 1
+  fi
+else
+  echo -e "${RED}FAIL: --force without a writable TMPDIR did not exit 1.${NC}"
+  exit 1
+fi
 
 # 42. Test Case: action_required_binary maps each action to the binary its arm invokes
 setup_mock_env

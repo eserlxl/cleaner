@@ -15180,10 +15180,12 @@ get_fs_avail_bytes() {
 
 # Preflight: probe the GNU-coreutils behaviors this tool depends on (du -sb,
 # stat -c, find -print0/-quit, GNU realpath, mv -T) against a throwaway temp path.
-# Returns 0 if all pass. No side effects beyond a self-cleaned temp dir.
+# Returns 0 if all pass, 1 if a probe failed, 2 if mktemp -d could not create
+# the probe directory (the userland is then unverified, not known non-GNU).
+# No side effects beyond a self-cleaned temp dir.
 check_gnu_userland() {
   local probe_dir probe_file ok=0
-  probe_dir=$(mktemp -d 2>/dev/null) || return 1
+  probe_dir=$(mktemp -d 2>/dev/null) || return 2
   probe_file="$probe_dir/probe"
   : > "$probe_file"
   du -sb "$probe_file" >/dev/null 2>&1 || ok=1
@@ -15566,11 +15568,17 @@ run_doctor() {
     fi
   fi
 
-  if check_gnu_userland; then
+  local gnu_rc=0
+  check_gnu_userland || gnu_rc=$?
+  if (( gnu_rc == 0 )); then
     [[ "$JSON_OUTPUT" == true ]] || printf 'OK: check_gnu_userland: %s\n' "$gnu_detail"
   else
     gnu_ok=false
-    gnu_detail="missing required GNU userland support (du -sb, stat -c, find -print0/-quit, realpath, mv -T)"
+    if (( gnu_rc == 2 )); then
+      gnu_detail="cannot create a temporary directory for the probe (set TMPDIR to a writable directory)"
+    else
+      gnu_detail="missing required GNU userland support (du -sb, stat -c, find -print0/-quit, realpath, mv -T)"
+    fi
     doc_warnings+=("check_gnu_userland: $gnu_detail")
     [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: check_gnu_userland: %s\n' "$gnu_detail"
     doctor_rc=1
@@ -17110,7 +17118,13 @@ fi
 
 # GNU-userland preflight: this tool relies on GNU coreutils/findutils flags on
 # the deletion path; check them before any destructive operation.
-if check_gnu_userland; then GNU_USERLAND_OK=true; else GNU_USERLAND_OK=false; fi
+gnu_userland_rc=0
+check_gnu_userland || gnu_userland_rc=$?
+if (( gnu_userland_rc == 0 )); then GNU_USERLAND_OK=true; else GNU_USERLAND_OK=false; fi
+if (( gnu_userland_rc == 2 )); then
+  echo -e "${RED}Error: cannot create a temporary directory for the GNU userland check; set TMPDIR to a writable directory, or re-run with --dry-run for a best-effort preview.${NC}" >&2
+  exit 1
+fi
 if [[ "$GNU_USERLAND_OK" != true ]]; then
   echo -e "${RED}Error: GNU coreutils are required for cleanup (du -sb, stat -c, find -print0/-quit, GNU realpath, mv -T). Refusing to delete on a non-GNU userland; re-run with --dry-run for a best-effort preview.${NC}" >&2
   exit 1

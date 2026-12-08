@@ -691,7 +691,8 @@ exit 1
 DOC_BAD_STAT_EOF
 chmod +x "$TEST_ENV_DIR/bin/stat"
 if ! run_test_case "Doctor Failing GNU Probe Exits 1" 1 "doctor_bad_gnu.log" --doctor \
-   || ! grep -q "^WARN: check_gnu_userland:" "$TEST_ENV_DIR/doctor_bad_gnu.log"; then
+   || ! grep -q "^WARN: check_gnu_userland:" "$TEST_ENV_DIR/doctor_bad_gnu.log" \
+   || ! grep -q "^WARN: check_gnu_userland: missing required GNU userland support" "$TEST_ENV_DIR/doctor_bad_gnu.log"; then
   rm -f "$TEST_ENV_DIR/bin/stat"
   echo -e "${RED}FAIL: --doctor did not exit 1 with WARN: check_gnu_userland when GNU probe failed.${NC}"
   cat "$TEST_ENV_DIR/doctor_bad_gnu.log" 2>/dev/null || true
@@ -699,6 +700,26 @@ if ! run_test_case "Doctor Failing GNU Probe Exits 1" 1 "doctor_bad_gnu.log" --d
 fi
 rm -f "$TEST_ENV_DIR/bin/stat"
 echo -e "${GREEN}PASS: --doctor exits 1 when check_gnu_userland fails.${NC}"
+
+# A missing TMPDIR is reported as an unwritable temporary directory, not a non-GNU userland.
+doc_tmp_warn="cannot create a temporary directory for the probe (set TMPDIR to a writable directory)"
+if ! TMPDIR="$TEST_ENV_DIR/doctor_missing_tmpdir" run_test_case "Doctor Missing TMPDIR Names The Temporary Directory" 1 \
+       "doctor_bad_tmpdir.log" --doctor \
+   || ! grep -qF "WARN: check_gnu_userland: $doc_tmp_warn" "$TEST_ENV_DIR/doctor_bad_tmpdir.log" \
+   || grep -q "missing required GNU userland support" "$TEST_ENV_DIR/doctor_bad_tmpdir.log" \
+   || ! TMPDIR="$TEST_ENV_DIR/doctor_missing_tmpdir" run_test_case "Doctor JSON Missing TMPDIR Names The Temporary Directory" 1 \
+       "doctor_bad_tmpdir.json" --doctor --json \
+   || ! python3 - "$TEST_ENV_DIR/doctor_bad_tmpdir.json" "check_gnu_userland: $doc_tmp_warn" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert sys.argv[2] in d["warnings"], d["warnings"]
+PY
+then
+  echo -e "${RED}FAIL: --doctor did not name the temporary directory when TMPDIR was missing.${NC}"
+  cat "$TEST_ENV_DIR/doctor_bad_tmpdir.log" "$TEST_ENV_DIR/doctor_bad_tmpdir.json" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: --doctor names the temporary directory when TMPDIR is missing.${NC}"
 
 if ! run_test_case "Doctor With List Targets Rejected" 1 "doctor_mx_list.log" --doctor --list-targets \
    || ! run_test_case "Doctor With Only Target Rejected" 1 "doctor_mx_only.log" --doctor --only-target NPM \
