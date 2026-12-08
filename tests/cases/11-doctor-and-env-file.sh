@@ -329,12 +329,56 @@ if grep -qF "invalid trash-free-goal" "$TEST_ENV_DIR/doctor_retention.log"; then
   cat "$TEST_ENV_DIR/doctor_retention.log"
   exit 1
 fi
+# The daily timer plan shows the free-space goal like the other retention bounds: text
+# `trash-free-goal=<SIZE>` after keep-days and JSON daily_timer_plan.trash_free_goal
+# (null, and no text field, when the env file does not set the key).
+doc_tfg_plan_check() {
+  local label="$1" want="$2" ec=0 want_line="INFO: daily timer plan: risk=safe deletion=quarantine keep-days=none"
+  [[ -n "$want" ]] && want_line+=" trash-free-goal=$want"
+  want_line+=" ($doc_env_dir/env)"
+  if ! grep -qxF "$want_line" "$TEST_ENV_DIR/doctor_retention.log" \
+     || { [[ -z "$want" ]] && grep -qF "trash-free-goal=" "$TEST_ENV_DIR/doctor_retention.log"; }; then
+    echo -e "${RED}FAIL: --doctor daily timer plan line was not '$want_line' ($label).${NC}"
+    cat "$TEST_ENV_DIR/doctor_retention.log"
+    exit 1
+  fi
+  PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+    "$CLEANER_SH" --doctor --json --config "$TEST_ENV_DIR/test_cleaner.conf" \
+    < /dev/null > "$TEST_ENV_DIR/doctor_retention.json" 2>"$TEST_ENV_DIR/doctor_retention_json.err" || ec=$?
+  if [[ "$ec" -ne 0 ]] || ! python3 - "$TEST_ENV_DIR/doctor_retention.json" "$want" <<'DOC_TFG_JSON'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+plan = doc["daily_timer_plan"]
+want = sys.argv[2] or None
+assert plan["trash_free_goal"] == want, plan
+assert plan["keep_days"] is None and plan["max_size"] is None and plan["keep_latest"] is None, plan
+assert plan["status"] == "ok" and plan["problems"] == [], plan
+assert list(plan).index("trash_free_goal") == list(plan).index("keep_latest") + 1, list(plan)
+assert doc["quarantine_retention"]["warn"] is False, doc["quarantine_retention"]
+DOC_TFG_JSON
+  then
+    echo -e "${RED}FAIL: --doctor --json daily_timer_plan.trash_free_goal was not ${want:-null} ($label, ec=$ec).${NC}"
+    cat "$TEST_ENV_DIR/doctor_retention.json" "$TEST_ENV_DIR/doctor_retention_json.err" 2>/dev/null || true
+    exit 1
+  fi
+}
+doc_tfg_plan_check "trash with only a free-space goal" 20G
+printf 'LINUX_CLEANER_TRASH=1\n' > "$doc_env_dir/env"
+doc_retention_state=enabled
+doc_retention_case "trash bounded by the retention timer, no free-space goal" none
+doc_tfg_plan_check "trash bounded by the retention timer, no free-space goal" ""
+doc_retention_state=disabled
 printf 'LINUX_CLEANER_TRASH=1\nLINUX_CLEANER_TRASH_FREE_GOAL=0\n' > "$doc_env_dir/env"
 doc_retention_case "trash with a disabled free-space goal" warn
 printf 'LINUX_CLEANER_TRASH=1\nLINUX_CLEANER_TRASH_FREE_GOAL=10X\n' > "$doc_env_dir/env"
 doc_retention_case "trash with an invalid free-space goal" warn
 if ! grep -qE '^WARN: daily timer plan: .*; invalid trash-free-goal' "$TEST_ENV_DIR/doctor_retention.log"; then
   echo -e "${RED}FAIL: --doctor did not report an invalid LINUX_CLEANER_TRASH_FREE_GOAL as a daily timer plan problem.${NC}"
+  cat "$TEST_ENV_DIR/doctor_retention.log"
+  exit 1
+fi
+if ! grep -qxF "WARN: daily timer plan: risk=safe deletion=quarantine keep-days=none trash-free-goal=10X ($doc_env_dir/env); invalid trash-free-goal" "$TEST_ENV_DIR/doctor_retention.log"; then
+  echo -e "${RED}FAIL: --doctor did not show an invalid LINUX_CLEANER_TRASH_FREE_GOAL verbatim on the daily timer plan line.${NC}"
   cat "$TEST_ENV_DIR/doctor_retention.log"
   exit 1
 fi

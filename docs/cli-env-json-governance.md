@@ -74,6 +74,12 @@ entries, the same total as the `linux_cleaner_quarantine_bytes` metric; `0` when
 base is absent, `null` when the session count is `null` or `du` fails (which also
 adds a `quarantine size:` entry to `warnings`).
 
+`--doctor --json` adds the nullable string `daily_timer_plan.trash_free_goal`
+(MINOR, additive), emitted right after `keep_latest`: the timer env's
+`LINUX_CLEANER_TRASH_FREE_GOAL` verbatim (an invalid value keeps its
+`invalid trash-free-goal` problem), `null` when the key is absent or the env file
+is missing or unreadable. The text plan line shows it as `trash-free-goal=<SIZE>`.
+
 `--purge-sessions SELECTOR --force --json` emits a purge result object (MINOR,
 additive: the combination was refused before). It requires `--json` and `-f/--force`
 on the command line and no `--dry-run` anywhere on it; an inherited

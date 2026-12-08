@@ -15824,9 +15824,10 @@ run_doctor() {
     doc_warnings+=("daily timer plan: env file not readable ($timer_env)")
     [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: daily timer plan: env file not readable (%s)\n' "$timer_env"
   elif [[ "$clean_timer_enabled" == true ]]; then
-    local plan_level=INFO plan_config="" plan_max_size="" plan_keep_latest="" plan_problems="" plan_prob=""
+    local plan_level=INFO plan_config="" plan_max_size="" plan_keep_latest="" plan_trash_free_goal="" plan_problems="" plan_prob=""
     [[ -n "$env_max_size" ]] && plan_max_size=" max-size=$env_max_size"
     [[ -n "$env_keep_latest" ]] && plan_keep_latest=" keep-latest=$env_keep_latest"
+    [[ -n "$env_trash_free_goal" ]] && plan_trash_free_goal=" trash-free-goal=$env_trash_free_goal"
     [[ -n "$env_config" ]] && plan_config=" config=$env_config"
     _collect_scheduler_env_problems doc_timer_vars "$HOME" plan_problem_list doc_timer_unknown "$timeout_avail" "$flock_avail"
     for plan_prob in "${plan_problem_list[@]}"; do
@@ -15835,9 +15836,9 @@ run_doctor() {
     done
     if [[ "$plan_level" == WARN ]]; then
       plan_status="warn"
-      doc_warnings+=("daily timer plan: risk=${env_risk:-safe} deletion=${timer_deletion} keep-days=${env_keep:-none}${plan_max_size}${plan_keep_latest}${plan_config} (${timer_env_source})${plan_problems}")
+      doc_warnings+=("daily timer plan: risk=${env_risk:-safe} deletion=${timer_deletion} keep-days=${env_keep:-none}${plan_max_size}${plan_keep_latest}${plan_trash_free_goal}${plan_config} (${timer_env_source})${plan_problems}")
     fi
-    [[ "$JSON_OUTPUT" == true ]] || printf '%s: daily timer plan: risk=%s deletion=%s keep-days=%s%s%s%s (%s)%s\n' "$plan_level" "${env_risk:-safe}" "$timer_deletion" "${env_keep:-none}" "$plan_max_size" "$plan_keep_latest" "$plan_config" "$timer_env_source" "$plan_problems"
+    [[ "$JSON_OUTPUT" == true ]] || printf '%s: daily timer plan: risk=%s deletion=%s keep-days=%s%s%s%s%s (%s)%s\n' "$plan_level" "${env_risk:-safe}" "$timer_deletion" "${env_keep:-none}" "$plan_max_size" "$plan_keep_latest" "$plan_trash_free_goal" "$plan_config" "$timer_env_source" "$plan_problems"
   fi
   if [[ -f "$monitor_env" && -r "$monitor_env" ]] \
      && read_systemd_env_file "$monitor_env" doc_mon_vars doc_mon_unknown; then
@@ -15990,7 +15991,7 @@ run_doctor() {
     if [[ "$clean_timer_enabled" != true ]]; then
       printf '"daily_timer_plan":null,'
     else
-      local plan_read_json="null" plan_has_risk=false plan_has_del=false plan_has_keep=false plan_has_max_size=false plan_has_keep_latest=false plan_has_cfg=false
+      local plan_read_json="null" plan_has_risk=false plan_has_del=false plan_has_keep=false plan_has_max_size=false plan_has_keep_latest=false plan_has_trash_free_goal=false plan_has_cfg=false
       if [[ "$plan_env_readable" == true ]]; then
         [[ "$plan_has_env" == true ]] && plan_read_json="true"
         plan_has_risk=true
@@ -15998,11 +15999,12 @@ run_doctor() {
         [[ -n "$env_keep" ]] && plan_has_keep=true
         [[ -n "$env_max_size" ]] && plan_has_max_size=true
         [[ -n "$env_keep_latest" ]] && plan_has_keep_latest=true
+        [[ -n "$env_trash_free_goal" ]] && plan_has_trash_free_goal=true
         [[ -n "$env_config" ]] && plan_has_cfg=true
       else
         plan_read_json="false"
       fi
-      printf '"daily_timer_plan":{"status":"%s","env_file":%s,"readable":%s,"risk":%s,"deletion":%s,"keep_days":%s,"max_size":%s,"keep_latest":%s,"config":%s,"problems":[' \
+      printf '"daily_timer_plan":{"status":"%s","env_file":%s,"readable":%s,"risk":%s,"deletion":%s,"keep_days":%s,"max_size":%s,"keep_latest":%s,"trash_free_goal":%s,"config":%s,"problems":[' \
         "$plan_status" \
         "$(_json_str_or_null "$plan_has_env" "$timer_env")" \
         "$plan_read_json" \
@@ -16011,6 +16013,7 @@ run_doctor() {
         "$(_json_str_or_null "$plan_has_keep" "$env_keep")" \
         "$(_json_str_or_null "$plan_has_max_size" "$env_max_size")" \
         "$(_json_str_or_null "$plan_has_keep_latest" "$env_keep_latest")" \
+        "$(_json_str_or_null "$plan_has_trash_free_goal" "$env_trash_free_goal")" \
         "$(_json_str_or_null "$plan_has_cfg" "$env_config")"
       first=true
       for p in "${plan_problem_list[@]}"; do
