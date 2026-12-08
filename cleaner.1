@@ -729,7 +729,7 @@ With
 .BR \-\-doctor ,
 emit a machine-readable JSON readiness and environment checklist instead of plain text
 .RB ( ready ", " exit_code ", " config ", " gnu_userland ", " tools ,
-.BR sudo_non_interactive ", " timers ", " last_cleanup ", " daily_timer_plan ,
+.BR sudo_non_interactive ", " timers ", " last_cleanup ", " run_history ", " daily_timer_plan ,
 .BR quarantine_retention ", " monitor_env ", " quarantine ", and " warnings ).
 Implies
 .BR \-\-quiet .
@@ -1408,6 +1408,37 @@ true when the report records
 or
 .B "Stopped early: \-\-free\-goal ..."
 respectively, else false).
+Right after the last cleanup line, prints
+.B "INFO: run history: <N> run(s), last success <Saved|none>"
+from
+.I history.tsv
+in the same state directory, counting the records
+.B \-\-report \-\-history
+accepts (its Summary runs count; last success is \- when the newest healthy record has no recorded time), or
+.B "INFO: run history: none recorded"
+when the file is absent.
+It prints
+.BR "WARN: run history: history is symlinked" ,
+.BR "history is not a regular file" ,
+.BR "history not readable" ,
+or
+.B "state directory not writable"
+(an existing state directory the cleanup's chmod 700 cannot make writable)
+when a cleanup could not append its record; these warnings fail
+.BR \-\-strict .
+When the last cleanup line already warned about a symlinked, non-directory or unsearchable state path, it prints
+.B "INFO: run history: unavailable (state path reported above)"
+and adds no second warning.
+JSON
+.B run_history
+exposes
+.BR status " (" ok ", " none_recorded ", " unavailable ", or " warn "), " runs ", and " last_success ;
+.B runs
+and
+.B last_success
+are null unless the status is ok, and
+.B last_success
+is also null when no healthy record has a recorded time.
 When the clean timer is enabled, also prints
 .B "INFO: daily timer plan: risk=<value|safe> deletion=<quarantine|permanent> keep-days=<N|none> [max-size=<SIZE>] [keep-latest=<N>] [trash-free-goal=<SIZE>] [config=<path>] (<env path|no env file>)"
 from

@@ -953,6 +953,9 @@ def key_drift(label, doc, emitted):
 doc_last = doc_keys("--doctor", "In JSON, `last_cleanup` exposes ", " (")
 emit_last = list(dbudget["last_cleanup"])
 assert doc_last == emit_last, key_drift("--doctor last_cleanup", doc_last, emit_last)
+doc_hist = doc_keys("--doctor", "In JSON, `run_history` exposes ", " (")
+emit_hist = list(dbudget["run_history"])
+assert doc_hist == emit_hist == ["status", "runs", "last_success"], key_drift("--doctor run_history", doc_hist, emit_hist)
 res_rep = subprocess.run(["bash", cleaner, "--report", "--json"], env=dict(base_env), capture_output=True, text=True, timeout=20)
 assert res_rep.returncode == 0, (res_rep.returncode, res_rep.stdout, res_rep.stderr)
 emit_rep = [k for k in json.loads(res_rep.stdout) if k not in ("target_result", "incomplete_discovery")]

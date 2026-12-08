@@ -121,6 +121,15 @@ boolean `free_goal_stopped` (MINOR, additive), emitted right after
 boolean `last_cleanup.free_goal_stopped` after `last_cleanup.fail_fast_stopped`
 (`true` when that line is present in `last-report.txt`, otherwise `false`).
 
+`--doctor --json` adds the `run_history` object (MINOR, additive), emitted right
+after `last_cleanup`: `status` is `ok`, `none_recorded`, `unavailable` (the
+`last_cleanup` warning already names the state path) or `warn` (a symlinked,
+non-regular or unreadable `history.tsv`, or a state directory the cleanup cannot
+make writable; also listed in `warnings` as `run history: DETAIL`); `runs` is the
+`--report --history` summary count and `last_success` the newest healthy record's
+time, both `null` unless `status` is `ok` (`last_success` also `null` when no
+healthy record has a recorded time). No existing key changes.
+
 Report JSON (`--report --json` and `--json` cleanup runs) adds the
 `not_attempted_targets` array (MINOR, additive), emitted after
 `failed_target_ids`: the target names from the saved report's

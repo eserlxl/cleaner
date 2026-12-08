@@ -3034,3 +3034,189 @@ ROOT_GIT_PY
 else
   echo -e "${YELLOW}SKIP: the root repository-target check requires root or fakeroot.${NC}"
 fi
+
+echo -e "\n${BOLD}Test Case: Doctor Reports The Run History State Read-Only${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'DOCTOR_HISTORY_PY'; then
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+
+cleaner = sys.argv[1]
+work = pathlib.Path(sys.argv[2]) / "doctor_history"
+home = work / "home"
+state_root = work / "state"
+state_dir = state_root / "linux-cleaner"
+history = state_dir / "history.tsv"
+target = home / ".cache" / "doctor-history-fixture"
+conf = work / "c.conf"
+bin_dir = work / "bin"
+home.mkdir(parents=True)
+bin_dir.mkdir()
+conf.write_text(f"safe|Doctor History Fixture|{target}|doctor history fixture|0||\n", encoding="utf-8")
+# Disabled timers keep the doctor output independent of the host's user units.
+(bin_dir / "systemctl").write_text("#!/usr/bin/env bash\necho disabled\nexit 1\n", encoding="utf-8")
+(bin_dir / "systemctl").chmod(0o755)
+real_stat = shutil.which("stat")
+assert real_stat, "stat not found"
+# Reports the state directory as root-owned mode 0500 when DOCTOR_HISTORY_FOREIGN names it:
+# only the owner, not the mode, keeps chmod 700 from repairing it.
+(bin_dir / "stat").write_text(
+    "#!/usr/bin/env bash\n"
+    'if [[ -n "${DOCTOR_HISTORY_FOREIGN:-}" && "$1" == -c && "$2" == "%u %a" && "$3" == -- && "$4" == "$DOCTOR_HISTORY_FOREIGN" ]]; then\n'
+    "  echo '0 500'\n"
+    "  exit 0\n"
+    "fi\n"
+    f'exec "{real_stat}" "$@"\n',
+    encoding="utf-8",
+)
+(bin_dir / "stat").chmod(0o755)
+
+env = {k: v for k, v in os.environ.items() if not k.startswith(("LINUX_CLEANER_", "XDG_", "JOURNAL_STREAM", "DOCTOR_HISTORY_"))}
+env.update(HOME=str(home), XDG_CONFIG_HOME=str(work / "cfg"), XDG_STATE_HOME=str(state_root), NO_COLOR="1",
+           PATH=f"{bin_dir}{os.pathsep}{env.get('PATH', '')}")
+
+
+def run(*args, extra=None):
+    return subprocess.run([cleaner, "--config", str(conf), *args], env=dict(env, **(extra or {})),
+                          capture_output=True, text=True, check=False, timeout=120)
+
+
+def snapshot():
+    # Every entry under the state root with its type, mode, size, mtime and link target.
+    out = {}
+    if not state_root.exists():
+        return out
+    for dirpath, dirnames, filenames in os.walk(state_root):
+        for name in dirnames + filenames:
+            p = pathlib.Path(dirpath) / name
+            st = p.lstat()
+            out[str(p)] = (st.st_mode, st.st_size, st.st_mtime_ns, os.readlink(p) if p.is_symlink() else None)
+    return out
+
+
+def check(label, level, detail, status, runs=None, last_success=None, extra=None):
+    before = snapshot()
+    r_txt = run("--doctor", extra=extra)
+    r_json = run("--doctor", "--json", extra=extra)
+    r_strict = run("--doctor", "--strict", extra=extra)
+    r_strict_json = run("--doctor", "--strict", "--json", extra=extra)
+    assert snapshot() == before, (label, "doctor changed the state tree", before, snapshot())
+    assert r_txt.returncode == 0 and r_json.returncode == 0, (label, r_txt, r_json)
+    lines = r_txt.stdout.splitlines()
+    hist_lines = [ln for ln in lines if ": run history: " in ln]
+    assert hist_lines == [f"{level}: run history: {detail}"], (label, hist_lines)
+    idx = lines.index(hist_lines[0])
+    assert lines[idx - 1].split(": ", 1)[1].startswith("last cleanup: "), (label, lines[idx - 1])
+    d = json.loads(r_json.stdout)
+    keys = list(d)
+    assert keys.index("run_history") == keys.index("last_cleanup") + 1, (label, keys)
+    assert d["run_history"] == {"status": status, "runs": runs, "last_success": last_success}, (label, d["run_history"])
+    hist_warnings = [w for w in d["warnings"] if w.startswith("run history: ")]
+    d_strict = json.loads(r_strict_json.stdout)
+    if level == "WARN":
+        assert hist_warnings == [f"run history: {detail}"], (label, d["warnings"])
+        assert r_strict.returncode == 1 and r_strict_json.returncode == 1, (label, r_strict, r_strict_json)
+        assert d_strict["ready"] is False and d_strict["exit_code"] == 1, (label, d_strict)
+    else:
+        assert hist_warnings == [], (label, d["warnings"])
+        expected_rc = 1 if d["warnings"] else 0
+        assert r_strict.returncode == expected_rc and r_strict_json.returncode == expected_rc, (label, d["warnings"], r_strict)
+    assert d_strict["warnings"] == d["warnings"], (label, d_strict["warnings"], d["warnings"])
+    return d
+
+
+def history_summary():
+    r = subprocess.run([cleaner, "--report", "--history", "--json"], env=env, capture_output=True, text=True, check=False, timeout=60)
+    assert r.returncode == 0, r
+    return json.loads(r.stdout)["summary"]
+
+
+# Absent: no state directory at all, then an empty one.
+check("absent-no-state-dir", "INFO", "none recorded", "none_recorded")
+state_dir.mkdir(parents=True, mode=0o700)
+check("absent", "INFO", "none recorded", "none_recorded")
+
+# Healthy: the count and last success match --report --history.
+ok1 = "2026-01-01T00:00:00\tcompleted\t1\t0\t0\t3\t0\t5"
+bad_run = "2026-01-02T00:00:00\tcompleted\t1\t0\t2\t3\t-\t-"
+ok2 = "2026-01-03T00:00:00\tnothing_to_clean\t0\t0\t0\t1\t-\t-"
+history.write_text("\n".join([ok1, ok2, bad_run]) + "\n", encoding="utf-8")
+history.chmod(0o600)
+summary = history_summary()
+assert summary["runs"] == 3 and summary["last_success"] == "2026-01-03T00:00:00", summary
+check("healthy", "INFO", "3 run(s), last success 2026-01-03T00:00:00", "ok", 3, "2026-01-03T00:00:00")
+
+# No healthy record.
+history.write_text(bad_run + "\n" + bad_run.replace("01-02", "01-04") + "\n", encoding="utf-8")
+assert history_summary()["runs"] == 2 and history_summary()["last_success"] is None
+check("no-healthy", "INFO", "2 run(s), last success none", "ok", 2, None)
+
+# One malformed line is not counted, like --report --history.
+history.write_text("\n".join([ok1, "not\ta\trecord", ok2]) + "\n", encoding="utf-8")
+summary = history_summary()
+assert summary["runs"] == 2, summary
+check("malformed", "INFO", "2 run(s), last success 2026-01-03T00:00:00", "ok", 2, "2026-01-03T00:00:00")
+
+# A healthy record saved without a time prints '-' and is null in JSON.
+history.write_text(ok1.replace("2026-01-01T00:00:00", "-", 1) + "\n", encoding="utf-8")
+check("untimed", "INFO", "1 run(s), last success -", "ok", 1, None)
+history.unlink()
+
+# Symlinked history.tsv, dangling or not.
+decoy = work / "decoy.tsv"
+decoy.write_text(ok1 + "\n", encoding="utf-8")
+history.symlink_to(decoy)
+check("symlink", "WARN", "history is symlinked", "warn")
+history.unlink()
+history.symlink_to(work / "missing.tsv")
+check("dangling-symlink", "WARN", "history is symlinked", "warn")
+history.unlink()
+
+# A directory at the history path.
+history.mkdir()
+check("directory", "WARN", "history is not a regular file", "warn")
+history.rmdir()
+
+# An unreadable history.tsv, and a state directory the cleanup cannot make writable:
+# the stat stub reports it root-owned, so chmod 700 could not repair it.
+history.write_text(ok1 + "\n", encoding="utf-8")
+if os.geteuid() != 0:
+    history.chmod(0)
+    try:
+        if not os.access(history, os.R_OK):
+            check("unreadable", "WARN", "history not readable", "warn")
+    finally:
+        history.chmod(0o600)
+    state_dir.chmod(0o500)
+    try:
+        check("foreign-unwritable", "WARN", "state directory not writable", "warn",
+              extra={"DOCTOR_HISTORY_FOREIGN": str(state_dir)})
+        # An owned directory that only lacks the write bit is repaired by the
+        # cleanup's chmod 700, so the doctor reports it healthy and a real cleanup appends.
+        check("owned-0500", "INFO", "1 run(s), last success 2026-01-01T00:00:00", "ok", 1, "2026-01-01T00:00:00")
+        target.mkdir(parents=True)
+        (target / "f").write_text("x", encoding="utf-8")
+        r = run("--clean", "--force")
+        assert r.returncode == 0 and "cleanup history" not in r.stderr, r
+        assert len(history.read_text(encoding="utf-8").splitlines()) == 2, history.read_text(encoding="utf-8")
+    finally:
+        state_dir.chmod(0o700)
+    # No history yet in an unwritable foreign state directory also warns.
+    history.unlink()
+    state_dir.chmod(0o500)
+    try:
+        check("foreign-unwritable-absent", "WARN", "state directory not writable", "warn",
+              extra={"DOCTOR_HISTORY_FOREIGN": str(state_dir)})
+    finally:
+        state_dir.chmod(0o700)
+else:
+    print("SKIP: unreadable and unwritable run history checks require a non-root user.")
+DOCTOR_HISTORY_PY
+  echo -e "${RED}FAIL: --doctor run history line test failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --doctor reports absent, healthy, malformed, symlinked, non-regular, unreadable and unwritable run history read-only, and --strict fails on its warnings.${NC}"

@@ -602,19 +602,31 @@ with tempfile.TemporaryDirectory() as td:
         last = d["last_cleanup"]
         assert last["status"] == "warn" and last["saved"] is None and last["result"] is None, last
 
+    # The run history follows the same state path: a report-only problem leaves it
+    # readable, a state path problem is one root cause reported once, above.
+    def assert_run_history(status, text_line):
+        d = json.loads(run_cmd("--config", str(cfg), "--doctor", "--json").stdout)
+        assert d["run_history"] == {"status": status, "runs": None, "last_success": None}, d["run_history"]
+        r_txt = run_cmd("--config", str(cfg), "--doctor")
+        assert [ln for ln in r_txt.stdout.splitlines() if ": run history: " in ln] == [text_line], r_txt.stdout
+
     report = state_dir / "last-report.txt"
     report.mkdir()
     assert_report_warning("report is not a regular file")
+    assert_run_history("none_recorded", "INFO: run history: none recorded")
     report.rmdir()
     report.symlink_to(root / "missing-report")
     assert_report_warning("report is symlinked")
+    assert_run_history("none_recorded", "INFO: run history: none recorded")
     report.unlink()
     state_dir.rmdir()
     state_dir.symlink_to(root / "missing-state")
     assert_report_warning("state directory is symlinked")
+    assert_run_history("unavailable", "INFO: run history: unavailable (state path reported above)")
     state_dir.unlink()
     state_dir.touch()
     assert_report_warning("state path is not a searchable directory")
+    assert_run_history("unavailable", "INFO: run history: unavailable (state path reported above)")
     state_dir.unlink()
     state_dir.mkdir()
 

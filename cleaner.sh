@@ -13751,6 +13751,18 @@ show_run_history() {
   return 0
 }
 
+# Print how many lines on stdin are history.tsv records --report --history
+# accepts (its Summary runs count).
+_history_count_records() {
+  local line saved result cleaned skipped failed elapsed quarantined permanent runs=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -n "$line" ]] || continue
+    _history_split_record "$line" || continue
+    runs=$((runs + 1))
+  done
+  printf '%s\n' "$runs"
+}
+
 # Print the SAVED field of the newest healthy history.tsv record, with the
 # symlink refusals and record validation of show_run_history. Read-only; returns
 # nonzero, printing nothing, when the history is absent, unreadable or has no
@@ -15753,6 +15765,50 @@ run_doctor() {
   fi
   [[ "$JSON_OUTPUT" == true ]] || printf '%s: last cleanup: %s\n' "$last_level" "$last_detail"
 
+  # Read-only mirror of append_run_history's refusals, so a cleanup that only
+  # warned on stderr about history.tsv shows up here. A state path the report
+  # block already warned about is one root cause: report it once, above.
+  local history_file="${state_dir}/history.tsv" history_fd history_status="ok" history_detail=""
+  local history_runs=0 history_last="" history_has_last=false history_dir_meta=""
+  if [[ "$last_level" == WARN && ( "$last_detail" == "state directory is symlinked" || "$last_detail" == "state path is not a searchable directory" ) ]]; then
+    history_status="unavailable"
+    history_detail="unavailable (state path reported above)"
+  elif [[ -L "$history_file" ]]; then
+    history_status="warn"
+    history_detail="history is symlinked"
+  elif [[ -e "$history_file" && ! -f "$history_file" ]]; then
+    history_status="warn"
+    history_detail="history is not a regular file"
+  elif [[ -e "$history_file" ]] && { [[ ! -r "$history_file" ]] || ! { exec {history_fd}< "$history_file"; } 2>/dev/null; }; then
+    history_status="warn"
+    history_detail="history not readable"
+  elif [[ -d "$state_dir" && ! -w "$state_dir" ]] \
+       && ! { history_dir_meta=$(stat -c '%u %a' -- "$state_dir" 2>/dev/null) \
+              && [[ "$history_dir_meta" =~ ^([0123456789]+)\ ([01234567]+)$ && "${BASH_REMATCH[1]}" == "$EUID" ]] \
+              && (( (8#${BASH_REMATCH[2]} & 8#200) == 0 )); }; then
+    # append_run_history first runs chmod 700, which repairs an owned directory
+    # that only lacks the owner write bit; anything else stays unwritable.
+    [[ -z "${history_fd:-}" ]] || exec {history_fd}<&-
+    history_status="warn"
+    history_detail="state directory not writable"
+  elif [[ ! -e "$history_file" ]]; then
+    history_status="none_recorded"
+    history_detail="none recorded"
+  else
+    history_runs=$(exec 9>&- 8>&- 7<&- 6<&-; _history_count_records <&"$history_fd") || history_runs=0
+    exec {history_fd}<&-
+    history_last=$(exec 9>&- 8>&- 7<&- 6<&-; history_last_success_saved 2>/dev/null) || history_last=""
+    history_detail="${history_runs} run(s), last success ${history_last:-none}"
+    # A healthy record saved without a time reads '-', null in JSON like --report --history.
+    [[ -n "$history_last" && "$history_last" != - ]] && history_has_last=true
+  fi
+  if [[ "$history_status" == warn ]]; then
+    doc_warnings+=("run history: ${history_detail}")
+    [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: run history: %s\n' "$history_detail"
+  else
+    [[ "$JSON_OUTPUT" == true ]] || printf 'INFO: run history: %s\n' "$history_detail"
+  fi
+
   # The clean unit reads this env file; trash mode there needs a retention bound.
   # The monitor unit reads monitor.env beside it, under $HOME even when XDG_CONFIG_HOME differs.
   local timer_env="$HOME/.config/linux-cleaner/env" monitor_env="$HOME/.config/linux-cleaner/monitor.env" env_risk="" env_config="" env_trash="" env_keep="" env_max_size="" env_keep_latest="" env_trash_free_goal=""
@@ -16002,6 +16058,12 @@ run_doctor() {
       "$(_json_str_or_null "$last_has_fields" "$saved")" \
       "$(_json_str_or_null "$last_has_fields" "$result")" \
       "$last_interrupted" "$last_budget_stopped" "$last_fail_fast_stopped" "$last_free_goal_stopped" "$last_retention_failed" "$last_stale"
+    if [[ "$history_status" == ok ]]; then
+      printf '"run_history":{"status":"ok","runs":%s,"last_success":%s},' \
+        "$history_runs" "$(_json_str_or_null "$history_has_last" "$history_last")"
+    else
+      printf '"run_history":{"status":"%s","runs":null,"last_success":null},' "$history_status"
+    fi
     if [[ "$clean_timer_enabled" != true ]]; then
       printf '"daily_timer_plan":null,'
     else
