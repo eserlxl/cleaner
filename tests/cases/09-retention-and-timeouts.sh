@@ -1411,6 +1411,19 @@ if ! FG_DF_AVAIL=1048576 run_test_case "Trash Free Goal Dry Run Preview" 0 "tfg_
    || ! tfg_present "${tfg_old[@]}" || [[ ! -f "$MOCK_HOME/data/tfg_real/payload.dat" ]]; then
   tkl_fail "--dry-run --trash-free-goal 4M did not preview the free-goal selector and replay it in Next:." "$TEST_ENV_DIR/tfg_preview.log"
 fi
+# An unreadable df makes only the free-goal preview unavailable: the dry run warns,
+# keeps the keep-days preview and the Next: line, exits 0 and deletes nothing.
+tfg_reset
+if ! FG_DF_AVAIL=unreadable run_test_case "Trash Free Goal Dry Run Preview Unreadable Df" 0 "tfg_preview_df.log" \
+       --config "$TEST_ENV_DIR/tfg_real.conf" --dry-run --trash --trash-keep-days 30 --trash-free-goal 4M \
+   || ! grep -qF "Retention preview (a cleanup run would purge after cleaning):" "$TEST_ENV_DIR/tfg_preview_df.log" \
+   || ! grep -qF "No quarantine sessions older than 30 day(s)." "$TEST_ENV_DIR/tfg_preview_df.log" \
+   || ! grep -qF "Warning: retention preview for free-goal:4M is unavailable." "$TEST_ENV_DIR/tfg_preview_df.log" \
+   || ! grep -qE "^  cleaner --clean .*--trash-free-goal 4M( |$)" "$TEST_ENV_DIR/tfg_preview_df.log" \
+   || grep -qF "Purged" "$TEST_ENV_DIR/tfg_preview_df.log" \
+   || ! tfg_present "${tfg_old[@]}" || [[ ! -f "$MOCK_HOME/data/tfg_real/payload.dat" ]]; then
+  tkl_fail "--dry-run --trash-free-goal 4M with an unreadable df did not warn and keep the rest of the preview." "$TEST_ENV_DIR/tfg_preview_df.log"
+fi
 echo -e "${GREEN}PASS: a cleanup dry run lists the free-goal retention selector and replays --trash-free-goal in Next:.${NC}"
 
 tfg_init_home="$TEST_ENV_DIR/tfg_init_home"
