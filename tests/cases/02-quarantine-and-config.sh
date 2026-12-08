@@ -2204,6 +2204,59 @@ else
   exit 1
 fi
 
+# 28a. Test Case: each commented example row in the shipped cleaner.conf validates
+# once uncommented. Every row goes alone into a mock-HOME config; cleaner.conf is
+# only read. The count pin catches an example that was removed or reworded away.
+setup_mock_env
+echo -e "\n${BOLD}Test Case: Shipped Config Commented Examples Validate When Uncommented${NC}"
+mapfile -t shipped_example_lines < <(grep -E '^#[[:space:]]*(safe|medium|danger|protect)\|' "$SCRIPT_DIR/cleaner.conf")
+if (( ${#shipped_example_lines[@]} != 10 )); then
+  echo -e "${RED}FAIL: expected 10 commented example rows in cleaner.conf, found ${#shipped_example_lines[@]}.${NC}"
+  printf '%s\n' "${shipped_example_lines[@]}"
+  exit 1
+fi
+shipped_example_idx=0
+for shipped_example_line in "${shipped_example_lines[@]}"; do
+  shipped_example_idx=$((shipped_example_idx + 1))
+  shipped_example_row=${shipped_example_line#\#}
+  shipped_example_row=${shipped_example_row#"${shipped_example_row%%[![:space:]]*}"}
+  shipped_example_conf="$MOCK_HOME/shipped_example_$shipped_example_idx.conf"
+  printf '%s\n' "$shipped_example_row" > "$shipped_example_conf"
+  if [[ "$shipped_example_row" == protect\|* ]]; then
+    shipped_example_targets=0 shipped_example_protects=1
+  else
+    shipped_example_targets=1 shipped_example_protects=0
+  fi
+  shipped_example_rc=0
+  PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --check-config --config "$shipped_example_conf" \
+    < /dev/null > "$TEST_ENV_DIR/shipped_example.log" 2>&1 || shipped_example_rc=$?
+  if [[ "$shipped_example_rc" -ne 0 ]] \
+     || ! grep -qxF "OK: $shipped_example_targets targets in $shipped_example_conf" "$TEST_ENV_DIR/shipped_example.log"; then
+    echo -e "${RED}FAIL: uncommented example row did not pass --check-config (exit $shipped_example_rc): $shipped_example_row${NC}"
+    cat "$TEST_ENV_DIR/shipped_example.log"
+    exit 1
+  fi
+  shipped_example_rc=0
+  PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --check-config --json --config "$shipped_example_conf" \
+    < /dev/null > "$TEST_ENV_DIR/shipped_example.json" 2> "$TEST_ENV_DIR/shipped_example.err" || shipped_example_rc=$?
+  if [[ "$shipped_example_rc" -ne 0 || -s "$TEST_ENV_DIR/shipped_example.err" ]] \
+     || ! python3 - "$TEST_ENV_DIR/shipped_example.json" "$shipped_example_targets" "$shipped_example_protects" << 'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    d = json.load(fh)
+assert d["valid"] is True and d["status"] == "ok", d
+assert d["targets_count"] == int(sys.argv[2]), d
+assert d["protect_count"] == int(sys.argv[3]), d
+assert d["error"] is None and d["error_line"] is None, d
+PY
+  then
+    echo -e "${RED}FAIL: uncommented example row did not pass --check-config --json (exit $shipped_example_rc): $shipped_example_row${NC}"
+    cat "$TEST_ENV_DIR/shipped_example.json" "$TEST_ENV_DIR/shipped_example.err"
+    exit 1
+  fi
+done
+echo -e "${GREEN}PASS: all 10 commented example rows in cleaner.conf validate with --check-config and --check-config --json once uncommented.${NC}"
+
 # 29. Test Case: --version prints a version token and exits 0
 setup_mock_env
 if run_test_case "Version Flag" 0 "version.log" --version; then

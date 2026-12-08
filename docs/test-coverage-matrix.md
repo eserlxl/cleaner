@@ -298,5 +298,6 @@ Rows below moved here after the 1.5.0 release; add new unreleased rows only whil
 | Zsh and Fish Completion Functional Check | zsh and fish completions offer `--purge-sessions` selectors and quarantine session names without unwanted trailing spaces | completions/_cleaner, completions/cleaner.fish |
 | Package Check Target | `aur/aurgen.install.yaml` sets `package.check: make check-package` and `make check-package` passes | aur/aurgen.install.yaml, Makefile |
 | Shipped Config Self-Validates | shipped `cleaner.conf` passes `--dry-run` and field/value validation cleanly | cleaner.conf, cleaner.sh |
+| Shipped Config Commented Examples Validate When Uncommented | `cleaner.conf` keeps exactly 10 commented example rows, and each one, uncommented alone, passes `--check-config` and `--check-config --json` with one counted target or protect line | cleaner.conf, cleaner.sh |
 
 Manual smoke: see `docs/manual-smoke-checklist.md`.
