@@ -712,6 +712,79 @@ finally:
     history.chmod(0o600)
 history.unlink()
 
+# Under LC_ALL=tr_TR.UTF-8 a [a-z] range drops i, so result kinds that contain i
+# (interrupted, retention_failed, nothing_to_clean, discovery_incomplete, ...) must
+# parse, summarize and judge health exactly as in the harness locale.
+if re.search(r"^tr_TR\.utf-?8$", subprocess.run(["locale", "-a"], capture_output=True, text=True,
+                                                  check=False).stdout, re.I | re.M):
+    tr_env = dict(env, LC_ALL="tr_TR.UTF-8")
+    c_env = {k: v for k, v in env.items() if k != "LC_ALL"}
+
+    def run_in(run_env, *args):
+        return subprocess.run([cleaner, *args], env=run_env, capture_output=True, text=True, check=False, timeout=60)
+
+    def same_in_both(*args):
+        tr, c = run_in(tr_env, *args), run_in(c_env, *args)
+        assert (tr.returncode, tr.stdout, tr.stderr) == (c.returncode, c.stdout, c.stderr), (args, tr, c)
+        return tr
+
+    tr_seed = summary_seed + ["2026-02-10T00:00:00\tdiscovery_incomplete\t-\t-\t-\t-\t0\t0",
+                              "2026-02-11T00:00:00\tskipped_at_or_above_min_free\t-\t-\t-\t-\t0\t0"]
+    history.write_text("\n".join(tr_seed) + "\n", encoding="utf-8")
+    r = same_in_both("--report", "--history")
+    assert r.returncode == 0 and r.stderr == "Warning: skipped 2 malformed cleanup history records.\n", r
+    lines = r.stdout.splitlines()
+    assert len(lines) == 11, lines
+    assert lines[2].startswith("2026-02-03T00:00:00 nothing_to_clean "), lines
+    assert lines[3].startswith("2026-02-04T00:00:00 interrupted "), lines
+    assert lines[5].startswith("2026-02-06T00:00:00 retention_failed "), lines
+    assert lines[8].startswith("2026-02-10T00:00:00 discovery_incomplete "), lines
+    assert lines[9].startswith("2026-02-11T00:00:00 skipped_at_or_above_min_free "), lines
+    assert lines[10] == ("Summary: runs=10 unhealthy=6 quarantined_bytes=114 permanent_bytes=1006 "
+                         "last_success=2026-02-11T00:00:00"), lines[10]
+    r = same_in_both("--report", "--history", "--json")
+    assert r.returncode == 0 and r.stderr == "Warning: skipped 2 malformed cleanup history records.\n", r
+    doc = json.loads(r.stdout)
+    assert [x["result"] for x in doc["runs"]] == [
+        "completed", "completed", "nothing_to_clean", "interrupted", "incomplete", "retention_failed",
+        "unknown", "completed", "discovery_incomplete", "skipped_at_or_above_min_free"], doc["runs"]
+    assert doc["summary"] == {"runs": 10, "unhealthy_runs": 6, "quarantined_bytes": 114, "permanent_bytes": 1006,
+                              "last_success": "2026-02-11T00:00:00"}, doc["summary"]
+
+    # --check-health judges the same newest healthy record: a fresh discovery_incomplete
+    # after an old completed run is healthy; read as malformed, the old run would fail it.
+    history.write_text(healthy_rec.format(stamp(-7200)) + "\n"
+                       + stamp(-90) + "\tinterrupted\t-\t-\t-\t-\t-\t-\n"
+                       + stamp(-60) + "\tdiscovery_incomplete\t-\t-\t-\t-\t0\t0\n"
+                       + stamp(-30) + "\tretention_failed\t1\t0\t0\t1\t3\t4\n", encoding="utf-8")
+    for json_flag in ((), ("--json",)):
+        r = same_in_both("--report", "--history", *json_flag, "--check-health", "3600")
+        assert r.returncode == 0 and r.stderr == "", (json_flag, r)
+    # A fresh nothing_to_clean alone keeps a tight window healthy past the old completed run.
+    history.write_text(healthy_rec.format(stamp(-7200)) + "\n"
+                       + stamp(-30) + "\tnothing_to_clean\t-\t-\t-\t-\t0\t0\n", encoding="utf-8")
+    r = same_in_both("--report", "--history", "--check-health", "60")
+    assert r.returncode == 0 and r.stderr == "", r
+    history.unlink()
+
+    # A real forced cleanup under the Turkish locale appends a record both locales parse.
+    fill()
+    r = run_in(tr_env, "--config", str(conf), "--clean", "--force")
+    assert r.returncode == 0, r
+    assert not target.exists(), "tr_TR cleanup did not clean the fixture"
+    records = history.read_text(encoding="utf-8").splitlines()
+    assert len(records) == 1, records
+    rec = records[0].split("\t")
+    assert len(rec) == 8 and saved_re.match(rec[0]) and rec[1] == "completed", rec
+    r = same_in_both("--report", "--history", "--json")
+    assert r.returncode == 0 and r.stderr == "", r
+    doc = json.loads(r.stdout)
+    assert len(doc["runs"]) == 1 and doc["runs"][0]["saved"] == rec[0] and doc["runs"][0]["result"] == "completed", doc
+    assert doc["summary"]["runs"] == 1 and doc["summary"]["unhealthy_runs"] == 0, doc["summary"]
+    history.unlink()
+else:
+    print("SKIP: tr_TR.UTF-8 locale not installed; cleanup history Turkish-locale parity not checked.")
+
 # Refusals: --history needs --report and never combines with another mode.
 refusals = [
     (("--history",), "Error: --history requires --report.\n"),
@@ -733,6 +806,7 @@ PY
   exit 1
 fi
 echo -e "${GREEN}PASS: cleanup runs append one counters-only history record each (capped at 100, symlink refused, a directory or unreadable history.tsv left unchanged with exit 0), shown oldest first by --report --history in text and JSON; --check-health judges the newest healthy record; --history is refused without --report.${NC}"
+echo -e "${GREEN}PASS: under LC_ALL=tr_TR.UTF-8 (when installed) the cleanup history text, JSON, summary and --check-health verdict match the harness locale for result kinds containing i, and a record appended under that locale stays valid.${NC}"
 
 echo -e "\n${BOLD}Test Case: Operation Log And Metrics Outputs Never Overwrite The Cleanup History${NC}"
 setup_mock_env
