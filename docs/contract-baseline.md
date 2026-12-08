@@ -27,7 +27,9 @@ Cross-walk of `README.md`, `docs/cli-reference.md`, `cleaner.sh --help` (`cleane
 
 **Mismatches (prose contradicts help/man):** none. Short flags, surface ownership (`README.md` vs `docs/cli-reference.md` vs `cleaner.sh --help` vs `cleaner.1`), `--only-target` exclusions, all eight `--json` modes and refusals, warning formats, and exit statuses `0`, `1`, `2`, `130`, `143` align across surfaces on `HEAD`.
 
-> **Post-baseline note (2026-11-28, `[Unreleased]`):** `--json` now supports a ninth mode — mutating cleanup runs with `--clean` or `--force` emit the saved run's `--report --json` object on stdout (redirecting all other run output to stderr), while `--interactive`, mutating `--restore`/`--purge-sessions`, `--init-config`, `--overlay`, and `--init-env` remain refused.
+> **Post-baseline note (2026-11-28, `[Unreleased]`):** `--json` now supports a ninth mode — mutating cleanup runs with `--clean` or `--force` emit the saved run's `--report --json` object on stdout (redirecting all other run output to stderr), while `--interactive`, mutating `--restore`/`--purge-sessions`, `--init-config`, `--overlay`, and `--init-env` remain refused. (The mutating `--purge-sessions` refusal named here is superseded by the 2026-12-08 note below.)
+
+> **Post-baseline note (2026-12-08, `[Unreleased]`):** `--json` now also accepts a forced purge, `--purge-sessions SELECTOR --force --json`, only when both `--json` and `-f/--force` are given on the command line and no `--dry-run` is present. An inherited `LINUX_CLEANER_FORCE` or `LINUX_CLEANER_JSON` alone, `--dry-run --force`, and a mutating `--restore` stay refused. The purge result object is printed on stdout and the human-readable lines go to stderr.
 
 ## Historical provenance (v1.3.0)
 
