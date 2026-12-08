@@ -2473,8 +2473,40 @@ run(shlex.split(beta_hint.split(": ", 1)[1])[1:])
 assert (beta / "data").read_text() == "beta_cache" and not gamma.exists() and not alpha.exists()
 run(shlex.split(gamma_hint.split(": ", 1)[1])[1:])
 assert (gamma / "data").read_text() == "gamma cache" and not alpha.exists() and old.exists()
+
+# An unreadable quarantine.meta fails a filtered listing instead of hiding a session
+# that may hold the path ("delta" matches only that session; "_cache" also matches old).
+delta = home / "delta_cache"
+delta.mkdir()
+(delta / "data").write_text("delta")
+config.write_text("safe|Delta|$HOME/delta_cache/|delta|0||\n")
+before = set(base.iterdir())
+run(["--config", str(config), "--trash", "--force"])
+locked, = set(base.iterdir()) - before
+locked_meta = locked / "quarantine.meta"
+assert locked_meta.is_file() and not locked_meta.is_symlink(), locked
+mode = locked_meta.stat().st_mode & 0o7777
+locked_meta.chmod(0)
+try:
+    if os.geteuid() == 0 or os.access(locked_meta, os.R_OK):
+        print("SKIP: unreadable quarantine.meta cannot be simulated (root or DAC override).")
+    else:
+        for pattern in ("delta", "_cache"):
+            for extra in ([], ["--json"]):
+                args = ["--list-sessions", *extra, "--only", pattern]
+                result = subprocess.run([cleaner, *args], env=env, stdin=subprocess.DEVNULL,
+                                        capture_output=True, text=True, timeout=60)
+                assert result.returncode != 0, (args, result)
+                assert "No quarantine session holds a target matching" not in result.stdout, (args, result)
+                if extra:
+                    assert '"sessions"' not in result.stdout, (args, result)
+                else:
+                    assert "=== Quarantine Sessions ===" not in result.stdout, (args, result)
+finally:
+    locked_meta.chmod(mode)
+assert run(["--list-sessions", "--only", "delta"]).stdout.count("Restore: ") == 1
 LIST_ONLY_PY
-echo -e "${GREEN}PASS: --list-sessions --only/--only-exact filters sessions and targets (text and JSON) and prints working restore hints.${NC}"
+echo -e "${GREEN}PASS: --list-sessions --only/--only-exact filters sessions and targets (text and JSON), prints working restore hints and fails on unreadable metadata.${NC}"
 
 # Recorded paths print literally: a backslash sequence such as \c must not act as an escape.
 setup_mock_env
