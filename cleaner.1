@@ -900,10 +900,29 @@ which keeps the newest 100 runs; a run stopped by a signal is recorded as
 .BR interrupted ,
 and a run whose inline retention purge failed (and no signal stopped) as
 .BR retention_failed .
+The output ends with a
+.B "Summary:"
+line giving the number of valid records, how many of them are unhealthy by the
+.B \-\-check\-health
+result rules, the quarantined and permanent byte sums over the recorded counters
+.RB ( \-
+when a sum could pass 2^63\-1), and the timestamp of the newest healthy run
+.RB ( \-
+when there is none).
 With
 .BR \-\-json ,
 print
-.BR {"runs":[...]} .
+.B {"runs":[...],"summary":{...}}
+with the summary keys
+.BR runs ,
+.BR unhealthy_runs ,
+.BR quarantined_bytes ,
+.B permanent_bytes
+and
+.B last_success
+.RB ( null
+where the text shows
+.BR \- ).
 Prints
 .B "No cleanup history yet."
 on stderr and exits 1 when the file is absent or symlinked. Cannot be combined with

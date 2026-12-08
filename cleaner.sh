@@ -13548,6 +13548,8 @@ show_last_report() {
 show_run_history() {
   local state_dir history_file line saved result cleaned skipped failed elapsed quarantined permanent extra
   local first=true bad=0 field value key tabs
+  # Summary over valid records only; a byte sum that could overflow becomes null.
+  local sum_runs=0 sum_unhealthy=0 sum_quarantined=0 sum_permanent=0 last_success=- sum_var
   state_dir=$(_xdg_dir XDG_STATE_HOME "$HOME/.local/state" && printf '.') || return 1
   state_dir="${state_dir%.}/linux-cleaner"
   history_file="${state_dir}/history.tsv"
@@ -13572,6 +13574,23 @@ show_run_history() {
       bad=$((bad + 1))
       continue
     fi
+    sum_runs=$((sum_runs + 1))
+    if _report_result_is_ok "$result" "$failed"; then
+      last_success="$saved"
+    else
+      sum_unhealthy=$((sum_unhealthy + 1))
+    fi
+    for field in quarantined permanent; do
+      sum_var="sum_${field}"
+      value="${!field}"
+      [[ "$value" != - && "${!sum_var}" != null ]] || continue
+      # 18 digits stay below 2^63; the guard keeps the running sum below it too.
+      if (( ${#value} > 18 )) || (( ${!sum_var} > 9223372036854775807 - value )); then
+        printf -v "$sum_var" '%s' null
+      else
+        printf -v "$sum_var" '%s' "$(( ${!sum_var} + value ))"
+      fi
+    done
     if [[ "$JSON_OUTPUT" == true ]]; then
       [[ "$first" == true ]] || printf ','
       first=false
@@ -13602,7 +13621,21 @@ show_run_history() {
     echo "Error: Cannot read cleanup history." >&2
     return 1
   }
-  [[ "$JSON_OUTPUT" != true ]] || printf ']}\n'
+  if [[ "$JSON_OUTPUT" == true ]]; then
+    printf '],"summary":{"runs":%s,"unhealthy_runs":%s,"quarantined_bytes":%s,"permanent_bytes":%s,"last_success":' \
+      "$sum_runs" "$sum_unhealthy" "$sum_quarantined" "$sum_permanent"
+    if [[ "$last_success" == - ]]; then
+      printf 'null}}\n'
+    else
+      printf '"%s"}}\n' "$last_success"
+    fi
+  else
+    # Text prints an unknown sum as '-', like an unrecorded record counter.
+    [[ "$sum_quarantined" != null ]] || sum_quarantined=-
+    [[ "$sum_permanent" != null ]] || sum_permanent=-
+    printf 'Summary: runs=%s unhealthy=%s quarantined_bytes=%s permanent_bytes=%s last_success=%s\n' \
+      "$sum_runs" "$sum_unhealthy" "$sum_quarantined" "$sum_permanent" "$last_success"
+  fi
   if (( bad > 0 )); then
     echo "Warning: skipped ${bad} malformed cleanup history records." >&2
   fi

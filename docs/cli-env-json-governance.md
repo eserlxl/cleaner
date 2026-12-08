@@ -144,6 +144,10 @@ document; `--report --json` is unchanged) prints the run history from
 `{"runs":[{"saved":"...","result":"...","cleaned":N|null,"skipped":N|null,"failed":N|null,"elapsed_seconds":N|null,"quarantined_bytes":N|null,"permanent_bytes":N|null}]}`,
 oldest run first; `result` uses the report result kinds plus `interrupted` and
 `retention_failed` (a failed inline retention purge; `interrupted` wins).
+After `runs` it ends with
+`"summary":{"runs":N,"unhealthy_runs":N,"quarantined_bytes":N|null,"permanent_bytes":N|null,"last_success":"..."|null}`
+(MINOR, additive key): counts and byte sums over the valid records, `null` for
+a byte sum that could pass 2^63-1, and the newest healthy run's `saved`.
 
 ## 4. Mutex flags
 

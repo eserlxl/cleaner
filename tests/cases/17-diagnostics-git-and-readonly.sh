@@ -409,17 +409,22 @@ assert not [p.name for p in state_dir.iterdir() if p.name.startswith("history.")
 r = run("--report", "--history")
 assert r.returncode == 0 and r.stderr == "", r
 lines = r.stdout.splitlines()
-assert len(lines) == 3, lines
+assert len(lines) == 4, lines
 assert lines[0] == (f"{fields[0][0]} completed cleaned=1 skipped=0 failed=0 elapsed={fields[0][5]}s "
                     f"quarantined_bytes=0 permanent_bytes={fields[0][7]}"), lines[0]
 assert lines[1] == (f"{fields[1][0]} skipped_below_min_reclaim cleaned=- skipped=- failed=- elapsed=- "
                     "quarantined_bytes=0 permanent_bytes=0"), lines[1]
 assert lines[2].startswith(f"{fields[2][0]} completed cleaned=1 skipped=0 failed=0 "), lines[2]
+permanent_sum = int(fields[0][7]) + int(fields[2][7])
+assert lines[3] == (f"Summary: runs=3 unhealthy=0 quarantined_bytes=0 permanent_bytes={permanent_sum} "
+                    f"last_success={fields[2][0]}"), lines[3]
 
 r = run("--report", "--history", "--json")
 assert r.returncode == 0 and r.stderr == "" and r.stdout.endswith("}\n") and r.stdout.count("\n") == 1, r
 runs = json.loads(r.stdout)["runs"]
-assert list(json.loads(r.stdout)) == ["runs"] and len(runs) == 3, r.stdout
+assert list(json.loads(r.stdout)) == ["runs", "summary"] and len(runs) == 3, r.stdout
+assert json.loads(r.stdout)["summary"] == {"runs": 3, "unhealthy_runs": 0, "quarantined_bytes": 0,
+                                           "permanent_bytes": permanent_sum, "last_success": fields[2][0]}, r.stdout
 keys = ["saved", "result", "cleaned", "skipped", "failed", "elapsed_seconds", "quarantined_bytes", "permanent_bytes"]
 assert all(list(run_) == keys for run_ in runs), runs
 assert runs[0] == {"saved": fields[0][0], "result": "completed", "cleaned": 1, "skipped": 0, "failed": 0,
@@ -439,6 +444,78 @@ history.write_text(raw + "garbage line\n2026-01-01T00:00:00\tcompleted\t01\t0\t0
 r = run("--report", "--history", "--json")
 assert r.returncode == 0 and len(json.loads(r.stdout)["runs"]) == 3, r
 assert r.stderr == "Warning: skipped 3 malformed cleanup history records.\n", r.stderr
+assert json.loads(r.stdout)["summary"]["runs"] == 3, r.stdout
+
+# Summary: unhealthy runs (failed>0, interrupted, incomplete, retention_failed, unknown,
+# a completed run without a failed counter) are counted, '-' byte counters stay out of
+# the sums, malformed lines are excluded, and last_success is the newest healthy run.
+summary_seed = [
+    "2026-02-01T00:00:00\tcompleted\t2\t0\t0\t5\t100\t1000",
+    "2026-02-02T00:00:00\tcompleted\t1\t0\t2\t5\t10\t-",
+    "2026-02-03T00:00:00\tnothing_to_clean\t-\t-\t-\t-\t0\t0",
+    "2026-02-04T00:00:00\tinterrupted\t-\t-\t-\t-\t-\t-",
+    "not\ta\trecord",
+    "2026-02-05T00:00:00\tincomplete\t0\t0\t0\t1\t1\t2",
+    "2026-02-06T00:00:00\tretention_failed\t1\t0\t0\t1\t3\t4",
+    "2026-02-07T00:00:00\tunknown\t-\t-\t-\t-\t-\t-",
+    "2026-02-08T00:00:00\tcompleted\t1\t0\t-\t-\t-\t-",
+    "2026-02-09T00:00:00\tcompleted\t01\t0\t0\t0\t999\t999",
+]
+history.write_text("\n".join(summary_seed) + "\n", encoding="utf-8")
+r = run("--report", "--history")
+assert r.returncode == 0 and r.stderr == "Warning: skipped 2 malformed cleanup history records.\n", r
+lines = r.stdout.splitlines()
+assert len(lines) == 9, lines
+assert lines[1] == ("2026-02-02T00:00:00 completed cleaned=1 skipped=0 failed=2 elapsed=5s "
+                    "quarantined_bytes=10 permanent_bytes=-"), lines
+assert lines[8] == ("Summary: runs=8 unhealthy=6 quarantined_bytes=114 permanent_bytes=1006 "
+                    "last_success=2026-02-03T00:00:00"), lines[8]
+r = run("--report", "--history", "--json")
+assert r.returncode == 0 and r.stdout.count("\n") == 1, r
+doc = json.loads(r.stdout)
+assert list(doc) == ["runs", "summary"] and len(doc["runs"]) == 8, doc
+assert doc["summary"] == {"runs": 8, "unhealthy_runs": 6, "quarantined_bytes": 114, "permanent_bytes": 1006,
+                          "last_success": "2026-02-03T00:00:00"}, doc["summary"]
+for key in ("quarantined_bytes", "permanent_bytes"):
+    assert doc["summary"][key] == sum(x[key] or 0 for x in doc["runs"]), (key, doc)
+
+# No healthy run, or a newest healthy run without a timestamp: last_success is - / null.
+history.write_text("-\tnothing_to_clean\t-\t-\t-\t-\t0\t0\n"
+                   "2026-02-10T00:00:00\tinterrupted\t-\t-\t-\t-\t-\t-\n", encoding="utf-8")
+r = run("--report", "--history")
+assert r.returncode == 0 and r.stdout.splitlines()[-1] == (
+    "Summary: runs=2 unhealthy=1 quarantined_bytes=0 permanent_bytes=0 last_success=-"), r
+history.write_text("2026-02-10T00:00:00\tinterrupted\t-\t-\t-\t-\t-\t-\n", encoding="utf-8")
+r = run("--report", "--history", "--json")
+assert r.returncode == 0 and json.loads(r.stdout)["summary"] == {
+    "runs": 1, "unhealthy_runs": 1, "quarantined_bytes": 0, "permanent_bytes": 0, "last_success": None}, r
+
+# A byte counter over 18 digits, or a sum past 2^63-1, makes that sum unknown, never wrapped.
+big = "9" * 18
+history.write_text(f"2026-02-11T00:00:00\tcompleted\t1\t0\t0\t1\t1234567890123456789\t{big}\n"
+                   + "".join(f"2026-02-12T00:00:{i:02d}\tcompleted\t1\t0\t0\t1\t5\t{big}\n" for i in range(10)),
+                   encoding="utf-8")
+r = run("--report", "--history")
+assert r.returncode == 0 and r.stdout.splitlines()[-1] == (
+    "Summary: runs=11 unhealthy=0 quarantined_bytes=- permanent_bytes=- last_success=2026-02-12T00:00:09"), r
+r = run("--report", "--history", "--json")
+assert r.returncode == 0 and json.loads(r.stdout)["summary"] == {
+    "runs": 11, "unhealthy_runs": 0, "quarantined_bytes": None, "permanent_bytes": None,
+    "last_success": "2026-02-12T00:00:09"}, r
+# Nine 18-digit counters still fit below 2^63 and are summed exactly.
+history.write_text("".join(f"2026-02-13T00:00:{i:02d}\tnothing_to_clean\t-\t-\t-\t-\t{big}\t0\n" for i in range(9)),
+                   encoding="utf-8")
+r = run("--report", "--history", "--json")
+assert r.returncode == 0 and json.loads(r.stdout)["summary"]["quarantined_bytes"] == 9 * int(big), r
+
+# Every line malformed: no records and a runs=0 summary.
+history.write_text("garbage\n", encoding="utf-8")
+r = run("--report", "--history")
+assert r.returncode == 0 and r.stdout == (
+    "Summary: runs=0 unhealthy=0 quarantined_bytes=0 permanent_bytes=0 last_success=-\n"), r
+r = run("--report", "--history", "--json")
+assert r.returncode == 0 and r.stdout == ('{"runs":[],"summary":{"runs":0,"unhealthy_runs":0,"quarantined_bytes":0,'
+                                          '"permanent_bytes":0,"last_success":null}}\n'), r
 
 # Cap: a pre-seeded 100-line file keeps the newest 100 records after one more run.
 seed = [f"2026-01-01T{i // 60:02d}:{i % 60:02d}:00\tnothing_to_clean\t-\t-\t-\t-\t0\t0" for i in range(100)]
@@ -467,7 +544,8 @@ newest = records[99].split("\t")
 assert len(newest) == 8 and newest[1] == "retention_failed", newest
 r = run("--report", "--history")
 assert r.returncode == 0 and r.stderr == "", r
-assert r.stdout.splitlines()[-1].startswith(f"{newest[0]} retention_failed cleaned="), r.stdout.splitlines()[-1]
+assert r.stdout.splitlines()[-2].startswith(f"{newest[0]} retention_failed cleaned="), r.stdout.splitlines()[-2]
+assert r.stdout.splitlines()[-1].startswith("Summary: runs=100 unhealthy=1 "), r.stdout.splitlines()[-1]
 r = run("--report", "--history", "--json")
 runs = json.loads(r.stdout)["runs"]
 assert r.returncode == 0 and r.stderr == "" and len(runs) == 100 and runs[-1]["result"] == "retention_failed", (r, runs[-1:])

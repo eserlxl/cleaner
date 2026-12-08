@@ -58,7 +58,15 @@ that save no final report (a declined confirmation, a dry run, a `--min-interval
 `--skip-if-locked` skip, a killed run) add no record.
 
 `cleaner --report --history` prints one line per run, oldest first; add `--json` for
-`{"runs":[...]}` with `null` for unrecorded counters. A missing or symlinked file prints
+`{"runs":[...]}` with `null` for unrecorded counters. After the records it prints
+`Summary: runs=N unhealthy=M quarantined_bytes=X permanent_bytes=Y last_success=SAVED`
+(JSON: `"summary":{"runs":N,"unhealthy_runs":M,"quarantined_bytes":X,"permanent_bytes":Y,"last_success":"SAVED"}`):
+`runs` counts the valid records (`0` when every line is malformed); `unhealthy` counts those
+whose result is not healthy by the `--report --check-health` rules (`interrupted`,
+`incomplete`, `retention_failed`, `unknown`, or `completed` without `failed=0`); the byte sums
+skip `-` counters and become `-` / `null` if a counter has more than 18 digits or the sum would
+pass 2^63-1; `last_success` is the `SAVED` value of the newest healthy record (`-` / `null` when
+there is none or it has no timestamp). A missing or symlinked file prints
 `No cleanup history yet.` and exits `1`; malformed lines are skipped with one warning.
 `--history` requires `--report` and cannot be combined with `--check-health`.
 
