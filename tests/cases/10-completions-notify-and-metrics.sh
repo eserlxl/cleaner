@@ -80,6 +80,7 @@ import sys
 
 help_path, zsh_path, fish_path, bash_path, lists_path = sys.argv[1:6]
 opts = dict()
+placeholders = dict()
 last = None
 with open(help_path, encoding="utf-8") as fh:
     for line in fh:
@@ -94,6 +95,7 @@ with open(help_path, encoding="utf-8") as fh:
             else:
                 arity = "required"
             opts[flag] = [short, arity, text]
+            placeholders[flag] = arg
             last = flag
         elif last is not None and re.match(r"^ {3,}\S", line):
             opts[last][2] += " " + line.strip()
@@ -110,13 +112,14 @@ def expected_desc(flag):
 
 
 zsh = dict()
+zsh_lineno = dict()
 with open(zsh_path, encoding="utf-8") as fh:
     zsh_lines = fh.read().split("\n")
 start = next((i for i, line in enumerate(zsh_lines) if line.strip() == "_arguments \\"), None)
 if start is None:
     failures.append("zsh: no '_arguments \\' block found")
 else:
-    for line in zsh_lines[start + 1:]:
+    for lineno, line in enumerate(zsh_lines[start + 1:], start + 2):
         stripped = line.strip()
         more = stripped.endswith("\\")
         if more:
@@ -135,16 +138,17 @@ else:
                 names = m.group(1).strip("{}").split(",")
                 for name in names:
                     zsh[name] = (m.group(2), m.group(3))
+                    zsh_lineno[name] = lineno
         if not more:
             break
 
 fish = dict()
 with open(fish_path, encoding="utf-8") as fh:
-    for line in fh:
+    for lineno, line in enumerate(fh, 1):
         if not line.startswith("complete -c cleaner ") or " -l " not in line:
             continue
         toks = shlex.split(line)
-        entry = {"switches": set(), "desc": None, "long": None}
+        entry = {"switches": set(), "desc": None, "long": None, "args": None, "line": lineno}
         i = 3
         while i < len(toks):
             tok = toks[i]
@@ -153,6 +157,8 @@ with open(fish_path, encoding="utf-8") as fh:
                     entry["long"] = "--" + toks[i + 1]
                 elif tok == "-d":
                     entry["desc"] = toks[i + 1]
+                elif tok == "-a":
+                    entry["args"] = toks[i + 1]
                 i += 2
                 continue
             entry["switches"].add(tok)
@@ -204,6 +210,166 @@ for lineno, pattern in rejoin:
         failures.append(f"bash {name}: missing from the ':'-rejoin case pattern at completions/cleaner.bash:{lineno}")
     for name in sorted(have - value_set):
         failures.append(f"bash {name}: in the ':'-rejoin case pattern at completions/cleaner.bash:{lineno} but takes no value in --help")
+
+# The bash completion is functionally tested: pin the zsh and fish file, word-list
+# and session completions to the arms of its `case "$prev"` block.
+with open(bash_path, encoding="utf-8") as fh:
+    bash_lines = fh.read().split("\n")
+arms = []
+case_at = next((i for i, line in enumerate(bash_lines) if line.strip() == 'case "$prev" in'), None)
+if case_at is None:
+    failures.append("bash: no 'case \"$prev\" in' block found in completions/cleaner.bash")
+else:
+    case_indent = len(bash_lines[case_at]) - len(bash_lines[case_at].lstrip())
+    arm = None
+    closed = False
+    for i in range(case_at + 1, len(bash_lines)):
+        line = bash_lines[i]
+        stripped = line.strip()
+        if arm is None:
+            if stripped == "esac" and len(line) - len(line.lstrip()) == case_indent:
+                closed = True
+                break
+            m = re.match(r"^([^\s()]+)\)$", stripped)
+            if m:
+                arm = {"names": m.group(1).split("|"), "line": i + 1, "body": []}
+                arms.append(arm)
+            elif stripped:
+                failures.append(f"bash: cannot parse case \"$prev\" arm at completions/cleaner.bash:{i + 1}: {stripped}")
+        elif stripped == ";;":
+            arm = None
+        else:
+            arm["body"].append(stripped)
+    if not closed:
+        failures.append("bash: case \"$prev\" block in completions/cleaner.bash has no esac")
+file_arm = dict()
+word_arm = dict()
+for arm in arms:
+    body = "\n".join(arm["body"])
+    if "is_file_comp=true" in body:
+        for name in arm["names"]:
+            file_arm[name] = arm["line"]
+    m = re.search(r'compgen -W "([^"]*)"', body)
+    if m:
+        for name in arm["names"]:
+            word_arm[name] = (m.group(1).split(), arm["line"], body)
+if not file_arm:
+    failures.append("bash: no is_file_comp=true arm found in completions/cleaner.bash")
+
+# (1) File-valued options: every FILE or [FILE] placeholder needs a bash file arm, and
+# exactly the bash file set completes files in zsh (_files) and fish (-F).
+help_file = set()
+for flag, arg in placeholders.items():
+    if arg in ("FILE", "[FILE]"):
+        help_file.update([flag] + ([opts[flag][0]] if opts[flag][0] else []))
+for name in sorted(help_file - set(file_arm)):
+    failures.append(f"bash {name}: --help placeholder is FILE but no is_file_comp=true arm in completions/cleaner.bash names it")
+file_set = set(file_arm) | help_file
+for flag, (short, _arity, _text) in opts.items():
+    for name in [flag] + ([short] if short else []):
+        if name not in zsh:
+            continue
+        spec = zsh[name][1]
+        loc = f"completions/_cleaner:{zsh_lineno[name]}"
+        if name in file_set and not spec.endswith("_files"):
+            failures.append(f"zsh {name}: completes files in completions/cleaner.bash but the action at {loc} does not end in _files, spec is [{spec}]")
+        elif name not in file_set and spec.endswith("_files"):
+            failures.append(f"zsh {name}: action at {loc} ends in _files but completions/cleaner.bash does not complete files for it, spec is [{spec}]")
+    if flag in fish:
+        loc = f"completions/cleaner.fish:{fish[flag]['line']}"
+        has_f = "-F" in fish[flag]["switches"]
+        if flag in file_set and not has_f:
+            failures.append(f"fish {flag}: completes files in completions/cleaner.bash but the line at {loc} lacks -F")
+        elif flag not in file_set and has_f:
+            failures.append(f"fish {flag}: line at {loc} carries -F but completions/cleaner.bash does not complete files for it")
+
+# (2) and (3) Word lists and session names: each shell offers the bash arm's compgen -W
+# words, plus quarantine session names (SESSIONS) for the session options.
+SESSIONS_WORD = '"${sessions[@]}"'
+
+
+def zsh_words(spec):
+    m = re.match(r"^::?[^:]*:(.*)$", spec, re.S)
+    if not m:
+        return None
+    action = m.group(1)
+    if action.startswith("(") and action.endswith(")"):
+        return action[1:-1].split()
+    if not (action.startswith("{") and action.endswith("}")):
+        return None
+    words = []
+    for part in action[1:-1].split(";"):
+        if " -- " not in part:
+            return None
+        for tok in part.split(" -- ", 1)[1].split():
+            tok = "SESSIONS" if tok == SESSIONS_WORD else tok.replace("\\:", ":")
+            if not re.match(r"^[A-Za-z0-9_:-]+$", tok):
+                return None
+            words.append(tok)
+    return words
+
+
+def word_diff(got, want):
+    return f"missing [{' '.join(sorted(want - set(got)))}], extra [{' '.join(sorted(set(got) - want))}]"
+
+
+session_opts = ("--restore", "--hold-session", "--release-session", "--purge-sessions")
+word_opts = sorted(set(session_opts) | {"--risk", "--log-format"} | {n for n in word_arm if n.startswith("--")})
+for flag in word_opts:
+    if flag not in word_arm:
+        failures.append(f"bash {flag}: no compgen -W arm in the case \"$prev\" block of completions/cleaner.bash")
+        continue
+    words, bash_line, body = word_arm[flag]
+    ref = f"completions/cleaner.bash:{bash_line}"
+    want = set(words)
+    if flag in session_opts:
+        want.add("SESSIONS")
+        if SESSIONS_WORD not in body:
+            failures.append(f"bash {flag}: arm at {ref} does not add session names")
+    if flag in zsh:
+        spec = zsh[flag][1]
+        loc = f"completions/_cleaner:{zsh_lineno[flag]}"
+        got = zsh_words(spec)
+        if got is None:
+            failures.append(f"zsh {flag}: cannot read a word list from the action at {loc}, spec is [{spec}]")
+        elif set(got) != want:
+            failures.append(f"zsh {flag}: words at {loc} differ from {ref}: {word_diff(got, want)}")
+    if flag in fish:
+        loc = f"completions/cleaner.fish:{fish[flag]['line']}"
+        if fish[flag]["args"] is None:
+            failures.append(f"fish {flag}: line at {loc} has no -a word list")
+        else:
+            got = ["SESSIONS" if tok == "(__cleaner_sessions)" else tok for tok in fish[flag]["args"].split()]
+            if set(got) != want:
+                failures.append(f"fish {flag}: words at {loc} differ from {ref}: {word_diff(got, want)}")
+
+# The bash --purge-sessions words are the selectors its --help text lists: latest,
+# all and each NAME: of NAME:PLACEHOLDER (timestamp stands for SESSIONS).
+if "--purge-sessions" in opts and "--purge-sessions" in word_arm:
+    lists = [g for g in re.findall(r"\(([^()]*)\)", opts["--purge-sessions"][2]) if "," in g]
+    if len(lists) != 1:
+        failures.append(f"help --purge-sessions: expected one parenthesized selector list, found {len(lists)}")
+    else:
+        help_sel = set()
+        for item in lists[0].split(","):
+            item = item.strip()
+            if item.startswith("or "):
+                item = item[3:]
+            sm = re.match(r"^([a-z][a-z-]*):[A-Z]+$", item)
+            if sm:
+                help_sel.add(sm.group(1) + ":")
+            elif item == "timestamp":
+                continue
+            elif re.match(r"^[a-z]+$", item):
+                help_sel.add(item)
+            else:
+                failures.append(f"help --purge-sessions: cannot parse selector [{item}]")
+        for word in ("latest", "all"):
+            if word not in help_sel:
+                failures.append(f"help --purge-sessions: selector list lacks {word}")
+        words, bash_line, _body = word_arm["--purge-sessions"]
+        if set(words) != help_sel:
+            failures.append(f"bash --purge-sessions: compgen -W words at completions/cleaner.bash:{bash_line} differ from the --help selectors: {word_diff(words, help_sel)}")
 for failure in failures:
     print(failure)
 sys.exit(1 if failures else 0)
