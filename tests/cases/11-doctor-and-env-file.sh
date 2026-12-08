@@ -697,10 +697,10 @@ exit 1
 DOC_JSON_SYSTEMCTL_EOF
 chmod +x "$TEST_ENV_DIR/bin/systemctl"
 doc_json_state="$MOCK_HOME/doctor-json-state"
-if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" "$MOCK_HOME" "$doc_json_xdg" "$doc_json_state" <<'DOC_JSON_PY'
-import json, os, pathlib, shutil, subprocess, sys
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" "$MOCK_HOME" "$doc_json_xdg" "$doc_json_state" "$SCRIPT_DIR/docs/cli-reference.md" <<'DOC_JSON_PY'
+import json, os, pathlib, re, shutil, subprocess, sys
 
-cleaner, test_env, home, xdg_cfg, state_dir = sys.argv[1:]
+cleaner, test_env, home, xdg_cfg, state_dir, cli_ref_md = sys.argv[1:]
 test_env_p = pathlib.Path(test_env)
 home_p = pathlib.Path(home)
 state_p = pathlib.Path(state_dir)
@@ -874,6 +874,25 @@ assert dbudget["last_cleanup"]["status"] == "ok", dbudget["last_cleanup"]
 assert dbudget["last_cleanup"]["budget_stopped"] is True, dbudget["last_cleanup"]
 assert dbudget["last_cleanup"]["fail_fast_stopped"] is False, dbudget["last_cleanup"]
 assert dbudget["last_cleanup"]["free_goal_stopped"] is False, dbudget["last_cleanup"]
+
+# The --doctor and --report key lists in docs/cli-reference.md name the emitted keys, in order.
+cli_ref = pathlib.Path(cli_ref_md).read_text(encoding="utf-8").splitlines()
+def doc_keys(bullet, start, end):
+    line = next(l for l in cli_ref if l.startswith(f"- **`{bullet}`**"))
+    assert start in line, (bullet, start)
+    return re.findall(r"`([^`]+)`", line.split(start, 1)[1].split(end, 1)[0])
+def key_drift(label, doc, emitted):
+    missing = [k for k in emitted if k not in doc]
+    extra = [k for k in doc if k not in emitted]
+    return f"docs/cli-reference.md {label}: missing {missing}, extra {extra}, documented {doc}, emitted {emitted}"
+doc_last = doc_keys("--doctor", "In JSON, `last_cleanup` exposes ", " (")
+emit_last = list(dbudget["last_cleanup"])
+assert doc_last == emit_last, key_drift("--doctor last_cleanup", doc_last, emit_last)
+res_rep = subprocess.run(["bash", cleaner, "--report", "--json"], env=dict(base_env), capture_output=True, text=True, timeout=20)
+assert res_rep.returncode == 0, (res_rep.returncode, res_rep.stdout, res_rep.stderr)
+emit_rep = [k for k in json.loads(res_rep.stdout) if k not in ("target_result", "incomplete_discovery")]
+doc_rep = doc_keys("--report", "instead of the plain text (", ")")
+assert doc_rep == emit_rep, key_drift("--report --json", doc_rep, emit_rep)
 
 report_file.write_text(
     "Saved: 2026-01-01T00:00:00\n"
