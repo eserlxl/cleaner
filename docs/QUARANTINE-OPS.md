@@ -2,7 +2,7 @@
 
 ## On-disk layout
 
-Sessions under `~/.cache/linux-cleaner/quarantine/<timestamp>/` with `quarantine.meta` recording original paths and ownership. Each session directory is created with mode `0700` (and any missing parent directories under `~/.cache/linux-cleaner/quarantine` are created `0700` when created by the tool). Both a symlink and an existing non-directory at `~/.cache/linux-cleaner/quarantine` are refused: trash cleanup, `--list-sessions` (text and `--json`), `--restore` (real and `--dry-run`), `--purge-sessions` (every selector, including `older-than:`, `max-size:`, and `keep-latest:`, plus inline `--trash-keep-*` retention), `--hold-session`, and `--release-session` exit `1` and move nothing, and `--doctor` prints a warning (failing `--strict`, leaving JSON `session_count`, `held_count`, `corrupted_count`, and `total_bytes` as `null`).
+Sessions under `~/.cache/linux-cleaner/quarantine/<timestamp>/` with `quarantine.meta` recording original paths and ownership. Each session directory is created with mode `0700` (and any missing parent directories under `~/.cache/linux-cleaner/quarantine` are created `0700` when created by the tool). Both a symlink and an existing non-directory at `~/.cache/linux-cleaner/quarantine` are refused: trash cleanup, `--list-sessions` (text and `--json`), `--restore` (real and `--dry-run`), `--purge-sessions` (every selector, including `older-than:`, `max-size:`, `keep-latest:`, and `free-goal:`, plus inline `--trash-keep-days`, `--trash-max-size`, `--trash-keep-latest`, and `--trash-free-goal` retention), `--hold-session`, and `--release-session` exit `1` and move nothing, and `--doctor` prints a warning (failing `--strict`, leaving JSON `session_count`, `held_count`, `corrupted_count`, and `total_bytes` as `null`).
 
 Per-artifact default paths, overrides, `$HOME` confinement, runtime permissions, and failure behavior are summarized in [Artifact locations](reports-and-logs.md#artifact-locations).
 
@@ -50,7 +50,7 @@ if it holds copied read-only subdirectories).
 
 ## Disk growth primer
 
-A `--trash` run (or a permanent-deletion run whose configuration carries any field-8 `TRASH_POLICY=quarantine` row) creates a session when it starts quarantining an ordinary target; a session whose every move failed stays behind without payload. An action-only or nothing-to-clean run creates none, so `--restore latest` can select an older session; check `--list-sessions` first. Bound growth: `estimated_disk = sessions × average_session_size`. Pair daily trash or per-target `quarantine` configs with `older-than`, `max-size`, or `keep-latest` retention (see [RUNBOOK.md](../RUNBOOK.md)); `--doctor` warns (`WARN: quarantine retention: ...`, JSON `quarantine_retention.warn: true`, and exit `1` under `--strict`) whenever `linux-cleaner-clean.timer` is enabled and either `~/.config/linux-cleaner/env` enables `LINUX_CLEANER_TRASH` or the timer's config quarantines rows (`config quarantines rows`) without valid `LINUX_CLEANER_TRASH_KEEP_DAYS`, `LINUX_CLEANER_TRASH_MAX_SIZE`, `LINUX_CLEANER_TRASH_KEEP_LATEST`, or an enabled `linux-cleaner-retention.timer`.
+A `--trash` run (or a permanent-deletion run whose configuration carries any field-8 `TRASH_POLICY=quarantine` row) creates a session when it starts quarantining an ordinary target; a session whose every move failed stays behind without payload. An action-only or nothing-to-clean run creates none, so `--restore latest` can select an older session; check `--list-sessions` first. Bound growth: `estimated_disk = sessions × average_session_size`. Pair daily trash or per-target `quarantine` configs with `older-than`, `max-size`, `keep-latest`, or `free-goal` retention (see [RUNBOOK.md](../RUNBOOK.md)); `--doctor` warns (`WARN: quarantine retention: ...`, JSON `quarantine_retention.warn: true`, and exit `1` under `--strict`) whenever `linux-cleaner-clean.timer` is enabled and either `~/.config/linux-cleaner/env` enables `LINUX_CLEANER_TRASH` or the timer's config quarantines rows (`config quarantines rows`) without valid `LINUX_CLEANER_TRASH_KEEP_DAYS`, `LINUX_CLEANER_TRASH_MAX_SIZE`, `LINUX_CLEANER_TRASH_KEEP_LATEST`, `LINUX_CLEANER_TRASH_FREE_GOAL`, or an enabled `linux-cleaner-retention.timer`.
 
 ## Test contract cross-reference
 
@@ -59,6 +59,7 @@ A `--trash` run (or a permanent-deletion run whose configuration carries any fie
 | List sessions | List Sessions |
 | Empty state | List Sessions Empty |
 | Content listing | List Sessions Shows Contents |
+| Filtered inventory | List Sessions Filtered By Restore Selector |
 | Corrupted session audit | Quarantine Session Integrity Audit |
 
 ## Retention (older-than)
@@ -284,7 +285,7 @@ Before scheduling retention, run, for example, `cleaner --purge-sessions max-siz
 
 Interactive: run without `--force` to see `This cannot be undone`; declining prints `No sessions were purged` (`Purge Preview Names Targets`, `Purge Declined Keeps Sessions`).
 
-Automated checklist: cron retention uses `--force` + `older-than:DAYS`, `max-size:SIZE`, or `keep-latest:N` only (or `--trash-keep-days` / `--trash-max-size` / `--trash-keep-latest` / `--trash-free-goal` on the cleanup run); never schedule `purge-sessions all --force`.
+Automated checklist: cron retention uses `--force` + `older-than:DAYS`, `max-size:SIZE`, `free-goal:SIZE`, or `keep-latest:N` only (or `--trash-keep-days` / `--trash-max-size` / `--trash-keep-latest` / `--trash-free-goal` on the cleanup run); never schedule `purge-sessions all --force`.
 
 Troubleshooting: missing timestamp exits 1 (`Purge Missing Session`); distinguish from retention no-match success. A held session is skipped by every selector and refused by name or `latest`; release it with `--release-session` first (`Session Hold`).
 
