@@ -1259,10 +1259,10 @@ for min_free_bad_path in relative/path "$TEST_ENV_DIR/missing"; do
   fi
 done
 if ! run_test_case "Min Free Path Requires Threshold" 1 "min_free_path_requires.log" --min-free-path "$min_free_path" \
-   || ! grep -qF -- '--min-free-path requires --min-free.' "$TEST_ENV_DIR/min_free_path_requires.log" \
+   || ! grep -qF -- '--min-free-path requires --min-free or --free-goal.' "$TEST_ENV_DIR/min_free_path_requires.log" \
    || ! LINUX_CLEANER_MIN_FREE_PATH="$min_free_path" \
      run_test_case "Min Free Path Env Requires Threshold" 1 "min_free_path_env_requires.log" \
-   || ! grep -qF -- '--min-free-path requires --min-free.' "$TEST_ENV_DIR/min_free_path_env_requires.log" \
+   || ! grep -qF -- '--min-free-path requires --min-free or --free-goal.' "$TEST_ENV_DIR/min_free_path_env_requires.log" \
    || ! run_test_case "Min Free Path Missing Argument" 1 "min_free_path_missing.log" --min-free 1G --min-free-path \
    || ! grep -qF -- '--min-free-path requires a path argument.' "$TEST_ENV_DIR/min_free_path_missing.log"; then
   echo -e "${RED}FAIL: --min-free-path did not require a threshold and path argument.${NC}"

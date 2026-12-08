@@ -89,7 +89,8 @@ Options:
   --min-reclaim SIZE         With cleanup: skip the run when the planned reclaim is below SIZE (e.g. 500M, 2G).
   --max-reclaim SIZE         With cleanup: skip the run when the planned reclaim exceeds SIZE (e.g. 5G, 20G; env: LINUX_CLEANER_MAX_RECLAIM).
   --min-free SIZE            With cleanup: skip the run when the selected filesystem (default: HOME) has at least SIZE free (e.g. 10G).
-  --min-free-path PATH       Measure PATH's filesystem for --min-free; requires an absolute existing path and --min-free.
+  --min-free-path PATH       Measure PATH's filesystem for --min-free and --free-goal; requires an absolute existing path and --min-free or --free-goal.
+  --free-goal SIZE           With cleanup: stop starting new targets once the selected filesystem (default: HOME) has at least SIZE free (e.g. 20G; 0 disables; env: LINUX_CLEANER_FREE_GOAL).
   --min-interval SECONDS     With cleanup: skip the run when a successful cleanup completed within SECONDS seconds (0 disables; env: LINUX_CLEANER_MIN_INTERVAL).
   --min-age DAYS             With cleanup: raise every ordinary target's age threshold to at least DAYS days; skips action:* rows (env: LINUX_CLEANER_MIN_AGE).
   --action-timeout SECONDS   With cleanup: stop each action:* command after SECONDS seconds and count it failed (0: no limit; env: LINUX_CLEANER_ACTION_TIMEOUT).
@@ -202,6 +203,9 @@ MIN_FREE_BYTES=0
 MIN_FREE_PATH=""
 MIN_FREE_CLI=false
 MIN_FREE_PATH_CLI=false
+FREE_GOAL=""
+FREE_GOAL_BYTES=0
+FREE_GOAL_CLI=false
 MIN_INTERVAL=""
 MIN_INTERVAL_CLI=false
 MIN_AGE_OVERRIDE=""
@@ -240,7 +244,8 @@ CHECK_HEALTH=""
 PLAN_REPORT_TEXT=""
 RESULT_REPORT_TEXT=""
 RESULT_FAILED_TARGETS=()
-# Names of the targets a --max-duration budget stop left unattempted (deduplicated).
+# Names of the targets a --max-duration budget stop or a --free-goal stop left
+# unattempted (deduplicated).
 RESULT_NOT_ATTEMPTED_TARGETS=()
 
 # Set by any operation that was attempted and failed (a delete, a quarantine move,
@@ -308,6 +313,7 @@ readonly -a CLEANER_KNOWN_ENV_KEYS=(
   LINUX_CLEANER_MAX_RECLAIM
   LINUX_CLEANER_MIN_FREE
   LINUX_CLEANER_MIN_FREE_PATH
+  LINUX_CLEANER_FREE_GOAL
   LINUX_CLEANER_MIN_INTERVAL
   LINUX_CLEANER_MIN_AGE
   LINUX_CLEANER_ACTION_TIMEOUT
@@ -604,7 +610,7 @@ while (( _pre_i < _pre_argc )); do
       _pre_init_env=true
       _pre_i=$((_pre_i + 1))
       ;;
-    -c|--config|-r|--risk|-e|--exclude|--exclude-from|--restore|--hold-session|--release-session|--only|--only-exact|--only-target|--only-target-exact|--exclude-target|--exclude-target-exact|--only-path|--exclude-path|--lock-wait|--min-reclaim|--max-reclaim|--min-free|--min-free-path|--min-interval|--min-age|--action-timeout|--max-duration|--trash-keep-days|--trash-max-size|--trash-keep-latest|--purge-sessions|--log-max-size|--log-format|--check-health)
+    -c|--config|-r|--risk|-e|--exclude|--exclude-from|--restore|--hold-session|--release-session|--only|--only-exact|--only-target|--only-target-exact|--exclude-target|--exclude-target-exact|--only-path|--exclude-path|--lock-wait|--min-reclaim|--max-reclaim|--min-free|--min-free-path|--free-goal|--min-interval|--min-age|--action-timeout|--max-duration|--trash-keep-days|--trash-max-size|--trash-keep-latest|--purge-sessions|--log-max-size|--log-format|--check-health)
       _pre_i=$((_pre_i + 2))
       ;;
     --log)
@@ -699,6 +705,9 @@ if [[ -n "${LINUX_CLEANER_MIN_FREE:-}" ]]; then
 fi
 if [[ -n "${LINUX_CLEANER_MIN_FREE_PATH:-}" ]]; then
   MIN_FREE_PATH="$LINUX_CLEANER_MIN_FREE_PATH"
+fi
+if [[ -n "${LINUX_CLEANER_FREE_GOAL:-}" ]]; then
+  FREE_GOAL="$LINUX_CLEANER_FREE_GOAL"
 fi
 if [[ -n "${LINUX_CLEANER_MIN_INTERVAL:-}" ]]; then
   MIN_INTERVAL="$LINUX_CLEANER_MIN_INTERVAL"
@@ -1179,6 +1188,16 @@ while [[ $# -gt 0 ]]; do
       MIN_FREE_PATH_CLI=true
       shift 2
       ;;
+    --free-goal)
+      if [[ -z "${2:-}" ]]; then
+        echo -e "${RED}Error: --free-goal requires a size argument.${NC}" >&2
+        exit 1
+      fi
+      require_non_option_value "$1" "$2"
+      FREE_GOAL="$2"
+      FREE_GOAL_CLI=true
+      shift 2
+      ;;
     --min-interval)
       if [[ -z "${2:-}" ]]; then
         echo -e "${RED}Error: --min-interval requires a seconds argument.${NC}" >&2
@@ -1358,7 +1377,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 # --init-env scaffolds only what its own flags ask for: an inherited LINUX_CLEANER_RISK,
-# _MIN_RECLAIM, _MAX_RECLAIM, _MIN_FREE, _MIN_FREE_PATH, _MIN_INTERVAL, _MIN_AGE,
+# _MIN_RECLAIM, _MAX_RECLAIM, _MIN_FREE, _MIN_FREE_PATH, _FREE_GOAL, _MIN_INTERVAL, _MIN_AGE,
 # _ACTION_TIMEOUT, _MAX_DURATION, _NO_SUDO, _NOTIFY, _FAIL_FAST, _QUIET, _DEBUG,
 # _SKIP_ACTIONS, _LOCK_WAIT, _SKIP_IF_LOCKED, or _TRASH_* mirror neither changes the
 # written file nor fails the scaffold (other cleanup-only mirrors keep the documented
@@ -1372,6 +1391,7 @@ if [[ "$INIT_ENV" == true ]]; then
   [[ "$MAX_RECLAIM_CLI" == true ]] || MAX_RECLAIM=""
   [[ "$MIN_FREE_CLI" == true ]] || MIN_FREE=""
   [[ "$MIN_FREE_PATH_CLI" == true ]] || MIN_FREE_PATH=""
+  [[ "$FREE_GOAL_CLI" == true ]] || FREE_GOAL=""
   [[ "$MIN_INTERVAL_CLI" == true ]] || MIN_INTERVAL=""
   [[ "$MIN_AGE_CLI" == true ]] || MIN_AGE_OVERRIDE=""
   [[ "$ACTION_TIMEOUT_CLI" == true ]] || ACTION_TIMEOUT=""
@@ -1542,9 +1562,21 @@ if [[ -n "$MIN_FREE" ]]; then
   fi
 fi
 
+if [[ -n "$FREE_GOAL" ]]; then
+  free_goal_rc=0
+  FREE_GOAL_BYTES=$(parse_size_bytes "$FREE_GOAL") || free_goal_rc=$?
+  if [[ "$free_goal_rc" -eq 1 ]]; then
+    printf '%b%s%b\n' "$RED" "Error: --free-goal expects a size such as 500M or 2G, got '${FREE_GOAL}'." "$NC" >&2
+    exit 1
+  elif [[ "$free_goal_rc" -ne 0 ]]; then
+    printf '%b%s%b\n' "$RED" "Error: --free-goal size '${FREE_GOAL}' is too large." "$NC" >&2
+    exit 1
+  fi
+fi
+
 if [[ -n "$MIN_FREE_PATH" ]]; then
-  if [[ -z "$MIN_FREE" ]]; then
-    echo -e "${RED}Error: --min-free-path requires --min-free.${NC}" >&2
+  if [[ -z "$MIN_FREE" && -z "$FREE_GOAL" ]]; then
+    echo -e "${RED}Error: --min-free-path requires --min-free or --free-goal.${NC}" >&2
     exit 1
   fi
   if [[ "$MIN_FREE_PATH" != /* || "$MIN_FREE_PATH" == *$'\n'* || ! -e "$MIN_FREE_PATH" ]]; then
@@ -1651,9 +1683,9 @@ if [[ -n "$HOLD_TARGET" || -n "$RELEASE_TARGET" ]]; then
   hold_flag=--hold-session hold_other=--release-session
   [[ -n "$HOLD_TARGET" ]] || { hold_flag=--release-session; hold_other=--hold-session; }
   if [[ ( -n "$HOLD_TARGET" && -n "$RELEASE_TARGET" ) || -n "$RESTORE_TARGET" || -n "$PURGE_TARGET" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true \
-        || "$EXCLUDE_FROM_CLI" == true || "$SKIP_ACTIONS_CLI" == true || "$NO_SUDO_CLI" == true || "$RETRY_FAILED" == true || -n "$ONLY_TARGET" || -n "$ONLY_TARGET_EXACT" || -n "$EXCLUDE_TARGET" || -n "$EXCLUDE_TARGET_EXACT" || -n "$ONLY_PATH" || -n "$EXCLUDE_PATH" || -n "$MIN_RECLAIM" || -n "$MAX_RECLAIM" || -n "$MIN_FREE" || -n "$MIN_FREE_PATH" || -n "$MIN_INTERVAL" || -n "$MIN_AGE_OVERRIDE" || -n "$ACTION_TIMEOUT" || -n "$MAX_DURATION" || -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" || -n "$TRASH_KEEP_LATEST" \
+        || "$EXCLUDE_FROM_CLI" == true || "$SKIP_ACTIONS_CLI" == true || "$NO_SUDO_CLI" == true || "$RETRY_FAILED" == true || -n "$ONLY_TARGET" || -n "$ONLY_TARGET_EXACT" || -n "$EXCLUDE_TARGET" || -n "$EXCLUDE_TARGET_EXACT" || -n "$ONLY_PATH" || -n "$EXCLUDE_PATH" || -n "$MIN_RECLAIM" || -n "$MAX_RECLAIM" || -n "$MIN_FREE" || -n "$MIN_FREE_PATH" || -n "$FREE_GOAL" || -n "$MIN_INTERVAL" || -n "$MIN_AGE_OVERRIDE" || -n "$ACTION_TIMEOUT" || -n "$MAX_DURATION" || -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" || -n "$TRASH_KEEP_LATEST" \
         || "$NOTIFY_CLI" == true || "$FAIL_FAST_CLI" == true || "$SHOW_MATCHES" == true || "$EXIT_CODE" == true || "$DRY_RUN_EXPLICIT" == true || "$CLEAN_EXPLICIT" == true || "$INTERACTIVE" == true || "$JSON_OUTPUT" == true ]]; then
-    echo -e "${RED}Error: ${hold_flag} cannot be combined with ${hold_other}, --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, --doctor, --exclude-from, --skip-actions, --no-sudo, --only-target, --only-target-exact, --retry-failed, --exclude-target, --exclude-target-exact, --only-path, --exclude-path, --min-reclaim, --max-reclaim, --min-free, --min-free-path, --min-interval, --min-age, --action-timeout, --max-duration, --trash-keep-days, --trash-max-size, --trash-keep-latest, --notify, --fail-fast, --show-matches, --exit-code, --dry-run, --clean, --interactive, or --json.${NC}" >&2
+    echo -e "${RED}Error: ${hold_flag} cannot be combined with ${hold_other}, --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, --doctor, --exclude-from, --skip-actions, --no-sudo, --only-target, --only-target-exact, --retry-failed, --exclude-target, --exclude-target-exact, --only-path, --exclude-path, --min-reclaim, --max-reclaim, --min-free, --min-free-path, --free-goal, --min-interval, --min-age, --action-timeout, --max-duration, --trash-keep-days, --trash-max-size, --trash-keep-latest, --notify, --fail-fast, --show-matches, --exit-code, --dry-run, --clean, --interactive, or --json.${NC}" >&2
     exit 1
   fi
 fi
@@ -1768,6 +1800,11 @@ fi
 # --init-env writes LINUX_CLEANER_MIN_FREE but never a path, so --min-free-path stays refused there.
 if [[ -n "$MIN_FREE_PATH" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
   echo -e "${RED}Error: --min-free-path applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
+  exit 1
+fi
+# --init-env never writes LINUX_CLEANER_FREE_GOAL either, so --free-goal stays refused there.
+if [[ -n "$FREE_GOAL" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
+  echo -e "${RED}Error: --free-goal applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
   exit 1
 fi
 if [[ -n "$MIN_FREE" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$DOCTOR" == true ) ]]; then
@@ -14761,6 +14798,7 @@ _collect_scheduler_env_problems() {
   local _max_reclaim="${_sched_vars[LINUX_CLEANER_MAX_RECLAIM]:-}"
   local _min_free="${_sched_vars[LINUX_CLEANER_MIN_FREE]:-}"
   local _min_free_path="${_sched_vars[LINUX_CLEANER_MIN_FREE_PATH]:-}"
+  local _free_goal="${_sched_vars[LINUX_CLEANER_FREE_GOAL]:-}"
   local _min_interval="${_sched_vars[LINUX_CLEANER_MIN_INTERVAL]:-}"
   local _min_age="${_sched_vars[LINUX_CLEANER_MIN_AGE]:-}"
   local _action_timeout="${_sched_vars[LINUX_CLEANER_ACTION_TIMEOUT]:-}"
@@ -14862,8 +14900,11 @@ _collect_scheduler_env_problems() {
   if [[ -n "$_min_free" ]] && ! parse_size_bytes "$_min_free" >/dev/null 2>&1; then
     _out_problems+=("invalid min-free")
   fi
+  if [[ -n "$_free_goal" ]] && ! parse_size_bytes "$_free_goal" >/dev/null 2>&1; then
+    _out_problems+=("invalid free-goal")
+  fi
   if [[ -n "$_min_free_path" ]]; then
-    if [[ -z "$_min_free" ]]; then
+    if [[ -z "$_min_free" && -z "$_free_goal" ]]; then
       _out_problems+=("min-free-path without min-free")
     fi
     if [[ "$_min_free_path" != /* || "$_min_free_path" == *$'\n'* || ! -e "$_min_free_path" ]]; then
@@ -16450,6 +16491,7 @@ if [[ "$DRY_RUN" = true ]]; then
       [[ -n "$MAX_RECLAIM" ]] && next_args+=(--max-reclaim "$MAX_RECLAIM")
       [[ -n "$MIN_FREE" ]] && next_args+=(--min-free "$MIN_FREE")
       [[ -n "$MIN_FREE_PATH" ]] && next_args+=(--min-free-path "$MIN_FREE_PATH")
+      [[ -n "$FREE_GOAL" ]] && next_args+=(--free-goal "$FREE_GOAL")
       [[ -n "$MIN_INTERVAL" ]] && next_args+=(--min-interval "$MIN_INTERVAL")
       [[ -n "$MIN_AGE_OVERRIDE" ]] && next_args+=(--min-age "$MIN_AGE_OVERRIDE")
       [[ -n "$TRASH_KEEP_DAYS" ]] && next_args+=(--trash-keep-days "$TRASH_KEEP_DAYS")
@@ -16507,6 +16549,9 @@ format_cleanup_result_report() {
   elif [[ "${budget_stopped:-false}" == true ]]; then
     RESULT_REPORT_TEXT+=$'\n'"Stopped early: --max-duration ${MAX_DURATION}s reached; ${budget_not_attempted} targets not attempted"
     RESULT_REPORT_TEXT+=$'\n'"Budget stopped: true"
+  elif [[ "${free_goal_stopped:-false}" == true ]]; then
+    # Never "Budget stopped: true": the next --max-duration run keeps its resume order.
+    RESULT_REPORT_TEXT+=$'\n'"Stopped early: --free-goal ${FREE_GOAL} reached; ${free_goal_not_attempted} targets not attempted"
   fi
 }
 
@@ -16704,6 +16749,11 @@ fail_fast_stopped=""
 fail_fast_not_attempted=0
 budget_stopped=false
 budget_not_attempted=0
+free_goal_stopped=false
+free_goal_not_attempted=0
+# A zero goal disables the stop, like --min-free 0.
+free_goal_active=false
+(( FREE_GOAL_BYTES > 0 )) && free_goal_active=true
 RESULT_NOT_ATTEMPTED_TARGETS=()
 
 QUARANTINE_DIR=""
@@ -16754,6 +16804,35 @@ for (( cleanup_pos = 0; cleanup_pos < ${#cleanup_order[@]}; cleanup_pos++ )); do
     done
     status_echo "  [${YELLOW}SKIP${NC}] Stopping cleanup: --max-duration ${MAX_DURATION}s budget reached; ${budget_not_attempted} targets not attempted."
     break
+  fi
+
+  # --free-goal only stops starting targets between targets: it never interrupts one
+  # and never changes which targets are eligible.
+  if [[ "$free_goal_active" == true ]]; then
+    free_goal_avail=$(exec 9>&- 8>&- 7<&- 6<&-; get_fs_avail_bytes "${MIN_FREE_PATH:-$HOME}" false)
+    if [[ -z "$free_goal_avail" ]]; then
+      # An unreadable value is not 0 free: warn once and run without the goal.
+      printf '%b%s%b\n' "$YELLOW" "Warning: cannot read free space on the filesystem holding ${MIN_FREE_PATH:-HOME}; --free-goal ${FREE_GOAL} is ignored this run." "$NC" >&2
+      free_goal_active=false
+    elif (( ${#free_goal_avail} > 18 )) || (( free_goal_avail >= FREE_GOAL_BYTES )); then
+      free_goal_stopped=true
+      free_goal_not_attempted=0
+      RESULT_NOT_ATTEMPTED_TARGETS=()
+      declare -A free_goal_not_attempted_seen=()
+      for (( rest_pos = cleanup_pos; rest_pos < ${#cleanup_order[@]}; rest_pos++ )); do
+        j="${cleanup_order[$rest_pos]}"
+        if [[ "${parsed_exists[$j]}" == true && "${parsed_safety[$j]}" -ne 1 ]]; then
+          free_goal_not_attempted=$((free_goal_not_attempted + 1))
+          result_skipped=$((result_skipped + 1))
+          if [[ -n "${parsed_names[$j]}" && -z "${free_goal_not_attempted_seen[${parsed_names[$j]}]+set}" ]]; then
+            free_goal_not_attempted_seen["${parsed_names[$j]}"]=1
+            RESULT_NOT_ATTEMPTED_TARGETS+=("${parsed_names[$j]}")
+          fi
+        fi
+      done
+      status_echo "  [${YELLOW}SKIP${NC}] Stopping cleanup: --free-goal ${FREE_GOAL} reached ($(format_bytes "$free_goal_avail") free); ${free_goal_not_attempted} targets not attempted."
+      break
+    fi
   fi
 
   use_sudo="${parsed_sudos[$i]:-false}"

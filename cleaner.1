@@ -149,6 +149,7 @@ a non-default or environment-overridden
 .BR \-\-max\-reclaim ,
 .BR \-\-min\-free ,
 .BR \-\-min\-free\-path ,
+.BR \-\-free\-goal ,
 .BR \-\-min\-interval ,
 .BR \-\-min\-age ,
 .BR \-\-trash\-keep\-days ,
@@ -856,6 +857,7 @@ Cannot be combined with
 .BR \-\-max\-reclaim ,
 .BR \-\-min\-free ,
 .BR \-\-min\-free\-path ,
+.BR \-\-free\-goal ,
 .BR \-\-min\-interval ,
 .BR \-\-min\-age ,
 .BR \-\-action\-timeout ,
@@ -1033,6 +1035,7 @@ combined with
 .BR \-\-max\-reclaim ,
 .BR \-\-min\-free ,
 .BR \-\-min\-free\-path ,
+.BR \-\-free\-goal ,
 .BR \-\-min\-interval ,
 .BR \-\-min\-age ,
 .BR \-\-action\-timeout ,
@@ -1169,6 +1172,7 @@ written (caller
 .BR LINUX_CLEANER_MAX_RECLAIM ,
 .BR LINUX_CLEANER_MIN_FREE ,
 .BR LINUX_CLEANER_MIN_FREE_PATH ,
+.BR LINUX_CLEANER_FREE_GOAL ,
 .BR LINUX_CLEANER_MIN_INTERVAL ,
 .BR LINUX_CLEANER_MIN_AGE ,
 .BR LINUX_CLEANER_ACTION_TIMEOUT ,
@@ -1213,6 +1217,7 @@ Cannot be combined with
 .BR \-\-only\-path ,
 .BR \-\-exclude\-path ,
 .BR \-\-min\-free\-path ,
+.BR \-\-free\-goal ,
 .BR \-\-log ,
 .BR \-\-log\-max\-size ,
 .BR \-\-log\-format ,
@@ -1351,8 +1356,10 @@ when LINUX_CLEANER_MAX_RECLAIM is not a valid size;
 when LINUX_CLEANER_MIN_RECLAIM is larger than LINUX_CLEANER_MAX_RECLAIM;
 .B "; invalid min-free"
 when LINUX_CLEANER_MIN_FREE is not a valid size;
+.B "; invalid free-goal"
+when LINUX_CLEANER_FREE_GOAL is not a valid size;
 .B "; min-free-path without min-free"
-when LINUX_CLEANER_MIN_FREE_PATH is set without LINUX_CLEANER_MIN_FREE;
+when LINUX_CLEANER_MIN_FREE_PATH is set without LINUX_CLEANER_MIN_FREE or LINUX_CLEANER_FREE_GOAL;
 .B "; invalid min-free-path"
 when LINUX_CLEANER_MIN_FREE_PATH is not an existing literal absolute path without line feeds;
 .B "; invalid min-interval"
@@ -1475,6 +1482,7 @@ emit a machine-readable JSON summary instead of plain text. Cannot be combined w
 .BR \-\-max\-reclaim ,
 .BR \-\-min\-free ,
 .BR \-\-min\-free\-path ,
+.BR \-\-free\-goal ,
 .BR \-\-min\-interval ,
 .BR \-\-min\-age ,
 .BR \-\-action\-timeout ,
@@ -2022,11 +2030,15 @@ or
 .TP
 .B \-\-min\-free\-path \fIPATH\fR
 Select the filesystem measured by
-.BR \-\-min\-free .
-PATH must be an absolute existing file or directory. Requires
 .B \-\-min\-free
+and
+.BR \-\-free\-goal .
+PATH must be an absolute existing file or directory. Requires
+.BR \-\-min\-free ,
+.BR LINUX_CLEANER_MIN_FREE ,
+.BR \-\-free\-goal ,
 or
-.BR LINUX_CLEANER_MIN_FREE ;
+.BR LINUX_CLEANER_FREE_GOAL ;
 a missing threshold, relative path, or nonexistent path exits 1.
 Defaults to HOME when unset; CLI overrides
 .BR LINUX_CLEANER_MIN_FREE_PATH .
@@ -2036,6 +2048,65 @@ not cleanup targets. Dry-run Next: commands carry both options; JSON
 and
 .B \-\-exit\-code
 use the same gate.
+Cannot be combined with
+.BR \-\-restore ,
+.BR \-\-purge\-sessions ,
+.BR \-\-list\-sessions ,
+.BR \-\-hold\-session ,
+.BR \-\-release\-session ,
+.BR \-\-list\-targets ,
+.BR \-\-check\-config ,
+.BR \-\-report ,
+.BR \-\-check\-health ,
+.BR \-\-init\-config ,
+.BR \-\-init\-env ,
+or
+.BR \-\-doctor .
+.TP
+.B \-\-free\-goal \fISIZE\fR
+Used with cleanup: stop starting new targets once the selected filesystem
+(default: HOME, or
+.BR \-\-min\-free\-path )
+has at least
+.I SIZE
+free (an integer with an optional
+.BR K ", " M ", " G ", or " T
+1024-based unit, such as
+.BR 20G ;
+.B 0
+disables the goal). Free space is measured with
+.BR df (1)
+before each target in the mutating cleanup loop, after the
+.B \-\-max\-duration
+check; a running target or action is never interrupted and the set of eligible
+targets never changes. Once the goal is reached, counts each remaining cleanable
+target as skipped, prints
+.BR "[SKIP] Stopping cleanup: \-\-free\-goal SIZE reached (FREE free); N targets not attempted." ,
+appends
+.B "Stopped early: \-\-free\-goal SIZE reached; N targets not attempted"
+to the printed and saved result report, saves one
+.B "Not attempted target: " \fINAME\fR
+record per unattempted target (the
+.B not_attempted_targets
+array in
+.BR "\-\-report \-\-json" ),
+still runs inline retention, and exits 0 unless an earlier target or retention
+failed. It never records
+.BR "Budget stopped: true" ,
+so the next
+.B \-\-max\-duration
+run keeps config order. When free space cannot be read, prints one warning and
+the run proceeds without the goal. Quarantined bytes stay on the same
+filesystem, so under
+.B \-\-trash
+the goal is normally reached only through bytes reclaimed for good (such as
+.B action:*
+rows). Previews ignore it and carry it in
+.BR Next: .
+Exits 1 on a malformed
+.IR SIZE .
+CLI overrides
+.BR LINUX_CLEANER_FREE_GOAL .
 Cannot be combined with
 .BR \-\-restore ,
 .BR \-\-purge\-sessions ,
@@ -2650,6 +2721,7 @@ Holding a held session is a no-op. Cannot be combined with
 .BR \-\-max\-reclaim ,
 .BR \-\-min\-free ,
 .BR \-\-min\-free\-path ,
+.BR \-\-free\-goal ,
 .BR \-\-min\-interval ,
 .BR \-\-min\-age ,
 .BR \-\-action\-timeout ,
@@ -2698,6 +2770,7 @@ Cannot be combined with
 .BR \-\-max\-reclaim ,
 .BR \-\-min\-free ,
 .BR \-\-min\-free\-path ,
+.BR \-\-free\-goal ,
 .BR \-\-min\-interval ,
 .BR \-\-min\-age ,
 .BR \-\-action\-timeout ,
@@ -2732,7 +2805,7 @@ Value-taking options
 .BR \-\-only\-target ", " \-\-only\-target\-exact ", " \-\-exclude\-target ", " \-\-exclude\-target\-exact ", " \-\-only\-path ,
 .BR \-\-exclude\-path ", " \-\-lock\-wait ", " \-\-min\-reclaim ", " \-\-max\-reclaim ,
 .BR \-\-check\-health ,
-.BR \-\-min\-free ", " \-\-min\-free\-path ", " \-\-min\-interval ", " \-\-min\-age ", " \-\-action\-timeout ", " \-\-max\-duration ,
+.BR \-\-min\-free ", " \-\-min\-free\-path ", " \-\-free\-goal ", " \-\-min\-interval ", " \-\-min\-age ", " \-\-action\-timeout ", " \-\-max\-duration ,
 .BR \-\-trash\-keep\-days ", " \-\-trash\-max\-size ", " \-\-trash\-keep\-latest ", " \-\-log\-max\-size ", " \-\-log\-format ,
 and
 .BR \-\-purge\-sessions )
@@ -2994,12 +3067,24 @@ CLI flags override this variable.
 .TP
 .B LINUX_CLEANER_MIN_FREE_PATH
 When set to a non-empty absolute existing path, selects its filesystem for
-.BR \-\-min\-free .
-Requires a CLI or environment min-free threshold. Unset or empty uses HOME.
+.B \-\-min\-free
+and
+.BR \-\-free\-goal .
+Requires a CLI or environment min-free threshold or free goal. Unset or empty uses HOME.
 Invalid paths exit 1; failed probes warn and cleanup proceeds.
 CLI
 .B \-\-min\-free\-path
 overrides this variable.
+.TP
+.B LINUX_CLEANER_FREE_GOAL
+When set to a non-empty size (such as
+.BR 20G ),
+enables
+.B \-\-free\-goal
+(measured on the selected filesystem, default:
+.BR HOME ;
+0 disables the goal).
+CLI flags override this variable.
 .TP
 .B LINUX_CLEANER_MIN_INTERVAL
 When set to a literal ASCII decimal integer from 0 to 9223372036854775807

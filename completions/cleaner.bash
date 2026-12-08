@@ -42,7 +42,7 @@ _cleaner() {
         idx=$((idx - 1))
       else
         case "${COMP_WORDS[idx - 1]}" in
-          -c|--config|-r|--risk|-e|--exclude|--exclude-from|--restore|--hold-session|--release-session|--purge-sessions|--only|--only-exact|--only-target|--only-target-exact|--exclude-target|--exclude-target-exact|--only-path|--exclude-path|--lock-wait|--check-health|--min-reclaim|--max-reclaim|--min-free|--min-free-path|--min-interval|--min-age|--action-timeout|--max-duration|--trash-keep-days|--trash-max-size|--trash-keep-latest|--log|--log-max-size|--log-format|--env-file)
+          -c|--config|-r|--risk|-e|--exclude|--exclude-from|--restore|--hold-session|--release-session|--purge-sessions|--only|--only-exact|--only-target|--only-target-exact|--exclude-target|--exclude-target-exact|--only-path|--exclude-path|--lock-wait|--check-health|--min-reclaim|--max-reclaim|--min-free|--min-free-path|--free-goal|--min-interval|--min-age|--action-timeout|--max-duration|--trash-keep-days|--trash-max-size|--trash-keep-latest|--log|--log-max-size|--log-format|--env-file)
             if (( idx > 2 )) && [[ "${COMP_WORDS[idx - 2]}" =~ ^:+$ ]]; then
               cur="${COMP_WORDS[idx - 1]}${cur}"
               idx=$((idx - 1))
@@ -61,7 +61,7 @@ _cleaner() {
       if (( idx >= 2 )) && [[ "${had_ws[idx]:-false}" != true ]]; then
         if [[ -z "${COMP_LINE+x}" || ${#had_ws[@]} -eq 0 ]]; then
           case "${COMP_WORDS[idx - 1]}" in
-            -c|--config|-r|--risk|-e|--exclude|--exclude-from|--restore|--hold-session|--release-session|--purge-sessions|--only|--only-exact|--only-target|--only-target-exact|--exclude-target|--exclude-target-exact|--only-path|--exclude-path|--lock-wait|--check-health|--min-reclaim|--max-reclaim|--min-free|--min-free-path|--min-interval|--min-age|--action-timeout|--max-duration|--trash-keep-days|--trash-max-size|--trash-keep-latest|--log|--log-max-size|--log-format|--env-file)
+            -c|--config|-r|--risk|-e|--exclude|--exclude-from|--restore|--hold-session|--release-session|--purge-sessions|--only|--only-exact|--only-target|--only-target-exact|--exclude-target|--exclude-target-exact|--only-path|--exclude-path|--lock-wait|--check-health|--min-reclaim|--max-reclaim|--min-free|--min-free-path|--free-goal|--min-interval|--min-age|--action-timeout|--max-duration|--trash-keep-days|--trash-max-size|--trash-keep-latest|--log|--log-max-size|--log-format|--env-file)
               if (( idx == 2 )) || [[ ! "${COMP_WORDS[idx - 2]}" =~ ^:+$ ]]; then
                 break
               fi
@@ -141,7 +141,7 @@ _cleaner() {
       compopt -o filenames 2>/dev/null || true
       mapfile -t COMPREPLY < <(compgen -f -- "$cur")
       ;;
-    -e|--exclude|--only|--only-exact|--only-target|--only-target-exact|--exclude-target|--exclude-target-exact|--lock-wait|--check-health|--min-reclaim|--max-reclaim|--min-free|--min-interval|--trash-keep-days|--trash-max-size|--trash-keep-latest|--log-max-size|--min-age|--action-timeout|--max-duration)
+    -e|--exclude|--only|--only-exact|--only-target|--only-target-exact|--exclude-target|--exclude-target-exact|--lock-wait|--check-health|--min-reclaim|--max-reclaim|--min-free|--free-goal|--min-interval|--trash-keep-days|--trash-max-size|--trash-keep-latest|--log-max-size|--min-age|--action-timeout|--max-duration)
       ;;
     *)
       handled=false
@@ -192,6 +192,7 @@ _cleaner() {
       --max-reclaim
       --min-free
       --min-free-path
+      --free-goal
       --min-interval
       --min-age
       --action-timeout

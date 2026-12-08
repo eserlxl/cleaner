@@ -424,7 +424,7 @@ safe|NPM Cache|$HOME/.npm/_cacache|Mock NPM cache|0||
 safe|Other Cache|$HOME/.cache/other|Mock other cache|0||
 MXCONF
 mx_flags=(--restore --purge-sessions --list-sessions --hold-session --release-session --list-targets --check-config --report --check-health
-  --init-config --init-env --doctor --exclude-from --skip-actions --no-sudo --only-target --only-target-exact --retry-failed --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --min-interval --min-age --action-timeout --max-duration --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --show-matches --exit-code
+  --init-config --init-env --doctor --exclude-from --skip-actions --no-sudo --only-target --only-target-exact --retry-failed --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --free-goal --min-interval --min-age --action-timeout --max-duration --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --show-matches --exit-code
   --clean --force --interactive --dry-run --json --yes-danger)
 mx_args() {
   case "$1" in
@@ -445,6 +445,7 @@ mx_args() {
     --max-reclaim) echo "--max-reclaim 10G" ;;
     --min-free) echo "--min-free 1G" ;;
     --min-free-path) echo "--min-free-path $TEST_ENV_DIR/mx_path --min-free 1G" ;;
+    --free-goal) echo "--free-goal 1G" ;;
     --min-interval) echo "--min-interval 3600" ;;
     --min-age) echo "--min-age 30" ;;
     --action-timeout) echo "--action-timeout 60" ;;
@@ -456,7 +457,7 @@ mx_args() {
     *) echo "$1" ;;
   esac
 }
-mx_subjects=(--exclude-from --skip-actions --no-sudo --only-target --only-target-exact --retry-failed --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --min-interval --min-age --action-timeout --max-duration --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --list-targets
+mx_subjects=(--exclude-from --skip-actions --no-sudo --only-target --only-target-exact --retry-failed --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --free-goal --min-interval --min-age --action-timeout --max-duration --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --list-targets
   --check-config --init-config --init-env --doctor --report --check-health --restore --purge-sessions --list-sessions --hold-session --release-session --show-matches --exit-code)
 : > "$TEST_ENV_DIR/mx_refused.txt"
 for mx_s in "${mx_subjects[@]}"; do
@@ -633,6 +634,7 @@ for check_spec in \
   "Max Reclaim With Check Config Rejected|max_reclaim_check_config.log|--max-reclaim|10G" \
   "Min Free With Check Config Rejected|min_free_check_config.log|--min-free|1G" \
   "Min Free Path With Check Config Rejected|min_free_path_check_config.log|--min-free-path|$MOCK_HOME" \
+  "Free Goal With Check Config Rejected|free_goal_check_config.log|--free-goal|1G" \
   "Min Age With Check Config Rejected|min_age_check_config.log|--min-age|7" \
   "Action Timeout With Check Config Rejected|action_timeout_check_config.log|--action-timeout|60" \
   "Max Duration With Check Config Rejected|max_duration_check_config.log|--max-duration|60" \

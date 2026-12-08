@@ -1807,6 +1807,180 @@ fi
 rm -f "$TEST_ENV_DIR/bin/uv"
 echo -e "${GREEN}PASS: --max-duration rejects invalid values and read-only modes from the CLI and the environment.${NC}"
 
+# --free-goal / LINUX_CLEANER_FREE_GOAL: stop starting targets once the measured filesystem
+# has at least SIZE free. The df stub reports a full filesystem until the first target's
+# payload is gone, then plenty of space; it logs every avail probe and the path it measured.
+setup_mock_env
+fg_first="$MOCK_HOME/.cache/fg_first"
+fg_second="$MOCK_HOME/.cache/fg_second"
+fg_third="$MOCK_HOME/.cache/fg_third"
+fg_report_file="$XDG_STATE_HOME/linux-cleaner/last-report.txt"
+fg_probe_log="$TEST_ENV_DIR/fg_df_probes.log"
+cat > "$TEST_ENV_DIR/free_goal.conf" <<EOF
+safe|Goal First|$fg_first|First target|0||
+safe|Goal Second|$fg_second|Second target|0||
+safe|Goal Third|$fg_third|Third target|0||
+EOF
+cat > "$TEST_ENV_DIR/bin/df" <<'MOCK_FG_DF'
+#!/usr/bin/env bash
+real_df=$(PATH="${PATH#"$TEST_ENV_DIR/bin:"}" command -v df)
+if [[ " $* " == *" --output=avail "* ]]; then
+  for fg_arg in "$@"; do :; done
+  printf '%s\n' "$fg_arg" >> "$FG_PROBE_LOG"
+  case "${MOCK_FG_DF:-rise}" in
+    fail) exit 1 ;;
+    low) printf 'Avail\n100\n'; exit 0 ;;
+  esac
+  if [[ -e "$FG_FIRST/payload.bin" ]]; then
+    printf 'Avail\n100\n'
+  else
+    printf 'Avail\n5000000000\n'
+  fi
+  exit 0
+fi
+exec "$real_df" "$@"
+MOCK_FG_DF
+chmod +x "$TEST_ENV_DIR/bin/df"
+export FG_PROBE_LOG="$fg_probe_log" FG_FIRST="$fg_first"
+fg_reset() {
+  rm -f -- "$fg_probe_log"
+  mkdir -p "$fg_first" "$fg_second" "$fg_third"
+  printf 'first\n' > "$fg_first/payload.bin"
+  printf 'second\n' > "$fg_second/payload.bin"
+  printf 'third\n' > "$fg_third/payload.bin"
+}
+
+fg_reset
+if ! run_test_case "Free Goal Stops Between Targets" 0 "free_goal_stop.log" \
+       --config "$TEST_ENV_DIR/free_goal.conf" --clean --force --free-goal 1G \
+   || [[ -e "$fg_first/payload.bin" || ! -f "$fg_second/payload.bin" || ! -f "$fg_third/payload.bin" ]] \
+   || [[ "$(grep -c '' "$fg_probe_log" 2>/dev/null)" != 2 ]] \
+   || [[ "$(sort -u "$fg_probe_log")" != "$MOCK_HOME" ]] \
+   || ! grep -qF -- "[SKIP] Stopping cleanup: --free-goal 1G reached (4.66 GB free); 2 targets not attempted." "$TEST_ENV_DIR/free_goal_stop.log" \
+   || ! grep -q '^Result: cleaned=1 skipped=2 failed=0 ' "$fg_report_file" \
+   || ! grep -qxF "Stopped early: --free-goal 1G reached; 2 targets not attempted" "$TEST_ENV_DIR/free_goal_stop.log" \
+   || ! grep -qxF "Stopped early: --free-goal 1G reached; 2 targets not attempted" "$fg_report_file" \
+   || ! grep -qxF "Not attempted target: Goal Second" "$fg_report_file" \
+   || ! grep -qxF "Not attempted target: Goal Third" "$fg_report_file" \
+   || grep -q '^Budget stopped:' "$fg_report_file" \
+   || ! run_test_case "Free Goal Report JSON" 0 "free_goal_report.json" --report --json --check-health 60 \
+   || ! python3 - "$TEST_ENV_DIR/free_goal_report.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d["result"] == "completed", d
+assert (d["cleaned"], d["skipped"], d["failed"]) == (1, 2, 0), d
+assert d["not_attempted_targets"] == ["Goal Second", "Goal Third"], d
+assert d["budget_stopped"] is None and d["fail_fast_stopped"] is None, d
+assert d["interrupted"] is None, d
+PY
+then
+  echo -e "${RED}FAIL: --free-goal 1G did not stop between targets once the goal was reached, record the unattempted targets without Budget stopped: true, and pass --report --check-health.${NC}"
+  cat "$TEST_ENV_DIR/free_goal_stop.log" "$fg_report_file" "$fg_probe_log" "$TEST_ENV_DIR/free_goal_report.json" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: --free-goal 1G stops starting targets once the goal is reached, leaves later targets untouched, and records them as not attempted.${NC}"
+
+# A --free-goal stop is not a budget stop: the next --max-duration run keeps config order.
+fg_reset
+fg_second_pos=-1 fg_first_pos=-1
+if ! MOCK_FG_DF=low run_test_case "Free Goal Stop Keeps Max Duration Order" 0 "free_goal_md_order.log" \
+       --config "$TEST_ENV_DIR/free_goal.conf" --clean --force --max-duration 600 \
+   || grep -q 'Resuming .* targets the last --max-duration stop' "$TEST_ENV_DIR/free_goal_md_order.log" \
+   || [[ -e "$fg_first/payload.bin" || -e "$fg_second/payload.bin" || -e "$fg_third/payload.bin" ]] \
+   || ! read -r fg_first_pos fg_second_pos < <(md_cleanup_positions "$TEST_ENV_DIR/free_goal_md_order.log" "Goal First" "Goal Second") \
+   || (( fg_first_pos < 0 || fg_second_pos < 0 || fg_first_pos > fg_second_pos )) \
+   || [[ -e "$fg_probe_log" ]]; then
+  echo -e "${RED}FAIL: a --max-duration run after a --free-goal stop did not keep config order (positions: ${fg_first_pos} ${fg_second_pos}).${NC}"
+  cat "$TEST_ENV_DIR/free_goal_md_order.log" "$fg_report_file" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: a --free-goal stop leaves the --max-duration resume order untouched, and runs without --free-goal never probe df.${NC}"
+
+# LINUX_CLEANER_FREE_GOAL from the environment, measured on LINUX_CLEANER_MIN_FREE_PATH
+# (which --free-goal accepts without --min-free).
+fg_reset
+if ! LINUX_CLEANER_FREE_GOAL=2G LINUX_CLEANER_MIN_FREE_PATH="$MOCK_HOME/.cache" run_test_case "Free Goal From Env" 0 "free_goal_env.log" \
+       --config "$TEST_ENV_DIR/free_goal.conf" --clean --force \
+   || [[ -e "$fg_first/payload.bin" || ! -f "$fg_second/payload.bin" || ! -f "$fg_third/payload.bin" ]] \
+   || [[ "$(sort -u "$fg_probe_log")" != "$MOCK_HOME/.cache" ]] \
+   || ! grep -qxF "Stopped early: --free-goal 2G reached; 2 targets not attempted" "$fg_report_file"; then
+  echo -e "${RED}FAIL: LINUX_CLEANER_FREE_GOAL with LINUX_CLEANER_MIN_FREE_PATH did not stop on the measured path.${NC}"
+  cat "$TEST_ENV_DIR/free_goal_env.log" "$fg_report_file" "$fg_probe_log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: LINUX_CLEANER_FREE_GOAL stops the cleanup on the LINUX_CLEANER_MIN_FREE_PATH filesystem.${NC}"
+
+# An unreached goal, an unreadable df (warned once, goal ignored), and a zero goal all
+# clean every target and save no stop line.
+for fg_case in low fail zero; do
+  fg_reset
+  fg_ok=false
+  case "$fg_case" in
+    low)
+      MOCK_FG_DF=low run_test_case "Free Goal Not Reached" 0 "free_goal_$fg_case.log" \
+        --config "$TEST_ENV_DIR/free_goal.conf" --clean --force --free-goal 1G \
+        && [[ "$(grep -c '' "$fg_probe_log" 2>/dev/null)" == 3 ]] && fg_ok=true
+      ;;
+    fail)
+      MOCK_FG_DF=fail run_test_case "Free Goal Unreadable Df" 0 "free_goal_$fg_case.log" \
+        --config "$TEST_ENV_DIR/free_goal.conf" --clean --force --free-goal 1G \
+        && [[ "$(grep -c '' "$fg_probe_log" 2>/dev/null)" == 1 ]] \
+        && [[ "$(grep -cF -- "--free-goal 1G is ignored this run." "$TEST_ENV_DIR/free_goal_$fg_case.log")" == 1 ]] \
+        && fg_ok=true
+      ;;
+    zero)
+      LINUX_CLEANER_FREE_GOAL=1G run_test_case "Free Goal Zero CLI Disables" 0 "free_goal_$fg_case.log" \
+        --config "$TEST_ENV_DIR/free_goal.conf" --clean --force --free-goal 0 \
+        && [[ ! -e "$fg_probe_log" ]] && fg_ok=true
+      ;;
+  esac
+  if [[ "$fg_ok" != true || -e "$fg_first/payload.bin" || -e "$fg_second/payload.bin" || -e "$fg_third/payload.bin" ]] \
+     || ! grep -q '^Result: cleaned=3 skipped=0 failed=0 ' "$fg_report_file" \
+     || grep -q '^Stopped early:' "$fg_report_file" \
+     || grep -q '^Not attempted target:' "$fg_report_file"; then
+    echo -e "${RED}FAIL: --free-goal ($fg_case) did not clean every target.${NC}"
+    cat "$TEST_ENV_DIR/free_goal_$fg_case.log" "$fg_report_file" "$fg_probe_log" 2>/dev/null || true
+    exit 1
+  fi
+done
+echo -e "${GREEN}PASS: an unreached goal, an unreadable df, and --free-goal 0 clean every target.${NC}"
+
+# Dry runs replay --free-goal; invalid sizes and non-cleanup modes are refused.
+fg_reset
+fg_next_expect="  cleaner --clean --config $(printf '%q' "$TEST_ENV_DIR/free_goal.conf") --free-goal 20G"
+fg_env_bad_ec=0
+LINUX_CLEANER_FREE_GOAL=bad PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/free_goal.conf" --dry-run \
+  < /dev/null > "$TEST_ENV_DIR/free_goal_env_bad.log" 2>&1 || fg_env_bad_ec=$?
+if ! run_test_case "Free Goal Dry Run Next" 0 "free_goal_next.log" \
+       --config "$TEST_ENV_DIR/free_goal.conf" --free-goal 20G --dry-run \
+   || ! grep -qxF -- "$fg_next_expect" "$TEST_ENV_DIR/free_goal_next.log" \
+   || [[ ! -f "$fg_first/payload.bin" ]] \
+   || [[ "$fg_env_bad_ec" -ne 1 ]] \
+   || ! grep -qF -- "Error: --free-goal expects a size such as 500M or 2G, got 'bad'." "$TEST_ENV_DIR/free_goal_env_bad.log" \
+   || ! run_test_case "Free Goal Invalid Size" 1 "free_goal_bad.log" \
+       --config "$TEST_ENV_DIR/free_goal.conf" --free-goal 1.5G --clean --force \
+   || ! grep -qF -- "Error: --free-goal expects a size such as 500M or 2G, got '1.5G'." "$TEST_ENV_DIR/free_goal_bad.log" \
+   || [[ ! -f "$fg_first/payload.bin" ]] \
+   || ! run_test_case "Free Goal Missing Value" 1 "free_goal_noarg.log" \
+       --config "$TEST_ENV_DIR/free_goal.conf" --free-goal \
+   || ! grep -qF -- "Error: --free-goal requires a size argument." "$TEST_ENV_DIR/free_goal_noarg.log" \
+   || ! run_test_case "Free Goal With Restore Rejected" 1 "free_goal_restore.log" \
+       --free-goal 1G --restore latest \
+   || ! grep -qF -- "Error: --free-goal applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor)." "$TEST_ENV_DIR/free_goal_restore.log" \
+   || ! run_test_case "Free Goal With Init Env Rejected" 1 "free_goal_init_env.log" \
+       --init-env --free-goal 1G \
+   || ! grep -qF -- "Error: --free-goal applies only to cleanup runs" "$TEST_ENV_DIR/free_goal_init_env.log" \
+   || [[ -e "$MOCK_HOME/.config/linux-cleaner/env" ]]; then
+  echo -e "${RED}FAIL: --free-goal dry-run replay, validation, or mode exclusion failed (env ec=$fg_env_bad_ec).${NC}"
+  cat "$TEST_ENV_DIR/free_goal_next.log" "$TEST_ENV_DIR/free_goal_env_bad.log" "$TEST_ENV_DIR/free_goal_bad.log" \
+    "$TEST_ENV_DIR/free_goal_noarg.log" "$TEST_ENV_DIR/free_goal_restore.log" "$TEST_ENV_DIR/free_goal_init_env.log" 2>/dev/null || true
+  exit 1
+fi
+rm -f "$TEST_ENV_DIR/bin/df"
+unset FG_PROBE_LOG FG_FIRST
+echo -e "${GREEN}PASS: --free-goal replays in the dry-run Next: command and rejects invalid sizes, --restore, and --init-env.${NC}"
+
 # --show-matches previews exactly the eligible paths, without mutating targets.
 setup_mock_env
 sm_dir="$MOCK_HOME/.cache/show matches"
