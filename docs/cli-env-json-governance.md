@@ -206,7 +206,7 @@ Documented mutual exclusions (enforced in code):
 - `--hold-session` vs `--release-session`, `--restore`, `--purge-sessions`, `--list-sessions`, `--list-targets`, `--check-config`, `--report`, `--check-health`, `--init-config`, `--init-env`, `--doctor`, `--exclude-from`, `--skip-actions`, `--no-sudo`, `--only-target`, `--only-target-exact`, `--retry-failed`, `--exclude-target`, `--exclude-target-exact`, `--only-path`, `--exclude-path`, `--min-reclaim`, `--max-reclaim`, `--min-free`, `--min-free-path`, `--free-goal`, `--min-interval`, `--min-age`, `--action-timeout`, `--max-duration`, `--trash-keep-days`, `--trash-max-size`, `--trash-keep-latest`, `--trash-free-goal`, `--notify`, `--fail-fast`, `--show-matches`, `--exit-code`, `--dry-run`, `--clean`, `--interactive`, `--json`
 - `--release-session` vs `--hold-session`, `--restore`, `--purge-sessions`, `--list-sessions`, `--list-targets`, `--check-config`, `--report`, `--check-health`, `--init-config`, `--init-env`, `--doctor`, `--exclude-from`, `--skip-actions`, `--no-sudo`, `--only-target`, `--only-target-exact`, `--retry-failed`, `--exclude-target`, `--exclude-target-exact`, `--only-path`, `--exclude-path`, `--min-reclaim`, `--max-reclaim`, `--min-free`, `--min-free-path`, `--free-goal`, `--min-interval`, `--min-age`, `--action-timeout`, `--max-duration`, `--trash-keep-days`, `--trash-max-size`, `--trash-keep-latest`, `--trash-free-goal`, `--notify`, `--fail-fast`, `--show-matches`, `--exit-code`, `--dry-run`, `--clean`, `--interactive`, `--json`
 
-See `test_cleaner.sh` mutex rejection cases.
+See `Mode Flag Exclusion Docs Parity` in `tests/cases/06-release-wildcards-and-guards.sh` and the per-flag rejection cases in `tests/cases/*.sh`.
 
 ## 5. Required drift tests to extend
 

@@ -10,7 +10,7 @@
 - [ ] `docs/contract-baseline.md` drift inventory current
 
 ## Env / automation
-- [ ] Env test block in `test_cleaner.sh` green
+- [ ] Env tests in `tests/cases/03-env-docs-and-installer.sh` (`Man Page Env Var Parity`) green
 - [ ] `docs/env-automation-contract.md` matches `docs/cli-reference.md` and man
 
 ## Changelog / coverage inventory
