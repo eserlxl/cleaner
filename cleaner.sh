@@ -14266,8 +14266,10 @@ write_cleanup_metrics() {
       "linux_cleaner_last_run_duration_seconds ${elapsed}"
     )
   fi
-  # Absent without a healthy history record with a known time; history.tsv already
-  # holds this run, so a failed run keeps the previous success time.
+  # Absent when the newest healthy history record has no time (an older timed record
+  # is not used), when no healthy record exists, or when the history is missing,
+  # unreadable or symlinked; history.tsv already holds this run, so a failed run
+  # keeps the previous success time.
   local -a last_success_metrics=()
   local last_success_saved="" last_success_ts=""
   if last_success_saved=$(exec 9>&- 8>&- 7<&- 6<&-; history_last_success_saved 2>/dev/null) &&
