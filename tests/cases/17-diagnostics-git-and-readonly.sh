@@ -335,7 +335,8 @@ echo -e "${GREEN}PASS: --report --json and --check-health recognize Interrupted:
 
 echo -e "\n${BOLD}Test Case: Cleanup Runs Append A Bounded Counters-Only History Shown By --report --history${NC}"
 setup_mock_env
-if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'PY'; then
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" "$SCRIPT_DIR/docs/cli-reference.md" \
+    "$SCRIPT_DIR/docs/cli-env-json-governance.md" "$SCRIPT_DIR/docs/reports-and-logs.md" <<'PY'; then
 import json
 import os
 import pathlib
@@ -459,6 +460,24 @@ assert runs[0] == {"saved": fields[0][0], "result": "completed", "cleaned": 1, "
 assert runs[1] == {"saved": fields[1][0], "result": "skipped_below_min_reclaim", "cleaned": None, "skipped": None,
                    "failed": None, "elapsed_seconds": None, "quarantined_bytes": 0, "permanent_bytes": 0}, runs[1]
 assert runs[2]["result"] == "completed" and runs[2]["cleaned"] == 1, runs[2]
+
+# The documented history JSON shape names the emitted runs and summary keys, in order.
+emit_hist = {"runs": list(runs[0]), "summary": list(json.loads(r.stdout)["summary"])}
+hist_spans = {"runs": ('{"runs":[{', "}]"), "summary": ('"summary":{', "}")}
+def check_hist_doc(path, text, labels):
+    doc_name = "docs/" + pathlib.Path(path).name
+    for label in labels:
+        opener, closer = hist_spans[label]
+        found = text.count(opener)
+        assert found == 1, f"{doc_name}: expected one {opener!r} span for the --report --history {label} object, found {found}"
+        doc = re.findall(r'(?:^|,)"([a-z_]+)":', text.split(opener, 1)[1].split(closer, 1)[0])
+        emitted = emit_hist[label]
+        assert doc == emitted, (f"{doc_name} --report --history {label} keys: missing {[k for k in emitted if k not in doc]}, "
+                                f"extra {[k for k in doc if k not in emitted]}, documented {doc}, emitted {emitted}")
+cli_ref_hist = next(l for l in pathlib.Path(sys.argv[3]).read_text(encoding="utf-8").splitlines() if l.startswith("- **`--history`**"))
+check_hist_doc(sys.argv[3], cli_ref_hist, ("runs", "summary"))
+check_hist_doc(sys.argv[4], pathlib.Path(sys.argv[4]).read_text(encoding="utf-8"), ("runs", "summary"))
+check_hist_doc(sys.argv[5], pathlib.Path(sys.argv[5]).read_text(encoding="utf-8"), ("summary",))
 
 # --report itself is unchanged: it still prints the last saved report.
 r = run("--report")
