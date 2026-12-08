@@ -213,7 +213,8 @@ with tempfile.TemporaryDirectory(prefix="purge-json-result-", dir=sys.argv[2]) a
     bindir = root / "bin"
     bindir.mkdir()
     for command, test in (("rm", '[ -n "$PURGE_RM_FAIL_DIR" ] && case "$arg" in "$PURGE_RM_FAIL_DIR"/*) exit 1 ;; esac'),
-                          ("find", '[ "$2" = "$PURGE_FIND_FAIL_DIR" ] && [ "$arg" = "(" ] && exit 1')):
+                          ("find", '[ "$2" = "$PURGE_FIND_FAIL_DIR" ] && [ "$arg" = "(" ] && exit 1'),
+                          ("du", '[ -n "$PURGE_DU_FAIL_DIR" ] && [ "$arg" = "$PURGE_DU_FAIL_DIR" ] && exit 1')):
         real = subprocess.check_output(["sh", "-c", f"command -v {command}"], text=True).strip()
         stub = bindir / command
         stub.write_text(f'#!/bin/sh\nfor arg in "$@"; do {test}; done\nexec {real} "$@"\n')
@@ -237,6 +238,18 @@ with tempfile.TemporaryDirectory(prefix="purge-json-result-", dir=sys.argv[2]) a
         assert data["reclaimed_bytes"] == sum(p["bytes"] for p in data["purged"]), (mode, data)
         assert [s.name for s in sessions if not s.exists()] == want, (mode, "result disagrees with disk")
         assert sessions[1].is_dir(), (mode, "failed session vanished")
+
+    # An inventory failure before any deletion prints nothing on stdout and deletes nothing.
+    home = root / "failed-du"
+    sessions = [home / ".cache/linux-cleaner/quarantine" / name for name in names[:3]]
+    for session in sessions:
+        (session / "payload").mkdir(parents=True)
+        (session / "payload/file").write_bytes(b"y" * 8192)
+        (session / "quarantine.meta").write_text(f"full|payload|{home}/dest|false|0|0\n")
+    res = run(home, ["--purge-sessions", "all", "--force", "--json"],
+              {"PATH": f"{bindir}:{base_env['PATH']}", "PURGE_DU_FAIL_DIR": str(sessions[1])})
+    assert res.returncode == 1 and res.stdout == "" and "Quarantine inventory is incomplete" in res.stderr, res
+    assert all(s.is_dir() for s in sessions), "inventory failure deleted a session"
 
     # Refusals print nothing on stdout and delete nothing.
     home = root / "refusals"

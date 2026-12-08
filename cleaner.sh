@@ -6177,7 +6177,10 @@ purge_quarantine_sessions() {
   [[ "$DRY_RUN_EXPLICIT" == true && "$JSON_OUTPUT" == true ]] && json_preview=true
   # A standalone forced --json purge (never inline retention, which has no PURGE_TARGET)
   # prints one result object on the kept stdout at every return once the selection is
-  # resolved; argument errors, a held named session and lock failures print none.
+  # resolved; argument errors, a held named session, lock failures and the refusals
+  # before any deletion (a mount refusal, an incomplete inventory from du,
+  # quarantine_size_bytes, quarantine_session_problem_count or print_session_contents)
+  # print none: they exit 1 with empty stdout and delete nothing.
   local json_result=false
   [[ "${PURGE_JSON_RESULT:-false}" == true && -n "$PURGE_TARGET" && "$target" == "$PURGE_TARGET" \
      && "$DRY_RUN_EXPLICIT" != true && "$JSON_OUTPUT" == true && -n "${JSON_RESULT_FD:-}" ]] && json_result=true

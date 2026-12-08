@@ -82,7 +82,9 @@ mutating `--restore` stay refused, and inline retention never emits it. Keys:
 `quarantine_size_bytes` measure taken just before deletion, the same as the preview's
 `size_bytes`), `failed` and `held_skipped` (timestamp strings), and integers
 `purged_count`, `failed_count`, `held_skipped_count`, and `reclaimed_bytes` (the sum
-of `purged[].bytes`). Human lines go to stderr; exit statuses are unchanged.
+of `purged[].bytes`). Human lines go to stderr; exit statuses are unchanged. A refusal
+before any session is deleted (an argument error, a held named session, a lock failure,
+a mount refusal, or an incomplete inventory) exits 1 with empty stdout and deletes nothing.
 
 Target JSON adds string `id` (MINOR, additive) to every object in the
 `--list-targets --json` and `--dry-run --json` `targets` arrays, and the

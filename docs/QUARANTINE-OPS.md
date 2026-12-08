@@ -244,7 +244,7 @@ and its purge confirmation shows the same `Corrupted:` line.
 | `--restore SESSION --json` | 1 | JSON With Restore Rejected |
 | `--restore SESSION --dry-run --force --json` | 1 | Restore Dry Run JSON Preview |
 | `--purge-sessions SESSION --dry-run --force --json` | 1 | Purge Sessions Dry Run JSON Preview |
-| `--purge-sessions SELECTOR --force --json` | 0 (1 after a failed purge) | Forced Purge Sessions JSON Result |
+| `--purge-sessions SELECTOR --force --json` | 0 (1 after a failed purge; 1 with empty stdout for a refusal before any deletion, such as a mount refusal or incomplete inventory) | Forced Purge Sessions JSON Result |
 | `--restore SESSION` with default `--lock-wait 0` while another cleanup, restore or purge holds `~/.cache/linux-cleaner/cleaner.lock` | 1 | Concurrent Run Lock Restore |
 
 Mutating restore and purge share the cleanup lock. `--lock-wait SECONDS` or
