@@ -342,6 +342,161 @@ with tempfile.TemporaryDirectory() as td:
 PY
 echo -e "${GREEN}PASS: --doctor validates startup-fatal scheduler env settings in daily timer plan.${NC}"
 
+echo -e "\n${BOLD}Test Case: Doctor Flags Unusable Metrics File Paths Per Scheduler Unit${NC}"
+python3 - "$CLEANER_SH" <<'PY'
+import json
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+cleaner = os.path.abspath(os.sys.argv[1])
+
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    bin_dir = root / "bin"
+    env_dir = root / ".config/linux-cleaner"
+    work_dir = root / "work"
+    metrics_dir = root / "metrics"
+    state_dir = root / ".local/state/linux-cleaner"
+    for d in (bin_dir, env_dir, work_dir, metrics_dir, state_dir):
+        d.mkdir(parents=True)
+    cfg = root / "doc.conf"
+    cfg.write_text(f"safe|Target|{work_dir}|desc|0||\n", encoding="utf-8")
+    sc = bin_dir / "systemctl"
+    sc.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [[ \"${1:-}\" == --user && \"${2:-}\" == is-enabled && \"${3:-}\" == linux-cleaner-clean.timer ]]; then\n"
+        "  echo enabled; exit 0\n"
+        "fi\n"
+        "echo disabled; exit 1\n",
+        encoding="utf-8",
+    )
+    os.chmod(sc, 0o755)
+    base_env = {
+        "HOME": str(root),
+        "XDG_CONFIG_HOME": str(root / ".config"),
+        "XDG_STATE_HOME": str(root / ".local/state"),
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
+    }
+    env_path = env_dir / "env"
+    mon_path = env_dir / "monitor.env"
+
+    def run_doc(*extra):
+        return subprocess.run(
+            [cleaner, "--config", str(cfg), "--doctor", *extra],
+            env=dict(base_env), capture_output=True, check=False,
+        )
+
+    def clear_envs():
+        for p in (env_path, mon_path):
+            if p.exists():
+                p.unlink()
+
+    def write_env(path, key, value):
+        clear_envs()
+        path.write_text(f"{key}={value}\n", encoding="utf-8")
+
+    target_file = metrics_dir / "target.prom"
+    target_file.write_text("", encoding="utf-8")
+    file_link = root / "file-link.prom"
+    file_link.symlink_to(target_file)
+    dir_link = root / "metrics-link"
+    dir_link.symlink_to(metrics_dir)
+    readonly_dir = root / "readonly"
+    readonly_dir.mkdir()
+    os.chmod(readonly_dir, 0o555)
+    bad_values = [
+        "relative.prom",
+        "$HOME/metrics/run.prom",
+        f"{metrics_dir}/",
+        str(file_link),
+        str(metrics_dir),
+        str(root / "absent" / "run.prom"),
+        str(dir_link / "run.prom"),
+        str(state_dir / "history.tsv"),
+        str(state_dir / "last-report.txt"),
+    ]
+    if os.geteuid() != 0:
+        bad_values.append(str(readonly_dir / "run.prom"))
+
+    try:
+        # 1. The clean unit writes LINUX_CLEANER_METRICS_FILE: each refused path warns on the plan line.
+        for bad in bad_values:
+            write_env(env_path, "LINUX_CLEANER_METRICS_FILE", bad)
+            r_txt = run_doc()
+            assert r_txt.returncode == 0, (bad, r_txt)
+            plan = [ln for ln in r_txt.stdout.decode("utf-8").splitlines() if "daily timer plan:" in ln]
+            assert len(plan) == 1 and plan[0].startswith("WARN: daily timer plan: "), (bad, plan)
+            assert plan[0].endswith("; invalid metrics-file"), (bad, plan)
+            r_json = run_doc("--json", "--strict")
+            assert r_json.returncode == 1, (bad, r_json)
+            d = json.loads(r_json.stdout.decode("utf-8"))
+            assert d["daily_timer_plan"]["status"] == "warn", (bad, d)
+            assert d["daily_timer_plan"]["problems"] == ["invalid metrics-file"], (bad, d)
+            # The clean unit never writes preview metrics: the same path there gives no label.
+            write_env(env_path, "LINUX_CLEANER_PREVIEW_METRICS_FILE", bad)
+            d_neg = json.loads(run_doc("--json").stdout.decode("utf-8"))
+            assert d_neg["daily_timer_plan"]["problems"] == [], (bad, d_neg)
+
+        # 2. The monitor unit writes LINUX_CLEANER_PREVIEW_METRICS_FILE.
+        for bad in bad_values:
+            write_env(mon_path, "LINUX_CLEANER_PREVIEW_METRICS_FILE", bad)
+            r_txt = run_doc()
+            assert r_txt.returncode == 0, (bad, r_txt)
+            assert f"WARN: monitor env: {mon_path} (invalid preview-metrics-file)" in r_txt.stdout.decode("utf-8"), (bad, r_txt)
+            r_json = run_doc("--json", "--strict")
+            assert r_json.returncode == 1, (bad, r_json)
+            d = json.loads(r_json.stdout.decode("utf-8"))
+            assert d["monitor_env"]["status"] == "warn", (bad, d)
+            assert d["monitor_env"]["problems"] == ["invalid preview-metrics-file"], (bad, d)
+            assert d["daily_timer_plan"]["problems"] == [], (bad, d)
+            # The monitor unit never writes cleanup metrics: the same path there gives no label.
+            write_env(mon_path, "LINUX_CLEANER_METRICS_FILE", bad)
+            d_neg = json.loads(run_doc("--json").stdout.decode("utf-8"))
+            assert d_neg["monitor_env"]["status"] == "ok" and d_neg["monitor_env"]["problems"] == [], (bad, d_neg)
+
+        # 3. monitor.env naming one file for both keys makes the monitor run skip its preview export.
+        for other in (f"{metrics_dir}/same.prom", f"{metrics_dir}/./same.prom"):
+            clear_envs()
+            mon_path.write_text(
+                f"LINUX_CLEANER_PREVIEW_METRICS_FILE={metrics_dir}/same.prom\n"
+                f"LINUX_CLEANER_METRICS_FILE={other}\n",
+                encoding="utf-8",
+            )
+            r_txt = run_doc()
+            assert f"WARN: monitor env: {mon_path} (preview-metrics-file equals metrics-file)" in r_txt.stdout.decode("utf-8"), (other, r_txt)
+            d = json.loads(run_doc("--json").stdout.decode("utf-8"))
+            assert d["monitor_env"]["problems"] == ["preview-metrics-file equals metrics-file"], (other, d)
+            # The clean unit writes only the cleanup metrics, so one file for both keys is fine there.
+            mon_path.rename(env_path)
+            d_clean = json.loads(run_doc("--json").stdout.decode("utf-8"))
+            assert d_clean["daily_timer_plan"]["problems"] == [], (other, d_clean)
+
+        # 4. Valid paths give no label and the audit creates no file.
+        clear_envs()
+        env_path.write_text(f"LINUX_CLEANER_METRICS_FILE={metrics_dir}/cleanup.prom\n", encoding="utf-8")
+        mon_path.write_text(
+            f"LINUX_CLEANER_PREVIEW_METRICS_FILE={metrics_dir}/preview.prom\n"
+            f"LINUX_CLEANER_METRICS_FILE={metrics_dir}/cleanup.prom\n",
+            encoding="utf-8",
+        )
+        r_ok = run_doc("--json", "--strict")
+        assert r_ok.returncode == 0, r_ok
+        d_ok = json.loads(r_ok.stdout.decode("utf-8"))
+        assert d_ok["daily_timer_plan"]["status"] == "ok" and d_ok["daily_timer_plan"]["problems"] == [], d_ok
+        assert d_ok["monitor_env"]["status"] == "ok" and d_ok["monitor_env"]["problems"] == [], d_ok
+        r_ok_txt = run_doc("--strict")
+        assert r_ok_txt.returncode == 0, r_ok_txt
+        assert sorted(p.name for p in metrics_dir.iterdir()) == ["target.prom"], list(metrics_dir.iterdir())
+        assert list(readonly_dir.iterdir()) == [], list(readonly_dir.iterdir())
+        assert not (root / "absent").exists()
+    finally:
+        os.chmod(readonly_dir, 0o755)
+PY
+echo -e "${GREEN}PASS: --doctor flags unusable metrics file paths for the unit that writes them.${NC}"
+
 # Positive LINUX_CLEANER_ACTION_TIMEOUT requires timeout(1) and positive
 # LINUX_CLEANER_LOCK_WAIT requires flock; --doctor probes timeout alongside the
 # other tools and flags missing tools for the clean-timer env (monitor.env runs a dry run and needs neither).

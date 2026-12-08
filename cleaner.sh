@@ -15309,11 +15309,25 @@ run_check_config() {
   return "$rc"
 }
 
+# Read-only mirror of write_metrics_textfile's path checks; creates nothing.
+_metrics_textfile_path_usable() {
+  local metrics_file="$1" metrics_dir physical_dir
+  [[ "$metrics_file" == /* && "$metrics_file" != *$'\n'* && "$metrics_file" != */ ]] || return 1
+  [[ ! -L "$metrics_file" && ! -d "$metrics_file" ]] || return 1
+  metrics_dir=$(dirname -- "$metrics_file") || return 1
+  # mktemp in the directory needs write and search permission.
+  [[ ! -L "$metrics_dir" && -d "$metrics_dir" && -w "$metrics_dir" && -x "$metrics_dir" ]] || return 1
+  physical_dir=$(realpath -e -- "$metrics_dir" 2>/dev/null && printf '.') || return 1
+  physical_dir=${physical_dir%$'\n.'}
+  check_output_state_path "${physical_dir%/}/${metrics_file##*/}" "metrics" 2>/dev/null
+}
+
 # Collect startup-fatal and env-audit scheduler problems from an associative array
 # of LINUX_CLEANER_* variables (decoded by read_systemd_env_file),
 # an optional array of unknown LINUX_CLEANER_* keys, and the probed timeout/flock
 # availability booleans into _out_problems.
-# Shared by daily_timer_plan and monitor.env in run_doctor.
+# Shared by daily_timer_plan and monitor.env in run_doctor. The optional 7th
+# argument names the unit (clean or monitor) whose metrics key is checked.
 _collect_scheduler_env_problems() {
   local -n _sched_vars="$1"
   local _cfg_base="$2"
@@ -15519,6 +15533,26 @@ _collect_scheduler_env_problems() {
       *) _out_problems+=("invalid log-format") ;;
     esac
   fi
+  # Each unit writes one metrics file: the clean run the cleanup metrics, the
+  # monitor dry run the preview metrics. Keys a unit never writes are not checked.
+  case "${7:-}" in
+    clean)
+      local _metrics="${_sched_vars[LINUX_CLEANER_METRICS_FILE]:-}"
+      if [[ -n "$_metrics" ]] && ! _metrics_textfile_path_usable "$_metrics"; then
+        _out_problems+=("invalid metrics-file")
+      fi
+      ;;
+    monitor)
+      local _pmetrics="${_sched_vars[LINUX_CLEANER_PREVIEW_METRICS_FILE]:-}"
+      local _cmetrics="${_sched_vars[LINUX_CLEANER_METRICS_FILE]:-}"
+      if [[ -n "$_pmetrics" ]] && ! _metrics_textfile_path_usable "$_pmetrics"; then
+        _out_problems+=("invalid preview-metrics-file")
+      fi
+      if [[ -n "$_pmetrics" && -n "$_cmetrics" ]] && same_file_destination "$_pmetrics" "$_cmetrics"; then
+        _out_problems+=("preview-metrics-file equals metrics-file")
+      fi
+      ;;
+  esac
   if [[ $# -ge 4 && -n "$4" ]]; then
     local -n _sched_unknown="$4"
     local _unk_key=""
@@ -15899,7 +15933,7 @@ run_doctor() {
     [[ -n "$env_keep_latest" ]] && plan_keep_latest=" keep-latest=$env_keep_latest"
     [[ -n "$env_trash_free_goal" ]] && plan_trash_free_goal=" trash-free-goal=$env_trash_free_goal"
     [[ -n "$env_config" ]] && plan_config=" config=$env_config"
-    _collect_scheduler_env_problems doc_timer_vars "$HOME" plan_problem_list doc_timer_unknown "$timeout_avail" "$flock_avail"
+    _collect_scheduler_env_problems doc_timer_vars "$HOME" plan_problem_list doc_timer_unknown "$timeout_avail" "$flock_avail" clean
     for plan_prob in "${plan_problem_list[@]}"; do
       plan_level=WARN
       plan_problems+="; $plan_prob"
@@ -15916,7 +15950,7 @@ run_doctor() {
     mon_readable=true
     mon_status="ok"
     # The monitor unit runs a dry run, which needs neither timeout(1) nor flock.
-    _collect_scheduler_env_problems doc_mon_vars "$HOME" mon_problems doc_mon_unknown true true
+    _collect_scheduler_env_problems doc_mon_vars "$HOME" mon_problems doc_mon_unknown true true monitor
     local mon_other_problems=""
     for mon_prob in "${mon_problems[@]}"; do
       case "$mon_prob" in

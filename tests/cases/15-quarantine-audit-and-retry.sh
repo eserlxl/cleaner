@@ -3034,7 +3034,8 @@ try:
         assert any(w.startswith("monitor env:") and prob in w for w in dj["warnings"]), (prob, dj["warnings"])
 
     # 2b. All canonical boolean values (including empty values and padding outside quotes),
-    # last-wins override, non-LINUX_CLEANER_* keys, and nonexistent metrics paths pass --strict cleanly.
+    # last-wins override, non-LINUX_CLEANER_* keys, and usable metrics paths pass --strict cleanly.
+    (tmp / "metrics_dir").mkdir()
     valid_content = (
         "NO_COLOR=1\n"
         "CUSTOM_FLAG=on\n"
@@ -3053,8 +3054,8 @@ try:
         "LINUX_CLEANER_YES_DANGER=\"\"   \n"
         "LINUX_CLEANER_ALLOW_OUTSIDE_HOME=\n"
         "LINUX_CLEANER_EXCLUDE=*.log,*.tmp\n"
-        f"LINUX_CLEANER_METRICS_FILE={tmp}/nonexistent_metrics_dir/cleanup.prom\n"
-        f"LINUX_CLEANER_PREVIEW_METRICS_FILE={tmp}/nonexistent_metrics_dir/preview.prom\n"
+        f"LINUX_CLEANER_METRICS_FILE={tmp}/metrics_dir/cleanup.prom\n"
+        f"LINUX_CLEANER_PREVIEW_METRICS_FILE={tmp}/metrics_dir/preview.prom\n"
     )
     env_path.write_text(valid_content, encoding="utf-8")
     mon_path.write_text(valid_content, encoding="utf-8")
@@ -3066,6 +3067,7 @@ try:
     assert d_ok["daily_timer_plan"]["status"] == "ok" and d_ok["daily_timer_plan"]["problems"] == [], d_ok
     assert d_ok["monitor_env"]["status"] == "ok" and d_ok["monitor_env"]["problems"] == [], d_ok
     assert d_ok["warnings"] == [], d_ok["warnings"]
+    assert list((tmp / "metrics_dir").iterdir()) == [], list((tmp / "metrics_dir").iterdir())
 
     # 2c. Disabled clean timer does not emit daily_timer_plan warnings for env,
     # while monitor.env is still audited.

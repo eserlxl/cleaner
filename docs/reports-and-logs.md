@@ -158,7 +158,7 @@ The file emits `# HELP` and `# TYPE` lines for ten gauge families. The run count
 - `linux_cleaner_quarantine_held_sessions`: subset of quarantine sessions currently protected by a `.hold` marker (`--hold-session`). Reports `0` when absent; warns on stderr and omits on symlinked, non-directory, or unreadable bases.
 - `linux_cleaner_quarantine_corrupted_sessions`: number of quarantine sessions with one or more recoverability defects (matching `--list-sessions --json` `corrupted_count`, such as missing or malformed metadata, lost payload, or record-less payload directories) after inline retention. Reports `0` when absent; warns on stderr and omits on symlinked, non-directory, or unreadable bases.
 
-A relative path, a path containing a line feed, a symlinked target or parent directory, or a write error prints a warning on stderr without failing the cleanup. Unset or empty `LINUX_CLEANER_METRICS_FILE`, dry-runs, and read-only modes do not write this cleanup metrics file.
+A relative path, a path containing a line feed, a symlinked target or parent directory, or a write error prints a warning on stderr without failing the cleanup. `cleaner --doctor` checks the timer env's `LINUX_CLEANER_METRICS_FILE` and `monitor.env`'s `LINUX_CLEANER_PREVIEW_METRICS_FILE` against these rules without writing anything, and flags a path the run would refuse (`invalid metrics-file`, `invalid preview-metrics-file`, or `preview-metrics-file equals metrics-file`) so a skipped export shows before dashboards go stale. Unset or empty `LINUX_CLEANER_METRICS_FILE`, dry-runs, and read-only modes do not write this cleanup metrics file.
 
 ## Preview textfile metrics (`LINUX_CLEANER_PREVIEW_METRICS_FILE`)
 
