@@ -138,7 +138,7 @@ Value variables (`CONFIG`, `LOG`, `LOG_MAX_SIZE`, `LOG_FORMAT`, `RISK`, `EXCLUDE
 
 ## Exit status
 
-With **`--exit-code`**, a text or JSON cleanup dry run returns **`2`** when cleanup would run, or **`0`** when a minimum-interval, minimum-reclaim, maximum-reclaim, or minimum-free gate would skip it or there is nothing to clean; errors remain **`1`**. Without this modifier, successful previews return **`0`**.
+With **`--exit-code`**, a text or JSON cleanup dry run returns **`2`** when cleanup would run, or **`0`** when a minimum-interval, minimum-reclaim, maximum-reclaim, or minimum-free gate would skip it, there is nothing to clean, or free space already meets `--free-goal`; errors remain **`1`**. Without this modifier, successful previews return **`0`**.
 
 Returns **`0`** on success, **`130` (`SIGINT`)** or **`143` (`SIGTERM`)** when a cleanup is interrupted by a signal, and **`1` (non-zero)** on a configuration/usage error, failure to acquire the mutation lock within the configured wait (default zero), including a concurrent mutating run holding `~/.cache/linux-cleaner/cleaner.lock` (`Error: another linux-cleaner run is in progress (lock: <path>).`), or a **failed operation** (an attempted delete, quarantine move, predefined action, restore, or session purge that did not succeed). When an operation fails during cleanup, `cleaner` reports the error on stderr, continues processing remaining targets, and exits `1`.
 
