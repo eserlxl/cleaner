@@ -148,8 +148,9 @@ or skip reason. Target counts and accounted bytes remain available.
 `--report --history` (MINOR, additive: a new CLI-only flag and a new JSON
 document; `--report --json` is unchanged) prints the run history from
 `history.tsv`. Its JSON is
-`{"runs":[{"saved":"...","result":"...","cleaned":N|null,"skipped":N|null,"failed":N|null,"elapsed_seconds":N|null,"quarantined_bytes":N|null,"permanent_bytes":N|null}]}`,
-oldest run first; `result` uses the report result kinds plus `interrupted` and
+`{"runs":[{"saved":"..."|null,"result":"...","cleaned":N|null,"skipped":N|null,"failed":N|null,"elapsed_seconds":N|null,"quarantined_bytes":N|null,"permanent_bytes":N|null}]}`,
+oldest run first; `saved` is `null` (`-` in text) for a record without a
+recorded time; `result` uses the report result kinds plus `interrupted` and
 `retention_failed` (a failed inline retention purge; `interrupted` wins).
 After `runs` it ends with
 `"summary":{"runs":N,"unhealthy_runs":N,"quarantined_bytes":N|null,"permanent_bytes":N|null,"last_success":"..."|null}`

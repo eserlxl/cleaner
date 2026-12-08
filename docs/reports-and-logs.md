@@ -49,7 +49,7 @@ New reports retain an `Accounted bytes: quarantined=N permanent=N` record. The a
 record to `history.tsv` in the same state directory, at most once per run. A record is one
 TAB-separated line of counters only, never a target name or path:
 `SAVED RESULT cleaned skipped failed elapsed quarantined_bytes permanent_bytes`. `SAVED` is
-the saved report's timestamp; `RESULT` uses the `--report --json` result kinds
+the saved report's timestamp, or `-` when the run's time could not be recorded; `RESULT` uses the `--report --json` result kinds
 (`completed`, `nothing_to_clean`, `skipped_below_min_reclaim`, `incomplete`, ...), or
 `interrupted` when the run was stopped by a signal, or `retention_failed` when its inline
 retention purge failed (`interrupted` wins when a signal stopped retention); a counter the
@@ -58,7 +58,8 @@ that save no final report (a declined confirmation, a dry run, a `--min-interval
 `--skip-if-locked` skip, a killed run) add no record.
 
 `cleaner --report --history` prints one line per run, oldest first; add `--json` for
-`{"runs":[...]}` with `null` for unrecorded counters. After the records it prints
+`{"runs":[...]}` with `null` for unrecorded counters and `"saved":null` for a record whose
+`SAVED` is `-`. After the records it prints
 `Summary: runs=N unhealthy=M quarantined_bytes=X permanent_bytes=Y last_success=SAVED`
 (JSON: `"summary":{"runs":N,"unhealthy_runs":M,"quarantined_bytes":X,"permanent_bytes":Y,"last_success":"SAVED"}`):
 `runs` counts the valid records (`0` when every line is malformed); `unhealthy` counts those
