@@ -3955,8 +3955,9 @@ enable
 whenever quarantine is used without inline retention
 .RB ( LINUX_CLEANER_TRASH_KEEP_DAYS ,
 .BR LINUX_CLEANER_TRASH_MAX_SIZE ,
+.BR LINUX_CLEANER_TRASH_KEEP_LATEST ,
 or
-.BR LINUX_CLEANER_TRASH_KEEP_LATEST ).
+.BR LINUX_CLEANER_TRASH_FREE_GOAL ).
 Before uninstalling or removing the package, each user who enabled the timers
 should run
 .B systemctl \-\-user disable \-\-now linux\-cleaner\-clean.timer linux\-cleaner\-retention.timer linux\-cleaner\-monitor.timer

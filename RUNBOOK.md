@@ -14,7 +14,7 @@ Scheduling examples live in this `RUNBOOK.md` plus `examples/systemd/` and `exam
 
 ## Unattended operations contract
 
-Scheduler-safe defaults: use `--force` for non-interactive purge; pair `--trash` cleans with `--purge-sessions older-than:DAYS` (or `max-size:SIZE` for a disk budget), or let the cleanup run enforce retention itself with `--trash-keep-days DAYS`, `--trash-max-size SIZE`, and/or `--trash-keep-latest N`. Danger tier requires explicit `--yes-danger` / `LINUX_CLEANER_YES_DANGER=1` and must never be default-scheduled.
+Scheduler-safe defaults: use `--force` for non-interactive purge; pair `--trash` cleans with `--purge-sessions older-than:DAYS` (or `max-size:SIZE` for a disk budget), or let the cleanup run enforce retention itself with `--trash-keep-days DAYS`, `--trash-max-size SIZE`, `--trash-keep-latest N`, and/or `--trash-free-goal SIZE`. Danger tier requires explicit `--yes-danger` / `LINUX_CLEANER_YES_DANGER=1` and must never be default-scheduled.
 
 Config resolution: `-c` / `LINUX_CLEANER_CONFIG`, XDG user config, `/etc/linux-cleaner/cleaner.conf`, script-adjacent `cleaner.conf`.
 
@@ -100,13 +100,13 @@ Outside-HOME package-cache targets (e.g. `/var/cache/pacman/pkg`) are allowed. T
 
 ## systemd user timers
 
-`make install` places the units on the systemd user path (`$PREFIX/lib/systemd/user`) and does not enable them. A checkout that is not installed can instead copy units from `examples/systemd/` to `~/.config/systemd/user/`. Run `cleaner --init-env` (or `cleaner --init-env --trash` to enable `LINUX_CLEANER_TRASH=1` and `LINUX_CLEANER_TRASH_KEEP_DAYS=30` directly, plus `--risk LEVEL`, `--min-reclaim SIZE`, `--max-reclaim SIZE`, `--min-free SIZE`, `--free-goal SIZE`, `--min-interval SECONDS`, `--min-age DAYS`, `--action-timeout SECONDS`, `--max-duration SECONDS`, `--no-sudo`, `--notify`, `--fail-fast`, `-q`/`--quiet`, `--debug`, `--skip-actions`, `--lock-wait SECONDS`, `--skip-if-locked`, `--trash-keep-days DAYS`, `--trash-max-size SIZE`, `--trash-keep-latest N`, and `--trash-free-goal SIZE` to set `LINUX_CLEANER_RISK`, `LINUX_CLEANER_MIN_RECLAIM`, `LINUX_CLEANER_MAX_RECLAIM`, `LINUX_CLEANER_MIN_FREE`, `LINUX_CLEANER_FREE_GOAL`, `LINUX_CLEANER_MIN_INTERVAL`, `LINUX_CLEANER_MIN_AGE`, `LINUX_CLEANER_ACTION_TIMEOUT`, `LINUX_CLEANER_MAX_DURATION`, `LINUX_CLEANER_NO_SUDO=1`, `LINUX_CLEANER_NOTIFY=1`, `LINUX_CLEANER_FAIL_FAST=1`, `LINUX_CLEANER_QUIET=1`, `LINUX_CLEANER_DEBUG=1`, `LINUX_CLEANER_SKIP_ACTIONS=1`, `LINUX_CLEANER_LOCK_WAIT`, `LINUX_CLEANER_SKIP_IF_LOCKED=1`, `LINUX_CLEANER_TRASH_KEEP_DAYS` (replacing the 30-day default), `LINUX_CLEANER_TRASH_MAX_SIZE`, and `LINUX_CLEANER_TRASH_KEEP_LATEST`, and `LINUX_CLEANER_TRASH_FREE_GOAL` in the same atomic write, or manually copy `/usr/local/share/linux-cleaner/linux-cleaner.env.example`, Arch/package `PREFIX=/usr`: `/usr/share/linux-cleaner/linux-cleaner.env.example`, or checkout: `examples/linux-cleaner.env.example` to `~/.config/linux-cleaner/env`) for the cleanup service's safe-tier defaults and overrides. By default, only `linux-cleaner-clean.service` loads this file. The monitor has an independent optional profile described below, and retention uses its own unit settings; cleanup settings do not affect either unless you explicitly share the monitor profile. Use literal absolute paths in the environment file: systemd does not expand `$HOME` there.
+`make install` places the units on the systemd user path (`$PREFIX/lib/systemd/user`) and does not enable them. A checkout that is not installed can instead copy units from `examples/systemd/` to `~/.config/systemd/user/`. Run `cleaner --init-env` (or `cleaner --init-env --trash` to enable `LINUX_CLEANER_TRASH=1` and `LINUX_CLEANER_TRASH_KEEP_DAYS=30` directly, plus `--risk LEVEL`, `--min-reclaim SIZE`, `--max-reclaim SIZE`, `--min-free SIZE`, `--free-goal SIZE`, `--min-interval SECONDS`, `--min-age DAYS`, `--action-timeout SECONDS`, `--max-duration SECONDS`, `--no-sudo`, `--notify`, `--fail-fast`, `-q`/`--quiet`, `--debug`, `--skip-actions`, `--lock-wait SECONDS`, `--skip-if-locked`, `--trash-keep-days DAYS`, `--trash-max-size SIZE`, `--trash-keep-latest N`, and `--trash-free-goal SIZE` to set `LINUX_CLEANER_RISK`, `LINUX_CLEANER_MIN_RECLAIM`, `LINUX_CLEANER_MAX_RECLAIM`, `LINUX_CLEANER_MIN_FREE`, `LINUX_CLEANER_FREE_GOAL`, `LINUX_CLEANER_MIN_INTERVAL`, `LINUX_CLEANER_MIN_AGE`, `LINUX_CLEANER_ACTION_TIMEOUT`, `LINUX_CLEANER_MAX_DURATION`, `LINUX_CLEANER_NO_SUDO=1`, `LINUX_CLEANER_NOTIFY=1`, `LINUX_CLEANER_FAIL_FAST=1`, `LINUX_CLEANER_QUIET=1`, `LINUX_CLEANER_DEBUG=1`, `LINUX_CLEANER_SKIP_ACTIONS=1`, `LINUX_CLEANER_LOCK_WAIT`, `LINUX_CLEANER_SKIP_IF_LOCKED=1`, `LINUX_CLEANER_TRASH_KEEP_DAYS` (replacing the 30-day default), `LINUX_CLEANER_TRASH_MAX_SIZE`, and `LINUX_CLEANER_TRASH_KEEP_LATEST`, `LINUX_CLEANER_TRASH_FREE_GOAL` in the same atomic write, or manually copy `/usr/local/share/linux-cleaner/linux-cleaner.env.example`, Arch/package `PREFIX=/usr`: `/usr/share/linux-cleaner/linux-cleaner.env.example`, or checkout: `examples/linux-cleaner.env.example` to `~/.config/linux-cleaner/env`) for the cleanup service's safe-tier defaults and overrides. By default, only `linux-cleaner-clean.service` loads this file. The monitor has an independent optional profile described below, and retention uses its own unit settings; cleanup settings do not affect either unless you explicitly share the monitor profile. Use literal absolute paths in the environment file: systemd does not expand `$HOME` there.
 
 To select one existing project, set `LINUX_CLEANER_ONLY_PATH="/absolute/project path"`
 in `~/.config/linux-cleaner/env`, optionally with a NAME filter such as
 `LINUX_CLEANER_ONLY_TARGET="C++ Build"`. The path is literal (no `$HOME`, tilde,
 or glob expansion), must be absolute and contain no line feeds, and excludes
-all `action:*` targets. Leave `LINUX_CLEANER_TRASH_KEEP_DAYS`, `LINUX_CLEANER_TRASH_MAX_SIZE`, and `LINUX_CLEANER_TRASH_KEEP_LATEST` unset when scoping;
+all `action:*` targets. Leave `LINUX_CLEANER_TRASH_KEEP_DAYS`, `LINUX_CLEANER_TRASH_MAX_SIZE`, `LINUX_CLEANER_TRASH_KEEP_LATEST`, and `LINUX_CLEANER_TRASH_FREE_GOAL` unset when scoping;
 use the separate retention timer for global quarantine retention. Unset or empty
 `LINUX_CLEANER_ONLY_PATH` preserves unscoped cleanup; CLI `--only-path` overrides it.
 Preview the same scope before enabling the timer:
@@ -115,7 +115,7 @@ Preview the same scope before enabling the timer:
 LINUX_CLEANER_ONLY_PATH="/absolute/project path" cleaner --list-targets --json
 ```
 
-Enable the daily cleanup timer. It deletes ordinary rows permanently unless `LINUX_CLEANER_TRASH=1` is set in `~/.config/linux-cleaner/env` or individual rows set field-8 `TRASH_POLICY` to `quarantine` (see [Configuration](docs/configuration.md#row-format)). Enable the retention timer whenever quarantine is used (`LINUX_CLEANER_TRASH=1` or field-8 `quarantine` rows) without inline retention (`LINUX_CLEANER_TRASH_KEEP_DAYS`, `LINUX_CLEANER_TRASH_MAX_SIZE`, or `LINUX_CLEANER_TRASH_KEEP_LATEST`):
+Enable the daily cleanup timer. It deletes ordinary rows permanently unless `LINUX_CLEANER_TRASH=1` is set in `~/.config/linux-cleaner/env` or individual rows set field-8 `TRASH_POLICY` to `quarantine` (see [Configuration](docs/configuration.md#row-format)). Enable the retention timer whenever quarantine is used (`LINUX_CLEANER_TRASH=1` or field-8 `quarantine` rows) without inline retention (`LINUX_CLEANER_TRASH_KEEP_DAYS`, `LINUX_CLEANER_TRASH_MAX_SIZE`, `LINUX_CLEANER_TRASH_KEEP_LATEST`, or `LINUX_CLEANER_TRASH_FREE_GOAL`):
 
 ```sh
 systemctl --user enable --now linux-cleaner-clean.timer
@@ -140,9 +140,9 @@ when no separate monitor profile exists, run
 `ln -s env ~/.config/linux-cleaner/monitor.env`. The monitor always runs
 `cleaner --quiet --dry-run --json`: inherited `LINUX_CLEANER_FORCE=1` and
 `LINUX_CLEANER_JSON=0` cannot enable cleanup or disable JSON. Trash, logging,
-minimum-interval, minimum-reclaim, minimum-free and retention settings remain preview-only; no retention runs.
+minimum-interval, minimum-reclaim, minimum-free, free-goal and retention settings remain preview-only; no retention runs.
 Existing invalid settings still error, including path scope combined with
-`LINUX_CLEANER_TRASH_KEEP_DAYS`, `LINUX_CLEANER_TRASH_MAX_SIZE`, or `LINUX_CLEANER_TRASH_KEEP_LATEST`. The retention service never reads either profile.
+`LINUX_CLEANER_TRASH_KEEP_DAYS`, `LINUX_CLEANER_TRASH_MAX_SIZE`, `LINUX_CLEANER_TRASH_KEEP_LATEST`, or `LINUX_CLEANER_TRASH_FREE_GOAL`. The retention service never reads either profile.
 
 User linger may be required for timers without an active session.
 
