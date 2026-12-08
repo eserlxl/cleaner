@@ -651,13 +651,13 @@ do
     check_args=("$check_flag" --check-config)
   fi
   [[ "$check_flag" == --min-free-path ]] && check_args+=(--min-free 1G)
-  # --min-reclaim, --max-reclaim, --min-free, --min-age, --action-timeout, --max-duration,
-  # --notify, --fail-fast, and the three retention flags also scaffold timer env keys, so
+  # --min-reclaim, --max-reclaim, --min-free, --free-goal, --min-age, --action-timeout,
+  # --max-duration, --notify, --fail-fast, and the three retention flags also scaffold timer env keys, so
   # --init-env leaves their list.
   check_expect="applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor)."
   check_count=nine
   case "$check_flag" in
-    --min-reclaim|--max-reclaim|--min-free|--min-age|--action-timeout|--max-duration|--notify|--fail-fast|--trash-keep-days|--trash-max-size|--trash-keep-latest) check_init_env=true ;;
+    --min-reclaim|--max-reclaim|--min-free|--free-goal|--min-age|--action-timeout|--max-duration|--notify|--fail-fast|--trash-keep-days|--trash-max-size|--trash-keep-latest) check_init_env=true ;;
     *) check_init_env=false ;;
   esac
   if [[ "$check_init_env" == true ]]; then

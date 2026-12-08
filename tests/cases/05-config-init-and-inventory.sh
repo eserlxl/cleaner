@@ -1435,6 +1435,66 @@ try:
         ag1_lines = (ag_one_home / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines()
         assert {"LINUX_CLEANER_MAX_RECLAIM=5G", "# LINUX_CLEANER_MIN_RECLAIM=500M", "# LINUX_CLEANER_MAX_DURATION=3600"} <= set(ag1_lines), (amb_label, ag1_lines)
 
+    # 9e2. --free-goal scaffolds LINUX_CLEANER_FREE_GOAL through the same writer: the
+    #      template example is uncommented in place (one active line, every other line
+    #      byte-identical), 0 is written as given, a malformed size or any --min-free-path
+    #      exits 1 before .config exists, and an ambient LINUX_CLEANER_FREE_GOAL (valid or
+    #      not) never changes or fails bare --init-env.
+    assert "# LINUX_CLEANER_FREE_GOAL=20G" in tpl_lines, "template lost the commented free-goal example"
+    for fg_label, fg_value in (("20G", "20G"), ("zero", "0")):
+        fg_home = root / f"free-goal-home-{fg_label}"
+        fg_home.mkdir()
+        r_fg = run_env([cleaner_sh, "--init-env", "--free-goal", fg_value], fg_home, xdg=other_xdg)
+        assert r_fg.returncode == 0, (fg_label, r_fg)
+        assert not (other_xdg / "linux-cleaner/env").exists(), "should ignore XDG_CONFIG_HOME with --free-goal"
+        dest_fg = fg_home / ".config/linux-cleaner/env"
+        fg_lines = dest_fg.read_text(encoding="utf-8").splitlines()
+        assert fg_lines == [{"# LINUX_CLEANER_FREE_GOAL=20G": f"LINUX_CLEANER_FREE_GOAL={fg_value}"}.get(l, l) for l in tpl_lines], (fg_label, fg_lines)
+        assert sum(1 for l in fg_lines if l.lstrip(" \t").startswith("LINUX_CLEANER_FREE_GOAL=")) == 1, (fg_label, fg_lines)
+        assert stat.S_IMODE(dest_fg.stat().st_mode) == 0o644, oct(dest_fg.stat().st_mode)
+        assert not list(dest_fg.parent.glob("*.tmp*")), list(dest_fg.parent.iterdir())
+        assert f"LINUX_CLEANER_FREE_GOAL={fg_value}" in r_fg.stdout and "cleaner --doctor" in r_fg.stdout, (fg_label, r_fg.stdout)
+    r_fg_doc = run_env(
+        [cleaner_sh, "--doctor", "--json", "--config", str(doc_cfg)], root / "free-goal-home-20G",
+        extra_env={"PATH": f"{doc_bin}:{test_dir}/bin:" + os.environ.get("PATH", "")},
+    )
+    assert r_fg_doc.returncode == 0, r_fg_doc
+    assert json.loads(r_fg_doc.stdout)["daily_timer_plan"]["problems"] == [], r_fg_doc.stdout
+    # A minimal template without the example gets the key appended once.
+    fg_min_home = root / "free-goal-min-home"
+    fg_min_home.mkdir()
+    r_fg_min = run_env([str(copied_cleaner), "--init-env", "--free-goal", "5G"], fg_min_home)
+    assert r_fg_min.returncode == 0, r_fg_min
+    assert (fg_min_home / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines() == [
+        "# staged share template", "LINUX_CLEANER_RISK=safe", "LINUX_CLEANER_FREE_GOAL=5G",
+    ]
+    bad_fg_home = root / "bad-free-goal-home"
+    bad_fg_home.mkdir()
+    for label, args, needle in [
+        ("bad free-goal", ["--init-env", "--free-goal", "10X"], "--free-goal expects a size such as 500M or 2G, got '10X'"),
+        ("fractional free-goal", ["--init-env", "--free-goal", "1.5G"], "--free-goal expects a size"),
+        ("huge free-goal", ["--init-env", "--free-goal", "99999999999999999999T"], "--free-goal size '99999999999999999999T' is too large"),
+        ("free-goal with path", ["--init-env", "--free-goal", "20G", "--min-free-path", str(root)], "--min-free-path applies only to cleanup runs"),
+    ]:
+        rbf = run_env([cleaner_sh] + args, bad_fg_home)
+        assert rbf.returncode == 1 and needle in rbf.stderr, (label, rbf)
+        assert not (bad_fg_home / ".config").exists(), (label, "created .config")
+    for amb_label, amb_fg in (
+        ("valid", {"LINUX_CLEANER_FREE_GOAL": "30G"}),
+        ("invalid", {"LINUX_CLEANER_FREE_GOAL": "bad"}),
+    ):
+        afg_home = root / f"ambient-free-goal-{amb_label}"
+        afg_home.mkdir()
+        r_afg = run_env([cleaner_sh, "--init-env"], afg_home, extra_env=amb_fg)
+        assert r_afg.returncode == 0, (amb_label, r_afg)
+        assert (afg_home / ".config/linux-cleaner/env").read_bytes() == template_bytes, amb_label
+        afg_flag_home = root / f"ambient-free-goal-flag-{amb_label}"
+        afg_flag_home.mkdir()
+        r_afg_flag = run_env([cleaner_sh, "--init-env", "--free-goal", "8G"], afg_flag_home, extra_env=amb_fg)
+        assert r_afg_flag.returncode == 0, (amb_label, r_afg_flag)
+        afg_flag_lines = (afg_flag_home / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines()
+        assert "LINUX_CLEANER_FREE_GOAL=8G" in afg_flag_lines and "LINUX_CLEANER_FREE_GOAL=30G" not in afg_flag_lines, (amb_label, afg_flag_lines)
+
     # 9f. --min-age, --action-timeout, and --fail-fast scaffold their keys through the
     #     same writer, validate identically to run time, and ignore ambient mirrors.
     extra_gates_home = root / "extra-gates-home"

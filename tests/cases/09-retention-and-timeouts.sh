@@ -2203,6 +2203,13 @@ echo -e "${GREEN}PASS: an unreached goal, an unreadable df, and --free-goal 0 cl
 fg_reset
 fg_next_expect="  cleaner --clean --config $(printf '%q' "$TEST_ENV_DIR/free_goal.conf") --free-goal 20G"
 fg_env_bad_ec=0
+fg_init_home="$TEST_ENV_DIR/free_goal_init_home"
+rm -rf -- "$fg_init_home"
+mkdir -p "$fg_init_home"
+fg_init_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$fg_init_home" \
+  "$CLEANER_SH" --init-env --free-goal 1G \
+  < /dev/null > "$TEST_ENV_DIR/free_goal_init_env.log" 2>&1 || fg_init_ec=$?
 LINUX_CLEANER_FREE_GOAL=bad PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
   "$CLEANER_SH" --config "$TEST_ENV_DIR/free_goal.conf" --dry-run \
   < /dev/null > "$TEST_ENV_DIR/free_goal_env_bad.log" 2>&1 || fg_env_bad_ec=$?
@@ -2221,17 +2228,18 @@ if ! run_test_case "Free Goal Dry Run Next" 0 "free_goal_next.log" \
    || ! grep -qF -- "Error: --free-goal requires a size argument." "$TEST_ENV_DIR/free_goal_noarg.log" \
    || ! run_test_case "Free Goal With Restore Rejected" 1 "free_goal_restore.log" \
        --free-goal 1G --restore latest \
-   || ! grep -qF -- "Error: --free-goal applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor)." "$TEST_ENV_DIR/free_goal_restore.log" \
-   || ! run_test_case "Free Goal With Init Env Rejected" 1 "free_goal_init_env.log" \
-       --init-env --free-goal 1G \
-   || ! grep -qF -- "Error: --free-goal applies only to cleanup runs" "$TEST_ENV_DIR/free_goal_init_env.log" \
+   || ! grep -qF -- "Error: --free-goal applies only to cleanup runs or --init-env (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, or --doctor)." "$TEST_ENV_DIR/free_goal_restore.log" \
+   || [[ "$fg_init_ec" -ne 0 ]] \
+   || grep -qF -- "applies only to cleanup runs" "$TEST_ENV_DIR/free_goal_init_env.log" \
+   || [[ "$(command grep -cx 'LINUX_CLEANER_FREE_GOAL=1G' "$fg_init_home/.config/linux-cleaner/env" 2>/dev/null)" != 1 ]] \
    || [[ -e "$MOCK_HOME/.config/linux-cleaner/env" ]]; then
-  echo -e "${RED}FAIL: --free-goal dry-run replay, validation, or mode exclusion failed (env ec=$fg_env_bad_ec).${NC}"
+  echo -e "${RED}FAIL: --free-goal dry-run replay, validation, mode exclusion, or --init-env scaffold failed (env ec=$fg_env_bad_ec, init-env ec=$fg_init_ec).${NC}"
   cat "$TEST_ENV_DIR/free_goal_next.log" "$TEST_ENV_DIR/free_goal_env_bad.log" "$TEST_ENV_DIR/free_goal_bad.log" \
     "$TEST_ENV_DIR/free_goal_noarg.log" "$TEST_ENV_DIR/free_goal_restore.log" "$TEST_ENV_DIR/free_goal_init_env.log" 2>/dev/null || true
   exit 1
 fi
-echo -e "${GREEN}PASS: --free-goal replays in the dry-run Next: command and rejects invalid sizes, --restore, and --init-env.${NC}"
+rm -rf -- "$fg_init_home"
+echo -e "${GREEN}PASS: --free-goal replays in the dry-run Next: command, rejects invalid sizes and --restore, and --init-env writes LINUX_CLEANER_FREE_GOAL.${NC}"
 
 # A cleanup dry run previews a --free-goal already met as would_skip "free_goal_reached"
 # (the cleanup loop probes before its first target): a note, --exit-code 0, preview

@@ -1174,6 +1174,7 @@ With
 .BI \-\-min\-reclaim " " SIZE ,
 .BI \-\-max\-reclaim " " SIZE ,
 .BI \-\-min\-free " " SIZE ,
+.BI \-\-free\-goal " " SIZE ,
 .BI \-\-min\-interval " " SECONDS ,
 .BI \-\-min\-age " " DAYS ,
 .BI \-\-action\-timeout " " SECONDS ,
@@ -1192,6 +1193,7 @@ also sets
 .BI LINUX_CLEANER_MIN_RECLAIM= SIZE ,
 .BI LINUX_CLEANER_MAX_RECLAIM= SIZE ,
 .BI LINUX_CLEANER_MIN_FREE= SIZE ,
+.BI LINUX_CLEANER_FREE_GOAL= SIZE ,
 .BI LINUX_CLEANER_MIN_INTERVAL= SECONDS ,
 .BI LINUX_CLEANER_MIN_AGE= DAYS ,
 .BI LINUX_CLEANER_ACTION_TIMEOUT= SECONDS ,
@@ -1288,7 +1290,6 @@ Cannot be combined with
 .BR \-\-only\-path ,
 .BR \-\-exclude\-path ,
 .BR \-\-min\-free\-path ,
-.BR \-\-free\-goal ,
 .BR \-\-log ,
 .BR \-\-log\-max\-size ,
 .BR \-\-log\-format ,
@@ -2221,6 +2222,15 @@ Exits 1 on a malformed
 .IR SIZE .
 CLI overrides
 .BR LINUX_CLEANER_FREE_GOAL .
+With
+.BR \-\-init\-env ,
+writes
+.BI LINUX_CLEANER_FREE_GOAL= SIZE
+into the created timer env file instead
+.RB ( \-\-min\-free\-path
+stays refused there; edit
+.B LINUX_CLEANER_MIN_FREE_PATH
+by hand).
 Cannot be combined with
 .BR \-\-restore ,
 .BR \-\-purge\-sessions ,
@@ -2232,7 +2242,6 @@ Cannot be combined with
 .BR \-\-report ,
 .BR \-\-check\-health ,
 .BR \-\-init\-config ,
-.BR \-\-init\-env ,
 or
 .BR \-\-doctor .
 .TP

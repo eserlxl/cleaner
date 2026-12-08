@@ -67,7 +67,7 @@ Options:
   --check-config             Validate the configuration file (supports --json) and exit (no disk analysis).
   --init-config              Copy the active config to your user config path (never overwrites).
   --overlay                  With --init-config: write a minimal include| overlay layered over the active config.
-  --init-env                 Copy the shipped systemd timer env template to ~/.config/linux-cleaner/env (add --trash for 30d quarantine, --risk, --min-reclaim, --max-reclaim, --min-free, --min-interval, --min-age, --action-timeout, --max-duration, --no-sudo, --notify, --fail-fast, --quiet, --debug, --skip-actions, --lock-wait, --skip-if-locked, --trash-keep-days, --trash-max-size, --trash-keep-latest to set those keys; never overwrites).
+  --init-env                 Copy the shipped systemd timer env template to ~/.config/linux-cleaner/env (add --trash for 30d quarantine, --risk, --min-reclaim, --max-reclaim, --min-free, --free-goal, --min-interval, --min-age, --action-timeout, --max-duration, --no-sudo, --notify, --fail-fast, --quiet, --debug, --skip-actions, --lock-wait, --skip-if-locked, --trash-keep-days, --trash-max-size, --trash-keep-latest to set those keys; never overwrites).
   --doctor                   Check the runtime environment a cleanup depends on (read-only; supports --json) and exit.
   --strict                   With --doctor: exit 1 if any diagnostic warning is present.
   --restore SESSION          Restore files from quarantine session (latest or timestamp); --dry-run previews.
@@ -91,7 +91,7 @@ Options:
   --max-reclaim SIZE         With cleanup: skip the run when the planned reclaim exceeds SIZE (e.g. 5G, 20G; env: LINUX_CLEANER_MAX_RECLAIM).
   --min-free SIZE            With cleanup: skip the run when the selected filesystem (default: HOME) has at least SIZE free (e.g. 10G).
   --min-free-path PATH       Measure PATH's filesystem for --min-free and --free-goal; requires an absolute existing path and --min-free or --free-goal.
-  --free-goal SIZE           With cleanup: stop starting new targets once the selected filesystem (default: HOME) has at least SIZE free (e.g. 20G; 0 disables; env: LINUX_CLEANER_FREE_GOAL).
+  --free-goal SIZE           With cleanup: stop starting new targets once the selected filesystem (default: HOME) has at least SIZE free (e.g. 20G; 0 disables; env: LINUX_CLEANER_FREE_GOAL; --init-env writes it).
   --min-interval SECONDS     With cleanup: skip the run when a successful cleanup completed within SECONDS seconds (0 disables; env: LINUX_CLEANER_MIN_INTERVAL).
   --min-age DAYS             With cleanup: raise every ordinary target's age threshold to at least DAYS days; skips action:* rows (env: LINUX_CLEANER_MIN_AGE).
   --action-timeout SECONDS   With cleanup: stop each action:* command after SECONDS seconds and count it failed (0: no limit; env: LINUX_CLEANER_ACTION_TIMEOUT).
@@ -1823,9 +1823,9 @@ if [[ -n "$MIN_FREE_PATH" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}
   echo -e "${RED}Error: --min-free-path applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
   exit 1
 fi
-# --init-env never writes LINUX_CLEANER_FREE_GOAL either, so --free-goal stays refused there.
-if [[ -n "$FREE_GOAL" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
-  echo -e "${RED}Error: --free-goal applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
+# --init-env writes LINUX_CLEANER_FREE_GOAL (a plain size token), so --free-goal is allowed there.
+if [[ -n "$FREE_GOAL" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$DOCTOR" == true ) ]]; then
+  echo -e "${RED}Error: --free-goal applies only to cleanup runs or --init-env (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, or --doctor).${NC}" >&2
   exit 1
 fi
 if [[ -n "$MIN_FREE" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$DOCTOR" == true ) ]]; then
@@ -2185,7 +2185,7 @@ fi
 init_timer_env() {
   local dest_parent dest_dir dest src="" candidate tmp
   # KEY=value settings requested by --risk, --min-reclaim, --max-reclaim, --min-free,
-  # --min-interval, --min-age, --action-timeout, --max-duration, --no-sudo, --notify,
+  # --free-goal, --min-interval, --min-age, --action-timeout, --max-duration, --no-sudo, --notify,
   # --fail-fast, -q/--quiet, --debug, --skip-actions, --lock-wait, --skip-if-locked,
   # --trash-keep-days, --trash-max-size, and --trash-keep-latest, validated before
   # anything is created; values are plain tokens (no blanks or quotes) by construction.
@@ -2227,6 +2227,14 @@ init_timer_env() {
     fi
     set_keys+=(LINUX_CLEANER_MIN_FREE)
     set_vals+=("$MIN_FREE")
+  fi
+  if [[ "$FREE_GOAL_CLI" == true ]]; then
+    if [[ "$FREE_GOAL" == *[!0123456789KMGTkmgt]* ]] || ! parse_size_bytes "$FREE_GOAL" >/dev/null; then
+      printf '%b%s%b\n' "$RED" "Error: --free-goal expects a size such as 500M or 2G, got '${FREE_GOAL}'." "$NC" >&2
+      return 1
+    fi
+    set_keys+=(LINUX_CLEANER_FREE_GOAL)
+    set_vals+=("$FREE_GOAL")
   fi
   if [[ "$MIN_INTERVAL_CLI" == true ]]; then
     if ! is_valid_min_interval "$MIN_INTERVAL"; then
