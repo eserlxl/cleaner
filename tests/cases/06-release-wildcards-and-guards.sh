@@ -1499,7 +1499,7 @@ fi
 # Query errors must preserve guarded targets before sizing, sudo, or actions.
 python3 - "$CLEANER_SH" <<'PROCESS_QUERY_PY'
 import json, os, pathlib, shutil, subprocess, sys, tempfile
-with tempfile.TemporaryDirectory(prefix="cleaner-process-query-", dir="/tmp") as directory:
+with tempfile.TemporaryDirectory(prefix="cleaner-process-query-") as directory:
     root = pathlib.Path(directory)
     real_du = shutil.which("du")
     for mode in ("comm", "cmdline"):

@@ -2614,7 +2614,7 @@ echo -e "${GREEN}PASS: total and partial inventory scans fail safely in human an
 # Immediate unrecorded entry accounting is read-only and fails closed before purge.
 python3 - "$CLEANER_SH" <<'UNRECORDED_PY'
 import hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile
-with tempfile.TemporaryDirectory(prefix="cleaner-unrecorded-", dir="/tmp") as directory:
+with tempfile.TemporaryDirectory(prefix="cleaner-unrecorded-") as directory:
     root = pathlib.Path(directory)
     home, bindir = root / "home", root / "bin"
     base = home / ".cache/linux-cleaner/quarantine"

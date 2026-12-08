@@ -620,7 +620,7 @@ fi
 python3 - "$CLEANER_SH" <<'INIT_PUBLICATION_PY'
 import hashlib, os, pathlib, shutil, stat, subprocess, sys, tempfile
 cleaner = sys.argv[1]
-with tempfile.TemporaryDirectory(prefix="cleaner-init-publication-", dir="/tmp") as directory:
+with tempfile.TemporaryDirectory(prefix="cleaner-init-publication-") as directory:
     root = pathlib.Path(directory)
     source = root / "source.conf"
     source.write_text("safe|Initializer Source|$HOME/cache|source fixture|0||\n")
@@ -2128,7 +2128,7 @@ setup_mock_env
 python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'ONLY_PATH_PY'
 import hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time
 cleaner, test_dir = sys.argv[1:]
-with tempfile.TemporaryDirectory(prefix="cleaner-only-path-", dir="/tmp") as directory:
+with tempfile.TemporaryDirectory(prefix="cleaner-only-path-") as directory:
     root = pathlib.Path(directory)
     home = root / "home"
     projects = home / "projects"
@@ -2535,7 +2535,7 @@ assert env_files == ["-%h/.config/linux-cleaner/monitor.env"], env_files
 command = shlex.split(exec_starts[0])
 profile_spec = env_files[0]
 assert not any(line.startswith("Environment=LINUX_CLEANER_JSON=") for line in unit)
-with tempfile.TemporaryDirectory(prefix="cleaner-monitor-profile-", dir="/tmp") as directory:
+with tempfile.TemporaryDirectory(prefix="cleaner-monitor-profile-") as directory:
     root = pathlib.Path(directory)
     home, bindir = root / "home", root / "bin"
     config_dir = home / ".config/linux-cleaner"
@@ -2636,7 +2636,7 @@ setup_mock_env
 python3 - "$CLEANER_SH" <<'PATH_EXPANSION_PY'
 import json, os, pathlib, subprocess, sys, tempfile
 cleaner = sys.argv[1]
-with tempfile.TemporaryDirectory(prefix="cleaner-path-expansion-", dir="/tmp") as directory:
+with tempfile.TemporaryDirectory(prefix="cleaner-path-expansion-") as directory:
     root = pathlib.Path(directory)
     home = root / "home"
     home.mkdir()
@@ -2726,7 +2726,7 @@ source = pathlib.Path(cleaner).read_text()
 def body(name):
     start = source.index(name + "() {")
     return source[start:source.index("\n}", start) + 2]
-with tempfile.TemporaryDirectory(prefix="cleaner-canonical-path-", dir="/tmp") as directory:
+with tempfile.TemporaryDirectory(prefix="cleaner-canonical-path-") as directory:
     root = pathlib.Path(directory)
     home = root / "home"
     home.mkdir()
@@ -2890,7 +2890,7 @@ source = pathlib.Path(cleaner).read_text()
 def body(name):
     start = source.index(name + "() {")
     return source[start:source.index("\n}", start) + 2]
-with tempfile.TemporaryDirectory(prefix="cleaner-xdg-storage-", dir="/tmp") as directory:
+with tempfile.TemporaryDirectory(prefix="cleaner-xdg-storage-") as directory:
     root = pathlib.Path(directory)
     home = root / "home"
     home.mkdir()

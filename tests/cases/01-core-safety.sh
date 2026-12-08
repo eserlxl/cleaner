@@ -673,7 +673,7 @@ done
 python3 - "$CLEANER_SH" <<'EXCLUSION_LIST_PY'
 import hashlib, json, os, pathlib, stat, subprocess, sys, tempfile, time
 cleaner = sys.argv[1]
-with tempfile.TemporaryDirectory(prefix="cleaner-exclusion-list-", dir="/tmp") as directory:
+with tempfile.TemporaryDirectory(prefix="cleaner-exclusion-list-") as directory:
     root = pathlib.Path(directory)
     home = root / "home"
     first, second = home / "first", home / "second"

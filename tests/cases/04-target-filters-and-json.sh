@@ -1808,7 +1808,7 @@ python3 - "$CLEANER_SH" <<'RESTORE_PREVIEW_PY'
 import hashlib, os, pathlib, subprocess, sys, tempfile
 
 cleaner = sys.argv[1]
-with tempfile.TemporaryDirectory(prefix="cleaner-restore-preview-", dir="/tmp") as directory:
+with tempfile.TemporaryDirectory(prefix="cleaner-restore-preview-") as directory:
     root = pathlib.Path(directory)
     home = root / "home"
     config = root / "cleaner.conf"

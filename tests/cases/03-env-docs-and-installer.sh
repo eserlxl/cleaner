@@ -2536,7 +2536,7 @@ fi
 python3 - "$CLEANER_SH" <<'RESTORE_EXACT_PY'
 import hashlib, json, os, pathlib, subprocess, sys, tempfile
 cleaner = sys.argv[1]
-with tempfile.TemporaryDirectory(prefix="cleaner-restore-exact-", dir="/tmp") as directory:
+with tempfile.TemporaryDirectory(prefix="cleaner-restore-exact-") as directory:
     root = pathlib.Path(directory)
     home, bindir, guards = root / "home", root / "bin", root / "guards"
     short, sibling = home / "caches/cache", home / "caches/cache-copy"

@@ -2409,7 +2409,7 @@ echo -e "${GREEN}PASS: concurrent mutating runs exit 1 on lock contention while 
 # Bounded waits use the same real flock and fd lifetime, with explicit handshakes.
 python3 - "$CLEANER_SH" <<'LOCK_WAIT_PY'
 import hashlib, os, pathlib, select, shutil, signal, stat, subprocess, sys, tempfile
-with tempfile.TemporaryDirectory(prefix="cleaner-lock-wait-", dir="/tmp") as directory:
+with tempfile.TemporaryDirectory(prefix="cleaner-lock-wait-") as directory:
     root = pathlib.Path(directory)
     cleaner, real_flock, real_rm = sys.argv[1], shutil.which("flock"), shutil.which("rm")
     home, bindir = root / "home", root / "bin"
