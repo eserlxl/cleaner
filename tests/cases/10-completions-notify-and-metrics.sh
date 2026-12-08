@@ -2607,6 +2607,63 @@ fi
 rm -f "$MOCK_HOME/.cache/linux-cleaner/quarantine"
 echo -e "${GREEN}PASS: early non-zero cleanup exit records linux_cleaner_last_run_success 0 with a current timestamp.${NC}"
 
+# 7b. A mutating --retry-failed run that finds no failed target in the saved report exits 1
+# after the mutation lock and must overwrite stale metrics with success 0 and zero counts.
+mkdir -p "$MOCK_HOME/.cache/metrics_target"
+truncate -s 512 "$MOCK_HOME/.cache/metrics_target/file.txt"
+if ! run_test_case "Prometheus Metrics Retry Failed Setup Run" 0 "metrics_retry_setup.log" \
+       --config "$TEST_ENV_DIR/metrics.conf" --clean --force; then
+  echo -e "${RED}FAIL: the successful cleanup before the --retry-failed metrics case failed.${NC}"
+  cat "$TEST_ENV_DIR/metrics_retry_setup.log" 2>/dev/null || true
+  exit 1
+fi
+cat > "$metrics_file" <<'STALE_RETRY_METRICS'
+# HELP linux_cleaner_last_run_timestamp_seconds Unix timestamp of the last cleanup run.
+# TYPE linux_cleaner_last_run_timestamp_seconds gauge
+linux_cleaner_last_run_timestamp_seconds 100
+# HELP linux_cleaner_last_run_success Whether the last cleanup run succeeded (1) or failed/was interrupted (0).
+# TYPE linux_cleaner_last_run_success gauge
+linux_cleaner_last_run_success 1
+# HELP linux_cleaner_targets Number of targets processed in the last cleanup run by result.
+# TYPE linux_cleaner_targets gauge
+linux_cleaner_targets{result="cleaned"} 5
+linux_cleaner_targets{result="skipped"} 2
+linux_cleaner_targets{result="failed"} 1
+# HELP linux_cleaner_reclaimed_bytes Accounted bytes reclaimed in the last cleanup run by kind.
+# TYPE linux_cleaner_reclaimed_bytes gauge
+linux_cleaner_reclaimed_bytes{kind="quarantined"} 2048
+linux_cleaner_reclaimed_bytes{kind="permanent"} 4096
+STALE_RETRY_METRICS
+retry_metrics_before=$(date +%s)
+if ! LINUX_CLEANER_METRICS_FILE="$metrics_file" \
+     run_test_case "Prometheus Metrics Retry Failed Without Failed Targets" 1 "metrics_retry_none.log" \
+       --config "$TEST_ENV_DIR/metrics.conf" --clean --force --retry-failed \
+   || ! grep -q "found no failed targets" "$TEST_ENV_DIR/metrics_retry_none.log" \
+   || ! grep -qx 'linux_cleaner_last_run_success 0' "$metrics_file" \
+   || ! grep -qx 'linux_cleaner_targets{result="cleaned"} 0' "$metrics_file" \
+   || ! grep -qx 'linux_cleaner_targets{result="skipped"} 0' "$metrics_file" \
+   || ! grep -qx 'linux_cleaner_targets{result="failed"} 0' "$metrics_file" \
+   || ! grep -qx 'linux_cleaner_reclaimed_bytes{kind="quarantined"} 0' "$metrics_file" \
+   || ! grep -qx 'linux_cleaner_reclaimed_bytes{kind="permanent"} 0' "$metrics_file" \
+   || ! python3 - "$metrics_file" "$retry_metrics_before" <<'RETRY_METRICS_PY'
+import pathlib, re, sys, time
+lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+before = int(sys.argv[2])
+after = int(time.time()) + 2
+ts_lines = [l for l in lines if l.startswith("linux_cleaner_last_run_timestamp_seconds ")]
+assert len(ts_lines) == 1, lines
+m = re.match(r"^linux_cleaner_last_run_timestamp_seconds ([1-9][0-9]*)$", ts_lines[0])
+assert m is not None, ts_lines
+ts = int(m.group(1))
+assert before <= ts <= after, (before, ts, after)
+RETRY_METRICS_PY
+then
+  echo -e "${RED}FAIL: a mutating --retry-failed run without failed targets did not record linux_cleaner_last_run_success 0 with a current timestamp and zero counts.${NC}"
+  cat "$metrics_file" "$TEST_ENV_DIR/metrics_retry_none.log" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: a mutating --retry-failed run without failed targets records linux_cleaner_last_run_success 0 with a current timestamp and zero counts.${NC}"
+
 # 8. Absent quarantine is zero; failed measurements omit stale samples and preserve other gauges.
 setup_mock_env
 for metrics_size_case in absent failure partial malformed; do

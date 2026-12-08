@@ -47,6 +47,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ### Fixed
 
+- A mutating `--retry-failed` run that finds no failed target in the saved report still exits 1, and now rewrites `LINUX_CLEANER_METRICS_FILE` with `linux_cleaner_last_run_success 0`, a current timestamp and zero counts instead of leaving the previous run's success in place; a `--min-interval` cooldown skip still leaves the file untouched.
 - `docs/cli-reference.md` now names the `free_goal_stopped` boolean in the `--report --json`, `--doctor` `last_cleanup` and `--json` key lists and says a `--free-goal` stop also fills `not_attempted_targets`; a test now pins both documented key lists to the emitted keys, in order.
 - The docs and man page now name the run history (`history.tsv`) among the reserved state paths that metrics files and the operation log must avoid, and list `--trash-free-goal` with the inline retention that `--skip-actions` keeps and that runs after a `--free-goal` loop without counting toward it.
 - The zsh and fish completion descriptions now match the `--help` text for every option: `--trash` warns that predefined actions still delete permanently (it claimed every file went to quarantine), fish `--check-health` describes the `--history` mode, and `--json` names the forced `--purge-sessions` result; a test now pins each description and each option's value arity against `--help`, also on hosts without zsh or fish.

@@ -16249,6 +16249,14 @@ if [[ "$DRY_RUN" != true ]]; then
   warn_private_state_location "$(_xdg_dir XDG_STATE_HOME "$HOME/.local/state" && printf '/linux-cleaner')"
 fi
 
+# Arm failure-metrics export only after pre-lock validation, non-cleanup dispatch,
+# and mutation lock acquisition succeed on the cleanup path. A --retry-failed
+# refusal (no failed target in the saved report) is covered; the --min-interval
+# cooldown skip below disarms it again.
+if [[ "$DRY_RUN" == false ]]; then
+  CLEANUP_METRICS_ARMED=true
+fi
+
 if [[ "$RETRY_FAILED" == true && "$DRY_RUN" != true ]]; then
   load_retry_failed_targets || exit 1
 fi
@@ -16258,13 +16266,8 @@ fi
 min_interval_age=0
 if [[ "$DRY_RUN" != true ]] && min_interval_cooldown_age_to min_interval_age; then
   echo "Last successful cleanup completed ${min_interval_age}s ago (within --min-interval ${MIN_INTERVAL}); nothing was cleaned."
+  CLEANUP_METRICS_ARMED=false
   exit 0
-fi
-
-# Arm failure-metrics export only after pre-lock validation, non-cleanup dispatch,
-# and mutation lock acquisition succeed on the cleanup path.
-if [[ "$DRY_RUN" == false ]]; then
-  CLEANUP_METRICS_ARMED=true
 fi
 
 # Header output
