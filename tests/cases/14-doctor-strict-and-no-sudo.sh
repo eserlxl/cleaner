@@ -232,6 +232,31 @@ with tempfile.TemporaryDirectory() as td:
     d_mfp = json.loads(r_mfp.stdout.decode("utf-8"))
     assert d_mfp["daily_timer_plan"]["problems"] == ["min-free-path without min-free"], d_mfp
 
+    # 3a. An unparseable or fractional LINUX_CLEANER_FREE_GOAL warns with an exact suffix,
+    # and a valid goal satisfies LINUX_CLEANER_MIN_FREE_PATH the way LINUX_CLEANER_MIN_FREE does.
+    for bad_goal in ("bad", "1.5G"):
+        env_path.write_text(f"LINUX_CLEANER_FREE_GOAL={bad_goal}\n", encoding="utf-8")
+        r_bgoal_txt = run_doc()
+        assert r_bgoal_txt.returncode == 0, (bad_goal, r_bgoal_txt)
+        bgoal_line = [ln for ln in r_bgoal_txt.stdout.decode("utf-8").splitlines() if "daily timer plan:" in ln]
+        assert len(bgoal_line) == 1 and bgoal_line[0].startswith("WARN: daily timer plan: "), (bad_goal, bgoal_line)
+        assert bgoal_line[0].endswith("; invalid free-goal"), (bad_goal, bgoal_line)
+        r_bgoal_json = run_doc("--json")
+        assert r_bgoal_json.returncode == 0, (bad_goal, r_bgoal_json)
+        d_bgoal = json.loads(r_bgoal_json.stdout.decode("utf-8"))
+        assert d_bgoal["daily_timer_plan"]["status"] == "warn", (bad_goal, d_bgoal)
+        assert d_bgoal["daily_timer_plan"]["problems"] == ["invalid free-goal"], (bad_goal, d_bgoal)
+    env_path.write_text("LINUX_CLEANER_FREE_GOAL=20G\nLINUX_CLEANER_MIN_FREE_PATH=/tmp\n", encoding="utf-8")
+    r_goal_txt = run_doc()
+    assert r_goal_txt.returncode == 0, r_goal_txt
+    goal_line = [ln for ln in r_goal_txt.stdout.decode("utf-8").splitlines() if "daily timer plan:" in ln]
+    assert len(goal_line) == 1 and goal_line[0].startswith("INFO: daily timer plan: "), goal_line
+    r_goal_json = run_doc("--json")
+    assert r_goal_json.returncode == 0, r_goal_json
+    d_goal = json.loads(r_goal_json.stdout.decode("utf-8"))
+    assert d_goal["daily_timer_plan"]["status"] == "ok", d_goal
+    assert d_goal["daily_timer_plan"]["problems"] == [], d_goal
+
     # 3b. An inverted min/max reclaim pair is startup-fatal, so --doctor reports it.
     env_path.write_text("LINUX_CLEANER_MIN_RECLAIM=2G\nLINUX_CLEANER_MAX_RECLAIM=1G\n", encoding="utf-8")
     r_inv = run_doc("--json")
