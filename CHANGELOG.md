@@ -47,6 +47,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ### Fixed
 
+- `--purge-sessions free-goal:SIZE` and inline `--trash-free-goal` retention now treat a `df` free-space reading of 19 or more digits as a met goal and purge nothing, instead of letting shell arithmetic wrap it negative and purge sessions on a disk far above the goal.
 - When the GNU userland preflight cannot create its probe directory (read-only `/tmp`, missing or unwritable `TMPDIR`), cleanup still refuses with exit 1 but now says it cannot create a temporary directory and to set `TMPDIR` to a writable directory, instead of asking for GNU coreutils; `--doctor` warns `check_gnu_userland: cannot create a temporary directory for the probe` in text and JSON.
 - A mutating `--retry-failed` run that finds no failed target in the saved report still exits 1, and now rewrites `LINUX_CLEANER_METRICS_FILE` with `linux_cleaner_last_run_success 0`, a current timestamp and zero counts instead of leaving the previous run's success in place; a `--min-interval` cooldown skip still leaves the file untouched.
 - `docs/cli-reference.md` now names the `free_goal_stopped` boolean in the `--report --json`, `--doctor` `last_cleanup` and `--json` key lists and says a `--free-goal` stop also fills `not_attempted_targets`; a test now pins both documented key lists to the emitted keys, in order.

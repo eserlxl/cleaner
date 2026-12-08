@@ -1194,6 +1194,16 @@ if ! FG_DF_AVAIL=10737418240 run_test_case "Purge Sessions Free Goal Already Met
   tkl_fail "--purge-sessions free-goal:4M with the goal already met did not select nothing." "$TEST_ENV_DIR/purge_free_goal_met.log"
 fi
 
+# A df reading too long for shell arithmetic (it would wrap negative) is a met goal.
+if ! FG_DF_AVAIL=18446744073709551615 run_test_case "Purge Sessions Free Goal Huge Df" 0 "purge_free_goal_huge.log" \
+       --purge-sessions free-goal:4M --force \
+   || ! grep -qF "No quarantine sessions needed: 18446744073709551615 B free already meets free-goal:4M." "$TEST_ENV_DIR/purge_free_goal_huge.log" \
+   || grep -qF "Purged" "$TEST_ENV_DIR/purge_free_goal_huge.log" \
+   || grep -qE -- "-[0-9]+(\.[0-9]+)? (B|KB|MB|GB|TB)" "$TEST_ENV_DIR/purge_free_goal_huge.log" \
+   || ! fg_all_present; then
+  tkl_fail "--purge-sessions free-goal:4M with a 20-digit df reading purged a session or printed a negative size." "$TEST_ENV_DIR/purge_free_goal_huge.log"
+fi
+
 if ! FG_DF_AVAIL=unreadable run_test_case "Purge Sessions Free Goal Unreadable Df" 1 "purge_free_goal_df.log" \
        --purge-sessions free-goal:4M --force \
    || ! grep -qF "Error: Cannot read free space for '$fg_qbase'; no sessions were purged." "$TEST_ENV_DIR/purge_free_goal_df.log" \
@@ -1380,6 +1390,15 @@ if ! FG_DF_AVAIL=10737418240 run_test_case "Trash Free Goal Already Met" 0 "tfg_
    || grep -qF "Purged" "$TEST_ENV_DIR/tfg_met.log" \
    || ! grep -qxF "Retention failed: false" "$TEST_ENV_DIR/tfg_met.log"; then
   tkl_fail "--trash-free-goal 4M with the goal already met purged a session." "$TEST_ENV_DIR/tfg_met.log"
+fi
+tfg_reset
+if ! FG_DF_AVAIL=18446744073709551615 run_test_case "Trash Free Goal Huge Df" 0 "tfg_huge.log" \
+       --config "$TEST_ENV_DIR/tfg_idle.conf" --clean --trash --force --trash-free-goal 4M \
+   || ! tfg_present "${tfg_old[@]}" \
+   || ! grep -qF "No quarantine sessions needed: 18446744073709551615 B free already meets free-goal:4M." "$TEST_ENV_DIR/tfg_huge.log" \
+   || grep -qF "Purged" "$TEST_ENV_DIR/tfg_huge.log" \
+   || ! grep -qxF "Retention failed: false" "$TEST_ENV_DIR/tfg_huge.log"; then
+  tkl_fail "--trash-free-goal 4M with a 20-digit df reading purged a session." "$TEST_ENV_DIR/tfg_huge.log"
 fi
 if ! FG_DF_AVAIL=unreadable run_test_case "Trash Free Goal Unreadable Df" 1 "tfg_df.log" \
        --config "$TEST_ENV_DIR/tfg_real.conf" --clean --trash --force --trash-free-goal 4M \

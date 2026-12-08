@@ -6535,11 +6535,15 @@ purge_quarantine_sessions() {
       # (a standalone --purge-sessions still exits 1 through set -e).
       return 1
     fi
-    if (( fg_avail >= free_goal_bytes )); then
+    # More than 18 digits cannot be compared in shell arithmetic (it would wrap
+    # negative and purge sessions); any such reading is far above every goal.
+    if (( ${#fg_avail} > 18 )) || (( fg_avail >= free_goal_bytes )); then
       if [[ "$json_preview" == true ]]; then
         _emit_purge_preview_json "$target" 0
       else
-        echo "${YELLOW}No quarantine sessions needed: $(format_bytes "$fg_avail") free already meets free-goal:${free_goal_spec}.${NC}"
+        local fg_avail_text="${fg_avail} B"
+        (( ${#fg_avail} > 18 )) || fg_avail_text=$(format_bytes "$fg_avail")
+        echo "${YELLOW}No quarantine sessions needed: ${fg_avail_text} free already meets free-goal:${free_goal_spec}.${NC}"
       fi
       [[ "$json_result" != true ]] || _emit_purge_result_json "$target" || return 1
       return 0
