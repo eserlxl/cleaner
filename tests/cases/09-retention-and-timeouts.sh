@@ -1392,10 +1392,11 @@ if ! FG_DF_AVAIL=10737418240 run_test_case "Trash Free Goal Already Met" 0 "tfg_
   tkl_fail "--trash-free-goal 4M with the goal already met purged a session." "$TEST_ENV_DIR/tfg_met.log"
 fi
 tfg_reset
-if ! FG_DF_AVAIL=18446744073709551615 run_test_case "Trash Free Goal Huge Df" 0 "tfg_huge.log" \
+# 99999999999999999999 also exceeds 2^64, so format_bytes would print a bogus size.
+if ! FG_DF_AVAIL=99999999999999999999 run_test_case "Trash Free Goal Huge Df" 0 "tfg_huge.log" \
        --config "$TEST_ENV_DIR/tfg_idle.conf" --clean --trash --force --trash-free-goal 4M \
    || ! tfg_present "${tfg_old[@]}" \
-   || ! grep -qF "No quarantine sessions needed: 18446744073709551615 B free already meets free-goal:4M." "$TEST_ENV_DIR/tfg_huge.log" \
+   || ! grep -qF "No quarantine sessions needed: 99999999999999999999 B free already meets free-goal:4M." "$TEST_ENV_DIR/tfg_huge.log" \
    || grep -qF "Purged" "$TEST_ENV_DIR/tfg_huge.log" \
    || ! grep -qxF "Retention failed: false" "$TEST_ENV_DIR/tfg_huge.log"; then
   tkl_fail "--trash-free-goal 4M with a 20-digit df reading purged a session." "$TEST_ENV_DIR/tfg_huge.log"
