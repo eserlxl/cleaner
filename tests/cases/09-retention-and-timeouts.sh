@@ -1743,6 +1743,64 @@ done
 rm -f -- "$md_report_file" "$md_resume_src"
 echo -e "${GREEN}PASS: runs without --max-duration, or after a report without Budget stopped: true, keep config order.${NC}"
 
+# --fail-fast in a resumed run counts the targets after the failed one in execution
+# order: the resumed order is Fail, Later, Last, Slow First, so a failure of the
+# first resumed target leaves 3 targets (config index + 1 would count only 2).
+ffr_fail="$MOCK_HOME/.cache/ffr_fail"
+ffr_later="$MOCK_HOME/.cache/ffr_later"
+ffr_last="$MOCK_HOME/.cache/ffr_last"
+cat > "$TEST_ENV_DIR/max_duration_ff.conf" <<EOF
+safe|Slow First|\$HOME/.cache/uv|Slow first target|0||action:uv_cache_prune
+safe|FF Resume Fail|$ffr_fail|Fails when resumed|0||
+safe|FF Resume Later|$ffr_later|Later resumed target|0||
+safe|FF Resume Last|$ffr_last|Last resumed target|0||
+EOF
+mkdir -p "$MOCK_HOME/.cache/uv" "$ffr_fail" "$ffr_later" "$ffr_last"
+printf 'fail payload\n' > "$ffr_fail/file"
+printf 'later payload\n' > "$ffr_later/file"
+printf 'last payload\n' > "$ffr_last/file"
+# The budget counts from startup, analysis included: leave headroom for a loaded host.
+if ! MOCK_MD_SLEEP=5 run_test_case "Max Duration Fail Fast Seed Budget Stop" 0 "max_duration_ff_seed.log" \
+       --config "$TEST_ENV_DIR/max_duration_ff.conf" --clean --force --max-duration 3 \
+   || ! grep -qxF "Stopped early: --max-duration 3s reached; 3 targets not attempted" "$md_report_file" \
+   || ! grep -qxF "Budget stopped: true" "$md_report_file" \
+   || [[ "$(grep -c '^Not attempted target: FF Resume ' "$md_report_file")" != 3 ]] \
+   || [[ ! -f "$ffr_fail/file" || ! -f "$ffr_later/file" || ! -f "$ffr_last/file" ]]; then
+  echo -e "${RED}FAIL: the --max-duration seed run did not stop after the slow first target with 3 targets not attempted.${NC}"
+  cat "$TEST_ENV_DIR/max_duration_ff_seed.log" "$md_report_file" 2>/dev/null || true
+  exit 1
+fi
+# Fail only the first resumed target, leaving report writes functional.
+cat > "$TEST_ENV_DIR/bin/rm" <<EOF
+#!/usr/bin/env bash
+real_rm=\$(PATH="\${PATH#"\$TEST_ENV_DIR/bin:"}" command -v rm)
+for arg in "\$@"; do
+  [[ "\$arg" == "$ffr_fail" ]] && exit 1
+done
+exec "\$real_rm" "\$@"
+EOF
+chmod +x "$TEST_ENV_DIR/bin/rm"
+ffr_ok=true
+if ! MOCK_MD_SLEEP=0 run_test_case "Max Duration Resumed Fail Fast Counts Execution Order" 1 "max_duration_ff_resume.log" \
+       --config "$TEST_ENV_DIR/max_duration_ff.conf" --clean --force --max-duration 60 --fail-fast \
+   || ! grep -qxF "Resuming 3 targets the last --max-duration stop left unattempted." "$TEST_ENV_DIR/max_duration_ff_resume.log" \
+   || ! grep -qxF "Stopped early: --fail-fast after FF Resume Fail; 3 targets not attempted" "$TEST_ENV_DIR/max_duration_ff_resume.log" \
+   || ! grep -qxF "Stopped early: --fail-fast after FF Resume Fail; 3 targets not attempted" "$md_report_file" \
+   || ! grep -q '^Result: cleaned=0 skipped=0 failed=1 ' "$md_report_file" \
+   || grep -q "Executing action for Slow First" "$TEST_ENV_DIR/max_duration_ff_resume.log" \
+   || [[ ! -f "$ffr_fail/file" || ! -f "$ffr_later/file" || ! -f "$ffr_last/file" ]]; then
+  ffr_ok=false
+fi
+rm -f -- "$TEST_ENV_DIR/bin/rm"
+if [[ "$ffr_ok" != true ]]; then
+  echo -e "${RED}FAIL: a resumed --max-duration --fail-fast run miscounted the targets not attempted after the failure.${NC}"
+  cat "$TEST_ENV_DIR/max_duration_ff_resume.log" "$md_report_file" 2>/dev/null || true
+  exit 1
+fi
+rm -rf -- "$ffr_fail" "$ffr_later" "$ffr_last"
+rm -f -- "$md_report_file" "$TEST_ENV_DIR/max_duration_ff.conf"
+echo -e "${GREEN}PASS: a resumed --max-duration --fail-fast run counts the targets not attempted in execution order.${NC}"
+
 for md_zero_case in "cli" "env" "override"; do
   md_reset
   md_zero_ok=false
