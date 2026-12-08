@@ -1780,9 +1780,9 @@ printf 'x\n' > "$sm_odd_dir/bad"$'\xff'"name"
 printf 'x\n' > "$sm_odd_dir/nl"$'\n'"name"
 printf 'x\n' > "$sm_odd_dir/excluded.txt"
 cat > "$TEST_ENV_DIR/show_matches_json.conf" <<EOF
+safe|Missing Target|\$HOME/.cache/sm missing|Missing preview|0||
 safe|Match Target|\$HOME/.cache/show matches|Match preview|7||
 safe|Odd Names|\$HOME/.cache/sm odd|Odd file names|0||
-safe|Missing Target|\$HOME/.cache/sm missing|Missing preview|0||
 EOF
 smj_ec=0
 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/show_matches_json.conf" \
