@@ -669,6 +669,7 @@ assert d == {
     "elapsed_seconds": 4,
     "failed_targets": ["Alpha Cache", "Beta Build"],
     "failed_target_ids": ["alpha_cache", "beta_build"],
+    "not_attempted_targets": [],
     "quarantine_session": None,
     "interrupted": "SIGTERM",
     "budget_stopped": None,
@@ -1634,6 +1635,8 @@ if ! run_test_case "Max Duration Stops Between Targets" 0 "max_duration_stop.log
    || ! grep -q '^Result: cleaned=1 skipped=1 failed=0 ' "$md_report_file" \
    || ! grep -qxF "Stopped early: --max-duration 3s reached; 1 targets not attempted" "$md_report_file" \
    || ! grep -qxF "Budget stopped: true" "$md_report_file" \
+   || ! grep -qxF "Not attempted target: Second Cache" "$md_report_file" \
+   || [[ "$(grep -c '^Not attempted target: ' "$md_report_file")" != 1 ]] \
    || ! run_test_case "Max Duration Report JSON" 0 "max_duration_report.json" --report --json --check-health 60 \
    || ! python3 - "$TEST_ENV_DIR/max_duration_report.json" <<'PY'
 import json, sys
@@ -1641,6 +1644,7 @@ d = json.load(open(sys.argv[1], encoding="utf-8"))
 assert d["result"] == "completed", d
 assert (d["cleaned"], d["skipped"], d["failed"]) == (1, 1, 0), d
 assert d["budget_stopped"] is True, d
+assert d["not_attempted_targets"] == ["Second Cache"], d
 assert d["fail_fast_stopped"] is None, d
 assert d["interrupted"] is None and d["retention_failed"] is False, d
 PY
@@ -1652,15 +1656,92 @@ fi
 unset MOCK_MD_SLEEP
 echo -e "${GREEN}PASS: --max-duration 3 stops cleanly between targets, leaves later targets untouched, runs inline retention, and records Budget stopped: true.${NC}"
 
+# Print the 0-based position of the first cleanup-phase line containing each argument
+# (-1 when absent); the plan above "Starting cleanup..." also names every target.
+md_cleanup_positions() {
+  python3 - "$@" <<'PY'
+import re, sys
+lines = [re.sub(r"\x1b\[[0-9;]*m", "", l) for l in open(sys.argv[1], encoding="utf-8", errors="replace")]
+start = next((n for n, l in enumerate(lines) if "Starting cleanup..." in l), None)
+out = []
+for needle in sys.argv[2:]:
+    pos = -1
+    if start is not None:
+        pos = next((n for n in range(start, len(lines)) if needle in lines[n]), -1)
+    out.append(str(pos))
+print(" ".join(out))
+PY
+}
+
+# The next --max-duration run attempts the target the budget stop left unattempted
+# before the rest. The budget is generous so a loaded host cannot stop it early.
+md_reset
+md_second_pos=-1 md_uv_pos=-1
+if ! MOCK_MD_SLEEP=0 run_test_case "Max Duration Resumes Unattempted Targets First" 0 "max_duration_resume.log" \
+       --config "$TEST_ENV_DIR/max_duration.conf" --clean --force --max-duration 60 \
+   || [[ -e "$md_second/second.txt" ]] \
+   || ! grep -qxF "Resuming 1 targets the last --max-duration stop left unattempted." "$TEST_ENV_DIR/max_duration_resume.log" \
+   || ! read -r md_second_pos md_uv_pos < <(md_cleanup_positions "$TEST_ENV_DIR/max_duration_resume.log" "Second Cache" "Executing action for Slow First") \
+   || (( md_second_pos < 0 || md_uv_pos < 0 || md_second_pos > md_uv_pos )) \
+   || grep -q '^Budget stopped:' "$md_report_file" \
+   || grep -q '^Not attempted target:' "$md_report_file"; then
+  echo -e "${RED}FAIL: a --max-duration run after a budget stop did not attempt the unattempted target first (positions: ${md_second_pos} ${md_uv_pos}).${NC}"
+  cat "$TEST_ENV_DIR/max_duration_resume.log" "$md_report_file" 2>/dev/null || true
+  exit 1
+fi
+echo -e "${GREEN}PASS: the next --max-duration run attempts the targets the last budget stop left unattempted first.${NC}"
+
+# The last report has no "Budget stopped: true", so the env budget keeps config order.
 md_reset
 if ! LINUX_CLEANER_MAX_DURATION=1 run_test_case "Max Duration Env Stops Between Targets" 0 "max_duration_env.log" \
        --config "$TEST_ENV_DIR/max_duration.conf" --clean --force \
    || [[ ! -f "$md_second/second.txt" ]] \
+   || grep -q 'Resuming .* targets the last --max-duration stop' "$TEST_ENV_DIR/max_duration_env.log" \
    || ! grep -qxF "Budget stopped: true" "$md_report_file"; then
   echo -e "${RED}FAIL: LINUX_CLEANER_MAX_DURATION=1 did not stop cleanly between targets.${NC}"
   cat "$TEST_ENV_DIR/max_duration_env.log" "$md_report_file" 2>/dev/null || true
   exit 1
 fi
+
+# Without --max-duration, a budget-stopped report never changes the config order.
+md_second_pos=-1 md_uv_pos=-1
+if ! grep -qxF "Not attempted target: Second Cache" "$md_report_file" \
+   || ! MOCK_MD_SLEEP=0 run_test_case "No Max Duration Keeps Config Order After Budget Stop" 0 "max_duration_none.log" \
+       --config "$TEST_ENV_DIR/max_duration.conf" --clean --force \
+   || grep -q 'Resuming .* targets the last --max-duration stop' "$TEST_ENV_DIR/max_duration_none.log" \
+   || [[ -e "$md_second/second.txt" ]] \
+   || ! read -r md_second_pos md_uv_pos < <(md_cleanup_positions "$TEST_ENV_DIR/max_duration_none.log" "Second Cache" "Executing action for Slow First") \
+   || (( md_second_pos < 0 || md_uv_pos < 0 || md_uv_pos > md_second_pos )); then
+  echo -e "${RED}FAIL: a run without --max-duration after a budget stop did not keep config order (positions: ${md_second_pos} ${md_uv_pos}).${NC}"
+  cat "$TEST_ENV_DIR/max_duration_none.log" "$md_report_file" 2>/dev/null || true
+  exit 1
+fi
+
+# A report without "Budget stopped: true", or a symlinked one, never reorders the run.
+md_resume_src="$TEST_ENV_DIR/max_duration_resume_src.txt"
+printf 'Saved: 2026-01-01T00:00:00\nPlan: mode=clean\n\nResult: cleaned=1 skipped=1 failed=0 elapsed=1s\nStopped early: --max-duration 1s reached; 1 targets not attempted\nBudget stopped: true\nNot attempted target: Second Cache\n' > "$md_resume_src"
+for md_foreign_case in "unstopped" "symlink"; do
+  md_reset
+  rm -f -- "$md_report_file"
+  if [[ "$md_foreign_case" == unstopped ]]; then
+    grep -vxF "Budget stopped: true" "$md_resume_src" > "$md_report_file"
+  else
+    ln -s "$md_resume_src" "$md_report_file"
+  fi
+  md_second_pos=-1 md_uv_pos=-1
+  if ! MOCK_MD_SLEEP=0 run_test_case "Max Duration Keeps Config Order After Foreign Report ($md_foreign_case)" 0 "max_duration_foreign.log" \
+         --config "$TEST_ENV_DIR/max_duration.conf" --clean --force --max-duration 60 \
+     || grep -q 'Resuming .* targets the last --max-duration stop' "$TEST_ENV_DIR/max_duration_foreign.log" \
+     || [[ -e "$md_second/second.txt" ]] \
+     || ! read -r md_second_pos md_uv_pos < <(md_cleanup_positions "$TEST_ENV_DIR/max_duration_foreign.log" "Second Cache" "Executing action for Slow First") \
+     || (( md_second_pos < 0 || md_uv_pos < 0 || md_uv_pos > md_second_pos )); then
+    echo -e "${RED}FAIL: a --max-duration run after a ${md_foreign_case} report did not keep config order (positions: ${md_second_pos} ${md_uv_pos}).${NC}"
+    cat "$TEST_ENV_DIR/max_duration_foreign.log" 2>/dev/null || true
+    exit 1
+  fi
+done
+rm -f -- "$md_report_file" "$md_resume_src"
+echo -e "${GREEN}PASS: runs without --max-duration, or after a report without Budget stopped: true, keep config order.${NC}"
 
 for md_zero_case in "cli" "env" "override"; do
   md_reset

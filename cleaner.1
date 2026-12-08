@@ -632,6 +632,12 @@ as
 (the ids of
 .BR failed_targets ,
 in report order),
+.B not_attempted_targets
+(the target names a
+.B \-\-max\-duration
+stop left unattempted;
+.B []
+when none),
 .BR quarantine_session ,
 .BR interrupted ,
 .BR budget_stopped ,
@@ -2171,8 +2177,21 @@ to the printed and saved result report (exposed as additive nullable boolean
 .B budget_stopped
 in
 .BR "\-\-report \-\-json" ),
+saves one
+.B "Not attempted target: " \fINAME\fR
+record per unattempted target (exposed as the additive
+.B not_attempted_targets
+array in
+.BR "\-\-report \-\-json" ),
 still runs inline retention, and exits 0 unless an earlier target or retention
-failed. Previews ignore it and carry it in
+failed. The next cleanup run with an active (non-zero) budget reads those records
+from the saved report before replacing it, attempts the selected targets they
+name first and all others after (each group in config order), and prints
+.BR "Resuming N targets the last \-\-max\-duration stop left unattempted." ;
+only the order changes, never which targets run or their guards. Runs without a
+budget, and runs after a missing, symlinked or unreadable report or one without
+.BR "Budget stopped: true" ,
+keep config order. Previews ignore it and carry it in
 .BR Next: .
 Exits 1 on a malformed
 .IR SECONDS .

@@ -175,6 +175,7 @@ RETRY_FAILED_CLI=false
 declare -A RETRY_FAILED_SET=()
 declare -A RETRY_FAILED_MATCHED=()
 RETRY_FAILED_LIST=()
+declare -A BUDGET_RESUME_SET=()
 EXCLUDE_TARGET=""
 EXCLUDE_TARGET_EXACT=""
 ONLY_TARGET_CLI=false
@@ -234,6 +235,8 @@ CHECK_HEALTH=""
 PLAN_REPORT_TEXT=""
 RESULT_REPORT_TEXT=""
 RESULT_FAILED_TARGETS=()
+# Names of the targets a --max-duration budget stop left unattempted (deduplicated).
+RESULT_NOT_ATTEMPTED_TARGETS=()
 
 # Set by any operation that was attempted and failed (a delete, a quarantine move,
 # a predefined action, a purge). The tool exits non-zero when it is set, per the
@@ -13141,6 +13144,38 @@ load_retry_failed_targets() {
   return 0
 }
 
+# Read the targets the last saved report's --max-duration stop left unattempted into
+# BUDGET_RESUME_SET. Only a reordering hint: it never fails the run, and a missing,
+# symlinked or unreadable report, or one without "Budget stopped: true", yields an empty set.
+# Returns 0 when the set is non-empty.
+load_budget_resume_targets() {
+  local state_dir report_file line item budget_stopped=false
+  local -a names=()
+  BUDGET_RESUME_SET=()
+  state_dir=$(_xdg_dir XDG_STATE_HOME "$HOME/.local/state" 2>/dev/null && printf '.') || return 1
+  state_dir="${state_dir%.}/linux-cleaner"
+  report_file="${state_dir}/last-report.txt"
+  if [[ -L "$state_dir" || -L "$report_file" || ! -f "$report_file" || ! -r "$report_file" ]]; then
+    return 1
+  fi
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    case "$line" in
+      "Budget stopped: true")
+        budget_stopped=true
+        ;;
+      "Not attempted target: "*)
+        item="${line#Not attempted target: }"
+        [[ -n "$item" ]] && names+=("$item")
+        ;;
+    esac
+  done 2>/dev/null < "$report_file" || return 1
+  [[ "$budget_stopped" == true ]] || return 1
+  for item in "${names[@]}"; do
+    BUDGET_RESUME_SET["$item"]=1
+  done
+  (( ${#BUDGET_RESUME_SET[@]} > 0 ))
+}
+
 # Parse one "Result: ..." line from last-report.txt into canonical result kind
 # and (for completed runs) strict JSON-valid decimal counters. Shared by
 # --report/--check-health, --min-interval, and --doctor so all three agree on
@@ -13239,7 +13274,7 @@ _show_open_report() {
     local line saved="" result="" target_result="" cleaned="null" skipped="null" failed="null" elapsed_seconds="null"
     local failed_raw="" rest item first=true quarantine_session="" interrupted="" budget_stopped=null fail_fast_stopped=null retention_failed=null
     local quarantined_bytes=null permanent_bytes=null
-    local -a failed_targets=() exact_failed_targets=() incomplete_discovery=()
+    local -a failed_targets=() exact_failed_targets=() not_attempted_targets=() incomplete_discovery=()
     while IFS= read -r line || [[ -n "$line" ]]; do
       case "$line" in
         "Saved: "*)
@@ -13272,6 +13307,9 @@ _show_open_report() {
           ;;
         "Failed target: "*)
           exact_failed_targets+=("${line#Failed target: }")
+          ;;
+        "Not attempted target: "*)
+          not_attempted_targets+=("${line#Not attempted target: }")
           ;;
         "Quarantine session: "*)
           quarantine_session="${line#Quarantine session: }"
@@ -13328,6 +13366,16 @@ _show_open_report() {
           printf ','
         fi
         printf '"%s"' "$item"
+      done
+      printf '],"not_attempted_targets":['
+      first=true
+      for item in "${not_attempted_targets[@]}"; do
+        if [[ "$first" == true ]]; then
+          first=false
+        else
+          printf ','
+        fi
+        printf '"%s"' "$(json_escape "$item")"
       done
       printf '],"quarantine_session":'
       if [[ -n "$quarantine_session" ]]; then
@@ -13832,6 +13880,9 @@ write_last_report_file() {
   }
   for failed_name in "${RESULT_FAILED_TARGETS[@]}"; do
     body+=$'\n'"Failed target: $failed_name"
+  done
+  for failed_name in "${RESULT_NOT_ATTEMPTED_TARGETS[@]}"; do
+    body+=$'\n'"Not attempted target: $failed_name"
   done
   if ! printf '%s\n' "$body" > "$tmp"; then
     rm -f -- "$tmp" || true
@@ -16529,11 +16580,36 @@ elif [[ "$INTERACTIVE" = false ]]; then
 fi
 
 # Second pass: Perform deletion or move to quarantine
+# Execution order: config order, except that a --max-duration run first attempts the
+# targets the last budget stop left unattempted (each group in config order), so the
+# same tail targets do not starve. Only the order changes, never which targets run.
+# The saved report is read here, before the provisional report replaces it.
+cleanup_order=()
+budget_resume_count=0
+if [[ -n "$MAX_DURATION" && "$MAX_DURATION" != 0 ]] && load_budget_resume_targets; then
+  cleanup_order_rest=()
+  for i in "${!parsed_names[@]}"; do
+    if [[ -n "${parsed_names[$i]}" && -n "${BUDGET_RESUME_SET[${parsed_names[$i]}]+set}" ]]; then
+      cleanup_order+=("$i")
+      if [[ "${parsed_exists[$i]}" == true && "${parsed_safety[$i]}" -ne 1 ]]; then
+        budget_resume_count=$((budget_resume_count + 1))
+      fi
+    else
+      cleanup_order_rest+=("$i")
+    fi
+  done
+  cleanup_order+=("${cleanup_order_rest[@]}")
+else
+  cleanup_order=("${!parsed_names[@]}")
+fi
 # Save a provisional report before mutating targets so a SIGKILLed or power-lost
 # run is not hidden by the previous run's success report.
 RESULT_REPORT_TEXT="Result: incomplete (started $(date '+%Y-%m-%dT%H:%M:%S'))"
 write_last_report_file "$RESULT_REPORT_TEXT" provisional
 status_echo "${BOLD}Starting cleanup...${NC}"
+if (( budget_resume_count > 0 )); then
+  status_echo "Resuming ${budget_resume_count} targets the last --max-duration stop left unattempted."
+fi
 total_deleted_bytes=0
 total_action_bytes=0
 # Bytes moved to quarantine; the rest of total_deleted_bytes was reclaimed for good.
@@ -16553,6 +16629,7 @@ fail_fast_stopped=""
 fail_fast_not_attempted=0
 budget_stopped=false
 budget_not_attempted=0
+RESULT_NOT_ATTEMPTED_TARGETS=()
 
 QUARANTINE_DIR=""
 declare -A quarantine_row_updates=()
@@ -16565,7 +16642,8 @@ quarantine_stage_wrote=false
 trap 'handle_cleanup_signal SIGINT 130' INT
 trap 'handle_cleanup_signal SIGTERM 143' TERM
 
-for i in "${!parsed_names[@]}"; do
+for (( cleanup_pos = 0; cleanup_pos < ${#cleanup_order[@]}; cleanup_pos++ )); do
+  i="${cleanup_order[$cleanup_pos]}"
   name="${parsed_names[$i]}"
   target_failed=false
   target_skipped=false
@@ -16586,10 +16664,17 @@ for i in "${!parsed_names[@]}"; do
      && (( SECONDS - CLEANER_START_SECONDS >= MAX_DURATION )); then
     budget_stopped=true
     budget_not_attempted=0
-    for (( j = i; j < ${#parsed_names[@]}; j++ )); do
+    RESULT_NOT_ATTEMPTED_TARGETS=()
+    declare -A budget_not_attempted_seen=()
+    for (( rest_pos = cleanup_pos; rest_pos < ${#cleanup_order[@]}; rest_pos++ )); do
+      j="${cleanup_order[$rest_pos]}"
       if [[ "${parsed_exists[$j]}" == true && "${parsed_safety[$j]}" -ne 1 ]]; then
         budget_not_attempted=$((budget_not_attempted + 1))
         result_skipped=$((result_skipped + 1))
+        if [[ -n "${parsed_names[$j]}" && -z "${budget_not_attempted_seen[${parsed_names[$j]}]+set}" ]]; then
+          budget_not_attempted_seen["${parsed_names[$j]}"]=1
+          RESULT_NOT_ATTEMPTED_TARGETS+=("${parsed_names[$j]}")
+        fi
       fi
     done
     status_echo "  [${YELLOW}SKIP${NC}] Stopping cleanup: --max-duration ${MAX_DURATION}s budget reached; ${budget_not_attempted} targets not attempted."
@@ -16823,7 +16908,8 @@ for i in "${!parsed_names[@]}"; do
       log_operation_event --mode action --risk "$risk_level" --target "$name" --path "$path" --action "$custom_clean_cmd" --outcome failed
       if [[ "$FAIL_FAST" == true ]]; then
         fail_fast_not_attempted=0
-        for (( j = i + 1; j < ${#parsed_names[@]}; j++ )); do
+        for (( rest_pos = cleanup_pos + 1; rest_pos < ${#cleanup_order[@]}; rest_pos++ )); do
+          j="${cleanup_order[$rest_pos]}"
           if [[ "${parsed_exists[$j]}" == true && "${parsed_safety[$j]}" -ne 1 ]]; then
             fail_fast_not_attempted=$((fail_fast_not_attempted + 1))
           fi
@@ -17321,7 +17407,8 @@ for i in "${!parsed_names[@]}"; do
     RESULT_FAILED_TARGETS+=("$name")
     if [[ "$FAIL_FAST" == true ]]; then
       fail_fast_not_attempted=0
-      for (( j = i + 1; j < ${#parsed_names[@]}; j++ )); do
+      for (( rest_pos = cleanup_pos + 1; rest_pos < ${#cleanup_order[@]}; rest_pos++ )); do
+        j="${cleanup_order[$rest_pos]}"
         if [[ "${parsed_exists[$j]}" == true && "${parsed_safety[$j]}" -ne 1 ]]; then
           fail_fast_not_attempted=$((fail_fast_not_attempted + 1))
         fi

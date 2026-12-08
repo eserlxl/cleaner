@@ -94,6 +94,12 @@ stopped cleanup after a failed target (`Stopped early: --fail-fast ...`); each i
 the corresponding line is present in `last-report.txt`, otherwise `false`),
 matching `last_cleanup.interrupted` and `last_cleanup.retention_failed`.
 
+Report JSON (`--report --json` and `--json` cleanup runs) adds the
+`not_attempted_targets` array (MINOR, additive), emitted after
+`failed_target_ids`: the target names from the saved report's
+`Not attempted target: NAME` records that a `--max-duration` stop left
+unattempted, in report order; `[]` when absent, historical reports included.
+
 While inline retention is pending, report JSON uses `"result":"incomplete"` and
 includes the optional string `target_result` with the completed target outcome
 or skip reason. Target counts and accounted bytes remain available.
