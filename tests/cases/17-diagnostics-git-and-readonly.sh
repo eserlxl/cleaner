@@ -491,6 +491,81 @@ PY
 fi
 echo -e "${GREEN}PASS: cleanup runs append one counters-only history record each (capped at 100, symlink refused), shown oldest first by --report --history in text and JSON; --history is refused without --report or with --check-health.${NC}"
 
+echo -e "\n${BOLD}Test Case: Operation Log And Metrics Outputs Never Overwrite The Cleanup History${NC}"
+setup_mock_env
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'PY'; then
+import os
+import pathlib
+import subprocess
+import sys
+
+cleaner = sys.argv[1]
+work = pathlib.Path(sys.argv[2]) / "history_output_overlap"
+home = work / "home"
+# State lives inside HOME so the operation log reaches the cleaner-state check
+# instead of the out-of-$HOME refusal.
+state_home = home / ".local" / "state"
+state_dir = state_home / "linux-cleaner"
+history = state_dir / "history.tsv"
+target = home / ".cache" / "overlap-fixture"
+conf = work / "c.conf"
+home.mkdir(parents=True)
+conf.write_text(f"safe|Overlap Fixture|{target}|history overlap fixture|0||\n", encoding="utf-8")
+
+env = {k: v for k, v in os.environ.items() if not k.startswith(("LINUX_CLEANER_", "XDG_", "JOURNAL_STREAM"))}
+env.update(HOME=str(home), XDG_CONFIG_HOME=str(work / "cfg"), XDG_STATE_HOME=str(state_home), NO_COLOR="1")
+
+
+def run(*args, **extra_env):
+    return subprocess.run([cleaner, "--config", str(conf), *args], env=env | extra_env,
+                          capture_output=True, text=True, check=False, timeout=60)
+
+
+def fill():
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "payload").write_text("payload bytes\n", encoding="utf-8")
+
+
+def records():
+    lines = history.read_text(encoding="utf-8").splitlines()
+    assert all(len(line.split("\t")) == 8 for line in lines), lines
+    return lines
+
+
+refusal = "because it overlaps cleaner state at '{}'".format(history)
+
+# Seed one genuine history record.
+fill()
+r = run("--clean", "--force")
+assert r.returncode == 0 and not target.exists(), r
+seeded = records()
+assert len(seeded) == 1, seeded
+
+# --log and LINUX_CLEANER_METRICS_FILE at history.tsv are refused; the run still
+# succeeds and history.tsv only gains this run's own record.
+fill()
+r = run("--clean", "--force", "--log", str(history), LINUX_CLEANER_METRICS_FILE=str(history))
+assert r.returncode == 0 and not target.exists(), r
+assert f"Warning: refusing operation log at '{history}' {refusal}." in r.stderr, r.stderr
+assert f"Warning: refusing cleanup metrics at '{history}' {refusal}." in r.stderr, r.stderr
+after = records()
+assert len(after) == 2 and after[0] == seeded[0], after
+raw = history.read_bytes()
+assert b"mode=" not in raw and b"linux_cleaner_" not in raw, raw
+
+# A dry-run preview metrics file at history.tsv is refused too and leaves it byte-identical.
+fill()
+before_stat = history.stat()
+r = run("--dry-run", LINUX_CLEANER_PREVIEW_METRICS_FILE=str(history))
+assert r.returncode == 0, r
+assert f"Warning: refusing preview metrics at '{history}' {refusal}." in r.stderr, r.stderr
+assert history.read_bytes() == raw and os.path.samestat(history.stat(), before_stat), history.read_bytes()
+PY
+  echo -e "${RED}FAIL: Output paths overlapping history.tsv test failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: --log, LINUX_CLEANER_METRICS_FILE and LINUX_CLEANER_PREVIEW_METRICS_FILE at history.tsv are refused as overlapping cleaner state; the history keeps only genuine records.${NC}"
+
 echo -e "\n${BOLD}Test Case: Doctor Warns On Pre-1970 Mtime And Unreadable Report Age${NC}"
 setup_mock_env
 if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'PY'; then
