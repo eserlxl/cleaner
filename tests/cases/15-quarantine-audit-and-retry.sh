@@ -3622,6 +3622,24 @@ def reset_quarantine():
 def no_stage_left(directory):
     return not list(directory.glob(".cleaner-stage.*"))
 
+def writable_xdev_dir(reference):
+    """First writable directory on another filesystem than reference, or None."""
+    try:
+        candidates = [tempfile.gettempdir()]
+    except OSError:
+        candidates = []
+    candidates.append("/tmp")
+    ref_dev = os.stat(reference).st_dev
+    for cand in candidates:
+        try:
+            if not os.path.isdir(cand) or os.stat(cand).st_dev == ref_dev:
+                continue
+        except OSError:
+            continue
+        if os.access(cand, os.W_OK | os.X_OK):
+            return cand
+    return None
+
 # Probe whether strace syscall injection works in this environment.
 strace_ok = False
 if strace_bin:
@@ -3991,9 +4009,11 @@ with open(sparse_file, "rb") as sfp:
     assert sfp.read(4) == b"TAIL"
 assert no_stage_left(home)
 
-# Real cross-device move when /tmp is on a different filesystem from MOCK_HOME.
-if os.stat("/tmp").st_dev != os.stat(home).st_dev:
-    real_xdev_dir = Path(tempfile.mkdtemp(dir="/tmp", prefix="cleaner_real_xdev_"))
+# Real cross-device move when a writable directory (TMPDIR, then /tmp) is on a different
+# filesystem from MOCK_HOME.
+real_xdev_parent = writable_xdev_dir(home)
+if real_xdev_parent is not None:
+    real_xdev_dir = Path(tempfile.mkdtemp(dir=real_xdev_parent, prefix="cleaner_real_xdev_"))
     try:
         rx_file = real_xdev_dir / "payload.txt"
         rx_file.write_text("real-cross-device\n", encoding="utf-8")
@@ -4729,8 +4749,9 @@ for sig_num, sig_name in ((signal.SIGINT, "SIGINT"), (signal.SIGTERM, "SIGTERM")
         assert no_stage_left(sig_post), list(sig_post.iterdir())
         assert (sp_dst / "f").read_text(encoding="utf-8") == "post-pub\n"
 
-    if os.stat("/tmp").st_dev != os.stat(work).st_dev:
-        xpub_tmp = Path(tempfile.mkdtemp(dir="/tmp", prefix="cleaner_xpub_sig_"))
+    xpub_parent = writable_xdev_dir(work)
+    if xpub_parent is not None:
+        xpub_tmp = Path(tempfile.mkdtemp(dir=xpub_parent, prefix="cleaner_xpub_sig_"))
         xpub_dst_dir = work / f"sig_xpub_{sig_num}"
         xpub_dst_dir.mkdir(exist_ok=True)
         try:
