@@ -643,6 +643,7 @@ when none),
 .BR interrupted ,
 .BR budget_stopped ,
 .BR fail_fast_stopped ,
+.BR free_goal_stopped ,
 .BR retention_failed ,
 .BR quarantined_bytes / permanent_bytes ).
 The additive
@@ -654,6 +655,11 @@ The additive
 .B fail_fast_stopped
 field is true when cleanup stopped early after a target failure under
 .BR \-\-fail\-fast ,
+and null when absent.
+The additive
+.B free_goal_stopped
+field is true when cleanup stopped early between targets after reaching
+.BR \-\-free\-goal ,
 and null when absent.
 The additive
 .B retention_failed
@@ -1334,15 +1340,17 @@ these warnings do not change the exit status.
 JSON
 .B last_cleanup
 exposes
-.BR status ", " saved ", " result ", " interrupted ", " budget_stopped ", " fail_fast_stopped ", " retention_failed ", and " stale
+.BR status ", " saved ", " result ", " interrupted ", " budget_stopped ", " fail_fast_stopped ", " free_goal_stopped ", " retention_failed ", and " stale
 (with
-.B budget_stopped
+.BR budget_stopped ,
+.BR fail_fast_stopped ,
 and
-.B fail_fast_stopped
+.B free_goal_stopped
 true when the report records
-.B "Budget stopped: true"
+.BR "Budget stopped: true" ,
+.BR "Stopped early: \-\-fail\-fast ..." ,
 or
-.B "Stopped early: \-\-fail\-fast ..."
+.B "Stopped early: \-\-free\-goal ..."
 respectively, else false).
 When the clean timer is enabled, also prints
 .B "INFO: daily timer plan: risk=<value|safe> deletion=<quarantine|permanent> keep-days=<N|none> [max-size=<SIZE>] [keep-latest=<N>] [config=<path>] (<env path|no env file>)"
@@ -2150,7 +2158,13 @@ record per unattempted target (the
 array in
 .BR "\-\-report \-\-json" ),
 still runs inline retention, and exits 0 unless an earlier target or retention
-failed. It never records
+failed. Report JSON sets
+.B free_goal_stopped
+to true and
+.B "\-\-doctor \-\-json"
+sets
+.B last_cleanup.free_goal_stopped
+to true. It never records
 .BR "Budget stopped: true" ,
 so the next
 .B \-\-max\-duration

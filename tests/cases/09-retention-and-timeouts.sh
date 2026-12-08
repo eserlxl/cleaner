@@ -674,6 +674,7 @@ assert d == {
     "interrupted": "SIGTERM",
     "budget_stopped": None,
     "fail_fast_stopped": None,
+    "free_goal_stopped": None,
     "retention_failed": None,
     "quarantined_bytes": None,
     "permanent_bytes": None,
@@ -1929,11 +1930,53 @@ assert d["result"] == "completed", d
 assert (d["cleaned"], d["skipped"], d["failed"]) == (1, 2, 0), d
 assert d["not_attempted_targets"] == ["Goal Second", "Goal Third"], d
 assert d["budget_stopped"] is None and d["fail_fast_stopped"] is None, d
+assert d["free_goal_stopped"] is True, d
 assert d["interrupted"] is None, d
 PY
 then
   echo -e "${RED}FAIL: --free-goal 1G did not stop between targets once the goal was reached, record the unattempted targets without Budget stopped: true, and pass --report --check-health.${NC}"
   cat "$TEST_ENV_DIR/free_goal_stop.log" "$fg_report_file" "$fg_probe_log" "$TEST_ENV_DIR/free_goal_report.json" 2>/dev/null || true
+  exit 1
+fi
+# --doctor --json reports the same stop as last_cleanup.free_goal_stopped.
+fg_doctor_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/free_goal.conf" --doctor --json \
+  < /dev/null > "$TEST_ENV_DIR/free_goal_doctor.json" 2>"$TEST_ENV_DIR/free_goal_doctor.err" || fg_doctor_ec=$?
+if [[ "$fg_doctor_ec" -ne 0 ]] || ! python3 - "$TEST_ENV_DIR/free_goal_doctor.json" <<'PY'
+import json, sys
+lc = json.load(open(sys.argv[1], encoding="utf-8"))["last_cleanup"]
+assert lc["free_goal_stopped"] is True, lc
+assert lc["budget_stopped"] is False and lc["fail_fast_stopped"] is False, lc
+keys = list(lc)
+assert keys[keys.index("fail_fast_stopped") + 1] == "free_goal_stopped", keys
+PY
+then
+  echo -e "${RED}FAIL: --doctor --json did not report last_cleanup.free_goal_stopped true after a --free-goal stop (ec=$fg_doctor_ec).${NC}"
+  cat "$TEST_ENV_DIR/free_goal_doctor.json" "$TEST_ENV_DIR/free_goal_doctor.err" 2>/dev/null || true
+  exit 1
+fi
+
+# A mutating --json cleanup prints the same free_goal_stopped: true on stdout.
+fg_reset
+fg_json_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --config "$TEST_ENV_DIR/free_goal.conf" --clean --force --json --free-goal 1G \
+  < /dev/null > "$TEST_ENV_DIR/free_goal_clean.json" 2>"$TEST_ENV_DIR/free_goal_clean.err" || fg_json_ec=$?
+if [[ "$fg_json_ec" -ne 0 || -e "$fg_first/payload.bin" || ! -f "$fg_second/payload.bin" || ! -f "$fg_third/payload.bin" ]] \
+   || ! run_test_case "Free Goal JSON Cleanup Report Parity" 0 "free_goal_clean_rep.json" --report --json \
+   || ! cmp -s "$TEST_ENV_DIR/free_goal_clean.json" "$TEST_ENV_DIR/free_goal_clean_rep.json" \
+   || ! python3 - "$TEST_ENV_DIR/free_goal_clean.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d["not_attempted_targets"] == ["Goal Second", "Goal Third"], d
+assert d["free_goal_stopped"] is True, d
+assert d["budget_stopped"] is None and d["fail_fast_stopped"] is None, d
+keys = list(d)
+assert keys[keys.index("fail_fast_stopped") + 1] == "free_goal_stopped", keys
+assert keys[keys.index("free_goal_stopped") + 1] == "retention_failed", keys
+PY
+then
+  echo -e "${RED}FAIL: --clean --force --json --free-goal 1G did not print free_goal_stopped: true matching --report --json (ec=$fg_json_ec).${NC}"
+  cat "$TEST_ENV_DIR/free_goal_clean.json" "$TEST_ENV_DIR/free_goal_clean.err" 2>/dev/null || true
   exit 1
 fi
 echo -e "${GREEN}PASS: --free-goal 1G stops starting targets once the goal is reached, leaves later targets untouched, and records them as not attempted.${NC}"
@@ -1995,9 +2038,21 @@ for fg_case in low fail zero; do
   if [[ "$fg_ok" != true || -e "$fg_first/payload.bin" || -e "$fg_second/payload.bin" || -e "$fg_third/payload.bin" ]] \
      || ! grep -q '^Result: cleaned=3 skipped=0 failed=0 ' "$fg_report_file" \
      || grep -q '^Stopped early:' "$fg_report_file" \
-     || grep -q '^Not attempted target:' "$fg_report_file"; then
-    echo -e "${RED}FAIL: --free-goal ($fg_case) did not clean every target.${NC}"
-    cat "$TEST_ENV_DIR/free_goal_$fg_case.log" "$fg_report_file" "$fg_probe_log" 2>/dev/null || true
+     || grep -q '^Not attempted target:' "$fg_report_file" \
+     || ! run_test_case "Free Goal Not Stopped Report JSON" 0 "free_goal_${fg_case}_report.json" --report --json \
+     || ! run_test_case "Free Goal Not Stopped Doctor JSON" 0 "free_goal_${fg_case}_doctor.json" \
+            --config "$TEST_ENV_DIR/free_goal.conf" --doctor --json \
+     || ! python3 - "$TEST_ENV_DIR/free_goal_${fg_case}_report.json" "$TEST_ENV_DIR/free_goal_${fg_case}_doctor.json" <<'PY'
+import json, sys
+report = json.load(open(sys.argv[1], encoding="utf-8"))
+assert report["free_goal_stopped"] is None, report
+doctor = json.load(open(sys.argv[2], encoding="utf-8"))
+assert doctor["last_cleanup"]["free_goal_stopped"] is False, doctor["last_cleanup"]
+PY
+  then
+    echo -e "${RED}FAIL: --free-goal ($fg_case) did not clean every target, or reported free_goal_stopped without a stop.${NC}"
+    cat "$TEST_ENV_DIR/free_goal_$fg_case.log" "$fg_report_file" "$fg_probe_log" \
+      "$TEST_ENV_DIR/free_goal_${fg_case}_report.json" "$TEST_ENV_DIR/free_goal_${fg_case}_doctor.json" 2>/dev/null || true
     exit 1
   fi
 done

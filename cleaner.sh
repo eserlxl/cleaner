@@ -13541,6 +13541,7 @@ _show_open_report() {
   if [[ "$JSON_OUTPUT" == true || -n "$CHECK_HEALTH" ]]; then
     local line saved="" result="" target_result="" cleaned="null" skipped="null" failed="null" elapsed_seconds="null"
     local failed_raw="" rest item first=true quarantine_session="" interrupted="" budget_stopped=null fail_fast_stopped=null retention_failed=null
+    local free_goal_stopped=null
     local quarantined_bytes=null permanent_bytes=null
     local -a failed_targets=() exact_failed_targets=() not_attempted_targets=() incomplete_discovery=()
     while IFS= read -r line || [[ -n "$line" ]]; do
@@ -13592,6 +13593,9 @@ _show_open_report() {
           ;;
         "Stopped early: --fail-fast "*)
           fail_fast_stopped=true
+          ;;
+        "Stopped early: --free-goal "*)
+          free_goal_stopped=true
           ;;
         "Retention failed: true"|"Retention failed: false")
           retention_failed="${line#Retention failed: }"
@@ -13657,8 +13661,8 @@ _show_open_report() {
       else
         printf 'null'
       fi
-      printf ',"budget_stopped":%s,"fail_fast_stopped":%s,"retention_failed":%s,"quarantined_bytes":%s,"permanent_bytes":%s' \
-        "$budget_stopped" "$fail_fast_stopped" "$retention_failed" "$quarantined_bytes" "$permanent_bytes"
+      printf ',"budget_stopped":%s,"fail_fast_stopped":%s,"free_goal_stopped":%s,"retention_failed":%s,"quarantined_bytes":%s,"permanent_bytes":%s' \
+        "$budget_stopped" "$fail_fast_stopped" "$free_goal_stopped" "$retention_failed" "$quarantined_bytes" "$permanent_bytes"
       if [[ -n "$target_result" ]]; then
         printf ',"target_result":"%s"' "$target_result"
       fi
@@ -15387,6 +15391,7 @@ run_doctor() {
 
   local state_dir report_file report_fd report_line saved="" result="" last_level=INFO report_mtime now
   local last_status="warn" last_has_fields=false last_interrupted=false last_budget_stopped=false last_fail_fast_stopped=false last_retention_failed=false last_stale=false
+  local last_free_goal_stopped=false
   local last_result_kind="" last_result_failed="null" last_notes="" last_summary="" last_detail=""
   state_dir=$(_xdg_dir XDG_STATE_HOME "$HOME/.local/state" && printf '.') || return 1
   state_dir="${state_dir%.}/linux-cleaner"
@@ -15425,6 +15430,7 @@ run_doctor() {
         Interrupted:*) last_status="warn"; last_interrupted=true ;;
         "Budget stopped: true") last_budget_stopped=true ;;
         "Stopped early: --fail-fast "*) last_fail_fast_stopped=true ;;
+        "Stopped early: --free-goal "*) last_free_goal_stopped=true ;;
         "Retention failed: true") last_status="warn"; last_retention_failed=true ;;
       esac
     done <&"$report_fd"
@@ -15710,11 +15716,11 @@ run_doctor() {
     printf '"sudo_non_interactive":{"available":%s},' "$sudo_avail"
     printf '"timers":{"clean":"%s","retention":"%s","monitor":"%s"},' \
       "$(json_escape "$clean_timer")" "$(json_escape "$retention_timer")" "$(json_escape "$monitor_timer")"
-    printf '"last_cleanup":{"status":"%s","saved":%s,"result":%s,"interrupted":%s,"budget_stopped":%s,"fail_fast_stopped":%s,"retention_failed":%s,"stale":%s},' \
+    printf '"last_cleanup":{"status":"%s","saved":%s,"result":%s,"interrupted":%s,"budget_stopped":%s,"fail_fast_stopped":%s,"free_goal_stopped":%s,"retention_failed":%s,"stale":%s},' \
       "$last_status" \
       "$(_json_str_or_null "$last_has_fields" "$saved")" \
       "$(_json_str_or_null "$last_has_fields" "$result")" \
-      "$last_interrupted" "$last_budget_stopped" "$last_fail_fast_stopped" "$last_retention_failed" "$last_stale"
+      "$last_interrupted" "$last_budget_stopped" "$last_fail_fast_stopped" "$last_free_goal_stopped" "$last_retention_failed" "$last_stale"
     if [[ "$clean_timer_enabled" != true ]]; then
       printf '"daily_timer_plan":null,'
     else

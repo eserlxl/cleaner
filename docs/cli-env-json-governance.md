@@ -107,6 +107,13 @@ stopped cleanup after a failed target (`Stopped early: --fail-fast ...`); each i
 the corresponding line is present in `last-report.txt`, otherwise `false`),
 matching `last_cleanup.interrupted` and `last_cleanup.retention_failed`.
 
+Report JSON (`--report --json` and `--json` cleanup runs) adds the nullable
+boolean `free_goal_stopped` (MINOR, additive), emitted right after
+`fail_fast_stopped`: `true` when `--free-goal` stopped cleanup between targets
+(`Stopped early: --free-goal ...`), otherwise `null`. `--doctor --json` adds the
+boolean `last_cleanup.free_goal_stopped` after `last_cleanup.fail_fast_stopped`
+(`true` when that line is present in `last-report.txt`, otherwise `false`).
+
 Report JSON (`--report --json` and `--json` cleanup runs) adds the
 `not_attempted_targets` array (MINOR, additive), emitted after
 `failed_target_ids`: the target names from the saved report's

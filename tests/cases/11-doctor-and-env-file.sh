@@ -815,6 +815,7 @@ dbudget = json.loads(res_budget.stdout)
 assert dbudget["last_cleanup"]["status"] == "ok", dbudget["last_cleanup"]
 assert dbudget["last_cleanup"]["budget_stopped"] is True, dbudget["last_cleanup"]
 assert dbudget["last_cleanup"]["fail_fast_stopped"] is False, dbudget["last_cleanup"]
+assert dbudget["last_cleanup"]["free_goal_stopped"] is False, dbudget["last_cleanup"]
 
 report_file.write_text(
     "Saved: 2026-01-01T00:00:00\n"
@@ -828,6 +829,7 @@ dff = json.loads(res_ff.stdout)
 assert dff["last_cleanup"]["status"] == "warn", dff["last_cleanup"]
 assert dff["last_cleanup"]["budget_stopped"] is False, dff["last_cleanup"]
 assert dff["last_cleanup"]["fail_fast_stopped"] is True, dff["last_cleanup"]
+assert dff["last_cleanup"]["free_goal_stopped"] is False, dff["last_cleanup"]
 
 report_file.write_text(
     "Saved: 2026-01-01T00:00:00\n"
