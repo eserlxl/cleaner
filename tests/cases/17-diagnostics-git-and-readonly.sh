@@ -485,6 +485,18 @@ history.write_text("-\tnothing_to_clean\t-\t-\t-\t-\t0\t0\n"
 r = run("--report", "--history")
 assert r.returncode == 0 and r.stdout.splitlines()[-1] == (
     "Summary: runs=2 unhealthy=1 quarantined_bytes=0 permanent_bytes=0 last_success=-"), r
+assert r.stdout.splitlines()[0] == (
+    "- nothing_to_clean cleaned=- skipped=- failed=- elapsed=- quarantined_bytes=0 permanent_bytes=0"), r
+# The untimed record itself prints - in text and "saved": null in JSON.
+r = run("--report", "--history", "--json")
+assert r.returncode == 0, r
+doc = json.loads(r.stdout)
+assert doc["runs"][0] == {"saved": None, "result": "nothing_to_clean", "cleaned": None, "skipped": None,
+                          "failed": None, "elapsed_seconds": None, "quarantined_bytes": 0,
+                          "permanent_bytes": 0}, doc["runs"]
+assert doc["runs"][1]["saved"] == "2026-02-10T00:00:00", doc["runs"]
+assert doc["summary"] == {"runs": 2, "unhealthy_runs": 1, "quarantined_bytes": 0, "permanent_bytes": 0,
+                          "last_success": None}, doc["summary"]
 history.write_text("2026-02-10T00:00:00\tinterrupted\t-\t-\t-\t-\t-\t-\n", encoding="utf-8")
 r = run("--report", "--history", "--json")
 assert r.returncode == 0 and json.loads(r.stdout)["summary"] == {
