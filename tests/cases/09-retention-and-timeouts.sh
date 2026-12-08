@@ -1345,16 +1345,23 @@ if ! FG_DF_AVAIL=1048576 run_test_case "Trash Free Goal Dry Run Preview" 0 "tfg_
 fi
 echo -e "${GREEN}PASS: a cleanup dry run lists the free-goal retention selector and replays --trash-free-goal in Next:.${NC}"
 
+tfg_init_home="$TEST_ENV_DIR/tfg_init_home"
+rm -rf -- "$tfg_init_home"
+mkdir -p "$tfg_init_home"
+tfg_init_ec=0
+PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$tfg_init_home" \
+  "$CLEANER_SH" --init-env --trash-free-goal 4M \
+  < /dev/null > "$TEST_ENV_DIR/tfg_init_env.log" 2>&1 || tfg_init_ec=$?
 if ! run_test_case "Trash Free Goal Only Path Rejected" 1 "tfg_only_path.log" \
        --config "$TEST_ENV_DIR/tfg_idle.conf" --only-path "$MOCK_HOME" --trash-free-goal 4M \
    || ! grep -qF -- "cannot be combined with --trash-keep-days, --trash-max-size, --trash-keep-latest, or --trash-free-goal." "$TEST_ENV_DIR/tfg_only_path.log" \
-   || ! run_test_case "Trash Free Goal Init Env Rejected" 1 "tfg_init_env.log" \
-       --init-env --trash-free-goal 4M \
-   || ! grep -qF -- "--trash-free-goal applies only to cleanup runs (not --restore" "$TEST_ENV_DIR/tfg_init_env.log" \
+   || [[ "$tfg_init_ec" -ne 0 ]] \
+   || grep -qF -- "applies only to cleanup runs" "$TEST_ENV_DIR/tfg_init_env.log" \
+   || [[ "$(command grep -cx 'LINUX_CLEANER_TRASH_FREE_GOAL=4M' "$tfg_init_home/.config/linux-cleaner/env" 2>/dev/null)" != 1 ]] \
    || [[ -e "$MOCK_HOME/.config/linux-cleaner/env" ]] \
    || ! LINUX_CLEANER_TRASH_FREE_GOAL=4M run_test_case "Trash Free Goal Env List Sessions Rejected" 1 "tfg_list.log" \
        --list-sessions \
-   || ! grep -qF -- "--trash-free-goal applies only to cleanup runs" "$TEST_ENV_DIR/tfg_list.log" \
+   || ! grep -qF -- "Error: --trash-free-goal applies only to cleanup runs or --init-env (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, or --doctor)." "$TEST_ENV_DIR/tfg_list.log" \
    || ! run_test_case "Trash Free Goal Invalid Size" 1 "tfg_invalid.log" \
        --config "$TEST_ENV_DIR/tfg_idle.conf" --trash-free-goal 10X \
    || ! grep -qF -- "Error: --trash-free-goal expects a size such as 500M or 20G, got '10X'." "$TEST_ENV_DIR/tfg_invalid.log" \
@@ -1365,12 +1372,13 @@ if ! run_test_case "Trash Free Goal Only Path Rejected" 1 "tfg_only_path.log" \
        --config "$TEST_ENV_DIR/tfg_idle.conf" --trash-free-goal \
    || ! grep -qF -- "--trash-free-goal requires a size argument" "$TEST_ENV_DIR/tfg_missing.log" \
    || ! tfg_present "${tfg_old[@]}"; then
-  tkl_fail "--trash-free-goal accepted --only-path, --init-env, a non-cleanup mode, or a bad size." \
+  tkl_fail "--trash-free-goal accepted --only-path, a non-cleanup mode, or a bad size, or --init-env did not write it (init-env ec=$tfg_init_ec)." \
     "$TEST_ENV_DIR/tfg_only_path.log" "$TEST_ENV_DIR/tfg_init_env.log" "$TEST_ENV_DIR/tfg_list.log" \
     "$TEST_ENV_DIR/tfg_invalid.log" "$TEST_ENV_DIR/tfg_overflow.log" "$TEST_ENV_DIR/tfg_missing.log"
 fi
 rm -f "$TEST_ENV_DIR/bin/df"
-echo -e "${GREEN}PASS: --trash-free-goal refuses --only-path, --init-env, non-cleanup modes, and invalid sizes.${NC}"
+rm -rf -- "$tfg_init_home"
+echo -e "${GREEN}PASS: --trash-free-goal refuses --only-path, non-cleanup modes, and invalid sizes, and --init-env writes LINUX_CLEANER_TRASH_FREE_GOAL.${NC}"
 
 # --purge-sessions keep-latest:N: keep the N newest sessions and purge older
 # ones; exit 0 when at most N sessions exist or when no quarantine base exists;

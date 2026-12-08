@@ -1495,6 +1495,71 @@ try:
         afg_flag_lines = (afg_flag_home / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines()
         assert "LINUX_CLEANER_FREE_GOAL=8G" in afg_flag_lines and "LINUX_CLEANER_FREE_GOAL=30G" not in afg_flag_lines, (amb_label, afg_flag_lines)
 
+    # 9e3. --trash-free-goal scaffolds LINUX_CLEANER_TRASH_FREE_GOAL through the same writer:
+    #      with --trash the 30-day default stays and the free-goal example is uncommented in
+    #      place (every other line byte-identical), --doctor reports no timer plan problem, a
+    #      malformed size exits 1 before .config exists, and an ambient
+    #      LINUX_CLEANER_TRASH_FREE_GOAL (valid or not) never changes or fails --init-env.
+    assert "# LINUX_CLEANER_TRASH_FREE_GOAL=20G" in tpl_lines, "template lost the commented trash-free-goal example"
+    tfg_home = root / "trash-free-goal-home"
+    tfg_home.mkdir()
+    r_tfg = run_env([cleaner_sh, "--init-env", "--trash", "--trash-free-goal", "20G"], tfg_home, xdg=other_xdg)
+    assert r_tfg.returncode == 0, r_tfg
+    assert not (other_xdg / "linux-cleaner/env").exists(), "should ignore XDG_CONFIG_HOME with --trash-free-goal"
+    dest_tfg = tfg_home / ".config/linux-cleaner/env"
+    tfg_lines = dest_tfg.read_text(encoding="utf-8").splitlines()
+    tfg_map = {
+        "# LINUX_CLEANER_TRASH=1": "LINUX_CLEANER_TRASH=1",
+        "# LINUX_CLEANER_TRASH_KEEP_DAYS=30": "LINUX_CLEANER_TRASH_KEEP_DAYS=30",
+        "# LINUX_CLEANER_TRASH_FREE_GOAL=20G": "LINUX_CLEANER_TRASH_FREE_GOAL=20G",
+    }
+    assert tfg_lines == [tfg_map.get(l, l) for l in tpl_lines], tfg_lines
+    for key in ("LINUX_CLEANER_TRASH", "LINUX_CLEANER_TRASH_KEEP_DAYS", "LINUX_CLEANER_TRASH_FREE_GOAL"):
+        assert sum(1 for l in tfg_lines if l.lstrip(" \t").startswith(key + "=")) == 1, (key, tfg_lines)
+    assert stat.S_IMODE(dest_tfg.stat().st_mode) == 0o644, oct(dest_tfg.stat().st_mode)
+    assert not list(dest_tfg.parent.glob("*.tmp*")), list(dest_tfg.parent.iterdir())
+    assert "LINUX_CLEANER_TRASH_FREE_GOAL=20G" in r_tfg.stdout and "quarantine enabled (LINUX_CLEANER_TRASH=1, LINUX_CLEANER_TRASH_KEEP_DAYS=30)" in r_tfg.stdout, r_tfg.stdout
+    r_tfg_doc = run_env(
+        [cleaner_sh, "--doctor", "--json", "--config", str(doc_cfg)], tfg_home,
+        extra_env={"PATH": f"{doc_bin}:{test_dir}/bin:" + os.environ.get("PATH", "")},
+    )
+    assert r_tfg_doc.returncode == 0, r_tfg_doc
+    tfg_doc = json.loads(r_tfg_doc.stdout)
+    assert tfg_doc["daily_timer_plan"]["problems"] == [], r_tfg_doc.stdout
+    assert not any("quarantine retention" in w for w in tfg_doc["warnings"]), r_tfg_doc.stdout
+    bad_tfg_home = root / "bad-trash-free-goal-home"
+    bad_tfg_home.mkdir()
+    for label, args, needle in [
+        ("bad trash-free-goal", ["--init-env", "--trash-free-goal", "10X"], "--trash-free-goal expects a size such as 500M or 20G, got '10X'"),
+        ("fractional trash-free-goal", ["--init-env", "--trash", "--trash-free-goal", "1.5G"], "--trash-free-goal expects a size"),
+        ("huge trash-free-goal", ["--init-env", "--trash-free-goal", "99999999999999999999T"], "--trash-free-goal size '99999999999999999999T' is too large"),
+    ]:
+        rbt = run_env([cleaner_sh] + args, bad_tfg_home)
+        assert rbt.returncode == 1 and needle in rbt.stderr, (label, rbt)
+        assert not (bad_tfg_home / ".config").exists(), (label, "created .config")
+    for amb_label, amb_tfg in (
+        ("valid", {"LINUX_CLEANER_TRASH_FREE_GOAL": "30G"}),
+        ("invalid", {"LINUX_CLEANER_TRASH_FREE_GOAL": "bad"}),
+    ):
+        atfg_home = root / f"ambient-trash-free-goal-{amb_label}"
+        atfg_home.mkdir()
+        r_atfg = run_env([cleaner_sh, "--init-env"], atfg_home, extra_env=amb_tfg)
+        assert r_atfg.returncode == 0, (amb_label, r_atfg)
+        assert (atfg_home / ".config/linux-cleaner/env").read_bytes() == template_bytes, amb_label
+        atfg_trash_home = root / f"ambient-trash-free-goal-trash-{amb_label}"
+        atfg_trash_home.mkdir()
+        r_atfg_trash = run_env([cleaner_sh, "--init-env", "--trash"], atfg_trash_home, extra_env=amb_tfg)
+        assert r_atfg_trash.returncode == 0, (amb_label, r_atfg_trash)
+        atfg_trash_lines = (atfg_trash_home / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines()
+        assert "# LINUX_CLEANER_TRASH_FREE_GOAL=20G" in atfg_trash_lines, (amb_label, atfg_trash_lines)
+        assert not any(l.lstrip(" \t").startswith("LINUX_CLEANER_TRASH_FREE_GOAL=") for l in atfg_trash_lines), (amb_label, atfg_trash_lines)
+        atfg_flag_home = root / f"ambient-trash-free-goal-flag-{amb_label}"
+        atfg_flag_home.mkdir()
+        r_atfg_flag = run_env([cleaner_sh, "--init-env", "--trash-free-goal", "8G"], atfg_flag_home, extra_env=amb_tfg)
+        assert r_atfg_flag.returncode == 0, (amb_label, r_atfg_flag)
+        atfg_flag_lines = (atfg_flag_home / ".config/linux-cleaner/env").read_text(encoding="utf-8").splitlines()
+        assert "LINUX_CLEANER_TRASH_FREE_GOAL=8G" in atfg_flag_lines and "LINUX_CLEANER_TRASH_FREE_GOAL=30G" not in atfg_flag_lines, (amb_label, atfg_flag_lines)
+
     # 9f. --min-age, --action-timeout, and --fail-fast scaffold their keys through the
     #     same writer, validate identically to run time, and ignore ambient mirrors.
     extra_gates_home = root / "extra-gates-home"

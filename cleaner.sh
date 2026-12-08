@@ -68,7 +68,7 @@ Options:
   --check-config             Validate the configuration file (supports --json) and exit (no disk analysis).
   --init-config              Copy the active config to your user config path (never overwrites).
   --overlay                  With --init-config: write a minimal include| overlay layered over the active config.
-  --init-env                 Copy the shipped systemd timer env template to ~/.config/linux-cleaner/env (add --trash for 30d quarantine, --risk, --min-reclaim, --max-reclaim, --min-free, --free-goal, --min-interval, --min-age, --action-timeout, --max-duration, --no-sudo, --notify, --fail-fast, --quiet, --debug, --skip-actions, --lock-wait, --skip-if-locked, --trash-keep-days, --trash-max-size, --trash-keep-latest to set those keys; never overwrites).
+  --init-env                 Copy the shipped systemd timer env template to ~/.config/linux-cleaner/env (add --trash for 30d quarantine, --risk, --min-reclaim, --max-reclaim, --min-free, --free-goal, --min-interval, --min-age, --action-timeout, --max-duration, --no-sudo, --notify, --fail-fast, --quiet, --debug, --skip-actions, --lock-wait, --skip-if-locked, --trash-keep-days, --trash-max-size, --trash-keep-latest, --trash-free-goal to set those keys; never overwrites).
   --doctor                   Check the runtime environment a cleanup depends on (read-only; supports --json) and exit.
   --strict                   With --doctor: exit 1 if any diagnostic warning is present.
   --restore SESSION          Restore files from quarantine session (latest or timestamp); --dry-run previews.
@@ -100,7 +100,7 @@ Options:
   --trash-keep-days DAYS     With cleanup: purge quarantine sessions older than DAYS days after cleaning.
   --trash-max-size SIZE      With cleanup: purge oldest quarantine sessions beyond SIZE total after cleaning (env: LINUX_CLEANER_TRASH_MAX_SIZE).
   --trash-keep-latest N      With cleanup: purge quarantine sessions beyond the newest N after cleaning (env: LINUX_CLEANER_TRASH_KEEP_LATEST).
-  --trash-free-goal SIZE     With cleanup: purge the oldest older quarantine sessions after cleaning until the quarantine filesystem has about SIZE free, never the session this run creates (0 disables; env: LINUX_CLEANER_TRASH_FREE_GOAL).
+  --trash-free-goal SIZE     With cleanup: purge the oldest older quarantine sessions after cleaning until the quarantine filesystem has about SIZE free, never the session this run creates (0 disables; env: LINUX_CLEANER_TRASH_FREE_GOAL; --init-env writes it).
   --purge-sessions SESSION   Permanently delete quarantine session(s) to reclaim space (latest, all, older-than:DAYS, max-size:SIZE, free-goal:SIZE, keep-latest:N, or timestamp); --dry-run previews. Irreversible.
   --allow-outside-home       Deprecated no-op; targets outside HOME are always allowed.
   --log [FILE]               Append an operation log (opt-in, off by default; kept under your HOME).
@@ -1899,9 +1899,9 @@ if [[ -n "$TRASH_KEEP_LATEST" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGE
   exit 1
 fi
 
-# --init-env does not write LINUX_CLEANER_TRASH_FREE_GOAL yet, so --trash-free-goal stays refused there.
-if [[ -n "$TRASH_FREE_GOAL" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
-  echo -e "${RED}Error: --trash-free-goal applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
+# --init-env writes LINUX_CLEANER_TRASH_FREE_GOAL (a plain size token), so --trash-free-goal is allowed there.
+if [[ -n "$TRASH_FREE_GOAL" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$DOCTOR" == true ) ]]; then
+  echo -e "${RED}Error: --trash-free-goal applies only to cleanup runs or --init-env (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, or --doctor).${NC}" >&2
   exit 1
 fi
 
@@ -2366,6 +2366,14 @@ init_timer_env() {
     fi
     set_keys+=(LINUX_CLEANER_TRASH_KEEP_LATEST)
     set_vals+=("$TRASH_KEEP_LATEST")
+  fi
+  if [[ "$TRASH_FREE_GOAL_CLI" == true ]]; then
+    if [[ "$TRASH_FREE_GOAL" == *[!0123456789KMGTkmgt]* ]] || ! parse_size_bytes "$TRASH_FREE_GOAL" >/dev/null; then
+      printf '%b%s%b\n' "$RED" "Error: --trash-free-goal expects a size such as 500M or 20G, got '${TRASH_FREE_GOAL}'." "$NC" >&2
+      return 1
+    fi
+    set_keys+=(LINUX_CLEANER_TRASH_FREE_GOAL)
+    set_vals+=("$TRASH_FREE_GOAL")
   fi
 
   dest_parent="${HOME%/}/.config"
@@ -15306,6 +15314,7 @@ _collect_scheduler_env_problems() {
   local _keep="${_sched_vars[LINUX_CLEANER_TRASH_KEEP_DAYS]:-}"
   local _max_size="${_sched_vars[LINUX_CLEANER_TRASH_MAX_SIZE]:-}"
   local _keep_latest="${_sched_vars[LINUX_CLEANER_TRASH_KEEP_LATEST]:-}"
+  local _trash_free_goal="${_sched_vars[LINUX_CLEANER_TRASH_FREE_GOAL]:-}"
   local _log="${_sched_vars[LINUX_CLEANER_LOG]:-}"
   local _log_max_size="${_sched_vars[LINUX_CLEANER_LOG_MAX_SIZE]:-}"
   local _log_format="${_sched_vars[LINUX_CLEANER_LOG_FORMAT]:-}"
@@ -15324,7 +15333,7 @@ _collect_scheduler_env_problems() {
   if [[ -n "$_risk" ]] && ! _risk_to_int_to "" "$_risk"; then
     _out_problems+=("invalid risk")
   fi
-  # The clean run refuses --only-path together with --trash-keep-days, --trash-max-size, or --trash-keep-latest.
+  # The clean run refuses --only-path together with --trash-keep-days, --trash-max-size, --trash-keep-latest, or --trash-free-goal.
   if [[ -n "$_only" && -n "$_keep" ]]; then
     _out_problems+=("only-path with keep-days")
   fi
@@ -15345,6 +15354,14 @@ _collect_scheduler_env_problems() {
     fi
     if [[ ! "$_keep_latest" =~ ^[0123456789]+$ || -z "${_keep_latest#"${_keep_latest%%[!0]*}"}" ]]; then
       _out_problems+=("invalid trash-keep-latest")
+    fi
+  fi
+  if [[ -n "$_trash_free_goal" ]]; then
+    if [[ -n "$_only" ]]; then
+      _out_problems+=("only-path with trash-free-goal")
+    fi
+    if ! parse_size_bytes "$_trash_free_goal" >/dev/null 2>&1; then
+      _out_problems+=("invalid trash-free-goal")
     fi
   fi
   if [[ -n "$_only" ]] && { [[ "$_only" != /* || "$_only" == *$'\n'* ]] || ! resolve_existing_path "$_only"; }; then
@@ -15724,10 +15741,10 @@ run_doctor() {
 
   # The clean unit reads this env file; trash mode there needs a retention bound.
   # The monitor unit reads monitor.env beside it, under $HOME even when XDG_CONFIG_HOME differs.
-  local timer_env="$HOME/.config/linux-cleaner/env" monitor_env="$HOME/.config/linux-cleaner/monitor.env" env_risk="" env_config="" env_trash="" env_keep="" env_max_size="" env_keep_latest=""
+  local timer_env="$HOME/.config/linux-cleaner/env" monitor_env="$HOME/.config/linux-cleaner/monitor.env" env_risk="" env_config="" env_trash="" env_keep="" env_max_size="" env_keep_latest="" env_trash_free_goal=""
   local timer_env_source="no env file" timer_deletion=permanent
   local ret_warn=false ret_warn_env=false mon_present=false mon_readable=false mon_status="absent" mon_prob=""
-  local plan_status="ok" plan_has_env=false plan_env_readable=true env_keep_valid=false env_max_size_valid=false env_keep_latest_valid=false
+  local plan_status="ok" plan_has_env=false plan_env_readable=true env_keep_valid=false env_max_size_valid=false env_keep_latest_valid=false env_trash_free_goal_valid=false
   local -a plan_problem_list=() mon_problems=()
   # Populated and read by name via read_systemd_env_file and _collect_scheduler_env_problems.
   # shellcheck disable=SC2034
@@ -15749,6 +15766,7 @@ run_doctor() {
     env_keep="${doc_timer_vars[LINUX_CLEANER_TRASH_KEEP_DAYS]}"
     env_max_size="${doc_timer_vars[LINUX_CLEANER_TRASH_MAX_SIZE]}"
     env_keep_latest="${doc_timer_vars[LINUX_CLEANER_TRASH_KEEP_LATEST]}"
+    env_trash_free_goal="${doc_timer_vars[LINUX_CLEANER_TRASH_FREE_GOAL]}"
     if [[ -n "$env_keep" && "$env_keep" =~ ^[0123456789]+$ ]]; then
       env_keep_valid=true
     fi
@@ -15758,20 +15776,26 @@ run_doctor() {
     if [[ -n "$env_keep_latest" && "$env_keep_latest" =~ ^[0123456789]+$ ]]; then
       [[ -n "${env_keep_latest#"${env_keep_latest%%[!0]*}"}" ]] && env_keep_latest_valid=true
     fi
+    # A free-space goal bounds the quarantine only when it parses and is not 0 (0 disables it).
+    local env_trash_free_goal_bytes=0
+    if [[ -n "$env_trash_free_goal" ]] && env_trash_free_goal_bytes=$(parse_size_bytes "$env_trash_free_goal" 2>/dev/null) \
+       && (( env_trash_free_goal_bytes > 0 )); then
+      env_trash_free_goal_valid=true
+    fi
     case "$env_trash" in
       1|true|TRUE|yes|YES)
         timer_deletion=quarantine
-        if [[ "$env_keep_valid" != true && "$env_max_size_valid" != true && "$env_keep_latest_valid" != true && "$retention_timer_enabled" != true ]]; then
+        if [[ "$env_keep_valid" != true && "$env_max_size_valid" != true && "$env_keep_latest_valid" != true && "$env_trash_free_goal_valid" != true && "$retention_timer_enabled" != true ]]; then
           ret_warn=true
           ret_warn_env=true
-          doc_warnings+=("quarantine retention: $timer_env enables LINUX_CLEANER_TRASH for the daily timer but none of LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, LINUX_CLEANER_TRASH_KEEP_LATEST, or linux-cleaner-retention.timer bounds the quarantine")
-          [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: quarantine retention: %s enables LINUX_CLEANER_TRASH for the daily timer but none of LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, LINUX_CLEANER_TRASH_KEEP_LATEST, or linux-cleaner-retention.timer bounds the quarantine\n' "$timer_env"
+          doc_warnings+=("quarantine retention: $timer_env enables LINUX_CLEANER_TRASH for the daily timer but none of LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, LINUX_CLEANER_TRASH_KEEP_LATEST, LINUX_CLEANER_TRASH_FREE_GOAL, or linux-cleaner-retention.timer bounds the quarantine")
+          [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: quarantine retention: %s enables LINUX_CLEANER_TRASH for the daily timer but none of LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, LINUX_CLEANER_TRASH_KEEP_LATEST, LINUX_CLEANER_TRASH_FREE_GOAL, or linux-cleaner-retention.timer bounds the quarantine\n' "$timer_env"
         fi
         ;;
     esac
   fi
   if [[ "$clean_timer_enabled" == true && "$timer_deletion" != quarantine && ( ! -e "$timer_env" || "$plan_has_env" == true ) ]] \
-     && [[ "$env_keep_valid" != true && "$env_max_size_valid" != true && "$env_keep_latest_valid" != true && "$retention_timer_enabled" != true ]]; then
+     && [[ "$env_keep_valid" != true && "$env_max_size_valid" != true && "$env_keep_latest_valid" != true && "$env_trash_free_goal_valid" != true && "$retention_timer_enabled" != true ]]; then
     local timer_cfg_path="$env_config" _pol=""
     if [[ -z "$timer_cfg_path" ]]; then
       set_default_config_candidates timer_cfg_path || return 1
@@ -15787,8 +15811,8 @@ run_doctor() {
          exit 1
        ); then
       ret_warn=true
-      doc_warnings+=("quarantine retention: daily timer config quarantines rows ($timer_cfg_path) but none of LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, LINUX_CLEANER_TRASH_KEEP_LATEST, or linux-cleaner-retention.timer bounds the quarantine")
-      [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: quarantine retention: daily timer config quarantines rows (%s) but none of LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, LINUX_CLEANER_TRASH_KEEP_LATEST, or linux-cleaner-retention.timer bounds the quarantine\n' "$timer_cfg_path"
+      doc_warnings+=("quarantine retention: daily timer config quarantines rows ($timer_cfg_path) but none of LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, LINUX_CLEANER_TRASH_KEEP_LATEST, LINUX_CLEANER_TRASH_FREE_GOAL, or linux-cleaner-retention.timer bounds the quarantine")
+      [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: quarantine retention: daily timer config quarantines rows (%s) but none of LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, LINUX_CLEANER_TRASH_KEEP_LATEST, LINUX_CLEANER_TRASH_FREE_GOAL, or linux-cleaner-retention.timer bounds the quarantine\n' "$timer_cfg_path"
     fi
   fi
   if [[ "$clean_timer_enabled" == true && -e "$timer_env" && "$timer_env_source" == "no env file" ]]; then
@@ -15839,6 +15863,11 @@ run_doctor() {
           mon_status="conflict"
           doc_warnings+=("monitor env: $monitor_env combines LINUX_CLEANER_ONLY_PATH with LINUX_CLEANER_TRASH_KEEP_LATEST")
           [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: monitor env: %s combines LINUX_CLEANER_ONLY_PATH with LINUX_CLEANER_TRASH_KEEP_LATEST\n' "$monitor_env"
+          ;;
+        "only-path with trash-free-goal")
+          mon_status="conflict"
+          doc_warnings+=("monitor env: $monitor_env combines LINUX_CLEANER_ONLY_PATH with LINUX_CLEANER_TRASH_FREE_GOAL")
+          [[ "$JSON_OUTPUT" == true ]] || printf 'WARN: monitor env: %s combines LINUX_CLEANER_ONLY_PATH with LINUX_CLEANER_TRASH_FREE_GOAL\n' "$monitor_env"
           ;;
         *)
           mon_other_problems+="; $mon_prob"

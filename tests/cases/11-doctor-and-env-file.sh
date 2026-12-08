@@ -301,7 +301,7 @@ DOC_RET_SYSTEMCTL_EOF
     "$CLEANER_SH" --doctor --config "$TEST_ENV_DIR/test_cleaner.conf" \
     < /dev/null > "$TEST_ENV_DIR/doctor_retention.log" 2>&1 || ec=$?
   if [[ "$ec" -ne 0 ]] \
-     || { [[ "$expect" == warn ]] && ! grep -qxF "WARN: quarantine retention: $doc_env_dir/env enables LINUX_CLEANER_TRASH for the daily timer but none of LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, LINUX_CLEANER_TRASH_KEEP_LATEST, or linux-cleaner-retention.timer bounds the quarantine" "$TEST_ENV_DIR/doctor_retention.log"; } \
+     || { [[ "$expect" == warn ]] && ! grep -qxF "WARN: quarantine retention: $doc_env_dir/env enables LINUX_CLEANER_TRASH for the daily timer but none of LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, LINUX_CLEANER_TRASH_KEEP_LATEST, LINUX_CLEANER_TRASH_FREE_GOAL, or linux-cleaner-retention.timer bounds the quarantine" "$TEST_ENV_DIR/doctor_retention.log"; } \
      || { [[ "$expect" == none ]] && grep -q "quarantine retention" "$TEST_ENV_DIR/doctor_retention.log"; }; then
     echo -e "${RED}FAIL: --doctor quarantine retention check ($label) expected '$expect' (ec=$ec).${NC}"
     cat "$TEST_ENV_DIR/doctor_retention.log" 2>/dev/null || true
@@ -320,7 +320,49 @@ doc_retention_case "trash with runtime-enabled retention timer" none
 doc_retention_state=disabled
 printf 'LINUX_CLEANER_TRASH=1\nLINUX_CLEANER_TRASH=0\n' > "$doc_env_dir/env"
 doc_retention_case "trash disabled by a later line" none
-rm -f "$doc_env_dir/env"
+# A valid non-zero LINUX_CLEANER_TRASH_FREE_GOAL bounds the quarantine on its own; 0 disables
+# the goal and an invalid value bounds nothing (and is a daily timer plan problem).
+printf 'LINUX_CLEANER_TRASH=1\nLINUX_CLEANER_TRASH_FREE_GOAL=20G\n' > "$doc_env_dir/env"
+doc_retention_case "trash with only a free-space goal" none
+if grep -qF "invalid trash-free-goal" "$TEST_ENV_DIR/doctor_retention.log"; then
+  echo -e "${RED}FAIL: --doctor reported a valid LINUX_CLEANER_TRASH_FREE_GOAL as invalid.${NC}"
+  cat "$TEST_ENV_DIR/doctor_retention.log"
+  exit 1
+fi
+printf 'LINUX_CLEANER_TRASH=1\nLINUX_CLEANER_TRASH_FREE_GOAL=0\n' > "$doc_env_dir/env"
+doc_retention_case "trash with a disabled free-space goal" warn
+printf 'LINUX_CLEANER_TRASH=1\nLINUX_CLEANER_TRASH_FREE_GOAL=10X\n' > "$doc_env_dir/env"
+doc_retention_case "trash with an invalid free-space goal" warn
+if ! grep -qE '^WARN: daily timer plan: .*; invalid trash-free-goal' "$TEST_ENV_DIR/doctor_retention.log"; then
+  echo -e "${RED}FAIL: --doctor did not report an invalid LINUX_CLEANER_TRASH_FREE_GOAL as a daily timer plan problem.${NC}"
+  cat "$TEST_ENV_DIR/doctor_retention.log"
+  exit 1
+fi
+doc_tfg_only_path="$TEST_ENV_DIR/doctor_tfg_only_path"
+mkdir -p "$doc_tfg_only_path"
+printf 'LINUX_CLEANER_TRASH=1\nLINUX_CLEANER_TRASH_FREE_GOAL=20G\nLINUX_CLEANER_ONLY_PATH=%s\n' "$doc_tfg_only_path" > "$doc_env_dir/env"
+doc_retention_case "free-space goal with only-path" none
+if ! grep -qE '^WARN: daily timer plan: .*; only-path with trash-free-goal' "$TEST_ENV_DIR/doctor_retention.log" \
+   || grep -qF "invalid trash-free-goal" "$TEST_ENV_DIR/doctor_retention.log"; then
+  echo -e "${RED}FAIL: --doctor did not report LINUX_CLEANER_ONLY_PATH with LINUX_CLEANER_TRASH_FREE_GOAL as a daily timer plan problem.${NC}"
+  cat "$TEST_ENV_DIR/doctor_retention.log"
+  exit 1
+fi
+# The timer-config branch (a config that quarantines rows via field 8) counts the goal too.
+doc_tfg_conf="$TEST_ENV_DIR/doctor_tfg_quarantine.conf"
+mkdir -p "$MOCK_HOME/doctor_tfg_target"
+printf 'safe|KeepRow|%s|quarantined row|0|||quarantine\n' "$MOCK_HOME/doctor_tfg_target" > "$doc_tfg_conf"
+printf 'LINUX_CLEANER_CONFIG=%s\n' "$doc_tfg_conf" > "$doc_env_dir/env"
+doc_retention_case "field-8 quarantine config without a bound" config-warn
+if ! grep -qxF "WARN: quarantine retention: daily timer config quarantines rows ($doc_tfg_conf) but none of LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, LINUX_CLEANER_TRASH_KEEP_LATEST, LINUX_CLEANER_TRASH_FREE_GOAL, or linux-cleaner-retention.timer bounds the quarantine" "$TEST_ENV_DIR/doctor_retention.log"; then
+  echo -e "${RED}FAIL: --doctor did not warn (naming LINUX_CLEANER_TRASH_FREE_GOAL) when the timer config quarantines rows without a bound.${NC}"
+  cat "$TEST_ENV_DIR/doctor_retention.log"
+  exit 1
+fi
+printf 'LINUX_CLEANER_CONFIG=%s\nLINUX_CLEANER_TRASH_FREE_GOAL=5G\n' "$doc_tfg_conf" > "$doc_env_dir/env"
+doc_retention_case "field-8 quarantine config with only a free-space goal" none
+rm -f "$doc_env_dir/env" "$doc_tfg_conf"
+rm -rf "$doc_tfg_only_path" "$MOCK_HOME/doctor_tfg_target"
 echo -e "${GREEN}PASS: --doctor warns when the daily timer quarantines with no retention bound, and only then.${NC}"
 
 # monitor.env sits beside the home timer env file. A conflict or an unreadable
@@ -349,9 +391,25 @@ XDG_CONFIG_HOME="$doc_mon_xdg" PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" 
   < /dev/null > "$TEST_ENV_DIR/doctor_monitor.log" 2>&1 || doc_mon_ec=$?
 if [[ "$doc_mon_ec" -ne 0 ]] \
    || ! grep -qxF "WARN: monitor env: $doc_env_dir/monitor.env combines LINUX_CLEANER_ONLY_PATH with LINUX_CLEANER_TRASH_KEEP_DAYS" "$TEST_ENV_DIR/doctor_monitor.log" \
-   || ! grep -qxF "WARN: quarantine retention: $doc_env_dir/env enables LINUX_CLEANER_TRASH for the daily timer but none of LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, LINUX_CLEANER_TRASH_KEEP_LATEST, or linux-cleaner-retention.timer bounds the quarantine" "$TEST_ENV_DIR/doctor_monitor.log"; then
+   || ! grep -qxF "WARN: quarantine retention: $doc_env_dir/env enables LINUX_CLEANER_TRASH for the daily timer but none of LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, LINUX_CLEANER_TRASH_KEEP_LATEST, LINUX_CLEANER_TRASH_FREE_GOAL, or linux-cleaner-retention.timer bounds the quarantine" "$TEST_ENV_DIR/doctor_monitor.log"; then
   echo -e "${RED}FAIL: --doctor did not warn about a conflicting monitor.env and the home timer env (ec=$doc_mon_ec).${NC}"
   cat "$TEST_ENV_DIR/doctor_monitor.log" 2>/dev/null || true
+  exit 1
+fi
+printf 'LINUX_CLEANER_ONLY_PATH=/tmp\nLINUX_CLEANER_TRASH_FREE_GOAL=20G\n' > "$doc_env_dir/monitor.env"
+doc_mon_ec=0
+XDG_CONFIG_HOME="$doc_mon_xdg" PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --doctor --json --config "$TEST_ENV_DIR/test_cleaner.conf" \
+  < /dev/null > "$TEST_ENV_DIR/doctor_monitor_tfg.json" 2>&1 || doc_mon_ec=$?
+if [[ "$doc_mon_ec" -ne 0 ]] || ! python3 - "$TEST_ENV_DIR/doctor_monitor_tfg.json" "$doc_env_dir/monitor.env" <<'PY'; then
+import json, pathlib, sys
+d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert d["monitor_env"]["status"] == "conflict", d["monitor_env"]
+assert "only-path with trash-free-goal" in d["monitor_env"]["problems"], d["monitor_env"]
+assert f"monitor env: {sys.argv[2]} combines LINUX_CLEANER_ONLY_PATH with LINUX_CLEANER_TRASH_FREE_GOAL" in d["warnings"], d["warnings"]
+PY
+  echo -e "${RED}FAIL: --doctor did not flag monitor.env combining LINUX_CLEANER_ONLY_PATH with LINUX_CLEANER_TRASH_FREE_GOAL (ec=$doc_mon_ec).${NC}"
+  cat "$TEST_ENV_DIR/doctor_monitor_tfg.json" 2>/dev/null || true
   exit 1
 fi
 rm -f "$doc_env_dir/monitor.env"

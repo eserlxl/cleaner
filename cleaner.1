@@ -1229,8 +1229,9 @@ and nothing is written.
 .BR \-\-skip\-actions ,
 .BI \-\-trash\-keep\-days " " DAYS ,
 .BI \-\-trash\-max\-size " " SIZE ,
+.BI \-\-trash\-keep\-latest " " N ,
 and
-.BI \-\-trash\-keep\-latest " " N
+.BI \-\-trash\-free\-goal " " SIZE
 set their keys the same way (the skip key to 1, each retention key to the given
 value), so a quarantine-only timer with its own retention budget takes one
 command; with
@@ -1306,7 +1307,6 @@ Cannot be combined with
 .BR \-\-only\-path ,
 .BR \-\-exclude\-path ,
 .BR \-\-min\-free\-path ,
-.BR \-\-trash\-free\-goal ,
 .BR \-\-log ,
 .BR \-\-log\-max\-size ,
 .BR \-\-log\-format ,
@@ -1333,10 +1333,10 @@ non-interactive
 for the clean, retention, and monitor timers; the last cleanup outcome; a WARN when the enabled clean
 timer's env file sets LINUX_CLEANER_TRASH (or its configuration file quarantines rows via
 .B TRASH_POLICY
-field 8) without LINUX_CLEANER_TRASH_KEEP_DAYS, valid LINUX_CLEANER_TRASH_MAX_SIZE, valid LINUX_CLEANER_TRASH_KEEP_LATEST, or
+field 8) without LINUX_CLEANER_TRASH_KEEP_DAYS, valid LINUX_CLEANER_TRASH_MAX_SIZE, valid LINUX_CLEANER_TRASH_KEEP_LATEST, a valid non\-zero LINUX_CLEANER_TRASH_FREE_GOAL, or
 an enabled retention timer; a WARN when
 .I ~/.config/linux\-cleaner/monitor.env
-is unreadable, combines LINUX_CLEANER_ONLY_PATH with LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, or LINUX_CLEANER_TRASH_KEEP_LATEST, or contains any of the startup\-fatal scheduler settings, unknown LINUX_CLEANER_* keys, or invalid boolean values validated for daily\-timer env files (exporting detected labels in JSON
+is unreadable, combines LINUX_CLEANER_ONLY_PATH with LINUX_CLEANER_TRASH_KEEP_DAYS, LINUX_CLEANER_TRASH_MAX_SIZE, LINUX_CLEANER_TRASH_KEEP_LATEST, or LINUX_CLEANER_TRASH_FREE_GOAL, or contains any of the startup\-fatal scheduler settings, unknown LINUX_CLEANER_* keys, or invalid boolean values validated for daily\-timer env files (exporting detected labels in JSON
 .BR monitor_env.problems );
 and the quarantine session count, noting held sessions when present).
 Timer checks treat both
@@ -1413,6 +1413,8 @@ when LINUX_CLEANER_TRASH_KEEP_DAYS is not a non-negative integer;
 when LINUX_CLEANER_TRASH_MAX_SIZE is not a valid size;
 .B "; invalid trash-keep-latest"
 when LINUX_CLEANER_TRASH_KEEP_LATEST is not an integer count of at least 1;
+.B "; invalid trash-free-goal"
+when LINUX_CLEANER_TRASH_FREE_GOAL is not a valid size;
 .B "; config invalid"
 when that config fails the schema check;
 .B "; only-path with keep-days"
@@ -1421,6 +1423,8 @@ when the file sets both LINUX_CLEANER_ONLY_PATH and LINUX_CLEANER_TRASH_KEEP_DAY
 when it sets both LINUX_CLEANER_ONLY_PATH and LINUX_CLEANER_TRASH_MAX_SIZE, which the clean run refuses;
 .B "; only-path with trash-keep-latest"
 when it sets both LINUX_CLEANER_ONLY_PATH and LINUX_CLEANER_TRASH_KEEP_LATEST, which the clean run refuses;
+.B "; only-path with trash-free-goal"
+when it sets both LINUX_CLEANER_ONLY_PATH and LINUX_CLEANER_TRASH_FREE_GOAL, which the clean run refuses;
 .B "; invalid only-path"
 when LINUX_CLEANER_ONLY_PATH is not an existing literal absolute path without line feeds;
 .B "; invalid exclude-path"
@@ -2612,7 +2616,13 @@ CLI flags override
 .BR LINUX_CLEANER_TRASH_FREE_GOAL .
 Exits 1 on a malformed or overflowing
 .IR SIZE
-or if the purge fails. Cannot be combined with
+or if the purge fails. With
+.BR \-\-init\-env ,
+writes
+.BI LINUX_CLEANER_TRASH_FREE_GOAL= SIZE
+into the created timer env file instead, and
+.B \-\-doctor
+then counts a valid non\-zero value as a quarantine retention bound. Cannot be combined with
 .BR \-\-restore ,
 .BR \-\-purge\-sessions ,
 .BR \-\-list\-sessions ,
@@ -2624,7 +2634,6 @@ or if the purge fails. Cannot be combined with
 .BR \-\-check\-health ,
 .BR \-\-only\-path ,
 .BR \-\-init\-config ,
-.BR \-\-init\-env ,
 or
 .BR \-\-doctor .
 .TP
