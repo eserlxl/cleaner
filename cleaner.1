@@ -155,6 +155,7 @@ a non-default or environment-overridden
 .BR \-\-trash\-keep\-days ,
 .BR \-\-trash\-max\-size ,
 .BR \-\-trash\-keep\-latest ,
+.BR \-\-trash\-free\-goal ,
 .BR \-\-notify ,
 .BR \-\-fail\-fast ,
 .BR \-\-action\-timeout ,
@@ -876,6 +877,7 @@ Cannot be combined with
 .BR \-\-trash\-keep\-days ,
 .BR \-\-trash\-max\-size ,
 .BR \-\-trash\-keep\-latest ,
+.BR \-\-trash\-free\-goal ,
 .BR \-\-notify ,
 .BR \-\-fail\-fast ,
 .BR \-\-show\-matches ,
@@ -1114,6 +1116,7 @@ combined with
 .BR \-\-trash\-keep\-days ,
 .BR \-\-trash\-max\-size ,
 .BR \-\-trash\-keep\-latest ,
+.BR \-\-trash\-free\-goal ,
 .BR \-\-notify ,
 .BR \-\-fail\-fast ,
 .BR \-\-show\-matches ,
@@ -1260,8 +1263,9 @@ written (caller
 .BR LINUX_CLEANER_SKIP_IF_LOCKED ,
 .BR LINUX_CLEANER_TRASH_KEEP_DAYS ,
 .BR LINUX_CLEANER_TRASH_MAX_SIZE ,
+.BR LINUX_CLEANER_TRASH_KEEP_LATEST ,
 and
-.B LINUX_CLEANER_TRASH_KEEP_LATEST
+.B LINUX_CLEANER_TRASH_FREE_GOAL
 are ignored), and a risk above safe without
 .B \-\-trash
 prints a warning on stderr that the timer's deletions stay permanent.
@@ -1290,6 +1294,7 @@ Cannot be combined with
 .BR \-\-only\-path ,
 .BR \-\-exclude\-path ,
 .BR \-\-min\-free\-path ,
+.BR \-\-trash\-free\-goal ,
 .BR \-\-log ,
 .BR \-\-log\-max\-size ,
 .BR \-\-log\-format ,
@@ -1564,6 +1569,7 @@ emit a machine-readable JSON summary instead of plain text. Cannot be combined w
 .BR \-\-trash\-keep\-days ,
 .BR \-\-trash\-max\-size ,
 .BR \-\-trash\-keep\-latest ,
+.BR \-\-trash\-free\-goal ,
 .BR \-\-notify ,
 .BR \-\-fail\-fast ,
 .BR \-\-show\-matches ,
@@ -1838,8 +1844,9 @@ without analysis. Cannot be combined with
 .BR \-\-doctor ,
 .BR \-\-trash\-keep\-days ,
 .BR \-\-trash\-max\-size ,
+.BR \-\-trash\-keep\-latest ,
 or
-.BR \-\-trash\-keep\-latest
+.BR \-\-trash\-free\-goal
 (including their environment mirrors).
 .TP
 .B \-\-exclude\-path \fIPATH\fR
@@ -1872,7 +1879,7 @@ With cleanup or configured-target inventory, exclude every
 target while retaining ordinary paths (including
 .B filter:cxx_build
 rows) and global quarantine retention
-.RB ( \-\-trash\-keep\-days ", " \-\-trash\-max\-size ", " \-\-trash\-keep\-latest ).
+.RB ( \-\-trash\-keep\-days ", " \-\-trash\-max\-size ", " \-\-trash\-keep\-latest ", " \-\-trash\-free\-goal ).
 Applies before risk-hiding counts and root/command probes, so skipped actions
 are omitted from
 .B hidden_by_risk
@@ -2564,6 +2571,51 @@ into the created timer env file instead. Cannot be combined with
 or
 .BR \-\-doctor .
 .TP
+.B \-\-trash\-free\-goal \fISIZE\fR
+Used with cleanup: purge the oldest older quarantine sessions at the end of a
+non-dry-run cleanup via
+.BI free\-goal: SIZE
+retention until the filesystem holding the quarantine has an estimated
+.IR SIZE
+free (an integer with an optional
+.BR K ", " M ", " G ", or " T
+1024-based unit, as for
+.BR \-\-min\-reclaim ;
+0 disables). It runs last, after
+.BR \-\-trash\-keep\-days ,
+.BR \-\-trash\-max\-size ,
+and
+.BR \-\-trash\-keep\-latest ,
+measures free space once after cleaning, and counts each selected session's
+apparent size toward the goal; the session this run created is never counted or
+purged. Held sessions are skipped and never count toward the goal. A goal already
+met purges nothing; a goal out of reach purges every older unheld session and
+prints a shortfall note; an unreadable free-space probe purges nothing and records
+.B "Retention failed: true"
+(exit 1). Confirms unless
+.B \-\-force
+is set. A dry-run purges nothing and lists this selector in its retention preview (see
+.BR \-\-trash\-keep\-days ).
+CLI flags override
+.BR LINUX_CLEANER_TRASH_FREE_GOAL .
+Exits 1 on a malformed or overflowing
+.IR SIZE
+or if the purge fails. Cannot be combined with
+.BR \-\-restore ,
+.BR \-\-purge\-sessions ,
+.BR \-\-list\-sessions ,
+.BR \-\-hold\-session ,
+.BR \-\-release\-session ,
+.BR \-\-list\-targets ,
+.BR \-\-check\-config ,
+.BR \-\-report ,
+.BR \-\-check\-health ,
+.BR \-\-only\-path ,
+.BR \-\-init\-config ,
+.BR \-\-init\-env ,
+or
+.BR \-\-doctor .
+.TP
 .B \-\-restore \fISESSION\fR
 Restore files from a quarantine session (latest or a timestamp).
 Cleanup writes and syncs a pending mapping before moving a whole or aged target (writing and fsyncing per-leaf relative paths and pre-move identities to a .aged-manifest.<rel> sidecar in the pinned session authenticated by SHA-256 digest in field 7 before creating staging for aged targets), and verifies staged aged leaf names and identities against the leaves actually moved before promoting a pending-aged row to aged (retaining the pending row and sidecar for manual inspection on mismatch).
@@ -2814,8 +2866,9 @@ Bulk purge selectors
 ,
 .BR \-\-trash\-keep\-days ,
 .BR \-\-trash\-max\-size ,
+.BR \-\-trash\-keep\-latest ,
 and
-.B \-\-trash\-keep\-latest
+.B \-\-trash\-free\-goal
 retention skip a held session with a
 .B Skipping held session
 note, even with
@@ -2870,6 +2923,7 @@ Holding a held session is a no-op. Cannot be combined with
 .BR \-\-trash\-keep\-days ,
 .BR \-\-trash\-max\-size ,
 .BR \-\-trash\-keep\-latest ,
+.BR \-\-trash\-free\-goal ,
 .BR \-\-notify ,
 .BR \-\-fail\-fast ,
 .BR \-\-show\-matches ,
@@ -2919,6 +2973,7 @@ Cannot be combined with
 .BR \-\-trash\-keep\-days ,
 .BR \-\-trash\-max\-size ,
 .BR \-\-trash\-keep\-latest ,
+.BR \-\-trash\-free\-goal ,
 .BR \-\-notify ,
 .BR \-\-fail\-fast ,
 .BR \-\-show\-matches ,
@@ -2947,7 +3002,7 @@ Value-taking options
 .BR \-\-exclude\-path ", " \-\-lock\-wait ", " \-\-min\-reclaim ", " \-\-max\-reclaim ,
 .BR \-\-check\-health ,
 .BR \-\-min\-free ", " \-\-min\-free\-path ", " \-\-free\-goal ", " \-\-min\-interval ", " \-\-min\-age ", " \-\-action\-timeout ", " \-\-max\-duration ,
-.BR \-\-trash\-keep\-days ", " \-\-trash\-max\-size ", " \-\-trash\-keep\-latest ", " \-\-log\-max\-size ", " \-\-log\-format ,
+.BR \-\-trash\-keep\-days ", " \-\-trash\-max\-size ", " \-\-trash\-keep\-latest ", " \-\-trash\-free\-goal ", " \-\-log\-max\-size ", " \-\-log\-format ,
 and
 .BR \-\-purge\-sessions )
 refuse a following long option
@@ -3151,8 +3206,9 @@ action:* rows and cannot combine with session/config/report modes or global
 retention (including
 .BR LINUX_CLEANER_TRASH_KEEP_DAYS ,
 .BR LINUX_CLEANER_TRASH_MAX_SIZE ,
+.BR LINUX_CLEANER_TRASH_KEEP_LATEST ,
 and
-.BR LINUX_CLEANER_TRASH_KEEP_LATEST ).
+.BR LINUX_CLEANER_TRASH_FREE_GOAL ).
 .TP
 .B LINUX_CLEANER_EXCLUDE_PATH
 When set to a non-empty existing absolute literal path without line feeds, enables
@@ -3272,6 +3328,12 @@ CLI flags override this variable.
 When set to a non-empty ASCII integer count of at least 1, enables
 .BR \-\-trash\-keep\-latest .
 Zero and non-ASCII counts are rejected. CLI flags override this variable.
+.TP
+.B LINUX_CLEANER_TRASH_FREE_GOAL
+When set to a non-empty size (e.g. 20G), enables
+.BR \-\-trash\-free\-goal
+retention on the quarantine filesystem; 0 disables it.
+CLI flags override this variable.
 .TP
 .B LINUX_CLEANER_RISK
 When set to
@@ -3881,8 +3943,9 @@ names its selector and exit status. A failed dry run (the monitor unit) says the
 before cleaning. A failed
 .B \-\-trash\-keep\-days ,
 .B \-\-trash\-max\-size ,
+.B \-\-trash\-keep\-latest ,
 or
-.B \-\-trash\-keep\-latest
+.B \-\-trash\-free\-goal
 purge after a skipped cleanup says so, and after a finished cleanup the summary
 ends with
 .BR retention_failed=true .

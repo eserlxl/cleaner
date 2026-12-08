@@ -35,7 +35,7 @@ _cleaner() {
     '--doctor[Check the runtime environment a cleanup depends on (read-only; supports --json) and exit]' \
     '--strict[With --doctor: exit 1 if any diagnostic warning is present]' \
     '--restore[Restore files from quarantine session (latest or timestamp); --dry-run previews]:session:{compadd "${expl[@]}" -- latest "${sessions[@]}"}' \
-    '--hold-session[Protect a quarantine session (latest or timestamp) from every purge, --trash-keep-days, --trash-max-size, and --trash-keep-latest retention]:session:{compadd "${expl[@]}" -- latest "${sessions[@]}"}' \
+    '--hold-session[Protect a quarantine session (latest or timestamp) from every purge, --trash-keep-days, --trash-max-size, --trash-keep-latest, and --trash-free-goal retention]:session:{compadd "${expl[@]}" -- latest "${sessions[@]}"}' \
     '--release-session[Remove a session hold so normal purge and retention apply again]:session:{compadd "${expl[@]}" -- latest "${sessions[@]}"}' \
     '--only[With --restore: restore only targets whose original path contains PATTERN; the rest stay quarantined. With --list-sessions: list only the sessions and targets it matches]:pattern:' \
     '--only-exact[With --restore: match a literal original path from session inventory; excludes --only. With --list-sessions: list only the sessions holding that path]:path:' \
@@ -63,6 +63,7 @@ _cleaner() {
     '--trash-keep-days[With cleanup: purge quarantine sessions older than DAYS days after cleaning]:days:' \
     '--trash-max-size[With cleanup: purge oldest quarantine sessions beyond SIZE total after cleaning (env: LINUX_CLEANER_TRASH_MAX_SIZE)]:size:' \
     '--trash-keep-latest[With cleanup: purge quarantine sessions beyond the newest N after cleaning (env: LINUX_CLEANER_TRASH_KEEP_LATEST)]:count:' \
+    '--trash-free-goal[With cleanup: purge the oldest older quarantine sessions after cleaning until the quarantine filesystem has about SIZE free, never the session this run creates (0 disables; env: LINUX_CLEANER_TRASH_FREE_GOAL)]:size:' \
     '--purge-sessions[Permanently delete quarantine session(s) to reclaim space (latest, all, older-than:DAYS, max-size:SIZE, free-goal:SIZE, keep-latest:N, or timestamp); --dry-run previews. Irreversible]:session:{compadd "${expl[@]}" -- latest all "${sessions[@]}"; compadd "${expl[@]}" -S "" -- older-than\: max-size\: free-goal\: keep-latest\:}' \
     '--allow-outside-home[Deprecated no-op; targets outside HOME are always allowed]' \
     '--log[Append an operation log (opt-in, off by default; kept under your HOME)]::file:_files' \

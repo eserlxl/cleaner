@@ -71,7 +71,7 @@ Options:
   --doctor                   Check the runtime environment a cleanup depends on (read-only; supports --json) and exit.
   --strict                   With --doctor: exit 1 if any diagnostic warning is present.
   --restore SESSION          Restore files from quarantine session (latest or timestamp); --dry-run previews.
-  --hold-session SESSION     Protect a quarantine session (latest or timestamp) from every purge, --trash-keep-days, --trash-max-size, and --trash-keep-latest retention.
+  --hold-session SESSION     Protect a quarantine session (latest or timestamp) from every purge, --trash-keep-days, --trash-max-size, --trash-keep-latest, and --trash-free-goal retention.
   --release-session SESSION  Remove a session hold so normal purge and retention apply again.
   --only PATTERN             With --restore: restore only targets whose original path contains PATTERN; the rest stay quarantined. With --list-sessions: list only the sessions and targets it matches.
   --only-exact PATH          With --restore: match a literal original path from session inventory; excludes --only. With --list-sessions: list only the sessions holding that path.
@@ -99,6 +99,7 @@ Options:
   --trash-keep-days DAYS     With cleanup: purge quarantine sessions older than DAYS days after cleaning.
   --trash-max-size SIZE      With cleanup: purge oldest quarantine sessions beyond SIZE total after cleaning (env: LINUX_CLEANER_TRASH_MAX_SIZE).
   --trash-keep-latest N      With cleanup: purge quarantine sessions beyond the newest N after cleaning (env: LINUX_CLEANER_TRASH_KEEP_LATEST).
+  --trash-free-goal SIZE     With cleanup: purge the oldest older quarantine sessions after cleaning until the quarantine filesystem has about SIZE free, never the session this run creates (0 disables; env: LINUX_CLEANER_TRASH_FREE_GOAL).
   --purge-sessions SESSION   Permanently delete quarantine session(s) to reclaim space (latest, all, older-than:DAYS, max-size:SIZE, free-goal:SIZE, keep-latest:N, or timestamp); --dry-run previews. Irreversible.
   --allow-outside-home       Deprecated no-op; targets outside HOME are always allowed.
   --log [FILE]               Append an operation log (opt-in, off by default; kept under your HOME).
@@ -222,9 +223,15 @@ MAX_DURATION_CLI=false
 TRASH_KEEP_DAYS=""
 TRASH_MAX_SIZE=""
 TRASH_KEEP_LATEST=""
+TRASH_FREE_GOAL=""
+TRASH_FREE_GOAL_BYTES=0
 TRASH_KEEP_DAYS_CLI=false
 TRASH_MAX_SIZE_CLI=false
 TRASH_KEEP_LATEST_CLI=false
+TRASH_FREE_GOAL_CLI=false
+# Inline --trash-free-goal retention sets this to the session name this run created,
+# so the free-goal selector neither counts nor purges it.
+PURGE_KEEP_SESSION=""
 LOCK_WAIT="0"
 LOCK_WAIT_CLI=false
 SKIP_IF_LOCKED=false
@@ -327,6 +334,7 @@ readonly -a CLEANER_KNOWN_ENV_KEYS=(
   LINUX_CLEANER_TRASH_KEEP_DAYS
   LINUX_CLEANER_TRASH_MAX_SIZE
   LINUX_CLEANER_TRASH_KEEP_LATEST
+  LINUX_CLEANER_TRASH_FREE_GOAL
   LINUX_CLEANER_RISK
   LINUX_CLEANER_TRASH
   LINUX_CLEANER_EXCLUDE
@@ -616,7 +624,7 @@ while (( _pre_i < _pre_argc )); do
       _pre_init_env=true
       _pre_i=$((_pre_i + 1))
       ;;
-    -c|--config|-r|--risk|-e|--exclude|--exclude-from|--restore|--hold-session|--release-session|--only|--only-exact|--only-target|--only-target-exact|--exclude-target|--exclude-target-exact|--only-path|--exclude-path|--lock-wait|--min-reclaim|--max-reclaim|--min-free|--min-free-path|--free-goal|--min-interval|--min-age|--action-timeout|--max-duration|--trash-keep-days|--trash-max-size|--trash-keep-latest|--purge-sessions|--log-max-size|--log-format|--check-health)
+    -c|--config|-r|--risk|-e|--exclude|--exclude-from|--restore|--hold-session|--release-session|--only|--only-exact|--only-target|--only-target-exact|--exclude-target|--exclude-target-exact|--only-path|--exclude-path|--lock-wait|--min-reclaim|--max-reclaim|--min-free|--min-free-path|--free-goal|--min-interval|--min-age|--action-timeout|--max-duration|--trash-keep-days|--trash-max-size|--trash-keep-latest|--trash-free-goal|--purge-sessions|--log-max-size|--log-format|--check-health)
       _pre_i=$((_pre_i + 2))
       ;;
     --log)
@@ -735,6 +743,9 @@ if [[ -n "${LINUX_CLEANER_TRASH_MAX_SIZE:-}" ]]; then
 fi
 if [[ -n "${LINUX_CLEANER_TRASH_KEEP_LATEST:-}" ]]; then
   TRASH_KEEP_LATEST="$LINUX_CLEANER_TRASH_KEEP_LATEST"
+fi
+if [[ -n "${LINUX_CLEANER_TRASH_FREE_GOAL:-}" ]]; then
+  TRASH_FREE_GOAL="$LINUX_CLEANER_TRASH_FREE_GOAL"
 fi
 if [[ -n "${LINUX_CLEANER_RISK:-}" ]]; then
   MAX_RISK="$LINUX_CLEANER_RISK"
@@ -1274,6 +1285,16 @@ while [[ $# -gt 0 ]]; do
       TRASH_KEEP_LATEST_CLI=true
       shift 2
       ;;
+    --trash-free-goal)
+      if [[ -z "${2:-}" ]]; then
+        echo -e "${RED}Error: --trash-free-goal requires a size argument.${NC}" >&2
+        exit 1
+      fi
+      require_non_option_value "$1" "$2"
+      TRASH_FREE_GOAL="$2"
+      TRASH_FREE_GOAL_CLI=true
+      shift 2
+      ;;
     --purge-sessions)
       if [[ -z "${2:-}" ]]; then
         echo -e "${RED}Error: --purge-sessions requires a session argument (latest, all, older-than:DAYS, max-size:SIZE, free-goal:SIZE, keep-latest:N, or timestamp).${NC}" >&2
@@ -1409,6 +1430,7 @@ if [[ "$INIT_ENV" == true ]]; then
   [[ "$TRASH_KEEP_DAYS_CLI" == true ]] || TRASH_KEEP_DAYS=""
   [[ "$TRASH_MAX_SIZE_CLI" == true ]] || TRASH_MAX_SIZE=""
   [[ "$TRASH_KEEP_LATEST_CLI" == true ]] || TRASH_KEEP_LATEST=""
+  [[ "$TRASH_FREE_GOAL_CLI" == true ]] || TRASH_FREE_GOAL=""
 fi
 
 if [[ "$HISTORY" == true ]]; then
@@ -1668,6 +1690,18 @@ if [[ -n "$TRASH_KEEP_LATEST" ]]; then
   fi
 fi
 
+if [[ -n "$TRASH_FREE_GOAL" ]]; then
+  trash_free_goal_rc=0
+  TRASH_FREE_GOAL_BYTES=$(parse_size_bytes "$TRASH_FREE_GOAL") || trash_free_goal_rc=$?
+  if [[ "$trash_free_goal_rc" -eq 1 ]]; then
+    printf '%b%s%b\n' "$RED" "Error: --trash-free-goal expects a size such as 500M or 20G, got '${TRASH_FREE_GOAL}'." "$NC" >&2
+    exit 1
+  elif [[ "$trash_free_goal_rc" -ne 0 ]]; then
+    printf '%b%s%b\n' "$RED" "Error: --trash-free-goal size '${TRASH_FREE_GOAL}' is too large." "$NC" >&2
+    exit 1
+  fi
+fi
+
 if [[ -n "$LOG_MAX_SIZE" && "$INIT_ENV" != true ]]; then
   if [[ "$LOG_ENABLED" != true ]]; then
     echo -e "${RED}Error: --log-max-size requires --log or LINUX_CLEANER_LOG.${NC}" >&2
@@ -1704,9 +1738,9 @@ if [[ -n "$HOLD_TARGET" || -n "$RELEASE_TARGET" ]]; then
   hold_flag=--hold-session hold_other=--release-session
   [[ -n "$HOLD_TARGET" ]] || { hold_flag=--release-session; hold_other=--hold-session; }
   if [[ ( -n "$HOLD_TARGET" && -n "$RELEASE_TARGET" ) || -n "$RESTORE_TARGET" || -n "$PURGE_TARGET" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true \
-        || "$EXCLUDE_FROM_CLI" == true || "$SKIP_ACTIONS_CLI" == true || "$NO_SUDO_CLI" == true || "$RETRY_FAILED" == true || -n "$ONLY_TARGET" || -n "$ONLY_TARGET_EXACT" || -n "$EXCLUDE_TARGET" || -n "$EXCLUDE_TARGET_EXACT" || -n "$ONLY_PATH" || -n "$EXCLUDE_PATH" || -n "$MIN_RECLAIM" || -n "$MAX_RECLAIM" || -n "$MIN_FREE" || -n "$MIN_FREE_PATH" || -n "$FREE_GOAL" || -n "$MIN_INTERVAL" || -n "$MIN_AGE_OVERRIDE" || -n "$ACTION_TIMEOUT" || -n "$MAX_DURATION" || -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" || -n "$TRASH_KEEP_LATEST" \
+        || "$EXCLUDE_FROM_CLI" == true || "$SKIP_ACTIONS_CLI" == true || "$NO_SUDO_CLI" == true || "$RETRY_FAILED" == true || -n "$ONLY_TARGET" || -n "$ONLY_TARGET_EXACT" || -n "$EXCLUDE_TARGET" || -n "$EXCLUDE_TARGET_EXACT" || -n "$ONLY_PATH" || -n "$EXCLUDE_PATH" || -n "$MIN_RECLAIM" || -n "$MAX_RECLAIM" || -n "$MIN_FREE" || -n "$MIN_FREE_PATH" || -n "$FREE_GOAL" || -n "$MIN_INTERVAL" || -n "$MIN_AGE_OVERRIDE" || -n "$ACTION_TIMEOUT" || -n "$MAX_DURATION" || -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" || -n "$TRASH_KEEP_LATEST" || -n "$TRASH_FREE_GOAL" \
         || "$NOTIFY_CLI" == true || "$FAIL_FAST_CLI" == true || "$SHOW_MATCHES" == true || "$EXIT_CODE" == true || "$DRY_RUN_EXPLICIT" == true || "$CLEAN_EXPLICIT" == true || "$INTERACTIVE" == true || "$JSON_OUTPUT" == true ]]; then
-    echo -e "${RED}Error: ${hold_flag} cannot be combined with ${hold_other}, --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, --doctor, --exclude-from, --skip-actions, --no-sudo, --only-target, --only-target-exact, --retry-failed, --exclude-target, --exclude-target-exact, --only-path, --exclude-path, --min-reclaim, --max-reclaim, --min-free, --min-free-path, --free-goal, --min-interval, --min-age, --action-timeout, --max-duration, --trash-keep-days, --trash-max-size, --trash-keep-latest, --notify, --fail-fast, --show-matches, --exit-code, --dry-run, --clean, --interactive, or --json.${NC}" >&2
+    echo -e "${RED}Error: ${hold_flag} cannot be combined with ${hold_other}, --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, --doctor, --exclude-from, --skip-actions, --no-sudo, --only-target, --only-target-exact, --retry-failed, --exclude-target, --exclude-target-exact, --only-path, --exclude-path, --min-reclaim, --max-reclaim, --min-free, --min-free-path, --free-goal, --min-interval, --min-age, --action-timeout, --max-duration, --trash-keep-days, --trash-max-size, --trash-keep-latest, --trash-free-goal, --notify, --fail-fast, --show-matches, --exit-code, --dry-run, --clean, --interactive, or --json.${NC}" >&2
     exit 1
   fi
 fi
@@ -1784,8 +1818,8 @@ if [[ -n "$EXCLUDE_TARGET_EXACT" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TA
   exit 1
 fi
 
-if [[ -n "$ONLY_PATH" && ( -n "$RESTORE_TARGET" || -n "$PURGE_TARGET" || "$LIST_SESSIONS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true || -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" || -n "$TRASH_KEEP_LATEST" ) ]]; then
-  echo "Error: --only-path applies only to cleanup runs or --list-targets and cannot be combined with --trash-keep-days, --trash-max-size, or --trash-keep-latest." >&2
+if [[ -n "$ONLY_PATH" && ( -n "$RESTORE_TARGET" || -n "$PURGE_TARGET" || "$LIST_SESSIONS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true || -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" || -n "$TRASH_KEEP_LATEST" || -n "$TRASH_FREE_GOAL" ) ]]; then
+  echo "Error: --only-path applies only to cleanup runs or --list-targets and cannot be combined with --trash-keep-days, --trash-max-size, --trash-keep-latest, or --trash-free-goal." >&2
   exit 1
 fi
 
@@ -1865,6 +1899,12 @@ fi
 
 if [[ -n "$TRASH_KEEP_LATEST" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$DOCTOR" == true ) ]]; then
   echo -e "${RED}Error: --trash-keep-latest applies only to cleanup runs or --init-env (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, or --doctor).${NC}" >&2
+  exit 1
+fi
+
+# --init-env does not write LINUX_CLEANER_TRASH_FREE_GOAL yet, so --trash-free-goal stays refused there.
+if [[ -n "$TRASH_FREE_GOAL" && ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" || "$LIST_SESSIONS" == true || "$LIST_TARGETS" == true || "$CHECK_CONFIG" == true || "$REPORT" == true || "$INIT_CONFIG" == true || "$INIT_ENV" == true || "$DOCTOR" == true ) ]]; then
+  echo -e "${RED}Error: --trash-free-goal applies only to cleanup runs (not --restore, --purge-sessions, --list-sessions, --list-targets, --check-config, --report, --check-health, --init-config, --init-env, or --doctor).${NC}" >&2
   exit 1
 fi
 
@@ -6481,12 +6521,14 @@ purge_quarantine_sessions() {
   elif [[ "$target" == free-goal:* ]]; then
     # Measure once; an unreadable probe is an error, never 0 free, so a failed df
     # can never authorize purging every session.
-    local fg_avail fg_needed s sess_bytes idx
+    local fg_avail fg_needed s sess_bytes idx fg_kept=false
     local -a all_sessions=()
     fg_avail=$(get_fs_avail_bytes "$quarantine_base" false)
     if [[ -z "$fg_avail" ]]; then
       echo "${RED}Error: Cannot read free space for '$quarantine_base'; no sessions were purged.${NC}" >&2
-      exit 1
+      # Return, not exit: inline --trash-free-goal retention must record its failure
+      # (a standalone --purge-sessions still exits 1 through set -e).
+      return 1
     fi
     if (( fg_avail >= free_goal_bytes )); then
       if [[ "$json_preview" == true ]]; then
@@ -6503,10 +6545,15 @@ purge_quarantine_sessions() {
     fi
     # Oldest first; held sessions are selected so the hold filter reports them in
     # held_skipped, but their sizes never count toward the goal. Apparent session
-    # sizes estimate the space a purge frees.
+    # sizes estimate the space a purge frees. Inline --trash-free-goal retention names
+    # the session this run created in PURGE_KEEP_SESSION: it neither counts nor goes.
     fg_needed=$((free_goal_bytes - fg_avail))
     for (( idx=${#all_sessions[@]}-1; idx>=0 && fg_needed>0; idx-- )); do
       s="${all_sessions[idx]}"
+      if [[ -n "${PURGE_KEEP_SESSION:-}" && "${s##*/}" == "$PURGE_KEEP_SESSION" ]]; then
+        fg_kept=true
+        continue
+      fi
       check_tree_mounts false "$s" >&2 || return 1
       targets+=("$s")
       session_is_held "$s" && continue
@@ -6516,6 +6563,7 @@ purge_quarantine_sessions() {
     if (( fg_needed > 0 )); then
       local fg_note
       fg_note="Note: purging every unheld session leaves an estimated $(format_bytes "$((free_goal_bytes - fg_needed))") free, below free-goal:${free_goal_spec}."
+      [[ "$fg_kept" != true ]] || fg_note="Note: purging every unheld session except this run's leaves an estimated $(format_bytes "$((free_goal_bytes - fg_needed))") free, below free-goal:${free_goal_spec}."
       if [[ "$json_preview" == true ]]; then
         echo "${YELLOW}${fg_note}${NC}" >&2
       else
@@ -6687,13 +6735,14 @@ purge_quarantine_sessions() {
   return "$purge_status"
 }
 
-# --trash-keep-days, --trash-max-size, and --trash-keep-latest: retire old,
-# over-budget, or surplus quarantine sessions at the end of every cleanup run,
-# including one that had nothing to clean, so a skipped day still purges. Age runs
-# first so expired sessions leave before budget sizing counts remaining sessions,
-# then count retention keeps at most the newest N. A failed purge sets OPERATION_FAILED.
+# --trash-keep-days, --trash-max-size, --trash-keep-latest, and --trash-free-goal:
+# retire old, over-budget, or surplus quarantine sessions at the end of every cleanup
+# run, including one that had nothing to clean, so a skipped day still purges. Age runs
+# first so expired sessions leave before budget sizing counts remaining sessions, then
+# count retention keeps at most the newest N, and the free-space goal last purges the
+# oldest remaining older sessions (never this run's). A failed purge sets OPERATION_FAILED.
 apply_trash_retention() {
-  if [[ -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" || -n "$TRASH_KEEP_LATEST" ]]; then
+  if [[ -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" || -n "$TRASH_KEEP_LATEST" ]] || (( TRASH_FREE_GOAL_BYTES > 0 )); then
     local failed=false provisional_report
     # Keep the target counts or skip reason if purge is killed before it returns.
     if [[ "$RESULT_REPORT_TEXT" == $'Result: incomplete (quarantine metadata)\n'* ]]; then
@@ -6722,6 +6771,17 @@ apply_trash_retention() {
         OPERATION_FAILED=true
         RETENTION_FAILED=true
       fi
+    fi
+    if (( TRASH_FREE_GOAL_BYTES > 0 )); then
+      PURGE_KEEP_SESSION=""
+      # Skip paths reach here before the cleanup loop ever sets QUARANTINE_DIR.
+      [[ -z "${QUARANTINE_DIR:-}" ]] || PURGE_KEEP_SESSION="${QUARANTINE_DIR##*/}"
+      if ! purge_quarantine_sessions "free-goal:$TRASH_FREE_GOAL"; then
+        failed=true
+        OPERATION_FAILED=true
+        RETENTION_FAILED=true
+      fi
+      PURGE_KEEP_SESSION=""
     fi
     RESULT_REPORT_TEXT+=$'\n'"Retention failed: $failed"
     printf 'Retention failed: %s\n' "$failed"
@@ -10881,9 +10941,9 @@ reset_session_mtime() {
 }
 
 # --hold-session / --release-session (ACTION is hold or release): create or remove
-# the private .hold marker that purge, --trash-keep-days, --trash-max-size, and
-# --trash-keep-latest retention honor. The session's mtime is put back, so a hold
-# never changes its age.
+# the private .hold marker that purge, --trash-keep-days, --trash-max-size,
+# --trash-keep-latest, and --trash-free-goal retention honor. The session's mtime
+# is put back, so a hold never changes its age.
 set_session_hold() {
   require_quarantine_lock
   local action="$1" target="$2" dir="" session_mtime
@@ -10911,7 +10971,7 @@ set_session_hold() {
     fi
     reset_session_mtime "$dir" "$session_mtime"
     log_operation_event --mode hold --session "$name" --outcome success
-    echo "${GREEN}Held session $name; purges, --trash-keep-days, --trash-max-size, and --trash-keep-latest retention skip it until --release-session $name.${NC}"
+    echo "${GREEN}Held session $name; purges, --trash-keep-days, --trash-max-size, --trash-keep-latest, and --trash-free-goal retention skip it until --release-session $name.${NC}"
     return 0
   fi
 
@@ -16042,10 +16102,10 @@ if [[ ( ( -n "${RESTORE_TARGET:-}" || -n "${PURGE_TARGET:-}" ) && "$DRY_RUN_EXPL
       echo "Error: --lock-wait requires flock for mutating runs." >&2
       exit 1
     fi
-    if [[ "$CFG_SELECTED_QUARANTINE" == true || -n "$RESTORE_TARGET$PURGE_TARGET$HOLD_TARGET$RELEASE_TARGET$TRASH_KEEP_DAYS$TRASH_MAX_SIZE$TRASH_KEEP_LATEST" ]]; then
+    if [[ "$CFG_SELECTED_QUARANTINE" == true || -n "$RESTORE_TARGET$PURGE_TARGET$HOLD_TARGET$RELEASE_TARGET$TRASH_KEEP_DAYS$TRASH_MAX_SIZE$TRASH_KEEP_LATEST$TRASH_FREE_GOAL" ]]; then
       if command -v python3 >/dev/null 2>&1; then
         lock_backend=python3
-      elif [[ -n "$RESTORE_TARGET$PURGE_TARGET$HOLD_TARGET$RELEASE_TARGET$TRASH_KEEP_DAYS$TRASH_MAX_SIZE$TRASH_KEEP_LATEST" || -z "$ONLY_PATH" ]] \
+      elif [[ -n "$RESTORE_TARGET$PURGE_TARGET$HOLD_TARGET$RELEASE_TARGET$TRASH_KEEP_DAYS$TRASH_MAX_SIZE$TRASH_KEEP_LATEST$TRASH_FREE_GOAL" || -z "$ONLY_PATH" ]] \
            || cfg_selected_quarantine_for_only_path; then
         echo "Error: Quarantine mutations require flock or Python 3 to lock recovery metadata." >&2
         exit 1
@@ -16912,11 +16972,12 @@ if [[ "$DRY_RUN" = true ]]; then
   # what each selector would purge now, in apply_trash_retention's order, through the
   # read-only, lock-free --purge-sessions dry-run path; a subshell contains its exits.
   if [[ "$QUIET" != true && "$min_interval_active" != true ]] \
-     && [[ -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" || -n "$TRASH_KEEP_LATEST" ]]; then
+     && { [[ -n "$TRASH_KEEP_DAYS" || -n "$TRASH_MAX_SIZE" || -n "$TRASH_KEEP_LATEST" ]] || (( TRASH_FREE_GOAL_BYTES > 0 )); }; then
     retention_preview_selectors=()
     [[ -n "$TRASH_KEEP_DAYS" ]] && retention_preview_selectors+=("older-than:$TRASH_KEEP_DAYS")
     [[ -n "$TRASH_MAX_SIZE" ]] && retention_preview_selectors+=("max-size:$TRASH_MAX_SIZE")
     [[ -n "$TRASH_KEEP_LATEST" ]] && retention_preview_selectors+=("keep-latest:$TRASH_KEEP_LATEST")
+    (( TRASH_FREE_GOAL_BYTES > 0 )) && retention_preview_selectors+=("free-goal:$TRASH_FREE_GOAL")
     status_echo "Retention preview (a cleanup run would purge after cleaning):"
     for retention_preview_selector in "${retention_preview_selectors[@]}"; do
       if ! ( DRY_RUN_EXPLICIT=true; JSON_OUTPUT=false; purge_quarantine_sessions "$retention_preview_selector" ) 9>&- 8>&- 7<&- 6<&-; then
@@ -16924,6 +16985,9 @@ if [[ "$DRY_RUN" = true ]]; then
       fi
     done
     status_echo "Note: each retention selector above is evaluated against the current sessions; a cleanup run applies them in order, so a later one can select fewer, and counts its own new quarantine session toward max-size and keep-latest, so those can select more."
+    if (( TRASH_FREE_GOAL_BYTES > 0 )); then
+      status_echo "Note: a cleanup run measures free-goal after cleaning and never counts or purges its own new session, so free-goal can select fewer."
+    fi
   fi
   if [[ "$preview_would_skip" == null ]]; then
     # Repeat the options that shaped this preview, so the apply run plans the same targets.
@@ -16954,6 +17018,7 @@ if [[ "$DRY_RUN" = true ]]; then
       [[ -n "$TRASH_KEEP_DAYS" ]] && next_args+=(--trash-keep-days "$TRASH_KEEP_DAYS")
       [[ -n "$TRASH_MAX_SIZE" ]] && next_args+=(--trash-max-size "$TRASH_MAX_SIZE")
       [[ -n "$TRASH_KEEP_LATEST" ]] && next_args+=(--trash-keep-latest "$TRASH_KEEP_LATEST")
+      [[ -n "$TRASH_FREE_GOAL" ]] && next_args+=(--trash-free-goal "$TRASH_FREE_GOAL")
       [[ "$NOTIFY" == true ]] && next_args+=(--notify)
       [[ "$FAIL_FAST" == true ]] && next_args+=(--fail-fast)
       [[ "$SKIP_ACTIONS" == true ]] && next_args+=(--skip-actions)

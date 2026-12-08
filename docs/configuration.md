@@ -126,7 +126,7 @@ also aborts before cleanup if expansion fails. Unused environment values contain
 line feeds do not invalidate an otherwise safe path. Inventory preserves configured paths and all risk levels; cleanup
 still applies its risk, age, process, protection, and symlink guards. Existing
 NAME-selection errors take precedence over no eligible PATH matches. Global
-`--trash-keep-days`, `--trash-max-size`, and `--trash-keep-latest` retention options, including their
+`--trash-keep-days`, `--trash-max-size`, `--trash-keep-latest`, and `--trash-free-goal` retention options, including their
 environment mirrors, cannot be combined with a path scope.
 
 ## Protecting directories

@@ -424,7 +424,7 @@ safe|NPM Cache|$HOME/.npm/_cacache|Mock NPM cache|0||
 safe|Other Cache|$HOME/.cache/other|Mock other cache|0||
 MXCONF
 mx_flags=(--restore --purge-sessions --list-sessions --hold-session --release-session --list-targets --check-config --report --check-health
-  --init-config --init-env --doctor --exclude-from --skip-actions --no-sudo --only-target --only-target-exact --retry-failed --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --free-goal --min-interval --min-age --action-timeout --max-duration --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --show-matches --exit-code
+  --init-config --init-env --doctor --exclude-from --skip-actions --no-sudo --only-target --only-target-exact --retry-failed --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --free-goal --min-interval --min-age --action-timeout --max-duration --trash-keep-days --trash-max-size --trash-keep-latest --trash-free-goal --notify --fail-fast --show-matches --exit-code
   --clean --force --interactive --dry-run --json --yes-danger)
 mx_args() {
   case "$1" in
@@ -454,10 +454,11 @@ mx_args() {
     --trash-keep-days) echo "--trash-keep-days 3" ;;
     --trash-max-size) echo "--trash-max-size 1M" ;;
     --trash-keep-latest) echo "--trash-keep-latest 3" ;;
+    --trash-free-goal) echo "--trash-free-goal 1G" ;;
     *) echo "$1" ;;
   esac
 }
-mx_subjects=(--exclude-from --skip-actions --no-sudo --only-target --only-target-exact --retry-failed --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --free-goal --min-interval --min-age --action-timeout --max-duration --trash-keep-days --trash-max-size --trash-keep-latest --notify --fail-fast --list-targets
+mx_subjects=(--exclude-from --skip-actions --no-sudo --only-target --only-target-exact --retry-failed --exclude-target --exclude-target-exact --only-path --exclude-path --min-reclaim --max-reclaim --min-free --min-free-path --free-goal --min-interval --min-age --action-timeout --max-duration --trash-keep-days --trash-max-size --trash-keep-latest --trash-free-goal --notify --fail-fast --list-targets
   --check-config --init-config --init-env --doctor --report --check-health --restore --purge-sessions --list-sessions --hold-session --release-session --show-matches --exit-code)
 : > "$TEST_ENV_DIR/mx_refused.txt"
 for mx_s in "${mx_subjects[@]}"; do
@@ -641,6 +642,7 @@ for check_spec in \
   "Trash Keep Days With Check Config Rejected|trash_keep_check_config.log|--trash-keep-days|7" \
   "Trash Max Size With Check Config Rejected|trash_max_size_check_config.log|--trash-max-size|1G" \
   "Trash Keep Latest With Check Config Rejected|trash_keep_latest_check_config.log|--trash-keep-latest|3" \
+  "Trash Free Goal With Check Config Rejected|trash_free_goal_check_config.log|--trash-free-goal|1G" \
   "Notify With Check Config Rejected|notify_check_config.log|--notify|" \
   "Fail Fast With Check Config Rejected|fail_fast_check_config.log|--fail-fast|"
 do

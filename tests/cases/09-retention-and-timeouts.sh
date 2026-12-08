@@ -1220,6 +1220,158 @@ fi
 rm -f "$TEST_ENV_DIR/bin/df"
 echo -e "${GREEN}PASS: --purge-sessions free-goal:SIZE purges only the oldest unheld sessions the goal needs and fails closed on df.${NC}"
 
+# --trash-free-goal SIZE / LINUX_CLEANER_TRASH_FREE_GOAL: after cleaning, purge the
+# oldest older sessions until the measured free space meets SIZE. The session this
+# run created never counts toward the goal and is never purged, a met goal purges
+# nothing, and an unreadable df fails retention without purging.
+setup_mock_env
+tfg_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+tfg_old=(2026-01-01_00-00-00 2026-01-02_00-00-00 2026-01-03_00-00-00)
+tfg_reset() {
+  rm -rf "$tfg_qbase"
+  local name
+  for name in "${tfg_old[@]}"; do
+    mkdir -p "$tfg_qbase/$name"
+    dd if=/dev/zero of="$tfg_qbase/$name/payload.bin" bs=1048576 count=2 status=none
+  done
+  mkdir -p "$MOCK_HOME/data/tfg_real"
+  printf 'tfg-payload\n' > "$MOCK_HOME/data/tfg_real/payload.dat"
+}
+tfg_present() {
+  local name
+  for name in "$@"; do
+    [[ -f "$tfg_qbase/$name/payload.bin" ]] || return 1
+  done
+}
+tfg_absent() {
+  local name
+  for name in "$@"; do
+    [[ ! -e "$tfg_qbase/$name" ]] || return 1
+  done
+}
+# Succeeds when exactly one session other than the fixtures holds the run's payload.
+tfg_new_session_kept() {
+  local d found=0
+  for d in "$tfg_qbase"/*/; do
+    d="${d%/}"
+    case "${d##*/}" in 2026-01-0[123]_00-00-00) continue ;; esac
+    [[ -n "$(find "$d" -type f -name payload.dat -print -quit 2>/dev/null)" ]] || return 1
+    found=$((found + 1))
+  done
+  [[ "$found" -eq 1 ]]
+}
+cat > "$TEST_ENV_DIR/bin/df" <<'TRASH_FREE_GOAL_DF'
+#!/usr/bin/env bash
+[[ "${FG_DF_AVAIL:-}" != unreadable ]] || exit 1
+printf 'Avail\n%s\n' "${FG_DF_AVAIL:-0}"
+TRASH_FREE_GOAL_DF
+chmod +x "$TEST_ENV_DIR/bin/df"
+cat > "$TEST_ENV_DIR/tfg_real.conf" <<'EOF'
+safe|TFG Target|$HOME/data/tfg_real|Real target to quarantine|0||
+EOF
+cat > "$TEST_ENV_DIR/tfg_idle.conf" <<'EOF'
+safe|Absent Target|$HOME/.cache/tfg_absent|Never exists|0||
+EOF
+
+# 1 MiB free and a 4M goal need 3 MiB: the two oldest 2 MiB sessions, never the new one.
+tfg_reset
+if ! FG_DF_AVAIL=1048576 run_test_case "Trash Free Goal Purges Oldest" 0 "tfg_real.log" \
+       --config "$TEST_ENV_DIR/tfg_real.conf" --clean --trash --force --trash-free-goal 4M \
+   || ! tfg_absent 2026-01-01_00-00-00 2026-01-02_00-00-00 || ! tfg_present 2026-01-03_00-00-00 \
+   || ! tfg_new_session_kept || [[ -e "$MOCK_HOME/data/tfg_real/payload.dat" ]] \
+   || ! grep -qF "Purged 2026-01-01_00-00-00" "$TEST_ENV_DIR/tfg_real.log" \
+   || ! grep -qF "Purged 2026-01-02_00-00-00" "$TEST_ENV_DIR/tfg_real.log" \
+   || ! grep -qxF "Retention failed: false" "$TEST_ENV_DIR/tfg_real.log"; then
+  tkl_fail "--trash-free-goal 4M did not purge exactly the two oldest sessions and keep the new one." "$TEST_ENV_DIR/tfg_real.log"
+fi
+# Out of reach: every older session goes, the run's own session still stays.
+tfg_reset
+if ! FG_DF_AVAIL=0 run_test_case "Trash Free Goal Keeps New Session" 0 "tfg_short.log" \
+       --config "$TEST_ENV_DIR/tfg_real.conf" --clean --trash --force --trash-free-goal 1T \
+   || ! tfg_absent "${tfg_old[@]}" || ! tfg_new_session_kept \
+   || ! grep -qF "Note: purging every unheld session except this run's leaves an estimated" "$TEST_ENV_DIR/tfg_short.log" \
+   || ! grep -qF "Purged 3 session(s)." "$TEST_ENV_DIR/tfg_short.log" \
+   || ! grep -qxF "Retention failed: false" "$TEST_ENV_DIR/tfg_short.log"; then
+  tkl_fail "--trash-free-goal 1T purged the run's own session or kept an older one." "$TEST_ENV_DIR/tfg_short.log"
+fi
+tfg_reset
+if ! FG_DF_AVAIL=10737418240 run_test_case "Trash Free Goal Already Met" 0 "tfg_met.log" \
+       --config "$TEST_ENV_DIR/tfg_idle.conf" --clean --trash --force --trash-free-goal 4M \
+   || ! tfg_present "${tfg_old[@]}" \
+   || ! grep -qF "No quarantine sessions needed: 10 GB free already meets free-goal:4M." "$TEST_ENV_DIR/tfg_met.log" \
+   || grep -qF "Purged" "$TEST_ENV_DIR/tfg_met.log" \
+   || ! grep -qxF "Retention failed: false" "$TEST_ENV_DIR/tfg_met.log"; then
+  tkl_fail "--trash-free-goal 4M with the goal already met purged a session." "$TEST_ENV_DIR/tfg_met.log"
+fi
+if ! FG_DF_AVAIL=unreadable run_test_case "Trash Free Goal Unreadable Df" 1 "tfg_df.log" \
+       --config "$TEST_ENV_DIR/tfg_real.conf" --clean --trash --force --trash-free-goal 4M \
+   || ! tfg_present "${tfg_old[@]}" || ! tfg_new_session_kept \
+   || ! grep -qF "Error: Cannot read free space for '$tfg_qbase'; no sessions were purged." "$TEST_ENV_DIR/tfg_df.log" \
+   || grep -qF "Purged" "$TEST_ENV_DIR/tfg_df.log" \
+   || ! grep -qxF "Retention failed: true" "$TEST_ENV_DIR/tfg_df.log" \
+   || ! grep -qxF "Retention failed: true" "$XDG_STATE_HOME/linux-cleaner/last-report.txt"; then
+  tkl_fail "--trash-free-goal did not fail retention closed on an unreadable df." "$TEST_ENV_DIR/tfg_df.log"
+fi
+echo -e "${GREEN}PASS: --trash-free-goal purges the oldest older sessions, keeps this run's session, and fails closed on df.${NC}"
+
+tfg_reset
+if ! LINUX_CLEANER_TRASH_FREE_GOAL=4M FG_DF_AVAIL=1048576 run_test_case "Trash Free Goal Env Alone" 0 "tfg_env.log" \
+       --config "$TEST_ENV_DIR/tfg_idle.conf" --clean --trash --force \
+   || ! tfg_absent 2026-01-01_00-00-00 2026-01-02_00-00-00 || ! tfg_present 2026-01-03_00-00-00 \
+   || ! grep -qxF "Retention failed: false" "$TEST_ENV_DIR/tfg_env.log"; then
+  tkl_fail "LINUX_CLEANER_TRASH_FREE_GOAL=4M did not purge the two oldest sessions." "$TEST_ENV_DIR/tfg_env.log"
+fi
+tfg_reset
+if ! LINUX_CLEANER_TRASH_FREE_GOAL=1T FG_DF_AVAIL=0 run_test_case "Trash Free Goal Zero Overrides Env" 0 "tfg_zero.log" \
+       --config "$TEST_ENV_DIR/tfg_idle.conf" --clean --trash --force --trash-free-goal 0 \
+   || ! tfg_present "${tfg_old[@]}" \
+   || grep -qF "Purged" "$TEST_ENV_DIR/tfg_zero.log" \
+   || grep -qF "Retention failed" "$TEST_ENV_DIR/tfg_zero.log"; then
+  tkl_fail "--trash-free-goal 0 did not disable an inherited LINUX_CLEANER_TRASH_FREE_GOAL." "$TEST_ENV_DIR/tfg_zero.log"
+fi
+echo -e "${GREEN}PASS: LINUX_CLEANER_TRASH_FREE_GOAL behaves like the flag and --trash-free-goal 0 disables it.${NC}"
+
+tfg_reset
+if ! FG_DF_AVAIL=1048576 run_test_case "Trash Free Goal Dry Run Preview" 0 "tfg_preview.log" \
+       --config "$TEST_ENV_DIR/tfg_real.conf" --dry-run --trash --trash-free-goal 4M \
+   || ! grep -qF "Retention preview (a cleanup run would purge after cleaning):" "$TEST_ENV_DIR/tfg_preview.log" \
+   || ! grep -qE '^  2026-01-01_00-00-00  size=' "$TEST_ENV_DIR/tfg_preview.log" \
+   || ! grep -qE '^  2026-01-02_00-00-00  size=' "$TEST_ENV_DIR/tfg_preview.log" \
+   || grep -qE '^  2026-01-03_00-00-00  size=' "$TEST_ENV_DIR/tfg_preview.log" \
+   || ! grep -qF "Note: a cleanup run measures free-goal after cleaning" "$TEST_ENV_DIR/tfg_preview.log" \
+   || ! grep -qE "^  cleaner --clean .*--trash-free-goal 4M( |$)" "$TEST_ENV_DIR/tfg_preview.log" \
+   || ! tfg_present "${tfg_old[@]}" || [[ ! -f "$MOCK_HOME/data/tfg_real/payload.dat" ]]; then
+  tkl_fail "--dry-run --trash-free-goal 4M did not preview the free-goal selector and replay it in Next:." "$TEST_ENV_DIR/tfg_preview.log"
+fi
+echo -e "${GREEN}PASS: a cleanup dry run lists the free-goal retention selector and replays --trash-free-goal in Next:.${NC}"
+
+if ! run_test_case "Trash Free Goal Only Path Rejected" 1 "tfg_only_path.log" \
+       --config "$TEST_ENV_DIR/tfg_idle.conf" --only-path "$MOCK_HOME" --trash-free-goal 4M \
+   || ! grep -qF -- "cannot be combined with --trash-keep-days, --trash-max-size, --trash-keep-latest, or --trash-free-goal." "$TEST_ENV_DIR/tfg_only_path.log" \
+   || ! run_test_case "Trash Free Goal Init Env Rejected" 1 "tfg_init_env.log" \
+       --init-env --trash-free-goal 4M \
+   || ! grep -qF -- "--trash-free-goal applies only to cleanup runs (not --restore" "$TEST_ENV_DIR/tfg_init_env.log" \
+   || [[ -e "$MOCK_HOME/.config/linux-cleaner/env" ]] \
+   || ! LINUX_CLEANER_TRASH_FREE_GOAL=4M run_test_case "Trash Free Goal Env List Sessions Rejected" 1 "tfg_list.log" \
+       --list-sessions \
+   || ! grep -qF -- "--trash-free-goal applies only to cleanup runs" "$TEST_ENV_DIR/tfg_list.log" \
+   || ! run_test_case "Trash Free Goal Invalid Size" 1 "tfg_invalid.log" \
+       --config "$TEST_ENV_DIR/tfg_idle.conf" --trash-free-goal 10X \
+   || ! grep -qF -- "Error: --trash-free-goal expects a size such as 500M or 20G, got '10X'." "$TEST_ENV_DIR/tfg_invalid.log" \
+   || ! run_test_case "Trash Free Goal Too Large" 1 "tfg_overflow.log" \
+       --config "$TEST_ENV_DIR/tfg_idle.conf" --trash-free-goal 99999999999T \
+   || ! grep -qF -- "Error: --trash-free-goal size '99999999999T' is too large." "$TEST_ENV_DIR/tfg_overflow.log" \
+   || ! run_test_case "Trash Free Goal Missing Value" 1 "tfg_missing.log" \
+       --config "$TEST_ENV_DIR/tfg_idle.conf" --trash-free-goal \
+   || ! grep -qF -- "--trash-free-goal requires a size argument" "$TEST_ENV_DIR/tfg_missing.log" \
+   || ! tfg_present "${tfg_old[@]}"; then
+  tkl_fail "--trash-free-goal accepted --only-path, --init-env, a non-cleanup mode, or a bad size." \
+    "$TEST_ENV_DIR/tfg_only_path.log" "$TEST_ENV_DIR/tfg_init_env.log" "$TEST_ENV_DIR/tfg_list.log" \
+    "$TEST_ENV_DIR/tfg_invalid.log" "$TEST_ENV_DIR/tfg_overflow.log" "$TEST_ENV_DIR/tfg_missing.log"
+fi
+rm -f "$TEST_ENV_DIR/bin/df"
+echo -e "${GREEN}PASS: --trash-free-goal refuses --only-path, --init-env, non-cleanup modes, and invalid sizes.${NC}"
+
 # --purge-sessions keep-latest:N: keep the N newest sessions and purge older
 # ones; exit 0 when at most N sessions exist or when no quarantine base exists;
 # exit 1 on an invalid count.
