@@ -114,6 +114,13 @@ Report JSON (`--report --json` and `--json` cleanup runs) adds the
 `--free-goal` stop left unattempted, in report order; `[]` when absent,
 historical reports included. A `--free-goal` stop leaves `budget_stopped` `null`.
 
+`--list-sessions --json --only PATTERN` / `--only-exact PATH` filters the inventory
+(MINOR, additive: the combination was refused before). The object keeps its keys;
+`sessions` holds only sessions with a record whose original path matches by the
+`--restore` rule, each `targets` array holds only matching records, and
+`corrupted_count` counts listed sessions. No match emits an empty `sessions` array
+and exits `0`. Unfiltered output is unchanged.
+
 While inline retention is pending, report JSON uses `"result":"incomplete"` and
 includes the optional string `target_result` with the completed target outcome
 or skip reason. Target counts and accounted bytes remain available.
@@ -151,7 +158,7 @@ Documented mutual exclusions (enforced in code):
 - `--trash-keep-days`, `--trash-max-size`, and `--trash-keep-latest` vs `--restore`, `--purge-sessions`, `--list-sessions`, `--hold-session`, `--release-session`, `--list-targets`, `--check-config`, `--report`, `--check-health`, `--init-config`, `--doctor`, `--only-path` (with `--init-env`, they write `LINUX_CLEANER_TRASH_KEEP_DAYS=DAYS`, replacing the `--trash` 30-day default, `LINUX_CLEANER_TRASH_MAX_SIZE=SIZE`, and `LINUX_CLEANER_TRASH_KEEP_LATEST=N` into the scaffolded timer env file)
 - `--notify` vs `--restore`, `--purge-sessions`, `--list-sessions`, `--hold-session`, `--release-session`, `--list-targets`, `--check-config`, `--report`, `--check-health`, `--init-config`, `--doctor` (with `--init-env`, it writes `LINUX_CLEANER_NOTIFY=1` into the scaffolded timer env file)
 - `--json` is valid with `--dry-run` (cleanup summary), a mutating cleanup run with `--clean` or `--force` (the run's own `--report --json` object on stdout, all other output on stderr; rejected with `--interactive`), `--restore SESSION --dry-run` (active explicit `--dry-run` restore preview; rejected on mutating `--restore` or `--restore ... --dry-run --force`), `--purge-sessions SELECTOR --dry-run` (active explicit `--dry-run` purge preview; rejected on mutating `--purge-sessions` or `--purge-sessions ... --dry-run --force`), `--list-targets`, `--list-sessions`, `--report` (saved report summary), `--doctor` (environment readiness checklist), or `--check-config` (configuration validation summary; not `--init-config`, `--overlay`, or `--init-env`)
-- `--only` and CLI-only `--only-exact` require `--restore`, cannot be mixed in either order, and use last-occurrence precedence when the same selector repeats. Exact matching uses the literal inventory path without expansion or normalization; no environment mirror or JSON fields are added.
+- `--only` and CLI-only `--only-exact` require `--restore` or `--list-sessions`, cannot be mixed in either order, and use last-occurrence precedence when the same selector repeats. Exact matching uses the literal inventory path without expansion or normalization; no environment mirror or JSON fields are added.
 - `--backup-conflicts` is CLI-only (no environment mirror) and requires `--restore`.
 - `--strict` is CLI-only (no environment mirror) and applies only to `--doctor`.
 - `--log-max-size` requires `--log` or `LINUX_CLEANER_LOG`.

@@ -163,9 +163,22 @@ path shown by inventory, including any trailing whitespace in the filename.
 It selects every record with that exact path. It does not trim, expand, normalize, require an absolute
 or existing path, or interpret wildcards, descendants or comma lists. Unselected
 payload and metadata stay available for a later full restore; no match exits `1`
-without changing payload or metadata. Both selectors require `--restore`, cannot
-be mixed in either order, and use the last value when the same option repeats.
-There is no environment mirror for `--only-exact`.
+without changing payload or metadata. Both selectors require `--restore` or
+`--list-sessions`, cannot be mixed in either order, and use the last value when
+the same option repeats. There is no environment mirror for `--only-exact`.
+
+To find which session holds a path, filter the inventory with the restore selector
+itself (read-only; test: `List Sessions Filtered By Restore Selector`):
+
+```sh
+cleaner --list-sessions --only cache        # or --only-exact "/absolute/path/cache", or add --json
+```
+
+Only sessions with a record whose original path matches (by the same rule
+`--restore` uses) are listed, with only their matching target lines, each followed
+by a `Restore: cleaner --restore TIMESTAMP --only cache` line that restores exactly
+those targets. When nothing matches it prints `No quarantine session holds a
+target matching '--only cache'.` and exits `0`.
 
 ### Conflict and partial failure
 
@@ -236,7 +249,7 @@ and its purge confirmation shows the same `Corrupted:` line.
 | Flag combination | Exit | Test |
 |------------------|------|------|
 | `--restore SESSION --only-target PATTERN` | 1 | Only Target With Restore Rejected |
-| `--only PATTERN` without `--restore` | 1 | Only Without Restore Rejected |
+| `--only PATTERN` without `--restore` or `--list-sessions` | 1 | Only Without Restore Rejected |
 | `--restore SESSION --dry-run` | 0 | Dry Run With Restore Preview |
 | `--restore SESSION --dry-run --json` | 0 | Restore Dry Run JSON Preview |
 | `--purge-sessions SESSION --dry-run` | 0 | Dry Run With Purge Preview |
@@ -274,7 +287,7 @@ Troubleshooting: missing timestamp exits 1 (`Purge Missing Session`); distinguis
 ## Incident decision / triage
 
 ```
-file missing after cron? → list-sessions → restore latest [--only PATH]
+file missing after cron? → list-sessions --only PATH → run its Restore: line
 quarantine disk full? → older-than retention, purge-sessions max-size:SIZE budget, keep-latest:N count, or selective purge latest
 cross-filesystem target refused? → free space in HOME, or clean it without --trash (or with sudo when it holds a non-empty read-only directory)
 wrong target cleaned? → selective restore --only

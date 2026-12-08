@@ -2398,6 +2398,84 @@ else
   exit 1
 fi
 
+# --list-sessions --only/--only-exact lists only the sessions and targets whose recorded
+# original path matches the restore selector, and each printed Restore: hint restores them.
+echo -e "\n${BOLD}Test Case: List Sessions Filtered By Restore Selector${NC}"
+setup_mock_env
+python3 - "$CLEANER_SH" "$MOCK_HOME" "$TEST_ENV_DIR" <<'LIST_ONLY_PY'
+import json, os, pathlib, shlex, subprocess, sys
+
+cleaner, home, root = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+env = dict(os.environ, HOME=str(home), PATH=str(root / "bin") + ":" + os.environ["PATH"])
+base = home / ".cache/linux-cleaner/quarantine"
+
+def run(args, expected=0):
+    result = subprocess.run([cleaner, *args], env=env, stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == expected, (args, result)
+    return result
+
+alpha, beta, gamma = home / "alpha_cache", home / "beta_cache", home / "gamma cache"
+for path in (alpha, beta, gamma):
+    path.mkdir()
+    (path / "data").write_text(path.name)
+config = root / "list_only.conf"
+config.write_text("safe|Alpha|$HOME/alpha_cache/|alpha|0||\n")
+run(["--config", str(config), "--trash", "--force"])
+first, = base.iterdir()
+old = base / "2026-01-01_00-00-00"
+first.rename(old)
+config.write_text("safe|Beta|$HOME/beta_cache/|beta|0||\nsafe|Gamma|$HOME/gamma cache/|gamma|0||\n")
+run(["--config", str(config), "--trash", "--force"])
+new, = (p for p in base.iterdir() if p != old)
+assert not alpha.exists() and not beta.exists() and not gamma.exists()
+
+plain = run(["--list-sessions"]).stdout
+assert old.name in plain and new.name in plain and "Restore:" not in plain, plain
+
+out = run(["--list-sessions", "--only", "alpha_"]).stdout
+assert old.name in out and new.name not in out, out
+assert f"      full  {alpha}\n" in out and str(beta) not in out, out
+assert f"      Restore: cleaner --restore {old.name} --only alpha_\n" in out, out
+
+out = run(["--list-sessions", "--only", "beta"]).stdout
+assert new.name in out and old.name not in out, out
+assert f"      full  {beta}\n" in out and str(gamma) not in out and str(alpha) not in out, out
+beta_hint, = (line for line in out.splitlines() if line.startswith("      Restore: "))
+
+out = run(["--list-sessions", "--only-exact", str(gamma)]).stdout
+assert new.name in out and old.name not in out and str(beta) not in out, out
+gamma_hint, = (line for line in out.splitlines() if line.startswith("      Restore: "))
+assert shlex.split(gamma_hint.split(": ", 1)[1]) == ["cleaner", "--restore", new.name, "--only-exact", str(gamma)], gamma_hint
+
+# --only-exact is equality: a prefix of a recorded path matches nothing.
+for args in (["--only-exact", str(home / "beta")], ["--only", "zzz"]):
+    out = run(["--list-sessions", *args]).stdout
+    assert out.strip().endswith(f"No quarantine session holds a target matching '{args[0]} {args[1]}'."), out
+    assert "=== Quarantine Sessions ===" not in out, out
+    assert json.loads(run(["--list-sessions", "--json", *args]).stdout) == {"sessions": [], "corrupted_count": 0}
+
+doc = json.loads(run(["--list-sessions", "--json", "--only", "beta"]).stdout)
+assert [s["timestamp"] for s in doc["sessions"]] == [new.name], doc
+assert doc["sessions"][0]["targets"] == [{"type": "full", "path": str(beta)}], doc
+assert doc["corrupted_count"] == 0, doc
+doc = json.loads(run(["--list-sessions", "--json", "--only", "_cache"]).stdout)
+assert sorted(s["timestamp"] for s in doc["sessions"]) == sorted([old.name, new.name]), doc
+doc = json.loads(run(["--list-sessions", "--json"]).stdout)
+assert len(doc["sessions"]) == 2 and sum(len(s["targets"]) for s in doc["sessions"]) == 3, doc
+
+# Without --restore or --list-sessions a selector is still a usage error.
+result = run(["--only", "beta", "--dry-run"], expected=1)
+assert "--only requires --restore or --list-sessions" in result.stdout + result.stderr, result
+
+# The printed hints restore exactly the listed target; the others stay quarantined.
+run(shlex.split(beta_hint.split(": ", 1)[1])[1:])
+assert (beta / "data").read_text() == "beta_cache" and not gamma.exists() and not alpha.exists()
+run(shlex.split(gamma_hint.split(": ", 1)[1])[1:])
+assert (gamma / "data").read_text() == "gamma cache" and not alpha.exists() and old.exists()
+LIST_ONLY_PY
+echo -e "${GREEN}PASS: --list-sessions --only/--only-exact filters sessions and targets (text and JSON) and prints working restore hints.${NC}"
+
 # Recorded paths print literally: a backslash sequence such as \c must not act as an escape.
 setup_mock_env
 bs_session="$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-01-03_00-00-00"

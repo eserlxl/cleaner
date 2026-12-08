@@ -963,7 +963,18 @@ holds the count and
 .B healthy
 is false, and top-level
 .B corrupted_count
-counts such sessions. Cannot be combined with
+counts such sessions. With
+.B \-\-only
+or
+.BR \-\-only\-exact ,
+list only the sessions and targets whose recorded original path matches, using
+the rule of
+.BR \-\-restore ,
+with a
+.B Restore:
+hint per session
+.RB ( corrupted_count
+then counts listed sessions). Cannot be combined with
 .BR \-\-restore ,
 .BR \-\-purge\-sessions ,
 .BR \-\-hold\-session ,
@@ -1554,7 +1565,18 @@ rewritten so a later full
 of that session still succeeds. Exits 1 if no target matches, or if
 .B \-\-only
 is given without
-.BR \-\-restore .
+.B \-\-restore
+or
+.BR \-\-list\-sessions .
+With
+.BR \-\-list\-sessions ,
+list only the sessions holding a matching target, only their matching target
+lines (text and
+.BR \-\-json ),
+and after each session a
+.B Restore:
+hint that restores those targets; when no session matches, print
+\(lqNo quarantine session holds a target matching ...\(rq and exit 0.
 Cannot be mixed with
 .BR \-\-only\-exact ;
 repeating the same selector uses its last value.
@@ -1570,7 +1592,14 @@ The argument is not trimmed, expanded or normalized and need not be absolute
 or exist. Wildcards, descendants and comma lists have no special meaning.
 Unselected targets stay quarantined for a later restore. Exits 1 on no match
 or without
-.BR \-\-restore .
+.B \-\-restore
+or
+.BR \-\-list\-sessions .
+With
+.BR \-\-list\-sessions ,
+filter the inventory to sessions and targets with exactly that original path, as
+.B \-\-only
+does.
 Cannot be mixed with
 .B \-\-only
 in either order; repeating the same selector uses its last value.

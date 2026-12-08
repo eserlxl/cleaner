@@ -73,8 +73,8 @@ Options:
   --restore SESSION          Restore files from quarantine session (latest or timestamp); --dry-run previews.
   --hold-session SESSION     Protect a quarantine session (latest or timestamp) from every purge, --trash-keep-days, --trash-max-size, and --trash-keep-latest retention.
   --release-session SESSION  Remove a session hold so normal purge and retention apply again.
-  --only PATTERN             With --restore: restore only targets whose original path contains PATTERN; the rest stay quarantined.
-  --only-exact PATH          With --restore: match a literal original path from session inventory; excludes --only.
+  --only PATTERN             With --restore: restore only targets whose original path contains PATTERN; the rest stay quarantined. With --list-sessions: list only the sessions and targets it matches.
+  --only-exact PATH          With --restore: match a literal original path from session inventory; excludes --only. With --list-sessions: list only the sessions holding that path.
   --backup-conflicts         With --restore: move colliding non-symlink destinations to .pre-restore-<session> backups before restoring.
   --only-target PATTERN      With cleanup or --list-targets: select config targets whose NAME contains PATTERN.
   --only-target-exact NAME   With cleanup or --list-targets: select config targets whose NAME equals literal NAME.
@@ -1723,10 +1723,10 @@ if [[ "$SHOW_MATCHES" == true && ( "$DRY_RUN" != true || "$CLEAN_EXPLICIT" == tr
   exit 1
 fi
 
-# Restore selectors only mean anything as filters on --restore; ignoring one would
-# let a user believe a cleanup or purge was narrowed when it was not.
-if [[ -n "$RESTORE_ONLY" && -z "$RESTORE_TARGET" ]]; then
-  echo -e "${RED}Error: ${RESTORE_ONLY_MODE} requires --restore (it filters which quarantined targets are restored).${NC}" >&2
+# Restore selectors only mean anything as filters on --restore or --list-sessions;
+# ignoring one would let a user believe a cleanup or purge was narrowed when it was not.
+if [[ -n "$RESTORE_ONLY" && -z "$RESTORE_TARGET" && "$LIST_SESSIONS" != true ]]; then
+  echo -e "${RED}Error: ${RESTORE_ONLY_MODE} requires --restore or --list-sessions (it filters which quarantined targets are restored or listed).${NC}" >&2
   exit 1
 fi
 if [[ "$BACKUP_CONFLICTS" == true && -z "$RESTORE_TARGET" ]]; then
@@ -5748,13 +5748,65 @@ quarantine_session_problem_count() {
   fi
 }
 
+# The restore selector on one recorded original path (quarantine.meta field 3):
+# --only matches a substring, --only-exact the whole path; with no selector every
+# path matches. --restore and the --list-sessions filter both use it, so a
+# listed target is exactly what the printed restore hint restores.
+restore_selector_matches() {
+  [[ -n "${RESTORE_ONLY:-}" ]] || return 0
+  if [[ "$RESTORE_ONLY_MODE" == --only-exact ]]; then
+    [[ "$1" == "$RESTORE_ONLY" ]]
+  else
+    [[ "$1" == *"$RESTORE_ONLY"* ]]
+  fi
+}
+
+# Return 0 when SESSION's quarantine.meta holds a record the restore selector
+# matches, 1 when none does (or the session has no metadata), 2 when the
+# metadata cannot be read. Strictly read-only.
+session_holds_selected_target() {
+  local meta="$1/quarantine.meta" meta_line trimmed_line="" morig
+  [[ ! -L "$meta" && -f "$meta" ]] || return 1
+  local -a records=()
+  read_quarantine_metadata "$meta" records || return 2
+  for meta_line in "${records[@]}"; do
+    trim_to trimmed_line "$meta_line"
+    [[ -z "$trimmed_line" || "$trimmed_line" == \#* ]] && continue
+    IFS='|' read -r _ _ morig _ <<< "$meta_line" || return 2
+    if restore_selector_matches "$morig"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Keep only the sessions (array named by arg 1) that hold a target the restore
+# selector matches. An unreadable quarantine.meta fails the listing instead of
+# hiding a session that may hold the path.
+filter_selected_sessions() {
+  local -n _fs_sessions="$1"
+  local -a _fs_kept=()
+  local _fs_session _fs_rc
+  for _fs_session in "${_fs_sessions[@]}"; do
+    _fs_rc=0
+    session_holds_selected_target "$_fs_session" || _fs_rc=$?
+    case "$_fs_rc" in
+      0) _fs_kept+=("$_fs_session") ;;
+      1) ;;
+      *) return 1 ;;
+    esac
+  done
+  _fs_sessions=("${_fs_kept[@]}")
+}
+
 # Print what one quarantine session holds -- the type (full/aged) and original
 # path of every record in its quarantine.meta. Strictly read-only. Shared by the
 # --list-sessions query and the irreversible purge confirmation, so the safety
 # prompt can never be less informative than the read-only one. An optional
-# second argument passes an already computed quarantine_session_problem_count.
+# second argument passes an already computed quarantine_session_problem_count;
+# a third argument "selected" prints only records the restore selector matches.
 print_session_contents() {
-  local session="$1" problems="${2:-}"
+  local session="$1" problems="${2:-}" filter="${3:-}"
   local meta="$session/quarantine.meta"
   local meta_line trimmed_line="" mtype morig unrecorded
   unrecorded=$(quarantine_unrecorded_entry_count "$session") || return 1
@@ -5779,6 +5831,9 @@ print_session_contents() {
     trim_to trimmed_line "$meta_line"
     [[ -z "$trimmed_line" || "$trimmed_line" == \#* ]] && continue
     IFS='|' read -r mtype _ morig _ <<< "$meta_line" || return 1
+    if [[ "$filter" == selected ]] && ! restore_selector_matches "$morig"; then
+      continue
+    fi
     trim_to mtype "$mtype"
     [[ "$mtype" == aged-restored ]] && mtype=aged
     # printf, not echo -e: a recorded path may hold backslashes such as \c.
@@ -5816,8 +5871,9 @@ quarantine_size_bytes() {
   return 1
 }
 
+# Optional arg 2 = selected emits only records the restore selector matches.
 _emit_session_targets_json() {
-  local meta="$1" meta_line trimmed_line="" mtype morig jmtype jmorig tgt_first=true
+  local meta="$1" filter="${2:-}" meta_line trimmed_line="" mtype morig jmtype jmorig tgt_first=true
   [[ ! -L "$meta" && -f "$meta" ]] || return 0
   local -a records=()
   read_quarantine_metadata "$meta" records || return 1
@@ -5825,6 +5881,9 @@ _emit_session_targets_json() {
     trim_to trimmed_line "$meta_line"
     [[ -z "$trimmed_line" || "$trimmed_line" == \#* ]] && continue
     IFS='|' read -r mtype _ morig _ <<< "$meta_line" || return 1
+    if [[ "$filter" == selected ]] && ! restore_selector_matches "$morig"; then
+      continue
+    fi
     trim_to mtype "$mtype"
     [[ "$mtype" == aged-restored ]] && mtype=aged
     json_escape "$mtype" jmtype
@@ -5934,13 +5993,17 @@ emit_list_sessions_json() {
   local quarantine_base="$HOME/.cache/linux-cleaner/quarantine"
   local -a sessions=() session_sizes=() session_unrecorded=() session_problems=() session_targets=()
   local session idx ts size_bytes size_human mdate unrecorded held problems healthy
-  local sess_first=true corrupted_count=0
+  local sess_first=true corrupted_count=0 target_filter=""
 
   if [[ -d "$quarantine_base" ]]; then
     if ! collect_quarantine_sessions sessions "$quarantine_base"; then
       echo "Error: Failed to enumerate quarantine sessions." >&2
       return 1
     fi
+  fi
+  if [[ -n "${RESTORE_ONLY:-}" ]]; then
+    target_filter=selected
+    filter_selected_sessions sessions || return 1
   fi
 
   if [[ ${#sessions[@]} -gt 0 ]]; then
@@ -5958,7 +6021,7 @@ emit_list_sessions_json() {
     session_unrecorded+=("$unrecorded")
     problems=$(quarantine_session_problem_count "$session")
     session_problems+=("$problems")
-    session_targets+=("$(_emit_session_targets_json "$session/quarantine.meta")") || return 1
+    session_targets+=("$(_emit_session_targets_json "$session/quarantine.meta" "$target_filter")") || return 1
     (( problems == 0 )) || corrupted_count=$((corrupted_count + 1))
   done
 
@@ -6088,6 +6151,15 @@ list_quarantine_sessions() {
     echo "${YELLOW}No quarantine sessions found.${NC}"
     return 0
   fi
+  local target_filter=""
+  if [[ -n "${RESTORE_ONLY:-}" ]]; then
+    target_filter=selected
+    filter_selected_sessions sessions || return 1
+    if [[ ${#sessions[@]} -eq 0 ]]; then
+      printf '%s\n' "${YELLOW}No quarantine session holds a target matching '${RESTORE_ONLY_MODE} ${RESTORE_ONLY}'.${NC}"
+      return 0
+    fi
+  fi
   echo "${BOLD}${BLUE}=== Quarantine Sessions ===${NC}"
   local session ts size mdate held problems corrupted
   cleaner_lock_held_by_other || true
@@ -6101,7 +6173,10 @@ list_quarantine_sessions() {
     corrupted=""
     (( problems == 0 )) || corrupted="  corrupted"
     echo "  ${ts}  size=${size:-?}  date=${mdate:-?}${held}${corrupted}"
-    print_session_contents "$session" "$problems" || return 1
+    print_session_contents "$session" "$problems" "$target_filter" || return 1
+    if [[ -n "$target_filter" ]]; then
+      printf '      Restore: cleaner --restore %q %s %q\n' "$ts" "$RESTORE_ONLY_MODE" "$RESTORE_ONLY"
+    fi
   done
 }
 
@@ -11434,13 +11509,7 @@ restore_quarantine() {
     trim_to type "$type"
 
     # Whitespace in the recorded original path is part of the filename.
-    if [[ -n "${RESTORE_ONLY:-}" ]]; then
-      if [[ "$RESTORE_ONLY_MODE" == --only-exact ]]; then
-        [[ "$original_path" == "$RESTORE_ONLY" ]] || continue
-      else
-        [[ "$original_path" == *"$RESTORE_ONLY"* ]] || continue
-      fi
-    fi
+    restore_selector_matches "$original_path" || continue
     matched_any=true
 
     trim_to rel_path "$rel_path"
