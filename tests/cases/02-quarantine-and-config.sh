@@ -2403,7 +2403,7 @@ fi
 echo -e "\n${BOLD}Test Case: List Sessions Filtered By Restore Selector${NC}"
 setup_mock_env
 python3 - "$CLEANER_SH" "$MOCK_HOME" "$TEST_ENV_DIR" <<'LIST_ONLY_PY'
-import json, os, pathlib, shlex, subprocess, sys
+import json, os, pathlib, shlex, shutil, subprocess, sys
 
 cleaner, home, root = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
 env = dict(os.environ, HOME=str(home), PATH=str(root / "bin") + ":" + os.environ["PATH"])
@@ -2463,6 +2463,31 @@ doc = json.loads(run(["--list-sessions", "--json", "--only", "_cache"]).stdout)
 assert sorted(s["timestamp"] for s in doc["sessions"]) == sorted([old.name, new.name]), doc
 doc = json.loads(run(["--list-sessions", "--json"]).stdout)
 assert len(doc["sessions"]) == 2 and sum(len(s["targets"]) for s in doc["sessions"]) == 3, doc
+
+# A filtered JSON listing counts only the corrupted sessions it lists: with old's payload
+# gone (alpha still absent) old is corrupted, so --only beta reports 0 and --only alpha_ 1.
+moved_out = root / "list_only_moved"
+moved_out.mkdir()
+moved = [entry.name for entry in old.iterdir() if entry.name != "quarantine.meta"]
+assert moved, list(old.iterdir())
+for name in moved:
+    shutil.move(str(old / name), str(moved_out / name))
+doc = json.loads(run(["--list-sessions", "--json"]).stdout)
+assert doc["corrupted_count"] == 1, doc
+assert [s["healthy"] for s in doc["sessions"] if s["timestamp"] == old.name] == [False], doc
+doc = json.loads(run(["--list-sessions", "--json", "--only", "beta"]).stdout)
+assert [s["timestamp"] for s in doc["sessions"]] == [new.name], doc
+assert doc["corrupted_count"] == 0, doc
+doc = json.loads(run(["--list-sessions", "--json", "--only", "alpha_"]).stdout)
+assert [s["timestamp"] for s in doc["sessions"]] == [old.name], doc
+assert doc["sessions"][0]["healthy"] is False and doc["sessions"][0]["problem_record_count"] >= 1, doc
+assert doc["corrupted_count"] == 1, doc
+out = run(["--list-sessions", "--only", "beta"]).stdout
+assert "corrupted" not in out, out
+for name in moved:
+    shutil.move(str(moved_out / name), str(old / name))
+moved_out.rmdir()
+assert json.loads(run(["--list-sessions", "--json"]).stdout)["corrupted_count"] == 0
 
 # Without --restore or --list-sessions a selector is still a usage error.
 result = run(["--only", "beta", "--dry-run"], expected=1)
