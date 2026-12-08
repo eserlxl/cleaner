@@ -627,6 +627,24 @@ history.unlink()
 for json_flag in ((), ("--json",)):
     r = run("--report", "--history", *json_flag, "--check-health", "3600")
     assert r.returncode == 1 and r.stdout == "" and r.stderr == "No cleanup history yet.\n", r
+# A directory at the history path reads as no history; an unreadable file names the path.
+# Neither prints an Unhealthy: line under --check-health.
+history.mkdir()
+for extra in ((), ("--json",), ("--check-health", "3600"), ("--json", "--check-health", "3600")):
+    r = run("--report", "--history", *extra)
+    assert r.returncode == 1 and r.stdout == "" and r.stderr == "No cleanup history yet.\n", (extra, r)
+history.rmdir()
+history.write_text(healthy_rec.format(stamp(-60)) + "\n", encoding="utf-8")
+history.chmod(0)
+try:
+    if not os.access(history, os.R_OK):
+        unreadable = f"Error: Cannot read cleanup history '{history}'.\n"
+        for extra in ((), ("--json",), ("--check-health", "3600"), ("--json", "--check-health", "3600")):
+            r = run("--report", "--history", *extra)
+            assert r.returncode == 1 and r.stdout == "" and r.stderr == unreadable, (extra, r)
+finally:
+    history.chmod(0o600)
+history.unlink()
 
 # Refusals: --history needs --report and never combines with another mode.
 refusals = [

@@ -936,7 +936,15 @@ where the text shows
 .BR \- ).
 Prints
 .B "No cleanup history yet."
-on stderr and exits 1 when the file is absent or symlinked.
+on stderr and exits 1 when the file is absent, symlinked or not a regular file, or the
+state directory is symlinked; an unreadable file prints
+.B "Error: Cannot read cleanup history '<path>'."
+and exits 1.
+With
+.BR \-\-check\-health ,
+these failures exit 1 with that message instead of an
+.B Unhealthy:
+line.
 With
 .B \-\-check\-health
 .IR SECONDS ,
