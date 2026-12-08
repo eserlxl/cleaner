@@ -1911,6 +1911,43 @@ for unit_file in "$SCRIPT_DIR"/examples/systemd/*.service; do
 done
 echo -e "${GREEN}PASS: every systemd service tags its journal output as linux-cleaner, runs at idle priority, and bounds its run time.${NC}"
 
+# The three shipped timers decide when cleanup, monitor and retention run: pin each
+# schedule, catch-up, target unit and install target, and refuse unlisted timers.
+declare -A timer_calendar=(
+  [clean]='*-*-* 03:00:00'
+  [monitor]='*-*-* 00,06,12,18:00:00'
+  [retention]='Sun *-*-* 04:00:00'
+)
+for timer_file in "$SCRIPT_DIR"/examples/systemd/*.timer; do
+  timer_stem="$(basename "$timer_file" .timer)"
+  timer_stem="${timer_stem#linux-cleaner-}"
+  if [[ -z "${timer_calendar[$timer_stem]:-}" ]]; then
+    echo -e "${RED}FAIL: unexpected timer $(basename "$timer_file"); add it to the timer schedule check.${NC}"
+    exit 1
+  fi
+done
+for timer_stem in "${!timer_calendar[@]}"; do
+  timer_file="$SCRIPT_DIR/examples/systemd/linux-cleaner-$timer_stem.timer"
+  if [[ ! -f "$timer_file" || ! -f "$SCRIPT_DIR/examples/systemd/linux-cleaner-$timer_stem.service" ]]; then
+    echo -e "${RED}FAIL: linux-cleaner-$timer_stem timer or its service is missing.${NC}"
+    exit 1
+  fi
+  for timer_line in "OnCalendar=${timer_calendar[$timer_stem]}" 'Persistent=true' \
+                    "Unit=linux-cleaner-$timer_stem.service" 'WantedBy=timers.target'; do
+    if [[ "$(grep -cxF -- "$timer_line" "$timer_file")" -ne 1 ]]; then
+      echo -e "${RED}FAIL: $(basename "$timer_file") lacks exactly one '$timer_line' line.${NC}"
+      exit 1
+    fi
+  done
+  for timer_key in OnCalendar Persistent Unit WantedBy; do
+    if [[ "$(grep -c "^$timer_key=" "$timer_file")" -ne 1 ]]; then
+      echo -e "${RED}FAIL: $(basename "$timer_file") has other than one $timer_key= line.${NC}"
+      exit 1
+    fi
+  done
+done
+echo -e "${GREEN}PASS: the three systemd timers pin OnCalendar, Persistent=true, Unit= and WantedBy=timers.target, and no other timer ships.${NC}"
+
 # Mutating runs share one lock, so the retention unit must queue behind a
 # cleanup that Persistent=true catch-up starts at the same moment.
 if [[ "$(grep -c '^After=linux-cleaner-clean.service$' "$SCRIPT_DIR/examples/systemd/linux-cleaner-retention.service")" -ne 1 ]]; then
