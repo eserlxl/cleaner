@@ -592,6 +592,9 @@ health_cases = [
     # A newest healthy run without a timestamp hides no older dated success.
     ([healthy_rec.format(stamp(-60)), "-\tnothing_to_clean\t-\t-\t-\t-\t0\t0"], "3600", 1,
      "Unhealthy: newest healthy run has no recorded time.\n"),
+    # A newest healthy run whose timestamp date cannot convert hides no older dated success.
+    ([healthy_rec.format(stamp(-60)), healthy_rec.format("2026-13-45T00:00:00")], "3600", 1,
+     "Unhealthy: cannot read the newest healthy run time.\n"),
     # The largest window accepts a very old healthy run without overflow.
     ([healthy_rec.format("2000-01-01T00:00:00"), failed_rec.format(stamp(-60))], "9223372036854775807", 0, ""),
     # Malformed lines alone hold no healthy run; the warning still prints first.

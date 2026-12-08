@@ -73,7 +73,8 @@ then exits `0` only when the newest healthy record is at most `SECONDS` old, so 
 or lock-busy run does not page a dead-man's-switch monitor while an earlier run within the
 window succeeded. Otherwise it exits `1` with one `Unhealthy:` line on stderr: no healthy
 record (`cleanup history has no healthy run`), a newest healthy record without a timestamp
-(`newest healthy run has no recorded time`), one dated in the future, or one older than
+(`newest healthy run has no recorded time`), one whose timestamp `date` cannot convert
+(`cannot read the newest healthy run time`), one dated in the future, or one older than
 `SECONDS` (`no healthy cleanup run within SECONDS seconds`). Plain `--report --check-health`
 still judges only the last report.
 

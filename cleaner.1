@@ -941,6 +941,8 @@ healthy record is dated at most SECONDS ago (later unhealthy runs do not fail it
 otherwise it exits 1 with one
 .B "Unhealthy:"
 line on stderr: no healthy record, a newest healthy record without a timestamp,
+one whose timestamp cannot be read
+.RB ( "Unhealthy: cannot read the newest healthy run time." ),
 one dated in the future, or one older than SECONDS. Cannot be combined with any mode
 .B \-\-report
 refuses.
