@@ -2600,6 +2600,25 @@ if [[ -e "$MOCK_HOME/.cache/int_first" ]] \
   exit 1
 fi
 
+# The signal handler's save path appends exactly one history record, marked
+# interrupted (never completed), carrying the saved report's counters and bytes.
+if ! python3 - "$XDG_STATE_HOME/linux-cleaner/history.tsv" "$int_credited_bytes" <<'INT_HISTORY_PY'
+import re, sys
+lines = open(sys.argv[1]).read().splitlines()
+assert len(lines) == 1, lines
+fields = lines[0].split("\t")
+assert len(fields) == 8, fields
+assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", fields[0]), fields
+assert fields[1:5] == ["interrupted", "1", "0", "0"], fields
+assert re.fullmatch(r"0|[1-9][0-9]*", fields[5]), fields
+assert fields[6:8] == ["0", sys.argv[2]], fields
+INT_HISTORY_PY
+then
+  echo -e "${RED}FAIL: SIGTERM-interrupted cleanup did not append exactly one interrupted history record with the saved counters and bytes.${NC}"
+  cat "$XDG_STATE_HOME/linux-cleaner/history.tsv" 2>/dev/null || true
+  exit 1
+fi
+
 if ! run_test_case "Interrupted Cleanup Report Command" 0 "interrupted_report_cmd.log" --report \
    || ! grep -qx 'Interrupted: SIGTERM before all targets finished' "$TEST_ENV_DIR/interrupted_report_cmd.log" \
    || ! cmp -s "$int_report_file" "$TEST_ENV_DIR/interrupted_report_cmd.log"; then

@@ -859,6 +859,24 @@ RETENTION_JSON
   fi
 done
 
+# Require history.tsv to hold exactly one record whose fields 2-5 and 7-8 are
+# the given values; field 6 (elapsed) is '-' when the counters are, else a count.
+retention_history_is() {
+  python3 - "$XDG_STATE_HOME/linux-cleaner/history.tsv" "$@" <<'RETENTION_HISTORY_PY'
+import re, sys
+lines = open(sys.argv[1]).read().splitlines()
+assert len(lines) == 1, lines
+fields = lines[0].split("\t")
+assert len(fields) == 8, fields
+assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", fields[0]), fields
+assert fields[1:5] + fields[6:8] == sys.argv[2:8], (fields, sys.argv[2:8])
+if fields[2] == "-":
+    assert fields[5] == "-", fields
+else:
+    assert re.fullmatch(r"0|[1-9][0-9]*", fields[5]), fields
+RETENTION_HISTORY_PY
+}
+
 setup_retention_report TERM
 retention_credited_bytes=$(du -sb "$retention_target" | cut -f1)
 mkdir -p "$XDG_STATE_HOME/linux-cleaner"
@@ -882,6 +900,11 @@ then
   exit 1
 fi
 grep -qx 'old payload' "$retention_old/payload" || exit 1
+if ! retention_history_is interrupted 1 0 0 0 "$retention_credited_bytes"; then
+  echo -e "${RED}FAIL: SIGTERM during retention did not append exactly one interrupted history record.${NC}"
+  cat "$XDG_STATE_HOME/linux-cleaner/history.tsv" 2>/dev/null || true
+  exit 1
+fi
 
 setup_retention_report TERM
 if ! run_test_case "Retention Interrupted Keeps Min-Reclaim Skip Report" 143 "retention_skip_interrupted.log" \
@@ -893,6 +916,11 @@ if ! run_test_case "Retention Interrupted Keeps Min-Reclaim Skip Report" 143 "re
    || ! grep -qx 'old payload' "$retention_old/payload" \
    || ! grep -qx 'target payload' "$retention_target/file"; then
   echo -e "${RED}FAIL: interruption during retention lost the skip report or changed payloads.${NC}"
+  exit 1
+fi
+if ! retention_history_is interrupted - - - 0 0; then
+  echo -e "${RED}FAIL: SIGTERM during a min-reclaim skip's retention did not append exactly one interrupted history record.${NC}"
+  cat "$XDG_STATE_HOME/linux-cleaner/history.tsv" 2>/dev/null || true
   exit 1
 fi
 
@@ -924,6 +952,12 @@ else:
 RETENTION_KILLED
   then
     echo -e "${RED}FAIL: SIGKILL during retention lost the target outcome or published success ($retention_case).${NC}"
+    exit 1
+  fi
+  # A killed run never reaches the history append: no record, not even a file.
+  if [[ -e "$XDG_STATE_HOME/linux-cleaner/history.tsv" || -L "$XDG_STATE_HOME/linux-cleaner/history.tsv" ]]; then
+    echo -e "${RED}FAIL: SIGKILL during retention left a history record ($retention_case).${NC}"
+    cat "$XDG_STATE_HOME/linux-cleaner/history.tsv" 2>/dev/null || true
     exit 1
   fi
   if [[ "$retention_case" == min-reclaim ]]; then
