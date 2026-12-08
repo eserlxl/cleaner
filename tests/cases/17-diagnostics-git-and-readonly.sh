@@ -340,6 +340,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 
@@ -405,6 +406,32 @@ saved_line = next(l for l in (state_dir / "last-report.txt").read_text(encoding=
 assert saved_line == f"Saved: {fields[2][0]}", (saved_line, fields[2])
 assert (history.stat().st_mode & 0o777) == 0o600 and (state_dir.stat().st_mode & 0o777) == 0o700, oct(history.stat().st_mode)
 assert not [p.name for p in state_dir.iterdir() if p.name.startswith("history.") and p.name != "history.tsv"], list(state_dir.iterdir())
+
+# Runs that save no final report append no history record: a --min-interval
+# cooldown skip right after the successful third cleanup, a dry run (text and
+# JSON) and a declined confirmation leave history.tsv byte-identical and the fixture intact.
+history_bytes = history.read_bytes()
+no_record_runs = (
+    ("min-interval skip", ("--config", str(conf), "--clean", "--force", "--min-interval", "3600"), None),
+    ("dry run", ("--config", str(conf), "--dry-run"), None),
+    ("dry run json", ("--config", str(conf), "--dry-run", "--json"), None),
+    ("declined confirmation", ("--config", str(conf), "--clean"), "n\n"),
+)
+for label, args, reply in no_record_runs:
+    fill()
+    r = subprocess.run([cleaner, *args], env=env, capture_output=True, text=True, check=False, timeout=60,
+                       input=reply or "")
+    assert r.returncode == 0, (label, r)
+    if label == "dry run json":
+        json.loads(r.stdout)
+    if label == "declined confirmation":
+        assert "Cleanup aborted." in r.stdout, (label, r)
+    if label == "min-interval skip":
+        assert "(within --min-interval 3600); nothing was cleaned." in r.stdout, (label, r)
+    assert (target / "payload").read_text(encoding="utf-8") == "payload bytes\n", (label, "fixture was cleaned")
+    assert history.read_bytes() == history_bytes, (label, history.read_text(encoding="utf-8"))
+    assert not [p.name for p in state_dir.iterdir() if p.name.startswith("history.") and p.name != "history.tsv"], (label, list(state_dir.iterdir()))
+shutil.rmtree(target)
 
 r = run("--report", "--history")
 assert r.returncode == 0 and r.stderr == "", r

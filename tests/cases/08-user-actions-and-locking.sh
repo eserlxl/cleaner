@@ -2253,6 +2253,7 @@ sil_expected="Skipped: another linux-cleaner run holds the lock (${lock_file})."
 sil_state() {
   stat -c '%n %s %y' "$sil_report" 2>&1
   cksum "$sil_report" 2>&1
+  cksum "$XDG_STATE_HOME/linux-cleaner/history.tsv" 2>&1
   find "$lock_dir/quarantine" -printf '%p %s %T@\n' 2>&1 | LC_ALL=C sort
 }
 sil_before=$(sil_state)
