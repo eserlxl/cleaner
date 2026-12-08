@@ -98,7 +98,7 @@ if ! (
   COMP_WORDS=(cleaner --purge-sessions "")
   COMP_CWORD=2
   HOME="$MOCK_HOME" _cleaner
-  [[ "${COMPREPLY[*]}" == "latest all older-than: max-size: keep-latest:" ]] || exit 1
+  [[ "${COMPREPLY[*]}" == "latest all older-than: max-size: free-goal: keep-latest:" ]] || exit 1
 
   echo -e "\n${BOLD}Test Case: Bash Quarantine Session Completion${NC}"
   mkdir -p "$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-10-18_12-34-56/nested" "$TEST_ENV_DIR/bash_sym_session_target"
@@ -115,7 +115,7 @@ if ! (
     if [[ "$session_option" != --purge-sessions ]]; then
       [[ "${COMPREPLY[*]}" == "latest 2026-10-18_12-34-56" ]] || exit 1
     else
-      [[ "${COMPREPLY[*]}" == "latest all older-than: max-size: keep-latest: 2026-10-18_12-34-56" ]] || exit 1
+      [[ "${COMPREPLY[*]}" == "latest all older-than: max-size: free-goal: keep-latest: 2026-10-18_12-34-56" ]] || exit 1
     fi
     COMP_WORDS=(cleaner "$session_option" 2026-)
     HOME="$MOCK_HOME" _cleaner
@@ -130,7 +130,7 @@ if ! (
     if [[ "$session_option" != --purge-sessions ]]; then
       [[ "${COMPREPLY[*]}" == "latest" ]] || exit 1
     else
-      [[ "${COMPREPLY[*]}" == "latest all older-than: max-size: keep-latest:" ]] || exit 1
+      [[ "${COMPREPLY[*]}" == "latest all older-than: max-size: free-goal: keep-latest:" ]] || exit 1
     fi
     COMP_WORDS=(cleaner "$session_option" 2026-)
     HOME="$bash_sym_home" _cleaner
@@ -161,7 +161,7 @@ if ! (
     COMP_WORDS=(cleaner --purge-sessions "")
     COMP_CWORD=2
     HOME="$failglob_home" _cleaner
-    [[ "${COMPREPLY[*]}" == "latest all older-than: max-size: keep-latest:" ]] || exit 1
+    [[ "${COMPREPLY[*]}" == "latest all older-than: max-size: free-goal: keep-latest:" ]] || exit 1
     [[ "$(shopt -p failglob dotglob nullglob || true)" == "$failglob_before" ]] || exit 1
 
     COMP_WORDS=(cleaner --restore "")
@@ -455,7 +455,7 @@ ZSH_PROBE
   make_spaced_and_newline_sessions "$MOCK_HOME"
   zsh_comp_failed=""
   for zcase in "ol|<cleaner --purge-sessions older-than:>" "ma|<cleaner --purge-sessions max-size:>" \
-               "ke|<cleaner --purge-sessions keep-latest:>" \
+               "fr|<cleaner --purge-sessions free-goal:>" "ke|<cleaner --purge-sessions keep-latest:>" \
                "la|<cleaner --purge-sessions latest >" "al|<cleaner --purge-sessions all >" \
                'my|<cleaner --purge-sessions my\ session >'; do
     rm -f "$TEST_ENV_DIR/zsh_comp.out"
@@ -469,7 +469,7 @@ ZSH_PROBE
     echo -e "${RED}FAIL: zsh did not complete the --purge-sessions selectors:$zsh_comp_failed.${NC}"
     exit 1
   fi
-  echo -e "${GREEN}PASS: zsh completes the --purge-sessions selectors, without a space after older-than:, max-size:, and keep-latest:.${NC}"
+  echo -e "${GREEN}PASS: zsh completes the --purge-sessions selectors, without a space after older-than:, max-size:, free-goal:, and keep-latest:.${NC}"
   echo -e "\n${BOLD}Test Case: Zsh Quarantine Session Completion${NC}"
   mkdir -p "$MOCK_HOME/.cache/linux-cleaner/quarantine/2026-10-18_12-34-56/nested" "$TEST_ENV_DIR/zsh_sym_session_target"
   touch "$MOCK_HOME/.cache/linux-cleaner/quarantine/not-a-session"
@@ -530,7 +530,7 @@ if command -v fish > /dev/null 2>&1; then
       for option in --restore --purge-sessions --hold-session --release-session
         set expected latest
         if test "$option" = --purge-sessions
-          set -a expected all older-than: max-size: keep-latest:
+          set -a expected all older-than: max-size: free-goal: keep-latest:
         end
         if test "$argv[2]" = present
           set -a expected 2026-10-18_12-34-56 "my session"

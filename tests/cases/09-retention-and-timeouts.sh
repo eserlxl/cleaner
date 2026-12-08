@@ -1079,6 +1079,147 @@ if ! run_test_case "Purge Sessions Max Size Invalid" 1 "purge_max_size_invalid.l
 fi
 echo -e "${GREEN}PASS: --purge-sessions max-size:SIZE keeps newest sessions within budget and validates SIZE.${NC}"
 
+# --purge-sessions free-goal:SIZE: purge only the oldest unheld sessions whose
+# sizes bring the measured free space up to SIZE; held sessions are skipped and
+# never counted, a met goal selects nothing, and an unreadable df purges nothing.
+setup_mock_env
+fg_qbase="$MOCK_HOME/.cache/linux-cleaner/quarantine"
+fg_s1="$fg_qbase/2026-01-01_00-00-00"
+fg_s2="$fg_qbase/2026-01-02_00-00-00"
+fg_s3="$fg_qbase/2026-01-03_00-00-00"
+fg_s4="$fg_qbase/2026-01-04_00-00-00"
+for fg_s in "$fg_s1" "$fg_s2" "$fg_s3" "$fg_s4"; do
+  mkdir -p "$fg_s"
+  dd if=/dev/zero of="$fg_s/payload.bin" bs=1048576 count=2 status=none
+done
+cat > "$TEST_ENV_DIR/bin/df" <<'FREE_GOAL_DF'
+#!/usr/bin/env bash
+[[ "${FG_DF_AVAIL:-}" != unreadable ]] || exit 1
+printf 'Avail\n%s\n' "${FG_DF_AVAIL:-0}"
+FREE_GOAL_DF
+chmod +x "$TEST_ENV_DIR/bin/df"
+fg_all_present() {
+  [[ -f "$fg_s1/payload.bin" && -f "$fg_s2/payload.bin" && -f "$fg_s3/payload.bin" && -f "$fg_s4/payload.bin" ]]
+}
+
+# 1 MiB free and a 4M goal need 3 MiB: the two oldest 2 MiB sessions, no more.
+if ! FG_DF_AVAIL=1048576 run_test_case "Purge Sessions Free Goal Preview" 0 "purge_free_goal_preview.log" \
+       --purge-sessions free-goal:4M --dry-run \
+   || ! grep -qF "  2026-01-01_00-00-00  size=" "$TEST_ENV_DIR/purge_free_goal_preview.log" \
+   || ! grep -qF "  2026-01-02_00-00-00  size=" "$TEST_ENV_DIR/purge_free_goal_preview.log" \
+   || grep -qF "  2026-01-03_00-00-00  size=" "$TEST_ENV_DIR/purge_free_goal_preview.log" \
+   || grep -qF "  2026-01-04_00-00-00  size=" "$TEST_ENV_DIR/purge_free_goal_preview.log" \
+   || ! fg_all_present; then
+  tkl_fail "--purge-sessions free-goal:4M --dry-run did not preview exactly the two oldest sessions." "$TEST_ENV_DIR/purge_free_goal_preview.log"
+fi
+
+fg_json_rc=0
+FG_DF_AVAIL=1048576 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --purge-sessions free-goal:4M --dry-run --json \
+  < /dev/null > "$TEST_ENV_DIR/purge_free_goal_preview.json" 2> "$TEST_ENV_DIR/purge_free_goal_preview.err" || fg_json_rc=$?
+if [[ "$fg_json_rc" -ne 0 ]] \
+   || ! python3 - "$TEST_ENV_DIR/purge_free_goal_preview.json" <<'FREE_GOAL_JSON_PY' \
+   || ! fg_all_present; then
+import json, sys
+text = open(sys.argv[1]).read()
+assert text.count("\n") == 1, text
+doc = json.loads(text)
+assert doc["selector"] == "free-goal:4M", doc
+assert [s["timestamp"] for s in doc["sessions"]] == ["2026-01-01_00-00-00", "2026-01-02_00-00-00"], doc
+assert doc["purge_count"] == 2 and doc["held_skipped"] == [], doc
+FREE_GOAL_JSON_PY
+  tkl_fail "--purge-sessions free-goal:4M --dry-run --json did not print one preview naming the two oldest sessions." \
+    "$TEST_ENV_DIR/purge_free_goal_preview.json" "$TEST_ENV_DIR/purge_free_goal_preview.err"
+fi
+
+# A held oldest session is reported and skipped; its size does not count, so
+# the next two unheld sessions are selected instead.
+: > "$fg_s1/.hold"
+if ! FG_DF_AVAIL=1048576 run_test_case "Purge Sessions Free Goal Skips Held" 0 "purge_free_goal_held.log" \
+       --purge-sessions free-goal:4M --dry-run \
+   || ! grep -qF "Skipping held session 2026-01-01_00-00-00" "$TEST_ENV_DIR/purge_free_goal_held.log" \
+   || grep -qF "  2026-01-01_00-00-00  size=" "$TEST_ENV_DIR/purge_free_goal_held.log" \
+   || ! grep -qF "  2026-01-02_00-00-00  size=" "$TEST_ENV_DIR/purge_free_goal_held.log" \
+   || ! grep -qF "  2026-01-03_00-00-00  size=" "$TEST_ENV_DIR/purge_free_goal_held.log" \
+   || grep -qF "  2026-01-04_00-00-00  size=" "$TEST_ENV_DIR/purge_free_goal_held.log" \
+   || ! fg_all_present; then
+  tkl_fail "--purge-sessions free-goal:4M counted or selected a held session." "$TEST_ENV_DIR/purge_free_goal_held.log"
+fi
+
+if ! FG_DF_AVAIL=1048576 run_test_case "Purge Sessions Free Goal Needs Confirmation" 0 "purge_free_goal_abort.log" \
+       --purge-sessions free-goal:4M \
+   || ! grep -qF "Aborted. No sessions were purged." "$TEST_ENV_DIR/purge_free_goal_abort.log" \
+   || ! fg_all_present; then
+  tkl_fail "--purge-sessions free-goal:4M without --force purged without confirmation." "$TEST_ENV_DIR/purge_free_goal_abort.log"
+fi
+
+if ! FG_DF_AVAIL=10737418240 run_test_case "Purge Sessions Free Goal Already Met" 0 "purge_free_goal_met.log" \
+       --purge-sessions free-goal:4M --force \
+   || ! grep -qF "No quarantine sessions needed: 10 GB free already meets free-goal:4M." "$TEST_ENV_DIR/purge_free_goal_met.log" \
+   || grep -qF "Purged" "$TEST_ENV_DIR/purge_free_goal_met.log" \
+   || ! fg_all_present; then
+  tkl_fail "--purge-sessions free-goal:4M with the goal already met did not select nothing." "$TEST_ENV_DIR/purge_free_goal_met.log"
+fi
+
+if ! FG_DF_AVAIL=unreadable run_test_case "Purge Sessions Free Goal Unreadable Df" 1 "purge_free_goal_df.log" \
+       --purge-sessions free-goal:4M --force \
+   || ! grep -qF "Error: Cannot read free space for '$fg_qbase'; no sessions were purged." "$TEST_ENV_DIR/purge_free_goal_df.log" \
+   || grep -qF "Purged" "$TEST_ENV_DIR/purge_free_goal_df.log" \
+   || ! fg_all_present; then
+  tkl_fail "--purge-sessions free-goal:4M did not fail closed on an unreadable df." "$TEST_ENV_DIR/purge_free_goal_df.log"
+fi
+
+if ! FG_DF_AVAIL=0 run_test_case "Purge Sessions Free Goal Out Of Reach" 0 "purge_free_goal_short.log" \
+       --purge-sessions free-goal:1T --dry-run \
+   || ! grep -qE "Note: purging every unheld session leaves an estimated 6(\.[0-9]+)? MB free, below free-goal:1T\." "$TEST_ENV_DIR/purge_free_goal_short.log" \
+   || ! grep -qF "  2026-01-02_00-00-00  size=" "$TEST_ENV_DIR/purge_free_goal_short.log" \
+   || ! grep -qF "  2026-01-04_00-00-00  size=" "$TEST_ENV_DIR/purge_free_goal_short.log" \
+   || grep -qF "  2026-01-01_00-00-00  size=" "$TEST_ENV_DIR/purge_free_goal_short.log" \
+   || ! fg_all_present; then
+  tkl_fail "--purge-sessions free-goal:1T did not select every unheld session with a shortfall note." "$TEST_ENV_DIR/purge_free_goal_short.log"
+fi
+
+fg_force_rc=0
+FG_DF_AVAIL=1048576 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --purge-sessions free-goal:4M --force --json \
+  < /dev/null > "$TEST_ENV_DIR/purge_free_goal_force.json" 2> "$TEST_ENV_DIR/purge_free_goal_force.err" || fg_force_rc=$?
+if [[ "$fg_force_rc" -ne 0 ]] \
+   || ! python3 - "$TEST_ENV_DIR/purge_free_goal_force.json" <<'FREE_GOAL_FORCE_PY' \
+   || [[ -e "$fg_s2" || -e "$fg_s3" || ! -f "$fg_s1/payload.bin" || ! -f "$fg_s4/payload.bin" ]] \
+   || ! grep -qF "Purged 2 session(s)." "$TEST_ENV_DIR/purge_free_goal_force.err"; then
+import json, sys
+text = open(sys.argv[1]).read()
+assert text.count("\n") == 1, text
+doc = json.loads(text)
+assert doc["selector"] == "free-goal:4M", doc
+assert [p["timestamp"] for p in doc["purged"]] == ["2026-01-02_00-00-00", "2026-01-03_00-00-00"], doc
+assert all(p["bytes"] >= 2097152 for p in doc["purged"]), doc
+assert doc["held_skipped"] == ["2026-01-01_00-00-00"] and doc["failed"] == [], doc
+assert doc["purged_count"] == 2 and doc["held_skipped_count"] == 1, doc
+FREE_GOAL_FORCE_PY
+  tkl_fail "--purge-sessions free-goal:4M --force --json did not purge the two oldest unheld sessions with one result." \
+    "$TEST_ENV_DIR/purge_free_goal_force.json" "$TEST_ENV_DIR/purge_free_goal_force.err"
+fi
+
+if ! run_test_case "Purge Sessions Free Goal Invalid" 1 "purge_free_goal_invalid.log" \
+       --purge-sessions free-goal:10X --force \
+   || ! grep -qF "Error: Invalid size in 'free-goal:10X'. Use free-goal:<size>, e.g. free-goal:20G." "$TEST_ENV_DIR/purge_free_goal_invalid.log" \
+   || ! run_test_case "Purge Sessions Free Goal Too Large" 1 "purge_free_goal_overflow.log" \
+       --purge-sessions free-goal:99999999999T --force \
+   || ! grep -qF "Error: free-goal '99999999999T' in 'free-goal:99999999999T' is too large." "$TEST_ENV_DIR/purge_free_goal_overflow.log" \
+   || [[ ! -f "$fg_s1/payload.bin" || ! -f "$fg_s4/payload.bin" ]]; then
+  tkl_fail "--purge-sessions free-goal did not reject malformed or overflowing SIZE." \
+    "$TEST_ENV_DIR/purge_free_goal_invalid.log" "$TEST_ENV_DIR/purge_free_goal_overflow.log"
+fi
+
+rm -rf "$fg_qbase"
+if ! FG_DF_AVAIL=0 run_test_case "Purge Sessions Free Goal Missing Base" 0 "purge_free_goal_missing_base.log" \
+       --purge-sessions free-goal:4M --force \
+   || ! grep -qF "No quarantine sessions needed for free-goal:4M." "$TEST_ENV_DIR/purge_free_goal_missing_base.log"; then
+  tkl_fail "--purge-sessions free-goal:4M without a quarantine base did not exit 0 with nothing to purge." \
+    "$TEST_ENV_DIR/purge_free_goal_missing_base.log"
+fi
+rm -f "$TEST_ENV_DIR/bin/df"
+echo -e "${GREEN}PASS: --purge-sessions free-goal:SIZE purges only the oldest unheld sessions the goal needs and fails closed on df.${NC}"
+
 # --purge-sessions keep-latest:N: keep the N newest sessions and purge older
 # ones; exit 0 when at most N sessions exist or when no quarantine base exists;
 # exit 1 on an invalid count.

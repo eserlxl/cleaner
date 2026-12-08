@@ -2645,7 +2645,7 @@ or
 .TP
 .B \-\-purge\-sessions \fISESSION\fR
 Permanently delete quarantine session(s) to reclaim space:
-.IR latest ", " all ", " older\-than:DAYS ", " max\-size:SIZE ", " keep\-latest:N ", or a specific timestamp."
+.IR latest ", " all ", " older\-than:DAYS ", " max\-size:SIZE ", " free\-goal:SIZE ", " keep\-latest:N ", or a specific timestamp."
 A named timestamp must likewise be an immediate child name (no path separators or
 .BR . / .. ).
 Latest, count-based retention, and size-based retention order sessions by the
@@ -2673,6 +2673,24 @@ keeping the newest sessions within the budget; it exits 0 when no sessions
 exceed the budget (or when no quarantine directory exists) and exits 1 on a
 malformed or overflowing
 .IR SIZE .
+The
+.I free\-goal:SIZE
+selector (same
+.I SIZE
+grammar) reads the free space of the quarantine filesystem once with
+.BR df ;
+when it is below
+.IR SIZE ,
+it selects the oldest sessions until their apparent sizes
+.RB ( "du \-sb" ,
+an estimate of the space a purge frees) bring the free space to
+.IR SIZE .
+Held sessions are skipped and never counted; a goal already met selects
+nothing and exits 0, as does a missing quarantine directory; when every unheld
+session is not enough it selects them all and prints a note with the estimated
+free space; an unreadable
+.B df
+exits 1 with nothing purged.
 The
 .I keep\-latest:N
 selector lists sessions newest-first and purges every session after the first
@@ -2764,7 +2782,7 @@ from deletion by writing a private
 marker into it, under the same lock as other mutating runs. The session's
 modification time is left unchanged, so its retention age is not reset.
 Bulk purge selectors
-.RI ( all ", " older\-than:DAYS ", " max\-size:SIZE ", " keep\-latest:N )
+.RI ( all ", " older\-than:DAYS ", " max\-size:SIZE ", " free\-goal:SIZE ", " keep\-latest:N )
 ,
 .BR \-\-trash\-keep\-days ,
 .BR \-\-trash\-max\-size ,

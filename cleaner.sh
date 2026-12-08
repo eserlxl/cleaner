@@ -99,7 +99,7 @@ Options:
   --trash-keep-days DAYS     With cleanup: purge quarantine sessions older than DAYS days after cleaning.
   --trash-max-size SIZE      With cleanup: purge oldest quarantine sessions beyond SIZE total after cleaning (env: LINUX_CLEANER_TRASH_MAX_SIZE).
   --trash-keep-latest N      With cleanup: purge quarantine sessions beyond the newest N after cleaning (env: LINUX_CLEANER_TRASH_KEEP_LATEST).
-  --purge-sessions SESSION   Permanently delete quarantine session(s) to reclaim space (latest, all, older-than:DAYS, max-size:SIZE, keep-latest:N, or timestamp); --dry-run previews. Irreversible.
+  --purge-sessions SESSION   Permanently delete quarantine session(s) to reclaim space (latest, all, older-than:DAYS, max-size:SIZE, free-goal:SIZE, keep-latest:N, or timestamp); --dry-run previews. Irreversible.
   --allow-outside-home       Deprecated no-op; targets outside HOME are always allowed.
   --log [FILE]               Append an operation log (opt-in, off by default; kept under your HOME).
   --log-max-size SIZE        With --log: rotate the log to <log>.1 once it reaches SIZE bytes (0 disables; env: LINUX_CLEANER_LOG_MAX_SIZE).
@@ -1276,7 +1276,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --purge-sessions)
       if [[ -z "${2:-}" ]]; then
-        echo -e "${RED}Error: --purge-sessions requires a session argument (latest, all, older-than:DAYS, max-size:SIZE, keep-latest:N, or timestamp).${NC}" >&2
+        echo -e "${RED}Error: --purge-sessions requires a session argument (latest, all, older-than:DAYS, max-size:SIZE, free-goal:SIZE, keep-latest:N, or timestamp).${NC}" >&2
         exit 1
       fi
       require_non_option_value "$1" "$2"
@@ -6304,6 +6304,7 @@ purge_quarantine_sessions() {
 
   local days=""
   local max_size_spec="" max_size_bytes=0 max_size_rc=0
+  local free_goal_spec="" free_goal_bytes=0 free_goal_rc=0
   local keep_count=""
 
   local json_preview=false
@@ -6352,6 +6353,25 @@ purge_quarantine_sessions() {
         _emit_purge_preview_json "$target" 0
       else
         echo "${YELLOW}No quarantine sessions beyond the max-size:${max_size_spec} budget.${NC}"
+      fi
+      [[ "$json_result" != true ]] || _emit_purge_result_json "$target" || return 1
+      return 0
+    fi
+  elif [[ "$target" == free-goal:* ]]; then
+    free_goal_spec="${target#free-goal:}"
+    free_goal_bytes=$(parse_size_bytes "$free_goal_spec") || free_goal_rc=$?
+    if [[ "$free_goal_rc" -eq 1 ]]; then
+      echo "${RED}Error: Invalid size in '$target'. Use free-goal:<size>, e.g. free-goal:20G.${NC}" >&2
+      exit 1
+    elif [[ "$free_goal_rc" -ne 0 ]]; then
+      echo "${RED}Error: free-goal '${free_goal_spec}' in '$target' is too large.${NC}" >&2
+      exit 1
+    fi
+    if [[ ! -d "$quarantine_base" ]]; then
+      if [[ "$json_preview" == true ]]; then
+        _emit_purge_preview_json "$target" 0
+      else
+        echo "${YELLOW}No quarantine sessions needed for free-goal:${free_goal_spec}.${NC}"
       fi
       [[ "$json_result" != true ]] || _emit_purge_result_json "$target" || return 1
       return 0
@@ -6450,6 +6470,59 @@ purge_quarantine_sessions() {
     for (( idx=${#over_budget[@]}-1; idx>=0; idx-- )); do
       targets+=("${over_budget[idx]}")
     done
+  elif [[ "$target" == free-goal:* ]]; then
+    # Measure once; an unreadable probe is an error, never 0 free, so a failed df
+    # can never authorize purging every session.
+    local fg_avail fg_needed s sess_bytes idx
+    local -a all_sessions=()
+    fg_avail=$(get_fs_avail_bytes "$quarantine_base" false)
+    if [[ -z "$fg_avail" ]]; then
+      echo "${RED}Error: Cannot read free space for '$quarantine_base'; no sessions were purged.${NC}" >&2
+      exit 1
+    fi
+    if (( fg_avail >= free_goal_bytes )); then
+      if [[ "$json_preview" == true ]]; then
+        _emit_purge_preview_json "$target" 0
+      else
+        echo "${YELLOW}No quarantine sessions needed: $(format_bytes "$fg_avail") free already meets free-goal:${free_goal_spec}.${NC}"
+      fi
+      [[ "$json_result" != true ]] || _emit_purge_result_json "$target" || return 1
+      return 0
+    fi
+    if ! collect_quarantine_sessions all_sessions "$quarantine_base" --newest-first; then
+      echo "Error: Failed to enumerate quarantine sessions." >&2
+      return 1
+    fi
+    # Oldest first; held sessions are selected so the hold filter reports them in
+    # held_skipped, but their sizes never count toward the goal. Apparent session
+    # sizes estimate the space a purge frees.
+    fg_needed=$((free_goal_bytes - fg_avail))
+    for (( idx=${#all_sessions[@]}-1; idx>=0 && fg_needed>0; idx-- )); do
+      s="${all_sessions[idx]}"
+      check_tree_mounts false "$s" >&2 || return 1
+      targets+=("$s")
+      session_is_held "$s" && continue
+      sess_bytes=$(quarantine_size_bytes "$s") || return 1
+      fg_needed=$((fg_needed - sess_bytes))
+    done
+    if (( fg_needed > 0 )); then
+      local fg_note
+      fg_note="Note: purging every unheld session leaves an estimated $(format_bytes "$((free_goal_bytes - fg_needed))") free, below free-goal:${free_goal_spec}."
+      if [[ "$json_preview" == true ]]; then
+        echo "${YELLOW}${fg_note}${NC}" >&2
+      else
+        echo "${YELLOW}${fg_note}${NC}"
+      fi
+    fi
+    if [[ ${#targets[@]} -eq 0 ]]; then
+      if [[ "$json_preview" == true ]]; then
+        _emit_purge_preview_json "$target" 0
+      else
+        echo "${YELLOW}No quarantine sessions found.${NC}"
+      fi
+      [[ "$json_result" != true ]] || _emit_purge_result_json "$target" || return 1
+      return 0
+    fi
   elif [[ "$target" == keep-latest:* ]]; then
     local -a all_sessions=() over_count=()
     if ! collect_quarantine_sessions all_sessions "$quarantine_base" --newest-first; then
@@ -6509,7 +6582,7 @@ purge_quarantine_sessions() {
       continue
     fi
     case "$target" in
-      all|older-than:*|max-size:*|keep-latest:*)
+      all|older-than:*|max-size:*|free-goal:*|keep-latest:*)
         held_skipped+=("$(basename "$d")")
         if [[ "$json_preview" != true ]]; then
           echo "${YELLOW}Skipping held session $(basename "$d") (release it with --release-session $(basename "$d")).${NC}"
