@@ -1178,6 +1178,29 @@ if ! FG_DF_AVAIL=0 run_test_case "Purge Sessions Free Goal Out Of Reach" 0 "purg
   tkl_fail "--purge-sessions free-goal:1T did not select every unheld session with a shortfall note." "$TEST_ENV_DIR/purge_free_goal_short.log"
 fi
 
+# A --json preview of an unreachable goal keeps stdout one JSON document listing
+# every unheld session (the held one under held_skipped); the shortfall note
+# goes to stderr only.
+fg_short_json_rc=0
+FG_DF_AVAIL=0 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --purge-sessions free-goal:1T --dry-run --json \
+  < /dev/null > "$TEST_ENV_DIR/purge_free_goal_short.json" 2> "$TEST_ENV_DIR/purge_free_goal_short.err" || fg_short_json_rc=$?
+if [[ "$fg_short_json_rc" -ne 0 ]] \
+   || ! python3 - "$TEST_ENV_DIR/purge_free_goal_short.json" <<'FREE_GOAL_SHORT_JSON_PY' \
+   || ! grep -qF "Note: purging every unheld session leaves an estimated" "$TEST_ENV_DIR/purge_free_goal_short.err" \
+   || grep -qF "Note: purging every unheld session leaves an estimated" "$TEST_ENV_DIR/purge_free_goal_short.json" \
+   || ! fg_all_present; then
+import json, sys
+text = open(sys.argv[1]).read()
+assert text.count("\n") == 1, text
+doc = json.loads(text)
+assert doc["selector"] == "free-goal:1T", doc
+assert [s["timestamp"] for s in doc["sessions"]] == ["2026-01-02_00-00-00", "2026-01-03_00-00-00", "2026-01-04_00-00-00"], doc
+assert doc["purge_count"] == 3 and doc["held_skipped"] == ["2026-01-01_00-00-00"], doc
+FREE_GOAL_SHORT_JSON_PY
+  tkl_fail "--purge-sessions free-goal:1T --dry-run --json did not keep stdout one preview of every unheld session with the shortfall note on stderr." \
+    "$TEST_ENV_DIR/purge_free_goal_short.json" "$TEST_ENV_DIR/purge_free_goal_short.err"
+fi
+
 fg_force_rc=0
 FG_DF_AVAIL=1048576 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --purge-sessions free-goal:4M --force --json \
   < /dev/null > "$TEST_ENV_DIR/purge_free_goal_force.json" 2> "$TEST_ENV_DIR/purge_free_goal_force.err" || fg_force_rc=$?
@@ -1197,6 +1220,27 @@ assert doc["purged_count"] == 2 and doc["held_skipped_count"] == 1, doc
 FREE_GOAL_FORCE_PY
   tkl_fail "--purge-sessions free-goal:4M --force --json did not purge the two oldest unheld sessions with one result." \
     "$TEST_ENV_DIR/purge_free_goal_force.json" "$TEST_ENV_DIR/purge_free_goal_force.err"
+fi
+
+# A forced --json purge whose goal is already met prints one empty result object
+# on stdout, the met-goal line on stderr, and deletes nothing.
+fg_met_json_rc=0
+FG_DF_AVAIL=10737418240 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" --purge-sessions free-goal:4M --force --json \
+  < /dev/null > "$TEST_ENV_DIR/purge_free_goal_met.json" 2> "$TEST_ENV_DIR/purge_free_goal_met.err" || fg_met_json_rc=$?
+if [[ "$fg_met_json_rc" -ne 0 ]] \
+   || ! python3 - "$TEST_ENV_DIR/purge_free_goal_met.json" <<'FREE_GOAL_MET_JSON_PY' \
+   || ! grep -qF "No quarantine sessions needed: 10 GB free already meets free-goal:4M." "$TEST_ENV_DIR/purge_free_goal_met.err" \
+   || [[ ! -f "$fg_s1/payload.bin" || ! -f "$fg_s4/payload.bin" ]]; then
+import json, sys
+text = open(sys.argv[1]).read()
+assert text.count("\n") == 1, text
+doc = json.loads(text)
+assert doc["selector"] == "free-goal:4M", doc
+assert doc["purged"] == [] and doc["failed"] == [] and doc["held_skipped"] == [], doc
+assert doc["purged_count"] == 0 and doc["reclaimed_bytes"] == 0, doc
+FREE_GOAL_MET_JSON_PY
+  tkl_fail "--purge-sessions free-goal:4M --force --json with the goal already met did not print one empty result and keep every session." \
+    "$TEST_ENV_DIR/purge_free_goal_met.json" "$TEST_ENV_DIR/purge_free_goal_met.err"
 fi
 
 if ! run_test_case "Purge Sessions Free Goal Invalid" 1 "purge_free_goal_invalid.log" \
