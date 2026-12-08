@@ -121,6 +121,12 @@ Report JSON (`--report --json` and `--json` cleanup runs) adds the
 `--free-goal` stop left unattempted, in report order; `[]` when absent,
 historical reports included. A `--free-goal` stop leaves `budget_stopped` `null`.
 
+Cleanup dry-run JSON adds the `would_skip` value `"free_goal_reached"` (MINOR,
+additive): with `--free-goal` (or `LINUX_CLEANER_FREE_GOAL`) and every earlier gate
+passed, the preview probes free space once and reports it when the goal is already
+met, so a cleanup run would stop before its first target; `--exit-code` then exits
+`0`. An unmet goal, an unreadable value, or no goal leaves `would_skip` unchanged.
+
 `--list-sessions --json --only PATTERN` / `--only-exact PATH` filters the inventory
 (MINOR, additive: the combination was refused before). The object keeps its keys;
 `sessions` holds only sessions with a record whose original path matches by the

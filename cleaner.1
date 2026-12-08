@@ -441,7 +441,9 @@ above
 .BR \-\-max\-reclaim ,
 at or above
 .BR \-\-min\-free ,
-or there is nothing to clean. Errors still exit 1. CLI-only (no environment
+there is nothing to clean, or free space already meets
+.BR \-\-free\-goal .
+Errors still exit 1. CLI-only (no environment
 mirror). The intentional status 2 emits no journal error priority line and is
 not carried into the
 .B Next:
@@ -563,8 +565,11 @@ names the gate a cleanup run would stop at
 .BR skipped_above_max_reclaim ,
 .BR skipped_at_or_above_min_free ,
 .BR nothing_to_clean ,
-or
 .BR discovery_incomplete ,
+or
+.B free_goal_reached
+.RB ( \-\-free\-goal
+already met, so a cleanup run would stop before its first target),
 checked in that order), or is
 .B null
 when cleanup would proceed; runtime-sized prune actions count as cleanable.
@@ -2174,7 +2179,24 @@ filesystem, so under
 .B \-\-trash
 the goal is normally reached only through bytes reclaimed for good (such as
 .B action:*
-rows). Previews ignore it and carry it in
+rows). A cleanup dry run whose earlier gates all pass probes free space once:
+when the goal is already met, it prints
+.B "Free space FREE is at or above \-\-free\-goal SIZE: a cleanup run would stop before its first target."
+instead of
+.BR Next: ,
+JSON
+.B would_skip
+is
+.BR free_goal_reached ,
+.B \-\-exit\-code
+exits 0,
+.B LINUX_CLEANER_PREVIEW_METRICS_FILE
+writes
+.BR "linux_cleaner_preview_would_skip 1" ,
+and
+.B LINUX_CLEANER_PREVIEW_NOTIFY
+sends nothing; otherwise (an unreadable value warns once) the preview is
+unchanged and carries the option in
 .BR Next: .
 Exits 1 on a malformed
 .IR SIZE .
@@ -3295,7 +3317,7 @@ atomically writes a Prometheus textfile with HELP and TYPE lines for four gauges
 .BR linux_cleaner_preview_reclaimable_bytes
 (the planned reclaimable total),
 .BR linux_cleaner_preview_would_skip
-(1 for a minimum-interval, minimum-reclaim, maximum-reclaim, or minimum-free skip or nothing to clean, otherwise 0), and
+(1 for a minimum-interval, minimum-reclaim, maximum-reclaim, or minimum-free skip, nothing to clean, or a met free goal, otherwise 0), and
 .BR linux_cleaner_preview_target_reclaimable_bytes
 with labels
 .B id
@@ -3324,7 +3346,7 @@ is null) sends one normal-urgency desktop notification through
 .B "Cleanup would reclaim <size>"
 and a
 .B "Preview: cleaner \-\-dry\-run; apply: cleaner \-\-clean"
-line. A threshold, minimum-interval, or nothing-to-clean skip sends nothing, so
+line. A threshold, minimum-interval, met free-goal, or nothing-to-clean skip sends nothing, so
 .B LINUX_CLEANER_MIN_RECLAIM
 sets the notification threshold. Without
 .B notify\-send

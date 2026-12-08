@@ -16708,6 +16708,20 @@ elif [[ "$total_reclaimable_bytes" -eq 0 && "$has_cleanable_target" != true ]]; 
     preview_would_skip='"discovery_incomplete"'
   fi
 fi
+# The cleanup loop probes --free-goal before its first target too, so a goal already
+# met means a cleanup run would stop before touching anything. Probed only when every
+# earlier gate passed (they keep precedence) and only in a dry run (a mutating run
+# probes in its loop, which warns on its own).
+preview_free_goal_avail=""
+if [[ "$DRY_RUN" == true && "$preview_would_skip" == null ]] && (( FREE_GOAL_BYTES > 0 )); then
+  preview_free_goal_avail=$(exec 9>&- 8>&- 7<&- 6<&-; get_fs_avail_bytes "${MIN_FREE_PATH:-$HOME}" false)
+  if [[ -z "$preview_free_goal_avail" ]]; then
+    # An unreadable value is not 0 free: warn once and leave the verdict unchanged.
+    printf '%b%s%b\n' "$YELLOW" "Warning: cannot read free space on the filesystem holding ${MIN_FREE_PATH:-HOME}; --free-goal ${FREE_GOAL} is ignored this run." "$NC" >&2
+  elif (( ${#preview_free_goal_avail} > 18 )) || (( preview_free_goal_avail >= FREE_GOAL_BYTES )); then
+    preview_would_skip='"free_goal_reached"'
+  fi
+fi
 if [[ "$DRY_RUN" == true ]]; then
   write_preview_metrics
   notify_preview_due
@@ -16733,6 +16747,8 @@ if [[ "$DRY_RUN" = true ]]; then
     status_echo "Above --max-reclaim ${MAX_RECLAIM}: a cleanup run would skip."
   elif [[ "$MIN_FREE_BYTES" -gt 0 && "$home_free_bytes" -ge "$MIN_FREE_BYTES" ]]; then
     status_echo "Free space $(format_bytes "$home_free_bytes") is at or above --min-free ${MIN_FREE}: a cleanup run would skip."
+  elif [[ "$preview_would_skip" == '"free_goal_reached"' ]]; then
+    status_echo "Free space $(format_bytes "$preview_free_goal_avail") is at or above --free-goal ${FREE_GOAL}: a cleanup run would stop before its first target."
   fi
   # Inline retention is the one permanent step of a quarantine run, and it runs even
   # when the cleanup skips (only the --min-interval cooldown exits before it). List

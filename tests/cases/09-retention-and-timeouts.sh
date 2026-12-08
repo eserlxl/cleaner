@@ -2090,9 +2090,92 @@ if ! run_test_case "Free Goal Dry Run Next" 0 "free_goal_next.log" \
     "$TEST_ENV_DIR/free_goal_noarg.log" "$TEST_ENV_DIR/free_goal_restore.log" "$TEST_ENV_DIR/free_goal_init_env.log" 2>/dev/null || true
   exit 1
 fi
+echo -e "${GREEN}PASS: --free-goal replays in the dry-run Next: command and rejects invalid sizes, --restore, and --init-env.${NC}"
+
+# A cleanup dry run previews a --free-goal already met as would_skip "free_goal_reached"
+# (the cleanup loop probes before its first target): a note, --exit-code 0, preview
+# gauge 1, and no preview notification. An unmet goal, an unreadable df (warned once),
+# no goal, and an earlier gate that already skips leave every preview output unchanged.
+fg_metrics_file="$TEST_ENV_DIR/fg_preview.prom"
+fg_notify_log="$TEST_ENV_DIR/fg_notify.log"
+cat > "$TEST_ENV_DIR/bin/notify-send" <<'FG_NOTIFY'
+#!/usr/bin/env bash
+printf '%s\n' "$*" "---" >> "$FG_NOTIFY_LOG"
+FG_NOTIFY
+chmod +x "$TEST_ENV_DIR/bin/notify-send"
+export FG_NOTIFY_LOG="$fg_notify_log"
+fg_preview_note="Free space 4.66 GB is at or above --free-goal 1G: a cleanup run would stop before its first target."
+fg_unreadable_warning="Warning: cannot read free space on the filesystem holding HOME; --free-goal 1G is ignored this run."
+for fg_case in reached low fail none precedence; do
+  fg_reset
+  fg_df_mode=rise fg_expect_skip=null fg_expect_probes=1
+  fg_args=(--config "$TEST_ENV_DIR/free_goal.conf" --free-goal 1G)
+  case "$fg_case" in
+    reached) rm -f -- "$fg_first/payload.bin"; fg_expect_skip=free_goal_reached ;;
+    low) fg_df_mode=low ;;
+    fail) fg_df_mode=fail ;;
+    none) fg_args=(--config "$TEST_ENV_DIR/free_goal.conf"); fg_expect_probes=0 ;;
+    precedence)
+      rm -f -- "$fg_first/payload.bin"
+      fg_args+=(--min-reclaim 1G)
+      fg_expect_skip=skipped_below_min_reclaim fg_expect_probes=0
+      ;;
+  esac
+  fg_expect_ec=0 fg_expect_gauge=1 fg_expect_notes=0
+  if [[ "$fg_expect_skip" == null ]]; then
+    fg_expect_ec=2 fg_expect_gauge=0 fg_expect_notes=1
+  fi
+  fg_preview_ok=true
+  for fg_format in text json; do
+    rm -f -- "$fg_probe_log" "$fg_metrics_file" "$fg_notify_log"
+    fg_run_args=("${fg_args[@]}" --dry-run --exit-code)
+    [[ "$fg_format" == json ]] && fg_run_args+=(--json)
+    echo -e "\n${BOLD}Test Case: Free Goal Preview Would Skip $fg_case $fg_format${NC}"
+    fg_ec=0
+    MOCK_FG_DF="$fg_df_mode" LINUX_CLEANER_PREVIEW_NOTIFY=1 LINUX_CLEANER_PREVIEW_METRICS_FILE="$fg_metrics_file" \
+      PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" "$CLEANER_SH" "${fg_run_args[@]}" \
+      < /dev/null > "$TEST_ENV_DIR/fg_preview.out" 2> "$TEST_ENV_DIR/fg_preview.err" || fg_ec=$?
+    fg_probes=0
+    [[ -e "$fg_probe_log" ]] && fg_probes=$(grep -c '' "$fg_probe_log")
+    fg_notes=0
+    [[ -e "$fg_notify_log" ]] && fg_notes=$(grep -c '^---$' "$fg_notify_log")
+    fg_warnings=$(grep -cF -- "$fg_unreadable_warning" "$TEST_ENV_DIR/fg_preview.err" || true)
+    fg_expect_warnings=0
+    [[ "$fg_case" == fail ]] && fg_expect_warnings=1
+    if [[ "$fg_ec" -ne "$fg_expect_ec" || "$fg_probes" -ne "$fg_expect_probes" || "$fg_notes" -ne "$fg_expect_notes" ]] \
+       || [[ "$fg_warnings" -ne "$fg_expect_warnings" ]] \
+       || ! grep -qxF "linux_cleaner_preview_would_skip $fg_expect_gauge" "$fg_metrics_file" \
+       || [[ ! -f "$fg_second/payload.bin" || ! -f "$fg_third/payload.bin" ]]; then
+      fg_preview_ok=false
+    elif [[ "$fg_format" == json ]]; then
+      python3 - "$TEST_ENV_DIR/fg_preview.out" "$fg_expect_skip" <<'PY' || fg_preview_ok=false
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+expected = None if sys.argv[2] == "null" else sys.argv[2]
+assert d["would_skip"] == expected, d
+PY
+    elif [[ "$fg_expect_skip" == free_goal_reached ]]; then
+      if ! grep -qxF -- "$fg_preview_note" "$TEST_ENV_DIR/fg_preview.out" \
+         || grep -q '^Next:' "$TEST_ENV_DIR/fg_preview.out"; then
+        fg_preview_ok=false
+      fi
+    elif grep -qF -- "--free-goal 1G: a cleanup run would stop" "$TEST_ENV_DIR/fg_preview.out"; then
+      fg_preview_ok=false
+    elif [[ "$fg_expect_skip" == null ]] && ! grep -q '^Next:' "$TEST_ENV_DIR/fg_preview.out"; then
+      fg_preview_ok=false
+    fi
+    if [[ "$fg_preview_ok" != true ]]; then
+      echo -e "${RED}FAIL: --free-goal dry-run preview ($fg_case, $fg_format) expected would_skip $fg_expect_skip, exit $fg_expect_ec, $fg_expect_probes probes, $fg_expect_notes notifications, gauge $fg_expect_gauge (got exit $fg_ec, $fg_probes probes, $fg_notes notifications, $fg_warnings warnings).${NC}"
+      cat "$TEST_ENV_DIR/fg_preview.out" "$TEST_ENV_DIR/fg_preview.err" "$fg_metrics_file" "$fg_notify_log" 2>/dev/null || true
+      exit 1
+    fi
+  done
+done
+rm -f "$TEST_ENV_DIR/bin/notify-send" "$fg_metrics_file" "$fg_notify_log"
+unset FG_NOTIFY_LOG
+echo -e "${GREEN}PASS: a cleanup dry run previews a met --free-goal as free_goal_reached (note, exit 0, gauge 1, no notification) and leaves unmet, unreadable, absent, and earlier-gated previews unchanged.${NC}"
 rm -f "$TEST_ENV_DIR/bin/df"
 unset FG_PROBE_LOG FG_FIRST
-echo -e "${GREEN}PASS: --free-goal replays in the dry-run Next: command and rejects invalid sizes, --restore, and --init-env.${NC}"
 
 # --show-matches previews exactly the eligible paths, without mutating targets.
 setup_mock_env
