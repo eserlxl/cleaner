@@ -1921,6 +1921,11 @@ assert f'linux_cleaner_targets{{result="failed"}} {report["failed"]}' in lines, 
 assert f'linux_cleaner_reclaimed_bytes{{kind="quarantined"}} {report["quarantined_bytes"]}' in lines, (lines, report)
 assert f'linux_cleaner_reclaimed_bytes{{kind="permanent"}} {report["permanent_bytes"]}' in lines, (lines, report)
 assert report["quarantined_bytes"] == 2049 and report["permanent_bytes"] == 0, report
+assert "# HELP linux_cleaner_last_success_timestamp_seconds" in text
+assert "# TYPE linux_cleaner_last_success_timestamp_seconds gauge" in lines
+run_ts = [int(l.split()[1]) for l in lines if l.startswith("linux_cleaner_last_run_timestamp_seconds ")]
+ok_ts = [int(l.split()[1]) for l in lines if re.fullmatch(r"linux_cleaner_last_success_timestamp_seconds [1-9][0-9]*", l)]
+assert len(run_ts) == 1 and len(ok_ts) == 1 and abs(run_ts[0] - ok_ts[0]) <= 5, lines
 assert not list(pathlib.Path(sys.argv[1]).parent.glob(".linux-cleaner-metrics.*"))
 METRICS_PY
 then
@@ -1969,6 +1974,64 @@ if ! LINUX_CLEANER_METRICS_FILE="$metrics_file" \
   exit 1
 fi
 echo -e "${GREEN}PASS: failed target cleanup writes linux_cleaner_last_run_success 0 and failed=1.${NC}"
+
+# 3b. linux_cleaner_last_success_timestamp_seconds is the newest healthy history
+# record's time: a failed run keeps it; it is absent without a timed healthy record.
+metrics_history="$XDG_STATE_HOME/linux-cleaner/history.tsv"
+metrics_ok_expected=$(date -d '2020-01-05T12:00:00' +%s)
+# Newer records are unhealthy (failed=1) or malformed (seven fields).
+printf '%s\n' \
+  $'2020-01-04T12:00:00\tnothing_to_clean\t0\t0\t0\t0\t0\t0' \
+  $'2020-01-05T12:00:00\tcompleted\t1\t0\t0\t3\t10\t0' \
+  $'2020-01-06T12:00:00\tcompleted\t1\t0\t1\t3\t10\t0' \
+  $'2020-01-07T12:00:00\tinterrupted\t0\t0\t0\t1\t0\t0' \
+  $'2020-01-08T12:00:00\tcompleted\t1\t0\t0\t3\t10' > "$metrics_history"
+rm -f "$metrics_file"
+if ! LINUX_CLEANER_METRICS_FILE="$metrics_file" \
+     run_test_case "Prometheus Metrics Failed Run Keeps Last Success" 1 "metrics_last_success_kept.log" \
+       --config "$TEST_ENV_DIR/metrics_fail.conf" --clean --force \
+   || ! grep -qx 'linux_cleaner_last_run_success 0' "$metrics_file" \
+   || ! grep -qx '# TYPE linux_cleaner_last_success_timestamp_seconds gauge' "$metrics_file" \
+   || ! grep -qx "linux_cleaner_last_success_timestamp_seconds $metrics_ok_expected" "$metrics_file" \
+   || [[ "$(wc -l < "$metrics_history")" -ne 6 ]]; then
+  echo -e "${RED}FAIL: a failed run did not keep the newest healthy history record as linux_cleaner_last_success_timestamp_seconds.${NC}"
+  cat "$metrics_file" "$metrics_history" "$TEST_ENV_DIR/metrics_last_success_kept.log" 2>/dev/null || true
+  exit 1
+fi
+# A newest healthy record without a time, a symlinked history, and a fresh state
+# directory with only failed runs all omit the gauge; other gauges stay.
+metrics_history_real="$TEST_ENV_DIR/metrics_history_real.tsv"
+printf '%s\n' $'2020-01-05T12:00:00\tcompleted\t1\t0\t0\t3\t10\t0' > "$metrics_history_real"
+for metrics_ok_case in unknown-time symlink fresh; do
+  rm -rf "$XDG_STATE_HOME/linux-cleaner"
+  case "$metrics_ok_case" in
+    unknown-time)
+      mkdir -p "$XDG_STATE_HOME/linux-cleaner"
+      printf '%s\n' \
+        $'2020-01-05T12:00:00\tcompleted\t1\t0\t0\t3\t10\t0' \
+        $'-\tnothing_to_clean\t0\t0\t0\t0\t0\t0' > "$metrics_history"
+      ;;
+    symlink)
+      mkdir -p "$XDG_STATE_HOME/linux-cleaner"
+      ln -s "$metrics_history_real" "$metrics_history"
+      ;;
+  esac
+  rm -f "$metrics_file"
+  if ! LINUX_CLEANER_METRICS_FILE="$metrics_file" \
+       run_test_case "Prometheus Metrics Last Success Absent ($metrics_ok_case)" 1 "metrics_last_success_absent.log" \
+         --config "$TEST_ENV_DIR/metrics_fail.conf" --clean --force \
+     || ! grep -qx 'linux_cleaner_last_run_success 0' "$metrics_file" \
+     || ! grep -qx 'linux_cleaner_targets{result="failed"} 1' "$metrics_file" \
+     || grep -q 'linux_cleaner_last_success_timestamp_seconds' "$metrics_file" \
+     || [[ "$(cat "$metrics_history_real")" != $'2020-01-05T12:00:00\tcompleted\t1\t0\t0\t3\t10\t0' ]] \
+     || { [[ "$metrics_ok_case" == fresh ]] && [[ "$(wc -l < "$metrics_history")" -ne 1 ]]; }; then
+    echo -e "${RED}FAIL: linux_cleaner_last_success_timestamp_seconds was exported without a timed healthy history record ($metrics_ok_case).${NC}"
+    cat "$metrics_file" "$metrics_history" "$TEST_ENV_DIR/metrics_last_success_absent.log" 2>/dev/null || true
+    exit 1
+  fi
+done
+rm -f "$metrics_history_real"
+echo -e "${GREEN}PASS: linux_cleaner_last_success_timestamp_seconds keeps the newest healthy history time across a failed run and is absent without one.${NC}"
 
 # 4. Invalid relative path or line feed warns and does not fail the run or write a file.
 truncate -s 512 "$MOCK_HOME/.cache/metrics_target/file.txt"

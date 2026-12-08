@@ -13543,11 +13543,26 @@ show_last_report() {
   _show_open_report < "$report_file"
 }
 
+# Split one history.tsv line into the caller's saved, result, cleaned, skipped,
+# failed, elapsed, quarantined and permanent locals; nonzero when malformed.
+_history_split_record() {
+  local _line="$1" _tabs _extra=""
+  # Tab is IFS whitespace, so read collapses empty fields: require exactly 8 fields first.
+  _tabs="${_line//[!$'\t']/}"
+  IFS=$'\t' read -r saved result cleaned skipped failed elapsed quarantined permanent _extra <<< "$_line"
+  if [[ ${#_tabs} -ne 7 || -n "$_extra" || ! "$saved" =~ $_HISTORY_SAVED_RE || ! "$result" =~ ^[abcdefghijklmnopqrstuvwxyz_]+$ ]] ||
+     [[ ! "$cleaned" =~ $_HISTORY_COUNTER_RE || ! "$skipped" =~ $_HISTORY_COUNTER_RE || ! "$failed" =~ $_HISTORY_COUNTER_RE ]] ||
+     [[ ! "$elapsed" =~ $_HISTORY_COUNTER_RE || ! "$quarantined" =~ $_HISTORY_COUNTER_RE || ! "$permanent" =~ $_HISTORY_COUNTER_RE ]]; then
+    return 1
+  fi
+  return 0
+}
+
 # Read-only print of history.tsv, oldest run first. A symlink is not followed;
 # malformed lines are skipped with one warning.
 show_run_history() {
-  local state_dir history_file line saved result cleaned skipped failed elapsed quarantined permanent extra
-  local first=true bad=0 field value key tabs
+  local state_dir history_file line saved result cleaned skipped failed elapsed quarantined permanent
+  local first=true bad=0 field value key
   # Summary over valid records only; a byte sum that could overflow becomes null.
   local sum_runs=0 sum_unhealthy=0 sum_quarantined=0 sum_permanent=0 last_success=- sum_var
   state_dir=$(_xdg_dir XDG_STATE_HOME "$HOME/.local/state" && printf '.') || return 1
@@ -13564,13 +13579,7 @@ show_run_history() {
   [[ "$JSON_OUTPUT" != true ]] || printf '{"runs":['
   while IFS= read -r line || [[ -n "$line" ]]; do
     [[ -n "$line" ]] || continue
-    # Tab is IFS whitespace, so read collapses empty fields: require exactly 8 fields first.
-    tabs="${line//[!$'\t']/}"
-    extra=""
-    IFS=$'\t' read -r saved result cleaned skipped failed elapsed quarantined permanent extra <<< "$line"
-    if [[ ${#tabs} -ne 7 || -n "$extra" || ! "$saved" =~ $_HISTORY_SAVED_RE || ! "$result" =~ ^[abcdefghijklmnopqrstuvwxyz_]+$ ]] ||
-       [[ ! "$cleaned" =~ $_HISTORY_COUNTER_RE || ! "$skipped" =~ $_HISTORY_COUNTER_RE || ! "$failed" =~ $_HISTORY_COUNTER_RE ]] ||
-       [[ ! "$elapsed" =~ $_HISTORY_COUNTER_RE || ! "$quarantined" =~ $_HISTORY_COUNTER_RE || ! "$permanent" =~ $_HISTORY_COUNTER_RE ]]; then
+    if ! _history_split_record "$line"; then
       bad=$((bad + 1))
       continue
     fi
@@ -13640,6 +13649,25 @@ show_run_history() {
     echo "Warning: skipped ${bad} malformed cleanup history records." >&2
   fi
   return 0
+}
+
+# Print the SAVED field of the newest healthy history.tsv record, with the
+# symlink refusals and record validation of show_run_history. Read-only; returns
+# nonzero, printing nothing, when the history is absent, unreadable or has no
+# healthy record.
+history_last_success_saved() {
+  local state_dir history_file line saved result cleaned skipped failed elapsed quarantined permanent last=""
+  state_dir=$(_xdg_dir XDG_STATE_HOME "$HOME/.local/state" && printf '.') || return 1
+  state_dir="${state_dir%.}/linux-cleaner"
+  history_file="${state_dir}/history.tsv"
+  [[ ! -L "$state_dir" && ! -L "$history_file" && -f "$history_file" && -r "$history_file" ]] || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -n "$line" ]] || continue
+    _history_split_record "$line" || continue
+    ! _report_result_is_ok "$result" "$failed" || last="$saved"
+  done < "$history_file" || return 1
+  [[ -n "$last" ]] || return 1
+  printf '%s\n' "$last"
 }
 
 # stdin pins one run even if another cleanup replaces last-report.txt.
@@ -14138,6 +14166,20 @@ write_cleanup_metrics() {
       "linux_cleaner_last_run_duration_seconds ${elapsed}"
     )
   fi
+  # Absent without a healthy history record with a known time; history.tsv already
+  # holds this run, so a failed run keeps the previous success time.
+  local -a last_success_metrics=()
+  local last_success_saved="" last_success_ts=""
+  if last_success_saved=$(exec 9>&- 8>&- 7<&- 6<&-; history_last_success_saved 2>/dev/null) &&
+     [[ "$last_success_saved" != - && "$last_success_saved" =~ $_HISTORY_SAVED_RE ]] &&
+     last_success_ts=$(exec 9>&- 8>&- 7<&- 6<&-; date -d "$last_success_saved" +%s 2>/dev/null) &&
+     [[ "$last_success_ts" =~ ^(0|[123456789][0123456789]*)$ ]]; then
+    last_success_metrics=(
+      "# HELP linux_cleaner_last_success_timestamp_seconds Unix timestamp of the newest healthy cleanup run in the run history."
+      "# TYPE linux_cleaner_last_success_timestamp_seconds gauge"
+      "linux_cleaner_last_success_timestamp_seconds ${last_success_ts}"
+    )
+  fi
   now=$(date +%s 2>/dev/null) || now=0
   if write_metrics_textfile "$metrics_file" LINUX_CLEANER_METRICS_FILE cleanup \
     "# HELP linux_cleaner_last_run_timestamp_seconds Unix timestamp of the last cleanup run." \
@@ -14157,7 +14199,8 @@ write_cleanup_metrics() {
     "linux_cleaner_reclaimed_bytes{kind=\"permanent\"} ${permanent_bytes}" \
     "${duration_metrics[@]}" \
     "${quarantine_metrics[@]}" \
-    "${q_session_metrics[@]}"; then
+    "${q_session_metrics[@]}" \
+    "${last_success_metrics[@]}"; then
     CLEANUP_METRICS_WRITTEN=true
   fi
   return 0

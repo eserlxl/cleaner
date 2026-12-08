@@ -3325,6 +3325,7 @@ lines for
 .BR linux_cleaner_targets{result="cleaned|skipped|failed"} ,
 .BR linux_cleaner_reclaimed_bytes{kind="quarantined|permanent"} ,
 .BR linux_\:cleaner_\:last_\:run_\:duration_\:seconds ,
+.BR linux_\:cleaner_\:last_\:success_\:timestamp_\:seconds ,
 .BR linux_cleaner_quarantine_bytes ,
 .BR linux_cleaner_quarantine_sessions ,
 .BR linux_cleaner_quarantine_held_sessions ,
@@ -3334,6 +3335,10 @@ The provisional report written before inline retention leaves the previous metri
 in place. A run killed during purge publishes no success metrics.
 The duration gauge is the elapsed seconds of the parsed result line. It is
 omitted when that line was not written.
+The last-success gauge is the time of the newest healthy record in
+.IR history.tsv ,
+so a failed run keeps the previous success time; it is omitted when no healthy
+record with a known time exists or the history is unreadable or symlinked.
 The quarantine gauges measure the current size of
 .I ~/.cache/linux-cleaner/quarantine
 in bytes using
