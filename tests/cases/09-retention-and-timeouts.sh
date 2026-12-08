@@ -1312,6 +1312,30 @@ if ! FG_DF_AVAIL=unreadable run_test_case "Trash Free Goal Unreadable Df" 1 "tfg
    || ! grep -qxF "Retention failed: true" "$XDG_STATE_HOME/linux-cleaner/last-report.txt"; then
   tkl_fail "--trash-free-goal did not fail retention closed on an unreadable df." "$TEST_ENV_DIR/tfg_df.log"
 fi
+# Age retention runs first and the goal counts only what it left: 2026-01-01 expires,
+# then 1 MiB free and a 4M goal need both remaining 2 MiB sessions. With the goal first
+# it would spend its budget on 2026-01-01 and 2026-01-03 would survive.
+tfg_reset
+touch -d '40 days ago' "$tfg_qbase/2026-01-01_00-00-00"
+touch -d '3 days ago' "$tfg_qbase/2026-01-02_00-00-00"
+touch -d '2 days ago' "$tfg_qbase/2026-01-03_00-00-00"
+tfg_kd_log="$TEST_ENV_DIR/tfg_keep_days.log"
+if ! FG_DF_AVAIL=1048576 run_test_case "Trash Free Goal After Keep Days" 0 "tfg_keep_days.log" \
+       --config "$TEST_ENV_DIR/tfg_real.conf" --clean --trash --force --trash-keep-days 30 --trash-free-goal 4M \
+   || ! tfg_absent "${tfg_old[@]}" || ! tfg_new_session_kept \
+   || ! grep -qxF "Retention failed: false" "$tfg_kd_log" \
+   || ! grep -qF "Purged 1 session(s)." "$tfg_kd_log" \
+   || ! grep -qF "Purged 2 session(s)." "$tfg_kd_log"; then
+  tkl_fail "--trash-keep-days 30 --trash-free-goal 4M did not purge by age first and then the remaining older sessions." "$tfg_kd_log"
+fi
+tfg_kd_age_line="$(command grep -nF "Purged 2026-01-01_00-00-00" "$tfg_kd_log")" || tfg_kd_age_line=""
+tfg_kd_goal_line="$(command grep -nF "Purged 2026-01-02_00-00-00" "$tfg_kd_log")" || tfg_kd_goal_line=""
+tfg_kd_age_line="${tfg_kd_age_line%%:*}"
+tfg_kd_goal_line="${tfg_kd_goal_line%%:*}"
+if [[ ! "$tfg_kd_age_line" =~ ^[0-9]+$ || ! "$tfg_kd_goal_line" =~ ^[0-9]+$ ]] \
+   || (( tfg_kd_age_line >= tfg_kd_goal_line )); then
+  tkl_fail "--trash-keep-days did not log its purge before the --trash-free-goal purge." "$tfg_kd_log"
+fi
 echo -e "${GREEN}PASS: --trash-free-goal purges the oldest older sessions, keeps this run's session, and fails closed on df.${NC}"
 
 tfg_reset
