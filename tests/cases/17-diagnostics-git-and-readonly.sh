@@ -632,6 +632,45 @@ finally:
 assert history.read_text(encoding="utf-8") == unreadable_rec, "unreadable history was rewritten"
 history.unlink()
 
+# A failed history temp-file creation or rename is non-fatal: one warning, a
+# byte-identical history.tsv, a saved report and no leftover temp file.
+import shutil
+
+stub_dir = work / "history_stubs"
+stub_dir.mkdir()
+real_mktemp = shutil.which("mktemp", path=env.get("PATH"))
+real_mv = shutil.which("mv", path=env.get("PATH"))
+assert real_mktemp and real_mv, (real_mktemp, real_mv)
+stub_cases = (
+    ("mktemp", f'case "${{!#}}" in */history.*) exit 1 ;; esac\nexec "{real_mktemp}" "$@"\n',
+     "Warning: could not create a temporary cleanup history."),
+    ("mv", f'case "${{!#}}" in */history.tsv) exit 1 ;; esac\nexec "{real_mv}" "$@"\n',
+     "Warning: could not save the cleanup history."),
+)
+stub_rec = "2026-03-02T00:00:00\tcompleted\t1\t0\t0\t1\t0\t7\n"
+stub_env = dict(env, PATH=f"{stub_dir}{os.pathsep}{env.get('PATH', '')}")
+try:
+    for name, body, warning in stub_cases:
+        stub = stub_dir / name
+        stub.write_text("#!/usr/bin/env bash\n" + body, encoding="utf-8")
+        stub.chmod(0o755)
+        history.write_text(stub_rec, encoding="utf-8")
+        history.chmod(0o600)
+        (state_dir / "last-report.txt").unlink(missing_ok=True)
+        fill()
+        r = subprocess.run([cleaner, "--config", str(conf), "--clean", "--force"], env=stub_env,
+                           capture_output=True, text=True, check=False, timeout=60)
+        assert r.returncode == 0, (name, r)
+        assert [ln for ln in r.stderr.splitlines() if "cleanup history" in ln] == [warning], (name, r.stderr)
+        assert not target.exists(), (name, "the cleanup did not clean the fixture")
+        assert history.read_bytes() == stub_rec.encode("utf-8"), (name, history.read_bytes())
+        assert (state_dir / "last-report.txt").is_file(), (name, "the report was not saved")
+        assert not [p.name for p in state_dir.iterdir() if p.name.startswith("history.") and p.name != "history.tsv"], (name, list(state_dir.iterdir()))
+        stub.unlink()
+finally:
+    shutil.rmtree(stub_dir, ignore_errors=True)
+history.unlink()
+
 # --check-health judges the newest healthy record; the printed history and JSON stay unchanged.
 from datetime import datetime, timedelta
 
