@@ -129,7 +129,8 @@ or skip reason. Target counts and accounted bytes remain available.
 document; `--report --json` is unchanged) prints the run history from
 `history.tsv`. Its JSON is
 `{"runs":[{"saved":"...","result":"...","cleaned":N|null,"skipped":N|null,"failed":N|null,"elapsed_seconds":N|null,"quarantined_bytes":N|null,"permanent_bytes":N|null}]}`,
-oldest run first; `result` uses the report result kinds plus `interrupted`.
+oldest run first; `result` uses the report result kinds plus `interrupted` and
+`retention_failed` (a failed inline retention purge; `interrupted` wins).
 
 ## 4. Mutex flags
 

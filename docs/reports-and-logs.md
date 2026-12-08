@@ -51,8 +51,9 @@ TAB-separated line of counters only, never a target name or path:
 `SAVED RESULT cleaned skipped failed elapsed quarantined_bytes permanent_bytes`. `SAVED` is
 the saved report's timestamp; `RESULT` uses the `--report --json` result kinds
 (`completed`, `nothing_to_clean`, `skipped_below_min_reclaim`, `incomplete`, ...), or
-`interrupted` when the run was stopped by a signal; a counter the run did not record is
-`-`. The file keeps the newest 100 records, rewritten through `mktemp` and `mv -fT`. Runs
+`interrupted` when the run was stopped by a signal, or `retention_failed` when its inline
+retention purge failed (`interrupted` wins when a signal stopped retention); a counter the
+run did not record is `-`. The file keeps the newest 100 records, rewritten through `mktemp` and `mv -fT`. Runs
 that save no final report (a declined confirmation, a dry run, a `--min-interval` or
 `--skip-if-locked` skip, a killed run) add no record.
 

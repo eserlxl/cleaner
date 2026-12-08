@@ -14185,7 +14185,7 @@ append_run_history() {
   [[ "$HISTORY_APPENDED" != true && -n "${RESULT_REPORT_TEXT:-}" ]] || return 0
   HISTORY_APPENDED=true
   local state_dir history_file tmp line first=true record saved="${LAST_REPORT_SAVED_AT:-}"
-  local result="" cleaned=- skipped=- failed=- elapsed=- quarantined=- permanent=- interrupted=false
+  local result="" cleaned=- skipped=- failed=- elapsed=- quarantined=- permanent=- interrupted=false retention_failed=false
   local -a kept=()
   while IFS= read -r line || [[ -n "$line" ]]; do
     if [[ "$first" == true ]]; then
@@ -14210,10 +14210,18 @@ append_run_history() {
       "Interrupted:"*)
         interrupted=true
         ;;
+      "Retention failed: true")
+        retention_failed=true
+        ;;
     esac
   done <<< "$RESULT_REPORT_TEXT"
-  # A signal-stopped run must not read as a healthy completed one.
-  [[ "$interrupted" != true ]] || result=interrupted
+  # A signal-stopped run must not read as a healthy completed one. A signal
+  # during retention also stops it, so interrupted outranks retention_failed.
+  if [[ "$interrupted" == true ]]; then
+    result=interrupted
+  elif [[ "$retention_failed" == true ]]; then
+    result=retention_failed
+  fi
   [[ -n "$result" ]] || result=unknown
   [[ -n "$saved" ]] || saved=$(date '+%Y-%m-%dT%H:%M:%S' 2>/dev/null) || saved=""
   [[ "$saved" =~ $_HISTORY_SAVED_RE ]] || saved=-

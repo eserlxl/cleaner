@@ -886,7 +886,9 @@ for a counter the run did not record). Every cleanup run that saves a final
 report appends one counters-only record (never a target name or path) to
 .IR ${XDG_STATE_HOME:\-$HOME/.local/state}/linux\-cleaner/history.tsv ,
 which keeps the newest 100 runs; a run stopped by a signal is recorded as
-.BR interrupted .
+.BR interrupted ,
+and a run whose inline retention purge failed (and no signal stopped) as
+.BR retention_failed .
 With
 .BR \-\-json ,
 print

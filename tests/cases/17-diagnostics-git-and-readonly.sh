@@ -452,6 +452,26 @@ r = run("--report", "--history", "--json")
 runs = json.loads(r.stdout)["runs"]
 assert r.returncode == 0 and len(runs) == 100 and runs[0]["saved"] == "2026-01-01T00:01:00", (r.returncode, runs[:1])
 
+# A failed inline retention (the quarantine base is a regular file) exits 1 and
+# records retention_failed, not a healthy result kind.
+quarantine_base = home / ".cache" / "linux-cleaner" / "quarantine"
+quarantine_base.parent.mkdir(parents=True, exist_ok=True)
+quarantine_base.write_text("not a directory\n", encoding="utf-8")
+fill()
+r = run("--config", str(conf), "--clean", "--force", "--trash-keep-days", "30")
+assert r.returncode == 1 and "Retention failed: true" in r.stdout, r
+quarantine_base.unlink()
+records = history.read_text(encoding="utf-8").splitlines()
+assert len(records) == 100 and records[:99] == seed[2:] + [records[98]], records[-2:]
+newest = records[99].split("\t")
+assert len(newest) == 8 and newest[1] == "retention_failed", newest
+r = run("--report", "--history")
+assert r.returncode == 0 and r.stderr == "", r
+assert r.stdout.splitlines()[-1].startswith(f"{newest[0]} retention_failed cleaned="), r.stdout.splitlines()[-1]
+r = run("--report", "--history", "--json")
+runs = json.loads(r.stdout)["runs"]
+assert r.returncode == 0 and r.stderr == "" and len(runs) == 100 and runs[-1]["result"] == "retention_failed", (r, runs[-1:])
+
 # A symlinked history.tsv is never followed or replaced; the run still succeeds.
 decoy = work / "decoy.tsv"
 decoy.write_text("decoy\n", encoding="utf-8")
