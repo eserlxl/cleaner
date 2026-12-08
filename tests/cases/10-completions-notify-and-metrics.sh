@@ -66,6 +66,198 @@ if [[ -n "$fish_comp_missing_flags" ]]; then
   echo -e "${RED}FAIL: completions/cleaner.fish lacks --help options:$fish_comp_missing_flags.${NC}"
   exit 1
 fi
+
+# show_usage is the single source of truth: every zsh and fish description must be
+# its --help text (final period dropped), and each completion's value arity must match
+# the --help placeholder. Static parsing, so the check runs without zsh or fish.
+echo -e "\n${BOLD}Test Case: Completion Descriptions And Value Arity Match --help${NC}"
+comp_arity_lists="$TEST_ENV_DIR/comp_arity_lists.txt"
+comp_desc_rc=0
+comp_desc_out=$(python3 - "$comp_help_out" "$zsh_comp_file" "$fish_comp_file" "$comp_file" "$comp_arity_lists" <<'COMP_DESC_PY'
+import re
+import shlex
+import sys
+
+help_path, zsh_path, fish_path, bash_path, lists_path = sys.argv[1:6]
+opts = dict()
+last = None
+with open(help_path, encoding="utf-8") as fh:
+    for line in fh:
+        line = line.rstrip("\n")
+        m = re.match(r"^  (?:(-[A-Za-z]), )?(--[a-z][a-z-]*)(?: (\[[A-Z]+\]|[A-Z]+))?\s+(\S.*)$", line)
+        if m:
+            short, flag, arg, text = m.groups()
+            if arg is None:
+                arity = "none"
+            elif arg.startswith("["):
+                arity = "optional"
+            else:
+                arity = "required"
+            opts[flag] = [short, arity, text]
+            last = flag
+        elif last is not None and re.match(r"^ {3,}\S", line):
+            opts[last][2] += " " + line.strip()
+        else:
+            last = None
+failures = []
+if len(opts) < 60:
+    failures.append(f"help: parsed only {len(opts)} options from --help")
+
+
+def expected_desc(flag):
+    text = opts[flag][2]
+    return text[:-1] if text.endswith(".") else text
+
+
+zsh = dict()
+with open(zsh_path, encoding="utf-8") as fh:
+    zsh_lines = fh.read().split("\n")
+start = next((i for i, line in enumerate(zsh_lines) if line.strip() == "_arguments \\"), None)
+if start is None:
+    failures.append("zsh: no '_arguments \\' block found")
+else:
+    for line in zsh_lines[start + 1:]:
+        stripped = line.strip()
+        more = stripped.endswith("\\")
+        if more:
+            stripped = stripped[:-1].rstrip()
+        words = shlex.split(stripped)
+        if len(words) != 1:
+            failures.append(f"zsh: cannot parse spec line: {stripped}")
+        else:
+            word = words[0]
+            if word.startswith("("):
+                word = word[word.index(")") + 1:]
+            m = re.match(r"^(\{[^}]*\}|--?[A-Za-z][A-Za-z-]*)\[([^]]*)\](.*)$", word, re.S)
+            if not m:
+                failures.append(f"zsh: cannot parse spec word: {word}")
+            else:
+                names = m.group(1).strip("{}").split(",")
+                for name in names:
+                    zsh[name] = (m.group(2), m.group(3))
+        if not more:
+            break
+
+fish = dict()
+with open(fish_path, encoding="utf-8") as fh:
+    for line in fh:
+        if not line.startswith("complete -c cleaner ") or " -l " not in line:
+            continue
+        toks = shlex.split(line)
+        entry = {"switches": set(), "desc": None, "long": None}
+        i = 3
+        while i < len(toks):
+            tok = toks[i]
+            if tok in ("-l", "-o", "-s", "-d", "-a", "-n", "-w"):
+                if tok == "-l":
+                    entry["long"] = "--" + toks[i + 1]
+                elif tok == "-d":
+                    entry["desc"] = toks[i + 1]
+                i += 2
+                continue
+            entry["switches"].add(tok)
+            i += 1
+        if entry["long"] is not None:
+            fish[entry["long"]] = entry
+
+value_set = set()
+with open(lists_path, "w", encoding="utf-8") as out:
+    for flag, (short, arity, _text) in opts.items():
+        want = expected_desc(flag)
+        names = [flag] + ([short] if short else [])
+        if arity != "none":
+            value_set.update(names)
+        kind = {"required": "R", "optional": "O", "none": "N"}[arity]
+        for name in names:
+            out.write(f"{kind} {name}\n")
+        if flag not in zsh:
+            failures.append(f"zsh {flag}: no _arguments spec")
+        else:
+            desc, spec = zsh[flag]
+            if desc != want:
+                failures.append(f"zsh {flag}: description differs from --help: [{desc}] != [{want}]")
+            if arity == "required" and not re.match(r"^:[^:]", spec):
+                failures.append(f"zsh {flag}: required value needs a single ':' action, spec is [{spec}]")
+            elif arity == "optional" and not spec.startswith("::"):
+                failures.append(f"zsh {flag}: optional value needs a '::' action, spec is [{spec}]")
+            elif arity == "none" and spec != "":
+                failures.append(f"zsh {flag}: takes no value but spec is [{spec}]")
+        if flag not in fish:
+            failures.append(f"fish {flag}: no complete line")
+        else:
+            entry = fish[flag]
+            if entry["desc"] != want:
+                failures.append(f"fish {flag}: description differs from --help: [{entry['desc']}] != [{want}]")
+            takes = bool(entry["switches"] & {"-x", "-r"})
+            if arity != "none" and not takes:
+                failures.append(f"fish {flag}: {arity} value but neither -x nor -r")
+            elif arity == "none" and takes:
+                failures.append(f"fish {flag}: takes no value but carries -x or -r")
+
+with open(bash_path, encoding="utf-8") as fh:
+    rejoin = [(n, line.strip()) for n, line in enumerate(fh, 1) if line.strip().startswith("-c|--config|-r|--risk")]
+if len(rejoin) != 2:
+    failures.append(f"bash: expected 2 ':'-rejoin case patterns, found {len(rejoin)}")
+for lineno, pattern in rejoin:
+    have = set(pattern.rstrip(")").split("|"))
+    for name in sorted(value_set - have):
+        failures.append(f"bash {name}: missing from the ':'-rejoin case pattern at completions/cleaner.bash:{lineno}")
+    for name in sorted(have - value_set):
+        failures.append(f"bash {name}: in the ':'-rejoin case pattern at completions/cleaner.bash:{lineno} but takes no value in --help")
+for failure in failures:
+    print(failure)
+sys.exit(1 if failures else 0)
+COMP_DESC_PY
+) || comp_desc_rc=$?
+if [[ "$comp_desc_rc" -ne 0 ]]; then
+  echo -e "${RED}FAIL: completion descriptions or value arity drifted from --help:${NC}"
+  printf '  %s\n' "$comp_desc_out"
+  exit 1
+fi
+# Functional bash check from an empty directory, so file-valued options offer nothing:
+# a value option must never offer an option name as its value, and a flag without a
+# value (or --log, whose FILE is optional) must let the next option complete.
+comp_empty_cwd="$TEST_ENV_DIR/comp_empty_cwd"
+mkdir -p "$comp_empty_cwd"
+comp_arity_failed=$(
+  cd "$comp_empty_cwd" || exit 1
+  # The completion file is syntax-checked with bash -n above.
+  # shellcheck source=/dev/null
+  source "$comp_file"
+  comp_required_count=0
+  comp_none_count=0
+  while read -r comp_kind comp_opt; do
+    case "$comp_kind" in
+      R)
+        comp_required_count=$((comp_required_count + 1))
+        for comp_cur in "" -; do
+          COMP_WORDS=(cleaner "$comp_opt" "$comp_cur")
+          COMP_CWORD=2
+          HOME="$MOCK_HOME" _cleaner 2> /dev/null
+          for comp_reply in "${COMPREPLY[@]}"; do
+            if [[ "$comp_reply" == -* ]]; then
+              printf ' bash %s(value "%s" offered %s)' "$comp_opt" "$comp_cur" "$comp_reply"
+              break
+            fi
+          done
+        done
+        ;;
+      N|O)
+        [[ "$comp_kind" == N ]] && comp_none_count=$((comp_none_count + 1))
+        COMP_WORDS=(cleaner "$comp_opt" --dry)
+        COMP_CWORD=2
+        HOME="$MOCK_HOME" _cleaner 2> /dev/null
+        [[ "${COMPREPLY[*]}" == "--dry-run" ]] || printf ' bash %s(--dry gave "%s")' "$comp_opt" "${COMPREPLY[*]}"
+        ;;
+    esac
+  done < "$comp_arity_lists"
+  (( comp_required_count > 0 && comp_none_count > 0 )) || printf ' arity-lists(empty: %s required, %s none)' "$comp_required_count" "$comp_none_count"
+)
+if [[ -n "$comp_arity_failed" ]]; then
+  echo -e "${RED}FAIL: bash completion value arity does not match --help:$comp_arity_failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: zsh and fish descriptions equal --help, and zsh, fish and bash value arity matches each --help placeholder.${NC}"
 if ! (
   # The completion file is syntax-checked with bash -n above.
   # shellcheck source=/dev/null
@@ -557,7 +749,7 @@ if command -v fish > /dev/null 2>&1; then
   rm -rf "$MOCK_HOME/.cache/linux-cleaner/quarantine" "$TEST_ENV_DIR/fish_sym_session_target" "$TEST_ENV_DIR/fish_real_quarantine"
   echo -e "${GREEN}PASS: fish completes only real immediate quarantine directories and refuses symlinked bases/sessions.${NC}"
   fish_comp_failed=""
-  for fcase in --exclude --only --only-exact --only-target --only-target-exact --exclude-target --exclude-target-exact --lock-wait \
+  for fcase in --exclude --only --only-exact --only-target --only-target-exact --exclude-target --exclude-target-exact --lock-wait --check-health \
                --min-reclaim --max-reclaim --min-free --free-goal --min-interval --min-age --action-timeout --max-duration --trash-keep-days --trash-max-size --trash-keep-latest --trash-free-goal --log-max-size; do
     if [[ -n "$(cd "$TEST_ENV_DIR/comp_work" && XDG_CONFIG_HOME="$TEST_ENV_DIR/fish_cfg" XDG_DATA_HOME="$TEST_ENV_DIR/fish_data" \
                  fish --no-config -c "set -p fish_complete_path $SCRIPT_DIR/completions; complete -C 'cleaner $fcase '" 2>&1)" ]]; then
