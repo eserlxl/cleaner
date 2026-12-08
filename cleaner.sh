@@ -61,7 +61,8 @@ Options:
   --exclude-from FILE        File of literal glob patterns to exclude, one per line (# comments and blank lines ignored; env: LINUX_CLEANER_EXCLUDE_FROM).
   --list-sessions            List quarantine sessions (read-only) and exit.
   --report                   Print the saved last cleanup report and exit.
-  --check-health SECONDS     With --report: exit 0 only for a successful report at most SECONDS old (skips succeed).
+  --check-health SECONDS     With --report: exit 0 only for a successful report at most SECONDS old (skips succeed);
+                             with --history: only if the newest healthy run is at most SECONDS old.
   --history                  With --report: print the saved run history (newest 100 runs, oldest first).
   --list-targets             List configured cleanup targets (read-only) and exit.
   --check-config             Validate the configuration file (supports --json) and exit (no disk analysis).
@@ -1436,10 +1437,6 @@ fi
 if [[ "$HISTORY" == true ]]; then
   if [[ "$REPORT" != true ]]; then
     echo "Error: --history requires --report." >&2
-    exit 1
-  fi
-  if [[ -n "$CHECK_HEALTH" ]]; then
-    echo "Error: --history cannot be combined with --check-health." >&2
     exit 1
   fi
 fi
@@ -13627,10 +13624,11 @@ _history_split_record() {
 }
 
 # Read-only print of history.tsv, oldest run first. A symlink is not followed;
-# malformed lines are skipped with one warning.
+# malformed lines are skipped with one warning. With --check-health, the newest
+# healthy record of the printed snapshot must be at most CHECK_HEALTH seconds old.
 show_run_history() {
   local state_dir history_file line saved result cleaned skipped failed elapsed quarantined permanent
-  local first=true bad=0 field value key
+  local first=true bad=0 field value key have_success=false
   # Summary over valid records only; a byte sum that could overflow becomes null.
   local sum_runs=0 sum_unhealthy=0 sum_quarantined=0 sum_permanent=0 last_success=- sum_var
   state_dir=$(_xdg_dir XDG_STATE_HOME "$HOME/.local/state" && printf '.') || return 1
@@ -13654,6 +13652,7 @@ show_run_history() {
     sum_runs=$((sum_runs + 1))
     if _report_result_is_ok "$result" "$failed"; then
       last_success="$saved"
+      have_success=true
     else
       sum_unhealthy=$((sum_unhealthy + 1))
     fi
@@ -13715,6 +13714,27 @@ show_run_history() {
   fi
   if (( bad > 0 )); then
     echo "Warning: skipped ${bad} malformed cleanup history records." >&2
+  fi
+  if [[ -n "$CHECK_HEALTH" ]]; then
+    local success_ts now reason=""
+    if [[ "$have_success" != true ]]; then
+      reason="cleanup history has no healthy run"
+    elif [[ "$last_success" == - ]]; then
+      reason="newest healthy run has no recorded time"
+    elif ! success_ts=$(exec 9>&- 8>&- 7<&- 6<&-; date -d "$last_success" +%s 2>/dev/null) \
+         || ! now=$(exec 9>&- 8>&- 7<&- 6<&-; date +%s 2>/dev/null) \
+         || [[ ! "$success_ts" =~ ^(0|[123456789][0123456789]*)$ || ! "$now" =~ ^(0|[123456789][0123456789]*)$ ]]; then
+      reason="cannot read the newest healthy run time"
+    elif (( success_ts > now )); then
+      # Clock skew would otherwise read as fresh for the whole skew.
+      reason="newest healthy run is dated in the future"
+    elif (( now - success_ts > CHECK_HEALTH )); then
+      reason="no healthy cleanup run within ${CHECK_HEALTH} seconds"
+    fi
+    if [[ -n "$reason" ]]; then
+      printf 'Unhealthy: %s.\n' "$reason" >&2
+      return 1
+    fi
   fi
   return 0
 }

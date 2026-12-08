@@ -844,6 +844,11 @@ state directories are refused. Decimal integer 0..9223372036854775807 seconds;
 leading zeros are normalized and the last occurrence wins. CLI-only, without
 an environment mirror, config requirement, timer dependency, or JSON schema change.
 Without this flag, readable saved outcomes still return 0 regardless of success.
+With
+.BR \-\-history ,
+judge the run history instead of the last report: exit 0 when the newest
+healthy record is at most SECONDS old, even if later runs failed (see
+.BR \-\-history ).
 Cannot be combined with
 .BR \-\-restore ,
 .BR \-\-purge\-sessions ,
@@ -927,9 +932,16 @@ where the text shows
 .BR \- ).
 Prints
 .B "No cleanup history yet."
-on stderr and exits 1 when the file is absent or symlinked. Cannot be combined with
+on stderr and exits 1 when the file is absent or symlinked.
+With
 .B \-\-check\-health
-or any mode
+.IR SECONDS ,
+the listing is printed unchanged, then the command exits 0 only when the newest
+healthy record is dated at most SECONDS ago (later unhealthy runs do not fail it);
+otherwise it exits 1 with one
+.B "Unhealthy:"
+line on stderr: no healthy record, a newest healthy record without a timestamp,
+one dated in the future, or one older than SECONDS. Cannot be combined with any mode
 .B \-\-report
 refuses.
 .TP

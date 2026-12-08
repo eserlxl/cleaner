@@ -566,15 +566,73 @@ for args in (("--report", "--history"), ("--report", "--history", "--json")):
     assert r.returncode == 1 and r.stdout == "" and r.stderr == "No cleanup history yet.\n", (args, r)
 history.unlink()
 
-# Refusals: --history needs --report and never combines with --check-health or another mode.
+# --check-health judges the newest healthy record; the printed history and JSON stay unchanged.
+from datetime import datetime, timedelta
+
+
+def stamp(delta_seconds):
+    return (datetime.now() + timedelta(seconds=delta_seconds)).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+healthy_rec = "{}\tcompleted\t1\t0\t0\t1\t0\t5"
+failed_rec = "{}\tcompleted\t0\t0\t1\t1\t0\t0"
+health_cases = [
+    # A recent healthy run followed by a failed one is healthy.
+    ([healthy_rec.format(stamp(-120)), failed_rec.format(stamp(-60)),
+      stamp(-30) + "\tinterrupted\t-\t-\t-\t-\t-\t-"], "3600", 0, ""),
+    # Every record unhealthy.
+    ([failed_rec.format(stamp(-60)), stamp(-30) + "\tretention_failed\t1\t0\t0\t1\t3\t4"], "3600", 1,
+     "Unhealthy: cleanup history has no healthy run.\n"),
+    # The newest healthy run is older than SECONDS, even with a fresh failure after it.
+    ([healthy_rec.format(stamp(-7200)), failed_rec.format(stamp(-60))], "3600", 1,
+     "Unhealthy: no healthy cleanup run within 3600 seconds.\n"),
+    # A future-dated newest healthy run never reads as fresh.
+    ([healthy_rec.format(stamp(-60)), healthy_rec.format(stamp(86400))], "3600", 1,
+     "Unhealthy: newest healthy run is dated in the future.\n"),
+    # A newest healthy run without a timestamp hides no older dated success.
+    ([healthy_rec.format(stamp(-60)), "-\tnothing_to_clean\t-\t-\t-\t-\t0\t0"], "3600", 1,
+     "Unhealthy: newest healthy run has no recorded time.\n"),
+    # The largest window accepts a very old healthy run without overflow.
+    ([healthy_rec.format("2000-01-01T00:00:00"), failed_rec.format(stamp(-60))], "9223372036854775807", 0, ""),
+    # Malformed lines alone hold no healthy run; the warning still prints first.
+    (["garbage"], "3600", 1, "Warning: skipped 1 malformed cleanup history records.\n"
+     "Unhealthy: cleanup history has no healthy run.\n"),
+]
+for records, seconds, code, err in health_cases:
+    history.write_text("\n".join(records) + "\n", encoding="utf-8")
+    for json_flag in ((), ("--json",)):
+        plain = run("--report", "--history", *json_flag)
+        assert plain.returncode == 0, (records, plain)
+        r = run("--report", "--history", *json_flag, "--check-health", seconds)
+        assert r.returncode == code and r.stdout == plain.stdout, (records, json_flag, r, plain)
+        assert r.stderr == err and err.startswith(plain.stderr), (records, json_flag, r, plain)
+        if json_flag:
+            assert list(json.loads(r.stdout)) == ["runs", "summary"], r.stdout
+# A healthy history does not make a failed last report healthy: plain --check-health
+# still judges the last report alone.
+report_file = state_dir / "last-report.txt"
+report_backup = report_file.read_bytes()
+report_file.write_text(f"Saved: {stamp(-10)}\nResult: cleaned=0 skipped=0 failed=1 elapsed=1s\n", encoding="utf-8")
+history.write_text(healthy_rec.format(stamp(-60)) + "\n", encoding="utf-8")
+r = run("--report", "--check-health", "3600")
+assert r.returncode == 1 and r.stderr == "Unhealthy: cleanup failed (failed=1).\n", r
+r = run("--report", "--history", "--check-health", "3600")
+assert r.returncode == 0 and r.stderr == "", r
+report_file.write_bytes(report_backup)
+# A missing history keeps its own message and exit 1.
+history.unlink()
+for json_flag in ((), ("--json",)):
+    r = run("--report", "--history", *json_flag, "--check-health", "3600")
+    assert r.returncode == 1 and r.stdout == "" and r.stderr == "No cleanup history yet.\n", r
+
+# Refusals: --history needs --report and never combines with another mode.
 refusals = [
     (("--history",), "Error: --history requires --report.\n"),
     (("--history", "--json"), "Error: --history requires --report.\n"),
     (("--history", "--dry-run"), "Error: --history requires --report.\n"),
     (("--config", str(conf), "--history", "--clean", "--force"), "Error: --history requires --report.\n"),
     (("--history", "--list-sessions"), "Error: --history requires --report.\n"),
-    (("--report", "--history", "--check-health", "3600"), "Error: --history cannot be combined with --check-health.\n"),
-    (("--report", "--history", "--json", "--check-health", "0"), "Error: --history cannot be combined with --check-health.\n"),
+    (("--history", "--check-health", "3600"), "Error: --history requires --report.\n"),
 ]
 for args, err in refusals:
     r = run(*args)
@@ -587,7 +645,7 @@ PY
   echo -e "${RED}FAIL: Cleanup run history test failed.${NC}"
   exit 1
 fi
-echo -e "${GREEN}PASS: cleanup runs append one counters-only history record each (capped at 100, symlink refused), shown oldest first by --report --history in text and JSON; --history is refused without --report or with --check-health.${NC}"
+echo -e "${GREEN}PASS: cleanup runs append one counters-only history record each (capped at 100, symlink refused), shown oldest first by --report --history in text and JSON; --check-health judges the newest healthy record; --history is refused without --report.${NC}"
 
 echo -e "\n${BOLD}Test Case: Operation Log And Metrics Outputs Never Overwrite The Cleanup History${NC}"
 setup_mock_env

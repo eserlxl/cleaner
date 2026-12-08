@@ -25,7 +25,7 @@ _cleaner() {
     '--exclude-from[File of literal glob patterns to exclude, one per line (# comments and blank lines ignored; env: LINUX_CLEANER_EXCLUDE_FROM)]:file:_files' \
     '--list-sessions[List quarantine sessions (read-only) and exit]' \
     '--report[Print the saved last cleanup report and exit]' \
-    '--check-health[With --report: exit 0 for a successful report at most this many seconds old]:seconds:' \
+    '--check-health[With --report: exit 0 for a successful report (or, with --history, a healthy run) at most this many seconds old]:seconds:' \
     '--history[With --report: print the saved run history (newest 100 runs, oldest first)]' \
     '--list-targets[List configured cleanup targets (read-only) and exit]' \
     '--check-config[Validate the configuration file (supports --json) and exit (no disk analysis)]' \

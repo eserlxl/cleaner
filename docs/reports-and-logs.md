@@ -68,7 +68,14 @@ skip `-` counters and become `-` / `null` if a counter has more than 18 digits o
 pass 2^63-1; `last_success` is the `SAVED` value of the newest healthy record (`-` / `null` when
 there is none or it has no timestamp). A missing or symlinked file prints
 `No cleanup history yet.` and exits `1`; malformed lines are skipped with one warning.
-`--history` requires `--report` and cannot be combined with `--check-health`.
+`--history` requires `--report`. With `--check-health SECONDS` it prints the same listing,
+then exits `0` only when the newest healthy record is at most `SECONDS` old, so one failed
+or lock-busy run does not page a dead-man's-switch monitor while an earlier run within the
+window succeeded. Otherwise it exits `1` with one `Unhealthy:` line on stderr: no healthy
+record (`cleanup history has no healthy run`), a newest healthy record without a timestamp
+(`newest healthy run has no recorded time`), one dated in the future, or one older than
+`SECONDS` (`no healthy cleanup run within SECONDS seconds`). Plain `--report --check-health`
+still judges only the last report.
 
 ## Monitoring probe (`--report --check-health SECONDS`)
 
