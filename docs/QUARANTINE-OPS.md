@@ -46,7 +46,7 @@ if it holds copied read-only subdirectories).
 
 `cleaner --list-sessions` lists timestamp, size, and per-target paths (tests: `List Sessions`, `List Sessions Empty`, `List Sessions Shows Contents`), and flags sessions that `--restore` cannot fully recover (see [Session integrity audit](#session-integrity-audit)).
 
-`latest`, `keep-latest:N`, and `max-size:SIZE` use the session directory's filesystem creation time, including across a repeated daylight-saving hour. Filesystems without a creation time use the directory's modification time in whole seconds. When times tie, the later name in C collation wins, so a higher padded collision suffix is newer.
+`latest`, `keep-latest:N`, `max-size:SIZE`, and `free-goal:SIZE` (which walks the same order from the oldest end) use the session directory's filesystem creation time, including across a repeated daylight-saving hour. Filesystems without a creation time use the directory's modification time in whole seconds. When times tie, the later name in C collation wins, so a higher padded collision suffix is newer.
 
 ## Disk growth primer
 
@@ -89,7 +89,9 @@ In `--doctor` (human and `--json`), quarantine session diagnostics enumerate ses
 | A selected session is a mount point, contains one, or its mount check fails. The session is kept, including its metadata. | 1 |
 | A size-based purge cannot verify a session's size within the mount boundary. It leaves all sessions in place. | 1 |
 | Invalid day count | 1 |
-| `older-than:DAYS`, `max-size:SIZE`, or `keep-latest:N` without a quarantine directory (`Retention Purge Without Quarantine Dir`) | 0 |
+| `older-than:DAYS`, `max-size:SIZE`, `free-goal:SIZE`, or `keep-latest:N` without a quarantine directory (`Retention Purge Without Quarantine Dir`, `Purge Sessions Free Goal Missing Base`) | 0 |
+| `free-goal:SIZE` when free space already meets SIZE (`Purge Sessions Free Goal Already Met`) | 0 |
+| `free-goal:SIZE` when `df` cannot read the quarantine filesystem; nothing is purged (`Purge Sessions Free Goal Unreadable Df`) | 1 |
 | Quarantine base exists as a symlink or non-directory (any selector, including retention) | 1 |
 | `latest` or a timestamp without a quarantine directory (`Purge Missing Base`) | 1 |
 
