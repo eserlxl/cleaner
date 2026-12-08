@@ -970,6 +970,86 @@ if [[ "$notify_early_dry_ec" -ne 1 || -s "$notify_log" ]]; then
   cat "$notify_log" "$TEST_ENV_DIR/notify_early_dry.log" 2>/dev/null || true
   exit 1
 fi
+
+# 12. LINUX_CLEANER_PREVIEW_NOTIFY=1: a cleanup dry run (text or JSON) whose cleanup
+# would run records one "Cleanup would reclaim" call without changing stdout or the exit
+# status; a --min-reclaim skip records none; --dry-run --notify alone still records none.
+setup_mock_env
+export MOCK_NOTIFY_LOG="$notify_log"
+export MOCK_NOTIFY_EXIT=0
+write_notify_stub
+preview_notify_body_re='^--app-name=linux-cleaner linux-cleaner Cleanup would reclaim [0-9]'
+: > "$notify_log"
+preview_notify_ec=0
+LINUX_CLEANER_PREVIEW_NOTIFY=1 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/test_cleaner.conf" --dry-run \
+  < /dev/null > "$TEST_ENV_DIR/preview_notify.out" 2> "$TEST_ENV_DIR/preview_notify.err" || preview_notify_ec=$?
+if [[ "$preview_notify_ec" -ne 0 ]] \
+   || [[ "$(grep -c '^---$' "$notify_log" || true)" -ne 1 ]] \
+   || ! grep -q "$preview_notify_body_re" "$notify_log" \
+   || ! grep -qx 'Preview: cleaner --dry-run; apply: cleaner --clean' "$notify_log" \
+   || grep -q -- '--urgency=' "$notify_log" \
+   || ! grep -q 'Dry-run mode active' "$TEST_ENV_DIR/preview_notify.out" \
+   || [[ -s "$TEST_ENV_DIR/preview_notify.err" ]]; then
+  echo -e "${RED}FAIL: LINUX_CLEANER_PREVIEW_NOTIFY=1 --dry-run did not exit 0 with exactly one 'Cleanup would reclaim' notification (ec=$preview_notify_ec).${NC}"
+  cat "$notify_log" "$TEST_ENV_DIR/preview_notify.out" "$TEST_ENV_DIR/preview_notify.err" 2>/dev/null || true
+  exit 1
+fi
+: > "$notify_log"
+preview_notify_json_ec=0
+LINUX_CLEANER_PREVIEW_NOTIFY=1 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/test_cleaner.conf" --dry-run --json \
+  < /dev/null > "$TEST_ENV_DIR/preview_notify_json.out" 2> "$TEST_ENV_DIR/preview_notify_json.err" || preview_notify_json_ec=$?
+if [[ "$preview_notify_json_ec" -ne 0 ]] \
+   || [[ "$(grep -c '^---$' "$notify_log" || true)" -ne 1 ]] \
+   || ! grep -q "$preview_notify_body_re" "$notify_log" \
+   || ! python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); assert isinstance(d, dict) and d["would_skip"] is None, d' \
+        "$TEST_ENV_DIR/preview_notify_json.out" 2>/dev/null; then
+  echo -e "${RED}FAIL: LINUX_CLEANER_PREVIEW_NOTIFY=1 --dry-run --json did not print one JSON object with would_skip null and record one notification (ec=$preview_notify_json_ec).${NC}"
+  cat "$notify_log" "$TEST_ENV_DIR/preview_notify_json.out" "$TEST_ENV_DIR/preview_notify_json.err" 2>/dev/null || true
+  exit 1
+fi
+: > "$notify_log"
+preview_notify_skip_ec=0
+LINUX_CLEANER_PREVIEW_NOTIFY=1 PATH="$TEST_ENV_DIR/bin:$PATH" HOME="$MOCK_HOME" \
+  "$CLEANER_SH" --config "$TEST_ENV_DIR/test_cleaner.conf" --dry-run --json --min-reclaim 1000T \
+  < /dev/null > "$TEST_ENV_DIR/preview_notify_skip.out" 2>&1 || preview_notify_skip_ec=$?
+if [[ "$preview_notify_skip_ec" -ne 0 || -s "$notify_log" ]] \
+   || ! grep -q '"would_skip":"skipped_below_min_reclaim"' "$TEST_ENV_DIR/preview_notify_skip.out"; then
+  echo -e "${RED}FAIL: LINUX_CLEANER_PREVIEW_NOTIFY=1 with --min-reclaim above the planned total notified or did not skip (ec=$preview_notify_skip_ec).${NC}"
+  cat "$notify_log" "$TEST_ENV_DIR/preview_notify_skip.out" 2>/dev/null || true
+  exit 1
+fi
+: > "$notify_log"
+if ! run_test_case "Notify Cleanup Result (dry-run --notify without LINUX_CLEANER_PREVIEW_NOTIFY)" 0 "preview_notify_off.log" \
+       --config "$TEST_ENV_DIR/test_cleaner.conf" --dry-run --notify \
+   || [[ -s "$notify_log" ]]; then
+  echo -e "${RED}FAIL: --dry-run --notify without LINUX_CLEANER_PREVIEW_NOTIFY invoked notify-send.${NC}"
+  cat "$notify_log" 2>/dev/null || true
+  exit 1
+fi
+# Without notify-send on PATH: one stderr warning naming the variable, exit status kept.
+preview_notify_missing_bin="$TEST_ENV_DIR/preview_notify_missing_bin"
+mkdir -p "$preview_notify_missing_bin"
+for tool in bash basename cat dirname realpath sed du df awk tr id sort find stat date rm mktemp pgrep mkdir mv cp chmod rmdir cut grep flock timeout; do
+  if command -v "$tool" >/dev/null 2>&1; then
+    ln -s "$(command -v "$tool")" "$preview_notify_missing_bin/$tool"
+  fi
+done
+mkdir -p "$MOCK_HOME/.cache/preview_notify_target"
+printf 'payload\n' > "$MOCK_HOME/.cache/preview_notify_target/file"
+printf 'safe|Preview Notify Target|%s/.cache/preview_notify_target|Absent notify-send preview fixture|0||\n' "$MOCK_HOME" > "$TEST_ENV_DIR/preview_notify_absent.conf"
+preview_notify_missing_ec=0
+LINUX_CLEANER_PREVIEW_NOTIFY=1 PATH="$preview_notify_missing_bin" HOME="$MOCK_HOME" "$CLEANER_SH" \
+  --config "$TEST_ENV_DIR/preview_notify_absent.conf" --dry-run \
+  < /dev/null > "$TEST_ENV_DIR/preview_notify_missing.out" 2> "$TEST_ENV_DIR/preview_notify_missing.err" || preview_notify_missing_ec=$?
+if [[ "$preview_notify_missing_ec" -ne 0 ]] \
+   || [[ "$(grep -c 'LINUX_CLEANER_PREVIEW_NOTIFY is set, but notify-send is not installed' "$TEST_ENV_DIR/preview_notify_missing.err" || true)" -ne 1 ]] \
+   || grep -q 'notify-send is not installed' "$TEST_ENV_DIR/preview_notify_missing.out"; then
+  echo -e "${RED}FAIL: LINUX_CLEANER_PREVIEW_NOTIFY=1 without notify-send did not warn once on stderr and exit 0 (ec=$preview_notify_missing_ec).${NC}"
+  cat "$TEST_ENV_DIR/preview_notify_missing.out" "$TEST_ENV_DIR/preview_notify_missing.err" 2>/dev/null || true
+  exit 1
+fi
 unset MOCK_NOTIFY_LOG MOCK_NOTIFY_EXIT
 echo -e "${GREEN}PASS: --notify and LINUX_CLEANER_NOTIFY send result notifications safely and reject non-cleanup modes.${NC}"
 

@@ -12,4 +12,5 @@ Nice=19
 IOSchedulingClass=idle
 # Oneshot units default to no start timeout: bound a hung run so later timer slots still fire.
 TimeoutStartSec=2h
+# LINUX_CLEANER_PREVIEW_NOTIFY=1 in monitor.env sends a desktop notice when a cleanup is due.
 EnvironmentFile=-%h/.config/linux-cleaner/monitor.env

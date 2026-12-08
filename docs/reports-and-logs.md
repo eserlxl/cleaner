@@ -78,6 +78,16 @@ With systemd's default `SyslogLevelPrefix=yes`, the prefix gives the line error 
 
 With [`--notify`](cli-reference.md) or `LINUX_CLEANER_NOTIFY=1`, a cleanup run sends one desktop notification through `notify-send` (package `libnotify`) once the result is saved. Its body is the result's first line plus the `Reclaimed:`, `Interrupted:` and `Retention failed: true` lines when present. It is marked critical when a target failed, the run hit an operation failure, inline retention failed, or it was interrupted. A cleanup that exits with an error before reporting sends one critical "Cleanup stopped with exit status N before finishing" notice instead. Dry-runs and read-only modes send nothing; without `notify-send` the run continues and prints one warning.
 
+### Cleanup-due notice from scheduled previews (`LINUX_CLEANER_PREVIEW_NOTIFY`)
+
+To keep deletion manual and still get a desktop prompt, set the env-only `LINUX_CLEANER_PREVIEW_NOTIFY=1` for the monitor timer. A cleanup dry run (text or JSON) whose cleanup would run (JSON `would_skip` null) then sends one normal-urgency notification, `Cleanup would reclaim <size>` with a `Preview: cleaner --dry-run; apply: cleaner --clean` line. Threshold, `--min-interval` and nothing-to-clean skips send nothing, so `LINUX_CLEANER_MIN_RECLAIM` sets when it fires. Exit status and stdout stay the same; without `notify-send` it prints one warning. `--notify` and `LINUX_CLEANER_NOTIFY` remain dry-run no-ops, so an exported `LINUX_CLEANER_NOTIFY` never notifies on manual previews.
+
+```sh
+# ~/.config/linux-cleaner/monitor.env (read by linux-cleaner-monitor.service)
+LINUX_CLEANER_PREVIEW_NOTIFY=1
+LINUX_CLEANER_MIN_RECLAIM=2G
+```
+
 ## Prometheus textfile metrics (`LINUX_CLEANER_METRICS_FILE`)
 
 When `LINUX_CLEANER_METRICS_FILE` is set to a literal absolute file path without line feeds, every non-dry-run cleanup atomically writes a Prometheus `node_exporter` textfile alongside `last-report.txt`:

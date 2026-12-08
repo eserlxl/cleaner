@@ -136,6 +136,8 @@ NOTIFY=false
 # Only the flag is refused outside cleanup; an inherited mirror is ignored there.
 NOTIFY_CLI=false
 NOTIFY_SENT=false
+# Env-only (LINUX_CLEANER_PREVIEW_NOTIFY): a cleanup dry run notifies when a cleanup is due.
+PREVIEW_NOTIFY=false
 FAIL_FAST=false
 FAIL_FAST_CLI=false
 SKIP_ACTIONS=false
@@ -313,6 +315,7 @@ readonly -a CLEANER_KNOWN_ENV_KEYS=(
   LINUX_CLEANER_YES_DANGER
   LINUX_CLEANER_METRICS_FILE
   LINUX_CLEANER_PREVIEW_METRICS_FILE
+  LINUX_CLEANER_PREVIEW_NOTIFY
   LINUX_CLEANER_ALLOW_OUTSIDE_HOME
 )
 
@@ -331,6 +334,7 @@ readonly -a CLEANER_BOOLEAN_ENV_KEYS=(
   LINUX_CLEANER_TRASH
   LINUX_CLEANER_FORCE
   LINUX_CLEANER_YES_DANGER
+  LINUX_CLEANER_PREVIEW_NOTIFY
   LINUX_CLEANER_ALLOW_OUTSIDE_HOME
 )
 
@@ -636,6 +640,9 @@ case "${LINUX_CLEANER_DEBUG:-}" in
 esac
 case "${LINUX_CLEANER_NOTIFY:-}" in
   1|true|TRUE|yes|YES) NOTIFY=true ;;
+esac
+case "${LINUX_CLEANER_PREVIEW_NOTIFY:-}" in
+  1|true|TRUE|yes|YES) PREVIEW_NOTIFY=true ;;
 esac
 case "${LINUX_CLEANER_FAIL_FAST:-}" in
   1|true|TRUE|yes|YES) FAIL_FAST=true ;;
@@ -13471,6 +13478,20 @@ notify_cleanup_result() {
   _send_desktop_notification "${notify_args[@]}" "linux-cleaner" "$msg"
 }
 
+# LINUX_CLEANER_PREVIEW_NOTIFY: from a cleanup dry run (the monitor timer), send one
+# best-effort desktop notification when a cleanup would run. --notify stays a dry-run no-op.
+notify_preview_due() {
+  [[ "${PREVIEW_NOTIFY:-false}" == true && "${DRY_RUN:-false}" == true && "${preview_would_skip:-null}" == null ]] || return 0
+  if ! command -v notify-send >/dev/null 2>&1; then
+    echo "Warning: LINUX_CLEANER_PREVIEW_NOTIFY is set, but notify-send is not installed." >&2
+    return 0
+  fi
+  local msg
+  msg="Cleanup would reclaim $(format_bytes "${total_reclaimable_bytes:-0}")"
+  msg+=$'\n'"Preview: cleaner --dry-run; apply: cleaner --clean"
+  _send_desktop_notification --app-name=linux-cleaner "linux-cleaner" "$msg"
+}
+
 # Print one user unit's is-enabled state (first line, trimmed); empty without systemctl.
 user_unit_state() {
   command -v systemctl >/dev/null 2>&1 || return 0
@@ -16238,6 +16259,7 @@ elif [[ "$total_reclaimable_bytes" -eq 0 && "$has_cleanable_target" != true ]]; 
 fi
 if [[ "$DRY_RUN" == true ]]; then
   write_preview_metrics
+  notify_preview_due
 fi
 preview_exit_status=0
 if [[ "$EXIT_CODE" == true && "$preview_would_skip" == null ]]; then
