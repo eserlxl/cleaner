@@ -244,6 +244,7 @@ and its purge confirmation shows the same `Corrupted:` line.
 | `--restore SESSION --json` | 1 | JSON With Restore Rejected |
 | `--restore SESSION --dry-run --force --json` | 1 | Restore Dry Run JSON Preview |
 | `--purge-sessions SESSION --dry-run --force --json` | 1 | Purge Sessions Dry Run JSON Preview |
+| `--purge-sessions SELECTOR --force --json` | 0 (1 after a failed purge) | Forced Purge Sessions JSON Result |
 | `--restore SESSION` with default `--lock-wait 0` while another cleanup, restore or purge holds `~/.cache/linux-cleaner/cleaner.lock` | 1 | Concurrent Run Lock Restore |
 
 Mutating restore and purge share the cleanup lock. `--lock-wait SECONDS` or
@@ -254,7 +255,7 @@ when `flock` is unavailable. A positive wait requires
 `flock` and exits `1` on acquisition failure before session/report/log effects.
 Restore/purge previews and read-only inventory never lock or wait. Lock-file opening can precede timeout.
 
-Restore and purge support an active explicit `--dry-run` preview (both `--restore` and `--purge-sessions` previews also support `--json` alongside an active explicit `--dry-run`, while mutating runs and `--dry-run --force` overrides reject `--json`); `--hold-session` and `--release-session` still reject it. Use `--list-sessions` for read-only inventory. A later `--clean`, `--interactive`, or `--force` overrides an earlier `--dry-run`, including for restore and purge (`Force Overrides Earlier Dry Run for Purge`).
+Restore and purge support an active explicit `--dry-run` preview (both `--restore` and `--purge-sessions` previews also support `--json` alongside an active explicit `--dry-run`, a real purge accepts it only with `-f/--force` and `--json` on the command line and no `--dry-run`, and other mutating runs and `--dry-run --force` overrides reject `--json`); `--hold-session` and `--release-session` still reject it. Use `--list-sessions` for read-only inventory. A later `--clean`, `--interactive`, or `--force` overrides an earlier `--dry-run`, including for restore and purge (`Force Overrides Earlier Dry Run for Purge`).
 
 ## Purge reference
 
@@ -262,7 +263,7 @@ Restore and purge support an active explicit `--dry-run` preview (both `--restor
 
 Selectors: `latest`, `all`, timestamp, `older-than:DAYS`, `max-size:SIZE` (keep the newest sessions within SIZE; `Purge Sessions Max Size Keeps Newest`), `keep-latest:N` (keep the newest `N` sessions, N >= 1 (use all to purge everything); `Purge Sessions Keep Latest Keeps Newest`). A named timestamp must be an immediate child directory name — no `/`, `.`, or `..` (`Purge Invalid Session`).
 
-Before scheduling retention, run, for example, `cleaner --purge-sessions max-size:5G --dry-run` or `cleaner --purge-sessions keep-latest:5 --dry-run`. The text preview lists exactly the selected unheld sessions with names and sizes under `Would purge`, plus notes for held sessions it skipped. Add `--json` alongside an active explicit `--dry-run` (`cleaner --purge-sessions max-size:5G --dry-run --json`) to emit machine-readable JSON instead of plain text (`Purge Sessions Dry Run JSON Preview`). Both preview forms exit `0` without confirmation, deletion, locking, or log/report writes, even with inherited `LINUX_CLEANER_FORCE`. Held sessions still count toward size/count limits; a held named or `latest` session remains an error rather than selecting another session, and mutating purges (`--dry-run --force` or omitting `--dry-run`) continue rejecting `--json` (`Purge Preview`, `JSON Env With Purge Rejected`).
+Before scheduling retention, run, for example, `cleaner --purge-sessions max-size:5G --dry-run` or `cleaner --purge-sessions keep-latest:5 --dry-run`. The text preview lists exactly the selected unheld sessions with names and sizes under `Would purge`, plus notes for held sessions it skipped. Add `--json` alongside an active explicit `--dry-run` (`cleaner --purge-sessions max-size:5G --dry-run --json`) to emit machine-readable JSON instead of plain text (`Purge Sessions Dry Run JSON Preview`). Both preview forms exit `0` without confirmation, deletion, locking, or log/report writes, even with inherited `LINUX_CLEANER_FORCE`. Held sessions still count toward size/count limits; a held named or `latest` session remains an error rather than selecting another session, and mutating purges (`--dry-run --force`, or omitting `--dry-run` without the command-line `--force`) continue rejecting `--json` (`Purge Preview`, `JSON Env With Purge Rejected`). For a retention script that needs the outcome, `cleaner --purge-sessions older-than:30 --force --json` prints one JSON result on stdout naming each purged session with its `bytes`, the `failed` and `held_skipped` timestamps, their counts and `reclaimed_bytes`, while the `Purged` lines go to stderr; a failed purge still prints its result and exits `1` (`Forced Purge Sessions JSON Result`).
 
 Interactive: run without `--force` to see `This cannot be undone`; declining prints `No sessions were purged` (`Purge Preview Names Targets`, `Purge Declined Keeps Sessions`).
 

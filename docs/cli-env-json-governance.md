@@ -73,6 +73,17 @@ entries, the same total as the `linux_cleaner_quarantine_bytes` metric; `0` when
 base is absent, `null` when the session count is `null` or `du` fails (which also
 adds a `quarantine size:` entry to `warnings`).
 
+`--purge-sessions SELECTOR --force --json` emits a purge result object (MINOR,
+additive: the combination was refused before). It requires `--json` and `-f/--force`
+on the command line and no `--dry-run` anywhere on it; an inherited
+`LINUX_CLEANER_FORCE` or `LINUX_CLEANER_JSON` alone, `--dry-run --force`, and a
+mutating `--restore` stay refused, and inline retention never emits it. Keys:
+`selector`, `purged` (objects with `timestamp` and integer `bytes`, the
+`quarantine_size_bytes` measure taken just before deletion, the same as the preview's
+`size_bytes`), `failed` and `held_skipped` (timestamp strings), and integers
+`purged_count`, `failed_count`, `held_skipped_count`, and `reclaimed_bytes` (the sum
+of `purged[].bytes`). Human lines go to stderr; exit statuses are unchanged.
+
 Target JSON adds string `id` (MINOR, additive) to every object in the
 `--list-targets --json` and `--dry-run --json` `targets` arrays, and the
 `--report --json` object (also printed by a `--json` cleanup run) adds the

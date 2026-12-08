@@ -108,7 +108,7 @@ Options:
   --exit-code                Dry-run only: exit 2 if cleanup would run, 0 if it would skip (errors: 1).
   --notify                   With cleanup: send a desktop notification summarizing the result (no-op on dry-run; env: LINUX_CLEANER_NOTIFY).
   --fail-fast                With cleanup: stop after the first failed target and skip inline retention (env: LINUX_CLEANER_FAIL_FAST).
-  --json                     Emit machine-readable JSON (--dry-run summary, cleanup-run result with --clean/--force (not --interactive), --restore --dry-run preview, --purge-sessions --dry-run preview, --list-targets inventory, --list-sessions inventory, --report summary, --doctor checklist, or --check-config summary).
+  --json                     Emit machine-readable JSON (--dry-run summary, cleanup-run result with --clean/--force (not --interactive), --restore --dry-run preview, --purge-sessions --dry-run preview or forced result (-f/--force on the command line), --list-targets inventory, --list-sessions inventory, --report summary, --doctor checklist, or --check-config summary).
   -h, --help                 Display this help message and exit.
   -V, --version              Print the tool version and exit.
 EOF
@@ -117,6 +117,9 @@ EOF
 # Default flags
 DRY_RUN=true
 DRY_RUN_EXPLICIT=false
+# Set by any -d/--dry-run on the command line, even one a later -f/--force overrides:
+# a --json real purge must not start from a command line that also asked for a preview.
+DRY_RUN_CLI_SEEN=false
 CLEAN_EXPLICIT=false
 INTERACTIVE=false
 # Whether the run started on a terminal: sudo may prompt only then (ensure_sudo).
@@ -145,6 +148,8 @@ SKIP_ACTIONS_CLI=false
 NO_SUDO=false
 NO_SUDO_CLI=false
 JSON_OUTPUT=false
+# Set only by --json: an inherited LINUX_CLEANER_JSON never turns a real purge into a JSON run.
+JSON_CLI=false
 # --json on a mutating cleanup run: fd holding the original stdout, set once stdout moves to stderr.
 JSON_RESULT_FD=""
 JSON_RESULT_EMITTED=false
@@ -863,6 +868,7 @@ while [[ $# -gt 0 ]]; do
     -d|--dry-run)
       DRY_RUN=true
       DRY_RUN_EXPLICIT=true
+      DRY_RUN_CLI_SEEN=true
       shift
       ;;
     --clean)
@@ -928,6 +934,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --json)
       JSON_OUTPUT=true
+      JSON_CLI=true
       shift
       ;;
     --yes-danger)
@@ -1866,11 +1873,20 @@ if [[ "$session_mode_count" -gt 1 ]]; then
   exit 1
 fi
 
+# A real purge reports through --json only when both --json and -f/--force came from
+# the command line (it never prompts, and an inherited LINUX_CLEANER_FORCE or
+# LINUX_CLEANER_JSON alone stays refused) and no --dry-run was given anywhere on it.
+PURGE_JSON_RESULT=false
+if [[ "$JSON_OUTPUT" == true && -n "$PURGE_TARGET" && "$DRY_RUN_EXPLICIT" != true \
+      && "$FORCE_CLI" == true && "$JSON_CLI" == true && "$DRY_RUN_CLI_SEEN" != true ]]; then
+  PURGE_JSON_RESULT=true
+fi
 if [[ "$JSON_OUTPUT" == true && ( \
-      ( ( -n "$RESTORE_TARGET" || -n "$PURGE_TARGET" ) && "$DRY_RUN_EXPLICIT" != true ) || "$INIT_CONFIG" == true || "$INIT_ENV" == true || \
+      ( -n "$RESTORE_TARGET" && "$DRY_RUN_EXPLICIT" != true ) || \
+      ( -n "$PURGE_TARGET" && "$DRY_RUN_EXPLICIT" != true && "$PURGE_JSON_RESULT" != true ) || "$INIT_CONFIG" == true || "$INIT_ENV" == true || \
       ( "$DRY_RUN" != true && "$INTERACTIVE" == true && "$LIST_TARGETS" != true && "$LIST_SESSIONS" != true && "$REPORT" != true && "$DOCTOR" != true && "$CHECK_CONFIG" != true ) \
     ) ]]; then
-  echo -e "${RED}Error: --json is valid only with a cleanup run (--dry-run preview, or --clean/--force without --interactive), a --restore or --purge-sessions --dry-run preview, --list-targets, --list-sessions, --report, --doctor, or --check-config.${NC}" >&2
+  echo -e "${RED}Error: --json is valid only with a cleanup run (--dry-run preview, or --clean/--force without --interactive), a --restore or --purge-sessions --dry-run preview, a --purge-sessions run with --json and -f/--force on the command line (no --dry-run), --list-targets, --list-sessions, --report, --doctor, or --check-config.${NC}" >&2
   exit 1
 fi
 
@@ -1878,7 +1894,7 @@ if [[ "$JSON_OUTPUT" == true ]]; then
   QUIET=true
   # A mutating cleanup run keeps stdout for its one result object: every other stdout
   # write of the run (progress, result block, retention, helper output) goes to stderr.
-  if [[ "$DRY_RUN" != true && "$LIST_TARGETS" != true && "$LIST_SESSIONS" != true && "$REPORT" != true && "$DOCTOR" != true && "$CHECK_CONFIG" != true ]]; then
+  if [[ "$PURGE_JSON_RESULT" == true || ( "$DRY_RUN" != true && "$LIST_TARGETS" != true && "$LIST_SESSIONS" != true && "$REPORT" != true && "$DOCTOR" != true && "$CHECK_CONFIG" != true ) ]]; then
     # A fixed fd (8) so every helper spawn can close it beside fd 9: a long-lived
     # helper must not hold the caller's result pipe open after this run ends.
     exec 8>&1 1>&2
@@ -5818,6 +5834,40 @@ _emit_purge_preview_json() {
     "${#sessions[@]}" "${#held_list[@]}" "$total_bytes" "$(json_escape "$total_human")" "$corrupted_count"
 }
 
+# --purge-sessions SELECTOR --force --json: print the one result object of a real purge
+# on the kept stdout (JSON_RESULT_FD). Reads the caller's purge_result_ts and
+# purge_result_bytes (purged timestamps and their pre-purge sizes, same order),
+# purge_result_failed and held_skipped arrays (purge_quarantine_sessions locals).
+_emit_purge_result_json() {
+  local selector="$1" out esc item i total=0 first=true
+  json_escape "$selector" esc
+  out="{\"selector\":\"${esc}\",\"purged\":["
+  for i in "${!purge_result_ts[@]}"; do
+    [[ "$i" -eq 0 ]] || out+=","
+    json_escape "${purge_result_ts[i]}" esc
+    out+="{\"timestamp\":\"${esc}\",\"bytes\":${purge_result_bytes[i]}}"
+    total=$((total + purge_result_bytes[i]))
+  done
+  out+="],\"failed\":["
+  for item in "${purge_result_failed[@]}"; do
+    [[ "$first" == true ]] || out+=","
+    first=false
+    json_escape "$item" esc
+    out+="\"${esc}\""
+  done
+  out+="],\"held_skipped\":["
+  first=true
+  for item in "${held_skipped[@]}"; do
+    [[ "$first" == true ]] || out+=","
+    first=false
+    json_escape "$item" esc
+    out+="\"${esc}\""
+  done
+  out+="],\"purged_count\":${#purge_result_ts[@]},\"failed_count\":${#purge_result_failed[@]}"
+  out+=",\"held_skipped_count\":${#held_skipped[@]},\"reclaimed_bytes\":${total}}"
+  printf '%s\n' "$out" >&"$JSON_RESULT_FD"
+}
+
 # List quarantine sessions (strictly read-only): print each session's
 # timestamp (directory name), size, and modification date, plus the targets it
 # holds. Never moves, deletes, or modifies any session or its metadata.
@@ -6125,6 +6175,13 @@ purge_quarantine_sessions() {
 
   local json_preview=false
   [[ "$DRY_RUN_EXPLICIT" == true && "$JSON_OUTPUT" == true ]] && json_preview=true
+  # A standalone forced --json purge (never inline retention, which has no PURGE_TARGET)
+  # prints one result object on the kept stdout at every return once the selection is
+  # resolved; argument errors, a held named session and lock failures print none.
+  local json_result=false
+  [[ "${PURGE_JSON_RESULT:-false}" == true && -n "$PURGE_TARGET" && "$target" == "$PURGE_TARGET" \
+     && "$DRY_RUN_EXPLICIT" != true && "$JSON_OUTPUT" == true && -n "${JSON_RESULT_FD:-}" ]] && json_result=true
+  local -a purge_result_ts=() purge_result_bytes=() purge_result_failed=() held_skipped=()
 
   if [[ "$target" == older-than:* ]]; then
     # Age-based retention: what makes trash mode viable unattended. Without it a
@@ -6141,6 +6198,7 @@ purge_quarantine_sessions() {
       else
         echo "${YELLOW}No quarantine sessions older than ${days} day(s).${NC}"
       fi
+      [[ "$json_result" != true ]] || _emit_purge_result_json "$target" || return 1
       return 0
     fi
   elif [[ "$target" == max-size:* ]]; then
@@ -6159,6 +6217,7 @@ purge_quarantine_sessions() {
       else
         echo "${YELLOW}No quarantine sessions beyond the max-size:${max_size_spec} budget.${NC}"
       fi
+      [[ "$json_result" != true ]] || _emit_purge_result_json "$target" || return 1
       return 0
     fi
   elif [[ "$target" == keep-latest:* ]]; then
@@ -6174,6 +6233,7 @@ purge_quarantine_sessions() {
       else
         echo "${YELLOW}No quarantine sessions beyond the newest ${keep_count}.${NC}"
       fi
+      [[ "$json_result" != true ]] || _emit_purge_result_json "$target" || return 1
       return 0
     fi
   fi
@@ -6196,6 +6256,7 @@ purge_quarantine_sessions() {
       else
         echo "${YELLOW}No quarantine sessions found.${NC}"
       fi
+      [[ "$json_result" != true ]] || _emit_purge_result_json "$target" || return 1
       return 0
     fi
   elif [[ "$target" == "latest" ]]; then
@@ -6221,6 +6282,7 @@ purge_quarantine_sessions() {
       else
         echo "${YELLOW}No quarantine sessions older than ${days} day(s).${NC}"
       fi
+      [[ "$json_result" != true ]] || _emit_purge_result_json "$target" || return 1
       return 0
     fi
   elif [[ "$target" == max-size:* ]]; then
@@ -6245,6 +6307,7 @@ purge_quarantine_sessions() {
       else
         echo "${YELLOW}No quarantine sessions beyond the max-size:${max_size_spec} budget.${NC}"
       fi
+      [[ "$json_result" != true ]] || _emit_purge_result_json "$target" || return 1
       return 0
     fi
     local idx
@@ -6272,6 +6335,7 @@ purge_quarantine_sessions() {
       else
         echo "${YELLOW}No quarantine sessions beyond the newest ${keep_count}.${NC}"
       fi
+      [[ "$json_result" != true ]] || _emit_purge_result_json "$target" || return 1
       return 0
     fi
     for (( idx=${#over_count[@]}-1; idx>=0; idx-- )); do
@@ -6292,7 +6356,7 @@ purge_quarantine_sessions() {
   # inline retention skip held sessions (they still count toward max-size and
   # keep-latest), and a held latest or named session is refused, never replaced.
   local d mount_reason purge_status=0
-  local -a unheld=() held_skipped=()
+  local -a unheld=()
   for d in "${targets[@]}"; do
     if ! session_is_held "$d"; then
       if mount_reason=$(check_tree_mounts false "$d"); then
@@ -6327,6 +6391,7 @@ purge_quarantine_sessions() {
     elif [[ "$purge_status" == 0 ]]; then
       echo "${YELLOW}No quarantine sessions to purge; every selected session is held.${NC}"
     fi
+    [[ "$json_result" != true ]] || _emit_purge_result_json "$target" || return 1
     return "$purge_status"
   fi
   targets=("${unheld[@]}")
@@ -6351,7 +6416,7 @@ purge_quarantine_sessions() {
       echo "Error: Quarantine inventory is incomplete in '$d'. Manual inspection required." >&2
       return 1
     fi
-    if [[ "$LOG_ENABLED" == true && "$DRY_RUN_EXPLICIT" != true ]]; then
+    if [[ ( "$LOG_ENABLED" == true || "$json_result" == true ) && "$DRY_RUN_EXPLICIT" != true ]]; then
       purge_bytes["$d"]=$(quarantine_size_bytes "$d") || return 1
     fi
     mdate=$({ stat -c '%y' "$d" 2>/dev/null || true; } | cut -d'.' -f1)
@@ -6380,14 +6445,20 @@ purge_quarantine_sessions() {
     if _purge_quarantine_session_dir "$d"; then
       echo "${GREEN}Purged $(basename "$d")${NC}"
       purged=$((purged + 1))
+      purge_result_ts+=("$(basename "$d")")
+      purge_result_bytes+=("${purge_bytes[$d]:-0}")
       log_operation_event --mode purge --session "$(basename "$d")" --bytes "${purge_bytes[$d]:-}" --outcome success
     else
       purge_rc=$?
       echo "${RED}Error: Failed to purge '$d'.${NC}" >&2
       OPERATION_FAILED=true
       purge_status=1
+      purge_result_failed+=("$(basename "$d")")
       log_operation_event --mode purge --session "$(basename "$d")" --outcome failed
-      [[ "$purge_rc" != 2 ]] || return 1
+      if [[ "$purge_rc" == 2 ]]; then
+        [[ "$json_result" != true ]] || _emit_purge_result_json "$target" || true
+        return 1
+      fi
     fi
   done
 
@@ -6395,6 +6466,7 @@ purge_quarantine_sessions() {
   rmdir "$quarantine_base" 2>/dev/null || true
 
   echo "${BOLD}Purged ${purged} session(s).${NC}"
+  [[ "$json_result" != true ]] || _emit_purge_result_json "$target" || return 1
   return "$purge_status"
 }
 

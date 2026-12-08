@@ -764,8 +764,36 @@ and
 .BR targets ;
 .BR held_skipped ", " purge_count ", " held_skipped_count ,
 .BR total_reclaimable_bytes ", " total_reclaimable_human ", and " corrupted_count )
-instead of plain text; mutating purges (including
-.BR "\-\-purge\-sessions SESSION \-\-dry\-run \-\-force" )
+instead of plain text.
+A real purge accepts
+.B \-\-json
+only when both it and
+.BR \-f / \-\-force
+come from the command line and no
+.B \-\-dry\-run
+is given anywhere on it
+.RB ( "\-\-purge\-sessions SESSION \-\-force \-\-json" ):
+it never prompts, prints every human line on stderr, and prints one JSON result on stdout
+.RB ( selector ", " purged
+with
+.B timestamp
+and
+.B bytes
+(the size measured just before deletion) per purged session;
+.BR failed " and " held_skipped
+timestamps;
+.BR purged_count ", " failed_count ", " held_skipped_count ", and " reclaimed_bytes )
+once the selection is resolved, including an empty result when nothing matches and after a
+failed purge, which still exits 1.
+Argument errors, a held named session and lock failures print nothing on stdout.
+An inherited
+.B LINUX_CLEANER_FORCE
+or
+.B LINUX_CLEANER_JSON
+alone,
+.BR "\-\-purge\-sessions SESSION \-\-dry\-run \-\-force" ,
+and a mutating
+.B \-\-restore
 still reject
 .BR \-\-json .
 .TP
@@ -2524,9 +2552,25 @@ and
 .BR targets ;
 .BR held_skipped ", " purge_count ", " held_skipped_count ,
 .BR total_reclaimable_bytes ", " total_reclaimable_human ", and " corrupted_count )
-instead of plain text; mutating purges (without an active
-.BR \-\-dry\-run ,
-such as
+instead of plain text.
+A real purge with both
+.B \-\-json
+and
+.BR \-f / \-\-force
+on the command line and no
+.B \-\-dry\-run
+anywhere on it prints its human lines on stderr and one JSON result on stdout
+.RB ( selector ", " purged
+with
+.BR timestamp " and " bytes ;
+.BR failed ", " held_skipped ", " purged_count ", " failed_count ", " held_skipped_count ", and " reclaimed_bytes ;
+see
+.BR \-\-json );
+other mutating purges (an inherited
+.B LINUX_CLEANER_FORCE
+or
+.B LINUX_CLEANER_JSON
+alone, or
 .BR \-\-dry\-run\ \-\-force )
 continue to reject
 .BR \-\-json .

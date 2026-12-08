@@ -124,6 +124,146 @@ with tempfile.TemporaryDirectory(prefix="purge-preview-", dir=sys.argv[2]) as di
         print("PASS: Purge Preview " + selector + " matches real purge without state changes", flush=True)
 PURGE_PREVIEW_PY
 
+echo -e "\n${BOLD}Test Case: Forced Purge Sessions JSON Result${NC}"
+# A real purge with the CLI --force and --json prints one result object on stdout:
+# the sessions it deleted with their bytes, failures and held skips; human lines go to stderr.
+if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'PURGE_JSON_RESULT_PY'; then
+import json, os, pathlib, re, subprocess, sys, tempfile, time
+
+cleaner = sys.argv[1]
+names = [f"2020-02-0{i}_00-00-00" for i in range(1, 5)]
+cases = [("older-than:30", [0, 2], [1]), ("max-size:budget", [0], [1]),
+         ("keep-latest:2", [0], [1]), ("latest", [3], []),
+         ("all", [0, 2, 3], [1]), (names[2], [2], []),
+         ("older-than:99999", [], []), ("max-size:1G", [], []),
+         ("keep-latest:4", [], []), ("all-held", [], [0, 1, 2, 3])]
+base_env = {k: v for k, v in os.environ.items() if not k.startswith(("LINUX_CLEANER_", "XDG_"))}
+
+def make_env(home):
+    return base_env | {"HOME": str(home), "XDG_STATE_HOME": str(home / "state"),
+                       "XDG_CONFIG_HOME": str(home / "config"), "NO_COLOR": "1"}
+
+def run(home, args, extra=None):
+    return subprocess.run([cleaner, *args], env=make_env(home) | (extra or {}), stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=30)
+
+def one_object(res):
+    assert res.stdout.endswith("\n") and res.stdout.count("\n") == 1, res
+    return json.loads(res.stdout)
+
+with tempfile.TemporaryDirectory(prefix="purge-json-result-", dir=sys.argv[2]) as directory:
+    root = pathlib.Path(directory)
+    for index, (selector, selected, skipped) in enumerate(cases):
+        home = root / str(index)
+        quarantine = home / ".cache/linux-cleaner/quarantine"
+        sessions = [quarantine / name for name in names]
+        for i, session in enumerate(sessions):
+            session.mkdir(parents=True)
+            (session / "payload").write_bytes(b"x" * (4096 * (i + 1)))
+            (session / "quarantine.meta").write_text(f"full|payload|{home}/dest-{i}|false|0|0\n")
+        (sessions[1] / ".hold").write_text("held\n")
+        if selector == "all-held":
+            selector = "all"
+            for session in sessions:
+                (session / ".hold").write_text("held\n")
+        for session in sessions[:3]:
+            os.utime(session, (time.time() - 40 * 86400,) * 2)
+        if selector == "max-size:budget":
+            budget = sum(int(subprocess.check_output(["du", "-sb", str(s)]).split()[0]) for s in sessions[2:])
+            selector = f"max-size:{budget}"
+
+        # The dry-run preview sizes each session with the same measure the result reports.
+        preview = run(home, ["--purge-sessions", selector, "--dry-run", "--json"])
+        assert preview.returncode == 0, (selector, preview)
+        sizes = {s["timestamp"]: s["size_bytes"] for s in one_object(preview)["sessions"]}
+
+        res = run(home, ["--purge-sessions", selector, "--force", "--json"])
+        assert res.returncode == 0, (selector, res)
+        data = one_object(res)
+        want = [names[i] for i in selected]
+        deleted = [names[i] for i, session in enumerate(sessions) if not session.exists()]
+        assert deleted == want, (selector, deleted, want, res)
+        assert data["selector"] == selector, data
+        assert [p["timestamp"] for p in data["purged"]] == want, (selector, data)
+        assert all(p["bytes"] > 0 and p["bytes"] == sizes[p["timestamp"]] for p in data["purged"]), (data, sizes)
+        assert data["reclaimed_bytes"] == sum(p["bytes"] for p in data["purged"]), data
+        assert data["purged_count"] == len(want) and data["failed"] == [] and data["failed_count"] == 0, data
+        assert data["held_skipped"] == [names[i] for i in skipped], (selector, data)
+        assert data["held_skipped_count"] == len(skipped), data
+        assert all(sessions[i].is_dir() for i in skipped), (selector, "held session deleted")
+        assert re.findall(r"^Purged (\S+)$", res.stderr, re.M) == want, (selector, res)
+        assert "Purged" not in res.stdout and "Skipping held" not in res.stdout, res
+        print("PASS: Forced purge JSON result " + selector + " names the deleted sessions and bytes", flush=True)
+
+    # No quarantine directory, and an empty base: a successful empty result.
+    for selector in ("older-than:30", "max-size:1G", "keep-latest:1", "all"):
+        home = root / ("empty-" + selector.replace(":", "-"))
+        if selector == "all":
+            (home / ".cache/linux-cleaner/quarantine").mkdir(parents=True)
+        else:
+            home.mkdir()
+        res = run(home, ["--purge-sessions", selector, "--force", "--json"])
+        assert res.returncode == 0, (selector, res)
+        data = one_object(res)
+        assert data == {"selector": selector, "purged": [], "failed": [], "held_skipped": [], "purged_count": 0,
+                        "failed_count": 0, "held_skipped_count": 0, "reclaimed_bytes": 0}, (selector, data)
+
+    # A failed session purge still prints its object, lists the failure and exits 1: a
+    # payload removal failure moves on to the next session, a recheck failure stops the purge.
+    bindir = root / "bin"
+    bindir.mkdir()
+    for command, test in (("rm", '[ -n "$PURGE_RM_FAIL_DIR" ] && case "$arg" in "$PURGE_RM_FAIL_DIR"/*) exit 1 ;; esac'),
+                          ("find", '[ "$2" = "$PURGE_FIND_FAIL_DIR" ] && [ "$arg" = "(" ] && exit 1')):
+        real = subprocess.check_output(["sh", "-c", f"command -v {command}"], text=True).strip()
+        stub = bindir / command
+        stub.write_text(f'#!/bin/sh\nfor arg in "$@"; do {test}; done\nexec {real} "$@"\n')
+        stub.chmod(0o755)
+    for mode, extra_key, stopped in (("rm", "PURGE_RM_FAIL_DIR", False), ("find", "PURGE_FIND_FAIL_DIR", True)):
+        home = root / ("failed-" + mode)
+        quarantine = home / ".cache/linux-cleaner/quarantine"
+        sessions = [quarantine / name for name in names[:3]]
+        for session in sessions:
+            (session / "payload").mkdir(parents=True)
+            (session / "payload/file").write_bytes(b"y" * 8192)
+            (session / "quarantine.meta").write_text(f"full|payload|{home}/dest|false|0|0\n")
+        res = run(home, ["--purge-sessions", "all", "--force", "--json"],
+                  {"PATH": f"{bindir}:{base_env['PATH']}", extra_key: str(sessions[1])})
+        assert res.returncode == 1, (mode, res)
+        data = one_object(res)
+        want = [names[0]] if stopped else [names[0], names[2]]
+        assert [p["timestamp"] for p in data["purged"]] == want and data["failed"] == [names[1]], (mode, data)
+        assert data["purged_count"] == len(want) and data["failed_count"] == 1, (mode, data)
+        assert all(p["bytes"] > 0 for p in data["purged"]), (mode, data)
+        assert data["reclaimed_bytes"] == sum(p["bytes"] for p in data["purged"]), (mode, data)
+        assert [s.name for s in sessions if not s.exists()] == want, (mode, "result disagrees with disk")
+        assert sessions[1].is_dir(), (mode, "failed session vanished")
+
+    # Refusals print nothing on stdout and delete nothing.
+    home = root / "refusals"
+    session = home / ".cache/linux-cleaner/quarantine" / names[0]
+    session.mkdir(parents=True)
+    (session / "payload").write_bytes(b"z" * 4096)
+    (session / "quarantine.meta").write_text(f"full|payload|{home}/dest|false|0|0\n")
+    for args, extra, needle in (
+        (["--purge-sessions", "all", "--json"], {"LINUX_CLEANER_FORCE": "1"}, "json is valid only"),
+        (["--purge-sessions", "all", "--force"], {"LINUX_CLEANER_JSON": "1"}, "json is valid only"),
+        (["--purge-sessions", "all", "--dry-run", "--force", "--json"], {}, "json is valid only"),
+        (["--purge-sessions", "all", "--force", "--interactive", "--json"], {}, "json is valid only"),
+        (["--restore", "latest", "--force", "--json"], {}, "json is valid only"),
+        (["--purge-sessions", "older-than:x", "--force", "--json"], {}, "Invalid day count"),
+    ):
+        res = run(home, args, extra)
+        assert res.returncode == 1 and res.stdout == "" and needle in res.stderr, (args, extra, res)
+    (session / ".hold").write_text("held\n")
+    res = run(home, ["--purge-sessions", names[0], "--force", "--json"])
+    assert res.returncode == 1 and res.stdout == "" and "is held" in res.stderr, res
+    assert session.is_dir(), "refused purge deleted a session"
+print("PASS: Forced purge JSON result covers every selector, empty, failed, and refused runs", flush=True)
+PURGE_JSON_RESULT_PY
+  echo -e "${RED}FAIL: Forced Purge Sessions JSON Result failed.${NC}"
+  exit 1
+fi
+
 echo -e "\n${BOLD}Test Case: Purge Sessions Dry Run JSON Preview${NC}"
 if ! python3 - "$CLEANER_SH" "$TEST_ENV_DIR" <<'PURGE_JSON_PREVIEW_PY'; then
 import fcntl, json, os, pathlib, shutil, subprocess, sys, time
