@@ -15,6 +15,8 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-09
+
 ### Added
 
 - `--doctor` now checks the timer env's `LINUX_CLEANER_METRICS_FILE` and `monitor.env`'s `LINUX_CLEANER_PREVIEW_METRICS_FILE` against the metrics writer's path rules without writing anything (absolute, no line feed or trailing slash, not a symlink or directory, an existing writable non-symlinked parent, clear of reserved cleaner state) and adds `invalid metrics-file`, `invalid preview-metrics-file`, or `preview-metrics-file equals metrics-file` (both keys in `monitor.env` naming one file) to the daily timer plan or monitor env problems, so a scheduled run that would skip its metrics export with only a journal warning now shows a `WARN` that fails `--strict`; a timer env with a nonexistent metrics directory, which `--doctor --strict` used to pass, now fails it.
@@ -936,7 +938,8 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
   > checkout).
 - A CI workflow running ShellCheck and the full test suite.
 
-[Unreleased]: https://github.com/eserlxl/cleaner/compare/v1.11.0...HEAD
+[Unreleased]: https://github.com/eserlxl/cleaner/compare/v1.12.0...HEAD
+[1.12.0]: https://github.com/eserlxl/cleaner/releases/tag/v1.12.0
 [1.11.0]: https://github.com/eserlxl/cleaner/releases/tag/v1.11.0
 [1.10.0]: https://github.com/eserlxl/cleaner/releases/tag/v1.10.0
 [1.9.1]: https://github.com/eserlxl/cleaner/releases/tag/v1.9.1

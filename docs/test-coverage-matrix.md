@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+No unreleased rows yet.
+
+## 1.12.0 shipped feature inventory
+
+Rows below moved here after the 1.12.0 release; add new unreleased rows only while `[Unreleased]` in `CHANGELOG.md` still holds entries.
+
 | ID | Feature | Test case |
 |----|---------|-----------|
 | U-203 | `--env-file`, timer notes and `--doctor` preserve whitespace inside paired quotes for paths, risk, numeric and boolean values; only unquoted outer whitespace is trimmed | EnvironmentFile Quoted Whitespace |
