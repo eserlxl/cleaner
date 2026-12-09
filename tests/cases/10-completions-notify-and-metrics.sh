@@ -772,6 +772,12 @@ if ! (
   : > "$comp_colon_work/a:b1.conf"
   : > "$comp_colon_work/a:b2.conf"
   : > "$comp_colon_work/a:b:c1.conf"
+  # Bash also splits COMP_WORDS on unquoted '=' and '@' (default COMP_WORDBREAKS).
+  mkdir -p "$comp_colon_work/k=v dir"
+  : > "$comp_colon_work/a=b1.conf"
+  : > "$comp_colon_work/a=b2.conf"
+  : > "$comp_colon_work/user@host.conf"
+  : > "$comp_colon_work/k=v dir/x.conf"
 
   # Direct _cleaner check for tilde-prefixed colon directory trailing slash and nospace.
   # shellcheck source=/dev/null
@@ -838,6 +844,13 @@ try:
         (b'cleaner -c "dir with space/x:y', ["dir with space/x:y 2.conf", "dir with space/x:y z.conf"], None),
         (b"cleaner -c a\\:d", ["a:dir"], None),
         (b"cleaner -c a\\:b:c", ["c1.conf"], None),
+        (b"cleaner -c a=b", ["b1.conf", "b2.conf"], None),
+        (b"cleaner -c a=b1", ["b1.conf"], None),
+        (b"cleaner -c user@h", ["host.conf"], None),
+        (b"cleaner --only-path a=b", ["b1.conf", "b2.conf"], None),
+        (b"cleaner -c k=v\\ dir/", ["v dir/x.conf"], None),
+        (b'cleaner -c "a=b', ["a=b1.conf", "a=b2.conf"], None),
+        (b"cleaner -c a\\=b", ["a=b1.conf", "a=b2.conf"], None),
     ]
     out_path = pathlib.Path(env["COMP_OUT"])
     opt_path = pathlib.Path(env["OPT_OUT"])
@@ -863,7 +876,7 @@ finally:
     p.wait(timeout=5)
 BASH_COLON_PTY
 ); then
-  echo -e "${RED}FAIL: completions/cleaner.bash failed tilde, backslash-escaped, or quoted colon path completion.${NC}"
+  echo -e "${RED}FAIL: completions/cleaner.bash failed tilde, backslash-escaped, or quoted colon, '=' or '@' path completion.${NC}"
   exit 1
 fi
 echo -e "${GREEN}PASS: completions/cleaner.bash preserves directory slashes on ~/ colon paths and strips dequoted colon prefixes accurately.${NC}"

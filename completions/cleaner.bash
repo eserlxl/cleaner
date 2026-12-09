@@ -13,8 +13,14 @@ _cleaner() {
     prev="${COMP_WORDS[idx - 1]}"
   fi
 
-  # Rejoin "prefix:val" when COMP_WORDBREAKS splits on ':' (e.g. older-than:7 or /dir:1/file).
-  if [[ "${COMP_WORDBREAKS:-}" == *:* ]]; then
+  # Rejoin "prefix:val" when COMP_WORDBREAKS splits on ':', '=' or '@' (e.g. older-than:7,
+  # /dir:1/file, a=b.conf or user@host.conf); bash makes a run of them one word.
+  local sep_chars="" sep_ch
+  for sep_ch in : = @; do
+    [[ "${COMP_WORDBREAKS:-}" == *"$sep_ch"* ]] && sep_chars+="$sep_ch"
+  done
+  local sep_run_re="^[${sep_chars}]+\$"
+  if [[ -n "$sep_chars" ]]; then
     local -a had_ws=()
     if [[ -n "${COMP_LINE+x}" ]]; then
       local rest="$COMP_LINE" k w trimmed
@@ -36,14 +42,14 @@ _cleaner() {
       done
     fi
 
-    if [[ "$cur" =~ ^:+$ && $idx -ge 2 && "${had_ws[idx]:-false}" != true ]]; then
+    if [[ "$cur" =~ $sep_run_re && $idx -ge 2 && "${had_ws[idx]:-false}" != true ]]; then
       if [[ -n "${COMP_LINE+x}" && ${#had_ws[@]} -gt 0 ]]; then
         cur="${COMP_WORDS[idx - 1]}${cur}"
         idx=$((idx - 1))
       else
         case "${COMP_WORDS[idx - 1]}" in
           -c|--config|-r|--risk|-e|--exclude|--exclude-from|--restore|--hold-session|--release-session|--purge-sessions|--only|--only-exact|--only-target|--only-target-exact|--exclude-target|--exclude-target-exact|--only-path|--exclude-path|--lock-wait|--check-health|--min-reclaim|--max-reclaim|--min-free|--min-free-path|--free-goal|--min-interval|--min-age|--action-timeout|--max-duration|--trash-keep-days|--trash-max-size|--trash-keep-latest|--trash-free-goal|--log|--log-max-size|--log-format|--env-file)
-            if (( idx > 2 )) && [[ "${COMP_WORDS[idx - 2]}" =~ ^:+$ ]]; then
+            if (( idx > 2 )) && [[ "${COMP_WORDS[idx - 2]}" =~ $sep_run_re ]]; then
               cur="${COMP_WORDS[idx - 1]}${cur}"
               idx=$((idx - 1))
             fi
@@ -55,14 +61,14 @@ _cleaner() {
         esac
       fi
     fi
-    while (( idx >= 2 )) && [[ "${had_ws[idx]:-false}" != true && "${COMP_WORDS[idx - 1]}" =~ ^:+$ ]]; do
+    while (( idx >= 2 )) && [[ "${had_ws[idx]:-false}" != true && "${COMP_WORDS[idx - 1]}" =~ $sep_run_re ]]; do
       cur="${COMP_WORDS[idx - 1]}${cur}"
       idx=$((idx - 1))
       if (( idx >= 2 )) && [[ "${had_ws[idx]:-false}" != true ]]; then
         if [[ -z "${COMP_LINE+x}" || ${#had_ws[@]} -eq 0 ]]; then
           case "${COMP_WORDS[idx - 1]}" in
             -c|--config|-r|--risk|-e|--exclude|--exclude-from|--restore|--hold-session|--release-session|--purge-sessions|--only|--only-exact|--only-target|--only-target-exact|--exclude-target|--exclude-target-exact|--only-path|--exclude-path|--lock-wait|--check-health|--min-reclaim|--max-reclaim|--min-free|--min-free-path|--free-goal|--min-interval|--min-age|--action-timeout|--max-duration|--trash-keep-days|--trash-max-size|--trash-keep-latest|--trash-free-goal|--log|--log-max-size|--log-format|--env-file)
-              if (( idx == 2 )) || [[ ! "${COMP_WORDS[idx - 2]}" =~ ^:+$ ]]; then
+              if (( idx == 2 )) || [[ ! "${COMP_WORDS[idx - 2]}" =~ $sep_run_re ]]; then
                 break
               fi
               ;;
@@ -221,7 +227,8 @@ _cleaner() {
     mapfile -t COMPREPLY < <(compgen -W "$opts" -- "$cur")
   fi
 
-  if [[ "${COMP_WORDBREAKS:-}" == *:* && "$cur" == *:* ]]; then
+  # Replies replace only the text after the last unquoted, unescaped separator.
+  if [[ -n "$sep_chars" && "$cur" == *["$sep_chars"]* ]]; then
     local pos=0 len=${#cur} ch next_ch quote="" last_colon=-1 deq="" prefix_deq="" bs="\\" tilde="~"
     while (( pos < len )); do
       ch="${cur:pos:1}"
@@ -236,9 +243,9 @@ _cleaner() {
           quote="$ch"
           pos=$((pos + 1))
           continue
-        elif [[ "$ch" == ":" ]]; then
+        elif [[ "$sep_chars" == *"$ch"* ]]; then
           last_colon=$pos
-          deq+=":"
+          deq+="$ch"
           prefix_deq="$deq"
           pos=$((pos + 1))
           continue
@@ -286,7 +293,7 @@ _cleaner() {
         else
           COMPREPLY[i]="${full#"$colon_prefix"}"
         fi
-        # An empty reply would replace the typed ':' with nothing.
+        # An empty reply would replace the typed separator with nothing.
         [[ -z "${COMPREPLY[i]}" ]] && unset 'COMPREPLY[i]'
       done
       if [[ "$is_file_comp" == true && ${#COMPREPLY[@]} -eq 1 && "${COMPREPLY[*]}" == */ ]]; then
