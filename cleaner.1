@@ -4055,11 +4055,24 @@ With
 .BR \-\-report\ \-\-check\-health\ SECONDS ,
 returns 0 only for a recent successful saved report (including skips), otherwise
 1 with a one-line reason on stderr. Normal text or JSON output is unchanged.
+With
+.BR \-\-history ,
+it judges the newest healthy run-history record instead of the last report; a
+missing or unreadable history exits 1 with its own message.
+.PP
+.B \-\-doctor
+returns 1 when the configuration file is missing, unreadable or invalid, when
+GNU userland is missing or its probe cannot create a temporary directory, or,
+under
+.BR \-\-strict ,
+when any warning is present.
 .PP
 With
 .BR \-\-exit\-code ,
 a cleanup dry run returns 2 when cleanup would run, or 0 when a minimum-interval,
-minimum-reclaim, maximum-reclaim, or minimum-free gate would skip it or there is nothing to clean. Errors still
+minimum-reclaim, maximum-reclaim, or minimum-free gate would skip it, free space already meets
+.BR \-\-free\-goal ,
+or there is nothing to clean. Errors still
 return 1. Without this modifier, successful previews return 0.
 .PP
 Returns 0 on success, 130
@@ -4082,6 +4095,15 @@ a lock still busy after any
 returns 0 (skipped cleanly, one
 .B Skipped:
 line on stderr) instead of 1.
+.PP
+A skip is not a failure and exits 0: a declined
+.B danger
+target, a target blocked by a running process, an
+.B UNSAFE
+or protected path, a git-tracked target, a root-requiring target when
+privileges are unavailable, or a predefined
+.B action:*
+whose package manager binary is not installed.
 .SH EXAMPLES
 .TP
 Preview what would be cleaned:
