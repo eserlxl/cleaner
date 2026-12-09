@@ -294,7 +294,7 @@ Troubleshooting: missing timestamp exits 1 (`Purge Missing Session`); distinguis
 ```
 file missing after cron? → list-sessions --only PATH → run its Restore: line
 quarantine disk full? → purge-sessions free-goal:SIZE --dry-run then --force (oldest sessions until SIZE is free), older-than retention, purge-sessions max-size:SIZE budget, keep-latest:N count, or selective purge latest
-cross-filesystem target refused? → free space in HOME, or clean it without --trash (or with sudo when it holds a non-empty read-only directory)
+cross-filesystem target refused? → free space on the filesystem holding `~/.cache/linux-cleaner/quarantine`, or clean it without --trash (or with sudo when it holds a non-empty read-only directory)
 wrong target cleaned? → selective restore --only
 retention too aggressive? → increase DAYS; restore from remaining sessions if any
 still resolving a partial restore? → hold-session SESSION; release-session SESSION when done
