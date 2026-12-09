@@ -1890,6 +1890,15 @@ if grep -q -- '--trash' "$clean_unit" \
 fi
 echo -e "${GREEN}PASS: examples/systemd/linux-cleaner-clean.service has exact ExecStart, EnvironmentFile, and no LINUX_CLEANER_ Environment= line.${NC}"
 
+retention_unit="$SCRIPT_DIR/examples/systemd/linux-cleaner-retention.service"
+if [[ "$(grep -c '^ExecStart=' "$retention_unit")" -ne 1 ]] \
+   || [[ "$(grep -cxF 'ExecStart=/usr/bin/env cleaner --purge-sessions older-than:30 --force --lock-wait 3600' "$retention_unit")" -ne 1 ]] \
+   || grep -qE '^(EnvironmentFile|Environment)=' "$retention_unit"; then
+  echo -e "${RED}FAIL: examples/systemd/linux-cleaner-retention.service does not match the expected ExecStart (older-than:30, --force, --lock-wait 3600) and reads no env profile.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: examples/systemd/linux-cleaner-retention.service has the exact ExecStart (with --force) and no EnvironmentFile= or Environment= line.${NC}"
+
 # Every unit tags its journal output, so `journalctl --user -t linux-cleaner` finds all three.
 for unit_file in "$SCRIPT_DIR"/examples/systemd/*.service; do
   if [[ "$(grep -c '^SyslogIdentifier=linux-cleaner$' "$unit_file")" -ne 1 ]]; then
@@ -1904,8 +1913,8 @@ for unit_file in "$SCRIPT_DIR"/examples/systemd/*.service; do
   done
   # Oneshot units default to an infinite start timeout; a hung run would stall the timer.
   if [[ "$(grep -c '^TimeoutStartSec=' "$unit_file")" -ne 1 ]] \
-     || grep -qE '^TimeoutStartSec=(0+([a-z]+)?|infinity)?$' "$unit_file"; then
-    echo -e "${RED}FAIL: $(basename "$unit_file") lacks exactly one finite TimeoutStartSec= line.${NC}"
+     || [[ "$(grep -cx 'TimeoutStartSec=2h' "$unit_file")" -ne 1 ]]; then
+    echo -e "${RED}FAIL: $(basename "$unit_file") lacks exactly one TimeoutStartSec=2h line (the documented two-hour start timeout).${NC}"
     exit 1
   fi
 done
