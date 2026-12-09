@@ -663,11 +663,75 @@ fi
 matrix_unreleased_count() {
   awk '/^## Unreleased/{f=1;next} f&&/^## /{exit} f&&/^\| U-[0-9]+/{c++} END{print c+0}' "$1"
 }
+# release-notes.sh roll only moves rows under "## Unreleased", so an unreleased row
+# filed under a shipped inventory would stay misattributed to that release forever.
+# U-numbers are assigned in order, so every shipped row must be numbered below the
+# smallest Unreleased row; print each shipped row ID that is not.
+matrix_misfiled_rows() {
+  awk '
+    /^## / {
+      sec = ""
+      if ($0 ~ /^## Unreleased[[:space:]]*$/) sec = "u"
+      else if ($0 ~ /^## .* shipped feature inventory[[:space:]]*$/) sec = "s"
+      next
+    }
+    sec != "" && /^\| U-[0-9]+ / {
+      n = $0; sub(/^\| U-/, "", n); sub(/[^0-9].*$/, "", n); n += 0
+      if (sec == "u") { if (umin == "" || n < umin) umin = n }
+      else shipped[++ns] = n
+    }
+    END {
+      if (umin == "") exit
+      for (i = 1; i <= ns; i++) if (shipped[i] >= umin) print "U-" shipped[i]
+    }
+  ' "$1"
+}
 if [[ "$(unreleased_entry_count "$SCRIPT_DIR/CHANGELOG.md")" -eq 0 ]] \
    && [[ "$(matrix_unreleased_count "$SCRIPT_DIR/docs/test-coverage-matrix.md")" -ne 0 ]]; then
   echo -e "${RED}FAIL: docs/test-coverage-matrix.md still has Unreleased rows while CHANGELOG.md [Unreleased] is empty.${NC}"
   exit 1
 fi
+echo -e "\n${BOLD}Test Case: Coverage Matrix Unreleased Rows Filed Under Unreleased${NC}"
+cat << 'EOF' > "$TEST_ENV_DIR/matrix_misfiled.md"
+## Unreleased
+
+| ID | Feature | Test case |
+|----|---------|-----------|
+| U-5 | unreleased | Case |
+
+## 1.0.0 shipped feature inventory
+
+| ID | Feature | Test case |
+|----|---------|-----------|
+| U-4 | shipped | Case |
+| U-9 | filed under the wrong release | Case |
+EOF
+cat << 'EOF' > "$TEST_ENV_DIR/matrix_ordered.md"
+## Unreleased
+
+| ID | Feature | Test case |
+|----|---------|-----------|
+| U-5 | unreleased | Case |
+| U-9 | unreleased | Case |
+
+## 1.0.0 shipped feature inventory
+
+| ID | Feature | Test case |
+|----|---------|-----------|
+| U-4 | shipped | Case |
+EOF
+misfiled_fixture=$(matrix_misfiled_rows "$TEST_ENV_DIR/matrix_misfiled.md")
+ordered_fixture=$(matrix_misfiled_rows "$TEST_ENV_DIR/matrix_ordered.md")
+if [[ "$misfiled_fixture" != "U-9" || -n "$ordered_fixture" ]]; then
+  echo -e "${RED}FAIL: the matrix placement guard misreports (misfiled='$misfiled_fixture' expected 'U-9', ordered='$ordered_fixture' expected empty).${NC}"
+  exit 1
+fi
+misfiled_rows=$(matrix_misfiled_rows "$SCRIPT_DIR/docs/test-coverage-matrix.md")
+if [[ -n "$misfiled_rows" ]]; then
+  echo -e "${RED}FAIL: docs/test-coverage-matrix.md files unreleased row(s) under a shipped feature inventory: ${misfiled_rows//$'\n'/, }. Move them to the Unreleased table.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}PASS: the matrix placement guard flags a fixture's misfiled U-9, accepts an ordered fixture, and finds no unreleased row under a shipped inventory.${NC}"
 assert_fixture_tags_unchanged() {
   local current_tags
   current_tags=$(fixture_tags "$1") || return 1
