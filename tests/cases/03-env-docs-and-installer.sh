@@ -586,6 +586,20 @@ else
   echo -e "${RED}FAIL: cleaner.1 .TH version '$man_th_version' != --version '$tool_version'.${NC}"
   exit 1
 fi
+# The .TH date must be the release date of the version it names (RELEASING.md step 2).
+man_th_date=$(sed -n '1s/^\.TH CLEANER 1 "\([0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}\)" .*/\1/p' "$SCRIPT_DIR/cleaner.1")
+changelog_version_date=$(LC_ALL=C awk -v v="$tool_version" '
+  index($0, "## [" v "] - ") == 1 {
+    d = substr($0, length("## [" v "] - ") + 1)
+    if (d ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/) print d
+    exit
+  }' "$SCRIPT_DIR/CHANGELOG.md")
+if [[ -n "$man_th_date" && -n "$changelog_version_date" && "$man_th_date" == "$changelog_version_date" ]]; then
+  echo -e "${GREEN}PASS: cleaner.1 .TH date ($man_th_date) matches the CHANGELOG [$tool_version] date ($changelog_version_date).${NC}"
+else
+  echo -e "${RED}FAIL: cleaner.1 .TH date '$man_th_date' != CHANGELOG [$tool_version] date '$changelog_version_date'.${NC}"
+  exit 1
+fi
 if ! LC_ALL=C grep -qE '^(<<<<<<< |=======$|>>>>>>> )' "$SCRIPT_DIR/CHANGELOG.md"; then
   echo -e "${GREEN}PASS: CHANGELOG.md carries no merge-conflict markers.${NC}"
 else

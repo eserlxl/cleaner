@@ -19,7 +19,10 @@ This project ships as a single script; releases are cut from `main` as annotated
    ```sh
    sed -i 's/^readonly VERSION=.*/readonly VERSION="X.Y.Z"/' cleaner.sh
    sed -i '1s/"linux-cleaner [^"]*"/"linux-cleaner X.Y.Z"/' cleaner.1
+   sed -i '1s/^\(\.TH CLEANER 1 \)"[^"]*"/\1"YYYY-MM-DD"/' cleaner.1
    ```
+   `YYYY-MM-DD` is the release date step 3 writes into the changelog heading (today,
+   unless you pass a date to `release-notes.sh roll`).
    Confirm `./cleaner.sh --version` prints the new version. The AUR `pkgver` is not
    edited here: `aurgen aur` takes it from the `vX.Y.Z` tag after the release is cut.
 3. **Roll the changelog and coverage matrix**: `./release-notes.sh roll X.Y.Z` moves the
@@ -49,7 +52,8 @@ A release must never be cut on a failing safety suite. Before tagging, confirm a
 - `bash test_cleaner.sh` (or `make check`) passes;
 - `bash scripts/validate-runbook-examples.sh` (`make check-runbook-examples`, which `make pre-release` runs first) passes;
 - the version-consistency check passes (the CHANGELOG top version equals
-  `cleaner.sh --version` and `cleaner.1`'s `.TH` version matches);
+  `cleaner.sh --version`, `cleaner.1`'s `.TH` version matches, and the `.TH` date equals
+  the date of that version's changelog heading);
 - the **stranded-entries guard** passes: once HEAD is tagged, `bash test_cleaner.sh`
   fails if `## [Unreleased]` still holds entries. The release workflow builds its notes
   by extracting only the tagged version's changelog section, so anything left under

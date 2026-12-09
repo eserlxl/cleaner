@@ -139,6 +139,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 - `filter:cxx_build` now preserves unrelated files alongside build kits. A child marker qualifies the parent for cleanup only when every immediate entry is a kit directory with its own marker.
 - `--init-config` and `--init-env` now create each temporary file exclusively, preserving existing files, symlinks, and their targets beside the destination.
 - When rolling the repository changelog, `release-notes.sh roll` now refuses a missing coverage matrix. If the matrix rename fails, it restores the changelog so the same version can be retried.
+- `man cleaner` now shows the release date of the installed version (2026-11-30 for 1.11.0) instead of 2026-10-19, which every release since 1.6.0 carried because the release bump rewrote only the version in the `.TH` header; the release steps now bump the date with the version and the test suite fails when the two disagree.
 
 ## [1.11.0] - 2026-11-30
 

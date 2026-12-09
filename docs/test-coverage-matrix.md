@@ -36,6 +36,7 @@
 | U-232 | `completions/cleaner.bash` (`_cleaner`) rejoins and strips unquoted `=` and `@` separators that `COMP_WORDBREAKS` contains the same way as `:`, so file-taking options complete `a=b`, `a=b1`, `user@h`, `--only-path a=b` and `k=v\ dir/` relative to the last separator in a real interactive bash, while the quoted `"a=b` and escaped `a\=b` forms still complete whole names | Bash Completion Tilde Escaped And Quoted Colon Paths |
 | U-233 | An unprivileged restore of an interrupted file-by-file (`pending-aged`) row whose original root exists but is read-only (such as `0555`) no longer aborts the target up front: each leaf is checked against its nearest existing parent, while a missing root and privileged rows keep the up-front check | Restore Recovers Pending Aged Leaves File By File |
 | U-234 | A stray regular file named exactly `.aged-manifest.` in a quarantine session is counted as unrecorded payload (the session reports unhealthy and retirement is refused) and survives restore with and without Python 3 | Stray Dot-Aged-Manifest Regular File Counted And Preserved |
+| U-235 | The `cleaner.1` `.TH` header date equals the date of the `CHANGELOG.md` heading for the version `cleaner.sh --version` prints; a missing date on either side or a mismatch fails | Changelog/Version Consistency |
 
 ## 1.10.0 shipped feature inventory
 
