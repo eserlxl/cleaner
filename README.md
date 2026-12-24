@@ -39,7 +39,13 @@ Running from a repository checkout works the same way (`./cleaner.sh`, `./cleane
 
 ## Installation
 
-On Arch Linux, install the [`linux-cleaner`](https://aur.archlinux.org/packages/linux-cleaner) AUR package with your AUR helper (for example `paru -S linux-cleaner`). Elsewhere, install from a checkout:
+On Arch Linux, install the [`linux-cleaner`](https://aur.archlinux.org/packages/linux-cleaner) package from the AUR with one command:
+
+```sh
+yay -S linux-cleaner          # or: paru -S linux-cleaner
+```
+
+Your AUR helper then also handles updates and removal. On other distributions, install from a checkout:
 
 ```sh
 sudo make install            # install under /usr/local (default PREFIX)
@@ -47,7 +53,7 @@ sudo make install PREFIX=/usr # install under /usr (standard distro layout)
 sudo ./install.sh install     # POSIX-sh alternative (honors PREFIX and DESTDIR)
 ```
 
-Both installers copy the systemd user units **without enabling them**. To run `cleaner` on Linux, install Bash 4.4 or later, GNU `coreutils`, GNU `findutils`, `awk`, and `sed`. Install variables, uninstalling, switching from `make install` to a package, and the configuration lookup order are in [docs/installation.md](docs/installation.md).
+The package and both installers copy the systemd user units **without enabling them**. To run `cleaner` on Linux, install Bash 4.4 or later, GNU `coreutils`, GNU `findutils`, `awk`, and `sed`. Install variables, uninstalling, switching from `make install` to a package, and the configuration lookup order are in [docs/installation.md](docs/installation.md).
 
 ---
 
