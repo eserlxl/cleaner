@@ -26,6 +26,7 @@ It runs in **dry-run mode by default** at the `safe` risk ceiling, blocks critic
 ## Quick start
 
 ```sh
+yay -S linux-cleaner    # install it from the AUR (Arch Linux); or: paru -S linux-cleaner
 cleaner                 # preview safe targets and estimated savings (dry-run default)
 cleaner --clean         # clean safe targets after a single confirmation prompt
 cleaner --trash --clean # move files to a restorable quarantine instead of deleting
