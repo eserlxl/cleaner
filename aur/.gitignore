@@ -1,3 +1,5 @@
 *
 !.gitignore
 !aurgen.install.yaml
+# BEGIN aurgen package.install
+# END aurgen package.install
