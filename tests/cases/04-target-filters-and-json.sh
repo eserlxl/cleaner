@@ -2380,3 +2380,42 @@ else
   exit 1
 fi
 
+# The command a preview suggests must ask before it deletes, even when the previewed
+# --env-file holds LINUX_CLEANER_FORCE=1 as the daily timer's does.
+echo -e "\n${BOLD}Test Case: Dry Run Next Asks Despite Forced Env File${NC}"
+next_force="$TEST_ENV_DIR/next-force"
+mkdir -p "$next_force/home" "$next_force/cache"
+echo keep > "$next_force/cache/file"
+mkdir -p "$next_force/odd"
+echo keep > "$next_force/odd/file"
+printf 'safe|Forced|%s/cache|Forced profile|0||\nsafe|-f|%s/odd|Named like an option|0||\n' "$next_force" "$next_force" > "$next_force/c.conf"
+printf 'LINUX_CLEANER_FORCE=1\nLINUX_CLEANER_MIN_AGE=0\nLINUX_CLEANER_NO_SUDO=1\n' > "$next_force/forced.env"
+printf 'LINUX_CLEANER_NO_SUDO=1\n' > "$next_force/asking.env"
+next_force_run() {
+  HOME="$next_force/home" XDG_CONFIG_HOME="$next_force/home/.config" XDG_STATE_HOME="$next_force/home/.local/state" "$CLEANER_SH" "$@"
+}
+next_force_run --config "$next_force/c.conf" --env-file "$next_force/forced.env" --dry-run > "$next_force/forced.log" 2>&1
+next_force_run --config "$next_force/c.conf" --env-file "$next_force/asking.env" --dry-run > "$next_force/asking.log" 2>&1
+LINUX_CLEANER_FORCE=1 next_force_run --config "$next_force/c.conf" --dry-run > "$next_force/ambient.log" 2>&1
+LINUX_CLEANER_FORCE=1 next_force_run --config "$next_force/c.conf" --force --dry-run > "$next_force/typed.log" 2>&1
+next_force_run --config "$next_force/c.conf" --env-file "$next_force/forced.env" --only-target-exact -f --dry-run > "$next_force/odd.log" 2>&1
+next_force_line=$(grep -A1 -F "Next: run" "$next_force/forced.log" | tail -n 1)
+next_force_argv=()
+eval "next_force_argv=($next_force_line)"
+next_force_replay=0
+printf 'n\nn\n' | next_force_run "${next_force_argv[@]:1}" > "$next_force/replay.log" 2>&1 || next_force_replay=$?
+if [[ "$next_force_replay" -eq 0 && -f "$next_force/cache/file" ]] \
+   && [[ "${next_force_argv[2]:-}" == --env-file && "${next_force_argv[3]:-}" == "$next_force/forced.env" && "${next_force_argv[-1]}" == --interactive ]] \
+   && grep -qF "Clean target 'Forced'" "$next_force/replay.log" \
+   && grep -qF "Result: cleaned=0 skipped=2 failed=0" "$next_force/replay.log" \
+   && grep -qF -- "--clean --env-file " "$next_force/asking.log" \
+   && ! grep -qF -- "--interactive" "$next_force/typed.log" \
+   && [[ "$(grep -A1 -F "Next: run" "$next_force/odd.log" | tail -n 1)" == *" --only-target-exact -f --interactive" ]] \
+   && ! grep -qF -- "--interactive" "$next_force/asking.log" \
+   && [[ "$(grep -A1 -F "Next: run" "$next_force/ambient.log" | tail -n 1)" == *" --interactive" ]]; then
+  echo -e "${GREEN}PASS: the suggested command asks first when force comes from the environment.${NC}"
+else
+  echo -e "${RED}FAIL: the suggested command deletes without asking (replay rc=$next_force_replay).${NC}"
+  cat "$next_force/forced.log" "$next_force/replay.log" "$next_force/asking.log" "$next_force/ambient.log"
+  exit 1
+fi

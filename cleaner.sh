@@ -17228,6 +17228,14 @@ if [[ "$DRY_RUN" = true ]]; then
       # An explicit 0 must survive replay over an inherited LINUX_CLEANER_MAX_DURATION.
       [[ -n "$MAX_DURATION" ]] && next_args+=(--max-duration "$MAX_DURATION")
     fi
+    # LINUX_CLEANER_FORCE=1, as in the daily timer's profile, would make the suggested command
+    # delete without asking. --interactive clears it; a --force typed by the user stays.
+    case "${LINUX_CLEANER_FORCE:-}" in
+      1|true|TRUE|yes|YES)
+        [[ "$FORCE_CLI" == true || ( "$ENV_FILE_CLI" == true && "$INTERACTIVE" == true ) ]] \
+          || next_args+=(--interactive)
+        ;;
+    esac
     if [[ ${#next_args[@]} -eq 2 ]]; then
       status_echo "Next: run 'cleaner --clean' to apply this plan, or 'cleaner --clean --trash' to quarantine instead of deleting."
     else

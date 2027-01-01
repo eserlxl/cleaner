@@ -127,6 +127,11 @@ When the preview used
 .BR \-\-env\-file ,
 the suggested command reloads that file and repeats the explicit cleanup options,
 including confirmation flags.
+When
+.B LINUX_CLEANER_FORCE
+is on, in that file or in the environment, and no confirmation flag was given, the command ends with
+.BR \-\-interactive ,
+so it asks before it deletes.
 Without a profile, the suggested command repeats an explicit
 .BR \-\-config ,
 a non-default or environment-overridden
