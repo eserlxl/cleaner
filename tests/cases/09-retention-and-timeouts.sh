@@ -2826,3 +2826,24 @@ if [[ "$sm_locked_ok" != true ]]; then
 fi
 echo -e "${GREEN}PASS: --show-matches lists eligible paths only and refuses incompatible modes without deletion.${NC}"
 
+# Inline retention counts this run's own session. When it purges that session, no Undo
+# command may be offered for it.
+echo -e "\n${BOLD}Test Case: No Undo For A Purged Own Session${NC}"
+own_purge="$TEST_ENV_DIR/own-purge"
+for own_purge_limit in 100K 10M; do
+  rm -rf "$own_purge"
+  mkdir -p "$own_purge/home" "$own_purge/big"
+  head -c 300000 /dev/zero > "$own_purge/big/file"
+  printf 'safe|Big|%s/big|Larger than the limit|0||\n' "$own_purge" > "$own_purge/c.conf"
+  own_purge_rc=0
+  HOME="$own_purge/home" XDG_CONFIG_HOME="$own_purge/home/.config" XDG_STATE_HOME="$own_purge/home/.local/state" "$CLEANER_SH" --config "$own_purge/c.conf" --clean --force --trash --trash-max-size "$own_purge_limit" > "$own_purge/log" 2>&1 || own_purge_rc=$?
+  own_purge_left=$({ find "$own_purge/home/.cache/linux-cleaner/quarantine" -mindepth 1 -maxdepth 1 -name '2*' 2>/dev/null || true; } | wc -l)
+  own_purge_undo=$(grep -c '^Undo: cleaner --restore ' "$own_purge/log" || true)
+  own_purge_warn=$(grep -c "already purged this run's own session" "$own_purge/log" || true)
+  if [[ "$own_purge_rc $own_purge_left $own_purge_undo $own_purge_warn" != "0 $([[ "$own_purge_limit" == 100K ]] && echo '0 0 1' || echo '1 1 0')" ]]; then
+    echo -e "${RED}FAIL: wrong undo hint at --trash-max-size $own_purge_limit (rc=$own_purge_rc sessions=$own_purge_left undo=$own_purge_undo warning=$own_purge_warn).${NC}"
+    cat "$own_purge/log"
+    exit 1
+  fi
+done
+echo -e "${GREEN}PASS: the Undo command is offered only while the session exists.${NC}"

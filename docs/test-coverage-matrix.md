@@ -8,6 +8,7 @@
 | U-237 | The dry-run `Next:` command asks before deleting when `LINUX_CLEANER_FORCE=1` comes from the previewed `--env-file` or the environment | Dry Run Next Asks Despite Forced Env File |
 | U-238 | Absolute exclusion patterns hold through a symlinked parent directory, with wildcards, from `--exclude-from` and with `--trash` | Absolute Exclude Through Symlinked Parent |
 | U-239 | A `CHECK_PROCESSES` name longer than 15 bytes with spaces finds the running process | Long Process Name With Spaces |
+| U-240 | No `Undo:` command is printed for a session that the run's own retention purged | No Undo For A Purged Own Session |
 
 ## 1.12.0 shipped feature inventory
 

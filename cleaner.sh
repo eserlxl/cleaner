@@ -6855,6 +6855,17 @@ apply_trash_retention() {
   fi
 }
 
+# Failed attempts can have pending rows, so name the session only after a verified move,
+# and only while it exists: retention counts this run's session too and may have purged it.
+print_undo_hint() {
+  [[ "$quarantine_moved" == true ]] || return 0
+  if [[ -d "$QUARANTINE_DIR" ]]; then
+    status_echo "Undo: cleaner --restore ${QUARANTINE_DIR##*/}"
+  else
+    echo "Warning: quarantine retention already purged this run's own session ${QUARANTINE_DIR##*/}; its files cannot be restored." >&2
+  fi
+}
+
 # Run CMD directly, or through sudo when USE_SUDO (arg 1) is true. Every
 # privileged operation goes through here so it is written once, not twice.
 # Close cleaner.lock (9), JSON output (8), and pinned quarantine fds (6, 7).
@@ -18379,16 +18390,11 @@ if [[ "$TRASH_MODE" = true ]]; then
   else
     echo -e "${BOLD}${GREEN}Cleanup finished! Total space quarantined: $(format_bytes "$total_deleted_bytes")${NC}"
   fi
-  # Failed attempts can have pending rows. Print the undo hint for verified moves.
-  if [[ "$quarantine_moved" == true ]]; then
-    status_echo "Undo: cleaner --restore ${QUARANTINE_DIR##*/}"
-  fi
+  print_undo_hint
 elif [[ -n "$QUARANTINE_DIR" ]]; then
   # Without --trash only TRASH_POLICY=quarantine rows open a session.
   echo -e "${BOLD}${GREEN}Cleanup finished! Total space quarantined: $(format_bytes "$total_quarantined_bytes"); permanently reclaimed: $(format_bytes "$((total_deleted_bytes - total_quarantined_bytes))")${NC}"
-  if [[ "$quarantine_moved" == true ]]; then
-    status_echo "Undo: cleaner --restore ${QUARANTINE_DIR##*/}"
-  fi
+  print_undo_hint
 else
   echo -e "${BOLD}${GREEN}Cleanup finished! Total space permanently reclaimed: $(format_bytes "$total_deleted_bytes")${NC}"
 fi
