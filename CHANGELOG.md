@@ -20,6 +20,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 - The shipped `C++ Build Dirs` and `C++ CMake Build Dirs` rows no longer stop the whole run with `overlapping cleanup rows` when one matches a directory inside the other's match (a `build` below `cmake-build-debug`): across `filter:cxx_build` rows of the same risk the outer build directory now owns the tree, and an active outer build keeps its idle inner ones. Regression in 1.12.0.
 - The dry-run `Next:` command no longer deletes without asking when `LINUX_CLEANER_FORCE` is on in the previewed `--env-file`, as in the daily timer's profile, or in the environment: it then ends with `--interactive`, which asks before each target. Regression in 1.12.0.
 - Absolute patterns in `--exclude`, `--exclude-from` and `exclude:` now also protect files when a parent directory in the pattern is a symlink (for example `/home` or `~/.cache` on another disk). Such files were deleted although excluded.
+- `CHECK_PROCESSES` names longer than 15 bytes that contain spaces or other characters without a regex meaning (`Isolated Web Content`) are now compared on the part the kernel keeps, like plain names. The running program was taken as not running and its files were cleaned.
 
 ## [1.12.0] - 2026-12-09
 

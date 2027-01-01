@@ -14765,7 +14765,7 @@ _match_process_bytes() {
 
 # Query one CHECK_PROCESSES token and print matching PID(s).
 _query_process_token() {
-  local pattern="$1" field=comm pids
+  local pattern="$1" field=comm pids ere_meta='*[][\\(){}*+?|^$]*'
   if [[ "$pattern" == cmdline:* ]]; then
     field=cmdline
     trim_to pattern "${pattern#cmdline:}"
@@ -14785,8 +14785,10 @@ _query_process_token() {
     pids=$(pgrep -f -- "$pattern" 2>/dev/null) || return $?
     _first_external_cmdline_pid "$pids"
   else
-    # Truncate only a plain name to its kernel comm length. Regex patterns pass through.
-    if [[ "$pattern" =~ ^[[:alnum:]._-]+$ ]] && _process_name_over_comm_limit "$pattern"; then
+    # Truncate only a plain name to its kernel comm length. Regex patterns pass through;
+    # '.' counts as plain because it is common in names and matches itself.
+    # shellcheck disable=SC2053
+    if [[ "$pattern" != $ere_meta ]] && _process_name_over_comm_limit "$pattern"; then
       _process_comm_pattern_to pattern "$pattern"
     fi
     pgrep -x -- "$pattern" 2>/dev/null

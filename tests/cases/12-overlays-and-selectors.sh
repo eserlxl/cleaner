@@ -1903,3 +1903,40 @@ for link_excl_mode in option glob file trash; do
   fi
 done
 echo -e "${GREEN}PASS: absolute exclusions hold when a parent directory is a symlink.${NC}"
+
+# The kernel keeps 15 bytes of a process name. A longer name with a space must still find
+# the running program (real pgrep, real process).
+echo -e "\n${BOLD}Test Case: Long Process Name With Spaces${NC}"
+if command -v pgrep >/dev/null 2>&1; then
+  long_comm="$TEST_ENV_DIR/long-comm"
+  mkdir -p "$long_comm/home" "$long_comm/cache" "$long_comm/idle" "$long_comm/regex"
+  echo live > "$long_comm/regex/file"
+  echo live > "$long_comm/cache/file"
+  echo junk > "$long_comm/idle/file"
+  printf '#!/bin/sh\nread -r _\n' > "$long_comm/Isolated Web Content"
+  chmod +x "$long_comm/Isolated Web Content"
+  mkfifo "$long_comm/hold"
+  exec {long_comm_fd}<>"$long_comm/hold"
+  "$long_comm/Isolated Web Content" < "$long_comm/hold" &
+  long_comm_pid=$!
+  for _ in {1..50}; do
+    [[ "$(< "/proc/$long_comm_pid/comm")" == "Isolated Web Co" ]] && break
+    sleep 0.1
+  done
+  printf 'safe|Running|%s/cache|Running program|0|Isolated Web Content|\nsafe|Idle|%s/idle|Program not running|0|Isolated Xeb Content|\nsafe|Regex|%s/regex|Backslash regex|0|Isolated\\sWeb\\sCo|\n' \
+    "$long_comm" "$long_comm" "$long_comm" > "$long_comm/c.conf"
+  long_comm_rc=0
+  HOME="$long_comm/home" XDG_CONFIG_HOME="$long_comm/home/.config" XDG_STATE_HOME="$long_comm/home/.local/state" "$CLEANER_SH" --config "$long_comm/c.conf" --clean --force > "$long_comm/log" 2>&1 || long_comm_rc=$?
+  echo go >&"$long_comm_fd"
+  wait "$long_comm_pid" || true
+  exec {long_comm_fd}>&-
+  if [[ "$long_comm_rc" -eq 0 && -f "$long_comm/cache/file" && -f "$long_comm/regex/file" && "$(grep -c '\[BLOCKED\]' "$long_comm/log")" == 2 && ! -e "$long_comm/idle/file" ]]; then
+    echo -e "${GREEN}PASS: a running program with a long spaced name keeps its files.${NC}"
+  else
+    echo -e "${RED}FAIL: a long process name with spaces was treated as not running (rc=$long_comm_rc).${NC}"
+    cat "$long_comm/log"
+    exit 1
+  fi
+else
+  echo -e "${YELLOW}SKIP: pgrep is not installed.${NC}"
+fi
