@@ -15,6 +15,8 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 
 ## [Unreleased]
 
+## [1.12.1] - 2027-01-01
+
 ### Fixed
 
 - The shipped `C++ Build Dirs` and `C++ CMake Build Dirs` rows no longer stop the whole run with `overlapping cleanup rows` when one matches a directory inside the other's match (a `build` below `cmake-build-debug`): across `filter:cxx_build` rows of the same risk the outer build directory now owns the tree, and an active outer build keeps its idle inner ones. Regression in 1.12.0.
@@ -947,7 +949,8 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
   > checkout).
 - A CI workflow running ShellCheck and the full test suite.
 
-[Unreleased]: https://github.com/eserlxl/cleaner/compare/v1.12.0...HEAD
+[Unreleased]: https://github.com/eserlxl/cleaner/compare/v1.12.1...HEAD
+[1.12.1]: https://github.com/eserlxl/cleaner/releases/tag/v1.12.1
 [1.12.0]: https://github.com/eserlxl/cleaner/releases/tag/v1.12.0
 [1.11.0]: https://github.com/eserlxl/cleaner/releases/tag/v1.11.0
 [1.10.0]: https://github.com/eserlxl/cleaner/releases/tag/v1.10.0

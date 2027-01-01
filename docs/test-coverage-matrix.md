@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+No unreleased rows yet.
+
+## 1.12.1 shipped feature inventory
+
+Rows below moved here after the 1.12.1 release; add new unreleased rows only while `[Unreleased]` in `CHANGELOG.md` still holds entries.
+
 | ID | Feature | Test case |
 |----|---------|-----------|
 | U-236 | Nested matches of two `filter:cxx_build` rows of the same risk are cleaned through the outer directory in either row order, and an active outer build keeps its idle inner build | Nested CMake Build Dirs Across Filter Rows |
