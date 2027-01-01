@@ -1874,3 +1874,32 @@ for nested_select in "--only-path=build" "--exclude-path=keep" "--exclude-path=.
   fi
 done
 echo -e "${GREEN}PASS: the outer of two nested build directories owns the tree in either row order.${NC}"
+
+# An absolute exclusion written through a symlinked directory protects the same files as
+# its physical spelling, with and without wildcards, from the option and from a file.
+echo -e "\n${BOLD}Test Case: Absolute Exclude Through Symlinked Parent${NC}"
+link_excl="$TEST_ENV_DIR/link-exclude"
+for link_excl_mode in option glob file trash; do
+  rm -rf "$link_excl"
+  mkdir -p "$link_excl/home" "$link_excl/disk [1]/app/keep" "$link_excl/disk [1]/app/sub"
+  ln -s "$link_excl/disk [1]" "$link_excl/home/cache"
+  ln -s elsewhere "$link_excl/disk [1]/app/link"
+  echo keep > "$link_excl/disk [1]/app/keep/file"
+  echo junk > "$link_excl/disk [1]/app/sub/junk"
+  printf 'safe|Linked|%s/home/cache/app|Symlinked parent|0||\n' "$link_excl" > "$link_excl/c.conf"
+  printf '%s\n' "$link_excl/home/cache/app/keep/" "$link_excl/home/cache/app/link" > "$link_excl/list"
+  case "$link_excl_mode" in
+    option) link_excl_args=(--exclude "$link_excl/home/cache/app/keep,$link_excl/home/cache/app/link") ;;
+    glob) link_excl_args=(--exclude "$link_excl/home/cache/app/k*p/f?le,$link_excl/home/cache/app/l*k") ;;
+    file) link_excl_args=(--exclude-from "$link_excl/list") ;;
+    trash) link_excl_args=(--trash --exclude-from "$link_excl/list") ;;
+  esac
+  link_excl_rc=0
+  HOME="$link_excl/home" XDG_CONFIG_HOME="$link_excl/home/.config" XDG_STATE_HOME="$link_excl/home/.local/state" "$CLEANER_SH" --config "$link_excl/c.conf" "${link_excl_args[@]}" --clean --force > "$link_excl/log" 2>&1 || link_excl_rc=$?
+  if [[ "$link_excl_rc" -ne 0 || ! -f "$link_excl/disk [1]/app/keep/file" || ! -L "$link_excl/disk [1]/app/link" || -e "$link_excl/disk [1]/app/sub/junk" ]]; then
+    echo -e "${RED}FAIL: an absolute exclusion through a symlinked parent did not hold ($link_excl_mode, rc=$link_excl_rc).${NC}"
+    cat "$link_excl/log"
+    exit 1
+  fi
+done
+echo -e "${GREEN}PASS: absolute exclusions hold when a parent directory is a symlink.${NC}"

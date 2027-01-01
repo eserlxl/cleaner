@@ -3985,6 +3985,29 @@ load_exclude_from_file() {
   return 0
 }
 
+declare -A _PHYSICAL_EXCLUDE_DIRS=()
+
+# Store in the variable named by $1 the absolute exclusion pattern $2 with its leading
+# literal directories resolved: targets are searched by their physical path. The last
+# component stays as written, because find sees a symlink there under its own name.
+_physical_exclude_pattern_to() {
+  local _pe_dir="${2%%[*?[\\]*}" _pe_physical
+  _pe_dir="${_pe_dir%/*}"
+  [[ -n "$_pe_dir" ]] || return 1
+  if [[ -z "${_PHYSICAL_EXCLUDE_DIRS[$_pe_dir]+set}" ]]; then
+    _pe_physical=$(canonicalize_physical "$_pe_dir" && printf '.') || _pe_physical="$_pe_dir."
+    _PHYSICAL_EXCLUDE_DIRS["$_pe_dir"]="${_pe_physical%.}"
+  fi
+  _pe_physical="${_PHYSICAL_EXCLUDE_DIRS[$_pe_dir]}"
+  [[ "$_pe_physical" != "$_pe_dir" ]] || return 1
+  _pe_physical="${_pe_physical%/}"
+  _pe_physical="${_pe_physical//\\/\\\\}"
+  _pe_physical="${_pe_physical//\*/\\*}"
+  _pe_physical="${_pe_physical//\?/\\?}"
+  _pe_physical="${_pe_physical//\[/\\[}"
+  printf -v "$1" '%s' "$_pe_physical${2#"$_pe_dir"}"
+}
+
 build_exclude_find_args() {
   local patterns="${1-${EXCLUDE_PATTERNS:-}}"
   EXCLUDE_FIND_ARGS=()
@@ -4011,7 +4034,7 @@ build_exclude_find_args() {
   fi
   
   local -a clauses=()
-  local pat
+  local pat physical_pat
   for pat in "${pats[@]}"; do
     trim_to pat "$pat"
     if [[ -z "$pat" ]]; then
@@ -4035,6 +4058,9 @@ build_exclude_find_args() {
     # Check if the pattern contains a slash
     if [[ "$pat" == *"/"* ]]; then
       clauses+=("-path" "$pat" "-o" "-path" "*/$pat" "-o" "-path" "$pat/*" "-o" "-path" "*/$pat/*")
+      if [[ "$pat" == /* ]] && _physical_exclude_pattern_to physical_pat "$pat"; then
+        clauses+=("-o" "-path" "$physical_pat" "-o" "-path" "$physical_pat/*")
+      fi
     else
       clauses+=("-name" "$pat" "-o" "-path" "*/$pat/*")
     fi

@@ -6,6 +6,7 @@
 |----|---------|-----------|
 | U-236 | Nested matches of two `filter:cxx_build` rows of the same risk are cleaned through the outer directory in either row order, and an active outer build keeps its idle inner build | Nested CMake Build Dirs Across Filter Rows |
 | U-237 | The dry-run `Next:` command asks before deleting when `LINUX_CLEANER_FORCE=1` comes from the previewed `--env-file` or the environment | Dry Run Next Asks Despite Forced Env File |
+| U-238 | Absolute exclusion patterns hold through a symlinked parent directory, with wildcards, from `--exclude-from` and with `--trash` | Absolute Exclude Through Symlinked Parent |
 
 ## 1.12.0 shipped feature inventory
 
