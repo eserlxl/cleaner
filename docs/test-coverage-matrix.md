@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-No unreleased rows yet.
+| ID | Feature | Test case |
+|----|---------|-----------|
+| U-236 | Nested matches of two `filter:cxx_build` rows of the same risk are cleaned through the outer directory in either row order, and an active outer build keeps its idle inner build | Nested CMake Build Dirs Across Filter Rows |
 
 ## 1.12.0 shipped feature inventory
 

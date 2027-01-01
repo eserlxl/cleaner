@@ -1828,3 +1828,49 @@ assert target.read_bytes() == b"0123456789"
 OVERLAP_PY
 echo -e "${GREEN}PASS: overlapping targets respect reclaim gates, quarantine and selection in both row orders.${NC}"
 
+# Two filter:cxx_build rows that match nested directories: the outer match owns the tree,
+# whichever row comes first, and an active outer build keeps its idle inner one.
+echo -e "\n${BOLD}Test Case: Nested CMake Build Dirs Across Filter Rows${NC}"
+nested_cxx="$TEST_ENV_DIR/nested-cxx"
+for nested_order in "build* cmake-build*" "cmake-build* build*"; do
+  rm -rf "$nested_cxx"
+  mkdir -p "$nested_cxx/home" "$nested_cxx/src/idle/cmake-build-debug/_deps/fmt-build" "$nested_cxx/src/idle/cmake-build-debug/build" \
+    "$nested_cxx/src/outer/build/cmake-build-inner" "$nested_cxx/src/active/cmake-build-debug/build" "$nested_cxx/src/plain/build" "$nested_cxx/other"
+  for nested_dir in idle/cmake-build-debug idle/cmake-build-debug/build outer/build outer/build/cmake-build-inner \
+    active/cmake-build-debug active/cmake-build-debug/build plain/build; do
+    echo cache > "$nested_cxx/src/$nested_dir/CMakeCache.txt"
+  done
+  find "$nested_cxx/src" -depth -exec touch -h -d '40 days ago' {} +
+  echo object > "$nested_cxx/src/active/cmake-build-debug/new.o"
+  echo junk > "$nested_cxx/other/junk"
+  : > "$nested_cxx/c.conf"
+  read -r -a nested_leaves <<< "$nested_order"
+  for nested_leaf in "${nested_leaves[@]}"; do
+    printf 'safe|Rows %s|%s/src/**/%s|Build output|14||filter:cxx_build\n' "${nested_leaf%\*}" "$nested_cxx" "$nested_leaf" >> "$nested_cxx/c.conf"
+  done
+  printf 'safe|Other|%s/other|Unrelated|0||\n' "$nested_cxx" >> "$nested_cxx/c.conf"
+  nested_rc=0
+  HOME="$nested_cxx/home" XDG_CONFIG_HOME="$nested_cxx/home/.config" XDG_STATE_HOME="$nested_cxx/home/.local/state" "$CLEANER_SH" --config "$nested_cxx/c.conf" --clean --force > "$nested_cxx/log" 2>&1 || nested_rc=$?
+  if [[ "$nested_rc" -ne 0 || -e "$nested_cxx/other/junk" || -e "$nested_cxx/src/idle/cmake-build-debug" || -e "$nested_cxx/src/outer/build" \
+        || -e "$nested_cxx/src/plain/build" || ! -f "$nested_cxx/src/active/cmake-build-debug/build/CMakeCache.txt" ]]; then
+    echo -e "${RED}FAIL: nested build directories of two rows ($nested_order) stopped the run or lost an active build (rc=$nested_rc).${NC}"
+    cat "$nested_cxx/log"
+    exit 1
+  fi
+done
+# An outer match that a path selector drops does not take the inner one with it.
+nested_outer="$nested_cxx/src/picked/cmake-build-debug"
+mkdir -p "$nested_outer/build" "$nested_outer/keep" "$nested_cxx/src/picked/keep"
+echo cache | tee "$nested_outer/CMakeCache.txt" > "$nested_outer/build/CMakeCache.txt"
+find "$nested_cxx/src/picked" -depth -exec touch -h -d '40 days ago' {} +
+for nested_select in "--only-path=build" "--exclude-path=keep" "--exclude-path=../keep"; do
+  nested_args=("${nested_select%%=*}" "$nested_outer/${nested_select#*=}")
+  nested_rc=0
+  HOME="$nested_cxx/home" XDG_CONFIG_HOME="$nested_cxx/home/.config" XDG_STATE_HOME="$nested_cxx/home/.local/state" "$CLEANER_SH" --config "$nested_cxx/c.conf" "${nested_args[@]}" --dry-run > "$nested_cxx/log" 2>&1 || nested_rc=$?
+  if [[ "$nested_rc" -ne 0 ]] || ! grep -qF "$nested_outer/build" "$nested_cxx/log"; then
+    echo -e "${RED}FAIL: $nested_select lost the build directory inside an unselected one (rc=$nested_rc).${NC}"
+    cat "$nested_cxx/log"
+    exit 1
+  fi
+done
+echo -e "${GREEN}PASS: the outer of two nested build directories owns the tree in either row order.${NC}"

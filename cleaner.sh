@@ -3305,6 +3305,29 @@ _glob_match_tokens_safe() {
   [[ "$marked" == "/$1" ]] || glob_components_match "${marked:1}" "$token_pattern" true
 }
 
+# True when an ancestor of $1 is a build directory that a filter:cxx_build row of the same
+# risk matches and the path selectors keep. That row removes the ancestor whole or, while it is active, leaves all of
+# it alone, so a second row must not claim a part of it. Reads expand_config_globs' locals.
+_below_cxx_row_match() {
+  local anc="${1%/*}" rel slashes i
+  while [[ -n "$anc" ]]; do
+    for (( i = 0; i < ${#cxx_rows[@]}; i += 6 )); do
+      [[ "${cxx_rows[i]}" == "$risk" && "$anc" == "${cxx_rows[i + 1]}"/* ]] || continue
+      # shellcheck disable=SC2053
+      [[ "${anc##*/}" == ${cxx_rows[i + 2]} ]] || continue
+      rel="${anc#"${cxx_rows[i + 1]}"/}"
+      slashes="${rel//[^\/]/}"
+      (( ${#slashes} + 1 >= cxx_rows[i + 3] && ${#slashes} + 1 <= cxx_rows[i + 4] )) || continue
+      glob_components_match "$rel" "${cxx_rows[i + 5]}" || continue
+      is_cxx_build_dir "$anc" || continue
+      # Every caller runs this in a subshell, so the selector's counters stay untouched.
+      select_target_path "$anc" "" "$anc" && return 0
+    done
+    anc="${anc%/*}"
+  done
+  return 1
+}
+
 # Filter and emit one candidate directory for the current config row in expand_config_globs.
 _expand_glob_accept_match() {
   local cand="$1" from_cache="$2" c_trimmed c_rel c_slashes c_depth c_anc
@@ -3335,6 +3358,7 @@ _expand_glob_accept_match() {
   fi
   if [[ "$target_filter" == "filter:cxx_build" ]]; then
     is_cxx_build_dir "$cand" || return 0
+    _below_cxx_row_match "$cand" && return 0
   fi
   [[ "${#prune_args[@]}" -eq 0 ]] && accepted_matches["$cand"]=1
   printf '%s\0%s\0%s\0%s\0' "$src_file" "$lineno" "$line" "$cand"
@@ -3682,12 +3706,14 @@ expand_config_globs() {
   local -a prune_args prefix_leaves globstar_dirs=()
   local -A accepted_matches globstar_prefix_counts=() globstar_prefix_min=() globstar_prefix_max=() globstar_cache_start=() globstar_cache_len=()
   local -A globstar_prefix_leaves=() globstar_scan_errors=() warned_rows=()
+  local -a cxx_rows=()
 
   if [[ "${_CFG_REC_LOADED:-false}" != true || "${_CFG_REC_LOADED_CONFIG:-}" != "$CONFIG_FILE" ]]; then
     load_config_lines || return 1
   fi
 
-  # Pre-scan shared "**" prefixes so rows sharing one literal root reuse one find traversal.
+  # Pre-scan shared "**" prefixes so rows sharing one literal root reuse one find traversal,
+  # and the filter:cxx_build patterns that _below_cxx_row_match compares across rows.
   for line in "${CFG_REC_LINES[@]}"; do
     pipes="${line//[^|]/}"
     fields=$(( ${#pipes} + 1 ))
@@ -3695,15 +3721,21 @@ expand_config_globs() {
     trim_to risk "$f1"
     [[ "$risk" == "protect" || -z "$risk" || "$risk" =~ ^# || "$fields" -lt 5 || "$fields" -gt 8 ]] && continue
     trim_to raw_path "$f3"
-    [[ "$raw_path" == *'**'* ]] || continue
+    target_filter=""
+    IFS='|' read -r _ _ _ target_filter _ <<< "$frest"
+    trim_to target_filter "$target_filter"
+    [[ "$raw_path" == *'**'* || ( "$raw_path" == *[*?]* && "$target_filter" == "filter:cxx_build" ) ]] || continue
     trim_to name "$f2"
     if ! target_name_included "$name" || target_name_excluded "$name"; then
       continue
     fi
     _expand_glob_parse_pattern "$raw_path" || continue
     [[ "$norm_raw_path" == *'['* || "$norm_raw_path" == *']'* ]] && continue
-    [[ "$norm_raw_path" == /* ]] || continue
-    [[ -n "$prefix" && "$has_globstar" == true ]] || continue
+    [[ "$norm_raw_path" == /* && -n "$prefix" ]] || continue
+    # find does not enter a symlinked start directory, so such a row owns nothing.
+    [[ "$target_filter" == "filter:cxx_build" && ! -L "$prefix" ]] \
+      && cxx_rows+=("$risk" "$prefix" "$leaf" "$depth" "$max_depth" "$tail_part")
+    [[ "$has_globstar" == true ]] || continue
     globstar_prefix_counts["$prefix"]=$(( ${globstar_prefix_counts[$prefix]:-0} + 1 ))
     # A leaf is one component, so '/' delimits even patterns with spaces or backslashes.
     if [[ "/${globstar_prefix_leaves[$prefix]-}" != *"/$leaf/"* ]]; then
