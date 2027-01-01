@@ -9,6 +9,7 @@
 | U-238 | Absolute exclusion patterns hold through a symlinked parent directory, with wildcards, from `--exclude-from` and with `--trash` | Absolute Exclude Through Symlinked Parent |
 | U-239 | A `CHECK_PROCESSES` name longer than 15 bytes with spaces finds the running process | Long Process Name With Spaces |
 | U-240 | No `Undo:` command is printed for a session that the run's own retention purged | No Undo For A Purged Own Session |
+| U-241 | Age-filtered permanent cleanup keeps fresh empty directories and prunes old and emptied ones | Aged Cleanup Keeps Fresh Empty Directories |
 
 ## 1.12.0 shipped feature inventory
 

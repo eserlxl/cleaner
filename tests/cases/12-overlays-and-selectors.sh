@@ -1940,3 +1940,30 @@ if command -v pgrep >/dev/null 2>&1; then
 else
   echo -e "${YELLOW}SKIP: pgrep is not installed.${NC}"
 fi
+
+# Aged cleanup removes directories that are old and empty or that it emptied itself, never
+# an empty directory somebody has just made.
+echo -e "\n${BOLD}Test Case: Aged Cleanup Keeps Fresh Empty Directories${NC}"
+fresh_dir="$TEST_ENV_DIR/fresh-dir"
+mkdir -p "$fresh_dir/home" "$fresh_dir/t/a/b/c" "$fresh_dir/t/old-empty" "$fresh_dir/t/fresh/empty" "$fresh_dir/t/mixed/sub"
+echo old > "$fresh_dir/t/a/b/c/file"
+echo old > "$fresh_dir/t/mixed/sub/old"
+echo new > "$fresh_dir/t/mixed/new"
+touch -d '40 days ago' "$fresh_dir/t/a/b/c/file" "$fresh_dir/t/mixed/sub/old" "$fresh_dir/t/old-empty"
+mkdir -p "$fresh_dir/t/locked/empty"
+touch -d '40 days ago' "$fresh_dir/t/locked/empty"
+chmod 555 "$fresh_dir/t/locked"
+touch -d '5 days ago' "$fresh_dir/t/fresh/empty" "$fresh_dir/t/a/b" "$fresh_dir/t/a"
+printf 'safe|Aged|%s/t|Aged files|30||\n' "$fresh_dir" > "$fresh_dir/c.conf"
+fresh_dir_rc=0
+HOME="$fresh_dir/home" XDG_CONFIG_HOME="$fresh_dir/home/.config" XDG_STATE_HOME="$fresh_dir/home/.local/state" timeout -k 5 60 "$CLEANER_SH" --config "$fresh_dir/c.conf" --no-sudo --clean --force > "$fresh_dir/log" 2>&1 || fresh_dir_rc=$?
+chmod 755 "$fresh_dir/t/locked" 2>/dev/null || true
+if [[ "$fresh_dir_rc" -eq 0 && -d "$fresh_dir/t/fresh/empty" && -f "$fresh_dir/t/mixed/new" \
+      && ! -e "$fresh_dir/t/a" && ! -e "$fresh_dir/t/old-empty" && ! -e "$fresh_dir/t/mixed/sub" ]]; then
+  echo -e "${GREEN}PASS: aged cleanup pruned old and emptied directories and kept the fresh one.${NC}"
+else
+  echo -e "${RED}FAIL: aged cleanup pruned the wrong directories (rc=$fresh_dir_rc).${NC}"
+  cat "$fresh_dir/log"
+  find "$fresh_dir/t"
+  exit 1
+fi

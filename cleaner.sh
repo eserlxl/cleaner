@@ -18276,6 +18276,9 @@ for (( cleanup_pos = 0; cleanup_pos < ${#cleanup_order[@]}; cleanup_pos++ )); do
           printf "  %sError: Refusing to clean '%s'%s: path changed since analysis.%s\n" "$RED" "$path" "$via" "$NC" >&2
           OPERATION_FAILED=true
           target_failed=true
+        elif ! prune_since=$(date +%s%N); then
+          OPERATION_FAILED=true
+          target_failed=true
         elif deleted_count=$(exec 9>&- 8>&- 7<&- 6<&-; with_sudo "$use_sudo" find "$path" -xdev -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" \( -type f -o -type l \) "${find_mtime_args[@]}" -printf x -delete | wc -c); then
           deleted_count=${deleted_count//[[:space:]]/}
           if [[ "$deleted_count" == 0 ]]; then
@@ -18285,7 +18288,20 @@ for (( cleanup_pos = 0; cleanup_pos < ${#cleanup_order[@]}; cleanup_pos++ )); do
           fi
           if check_tree_mounts "$use_sudo" "$path" contents >&2 \
              && cleanup_target_path_unchanged "$use_sudo" "$path" "$planned_identity"; then
-            with_sudo "$use_sudo" find "$path" -xdev -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" -type d -empty -delete 2>/dev/null || true
+            prune_dir_args=()
+            if has_positive_age "$age"; then
+              # An empty directory goes when it is old enough itself or when this run emptied
+              # it. File times come from the coarse kernel clock, so allow it 20 ms.
+              prune_since=$((prune_since - 20000000))
+              prune_dir_args=("(" "${find_mtime_args[@]}" -o -newermt "@${prune_since:0:-9}.${prune_since: -9}" ")")
+            fi
+            # shortcut: an empty directory that another program makes during the run counts as
+            # emptied here; record the parents of deleted files if that ever matters.
+            # find reads a directory's time before it enters it, so a parent emptied by this
+            # pass is seen by the next one.
+            while [[ -n "$(with_sudo "$use_sudo" find "$path" -xdev -mindepth 1 "${EXCLUDE_FIND_ARGS[@]}" -type d -empty "${prune_dir_args[@]}" -delete -printf x 2>/dev/null)" ]]; do
+              [[ ${#prune_dir_args[@]} -gt 0 ]] || break
+            done
           fi
           total_deleted_bytes=$((total_deleted_bytes + size))
         else

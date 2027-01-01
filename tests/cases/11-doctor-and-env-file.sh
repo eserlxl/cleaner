@@ -1967,7 +1967,7 @@ perm_zm_part_dir="$MOCK_HOME/.cache/perm_aged_partial"
 mkdir -p "$perm_zm_part_dir/preexisting_empty" "$perm_zm_part_dir/emptied_sub" "$perm_zm_part_dir/kept_sub"
 printf '%2048s' '' > "$perm_zm_part_dir/emptied_sub/old1.bin"
 printf 'stay-fresh-%2037s' '' > "$perm_zm_part_dir/kept_sub/old2.bin"
-touch -d "10 days ago" "$perm_zm_part_dir/emptied_sub/old1.bin" "$perm_zm_part_dir/kept_sub/old2.bin"
+touch -d "10 days ago" "$perm_zm_part_dir/preexisting_empty" "$perm_zm_part_dir/emptied_sub/old1.bin" "$perm_zm_part_dir/kept_sub/old2.bin"
 cat > "$TEST_ENV_DIR/perm_zm_part.conf" <<'EOF'
 safe|Perm Aged Partial Clean|$HOME/.cache/perm_aged_partial|one aged file refreshes while another deletes|5||
 EOF

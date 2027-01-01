@@ -22,6 +22,7 @@ This project follows [Semantic Versioning (SemVer)](https://semver.org/). Bump p
 - Absolute patterns in `--exclude`, `--exclude-from` and `exclude:` now also protect files when a parent directory in the pattern is a symlink (for example `/home` or `~/.cache` on another disk). Such files were deleted although excluded.
 - `CHECK_PROCESSES` names longer than 15 bytes that contain spaces or other characters without a regex meaning (`Isolated Web Content`) are now compared on the part the kernel keeps, like plain names. The running program was taken as not running and its files were cleaned.
 - A cleanup whose inline retention (`--trash-max-size`) purged its own new quarantine session no longer prints an `Undo:` command for it; a warning says that the files cannot be restored. Regression in 1.12.0.
+- Age-filtered permanent cleanup no longer removes empty directories younger than the age limit; it removes old empty directories and those it emptied itself.
 
 ## [1.12.0] - 2026-12-09
 
